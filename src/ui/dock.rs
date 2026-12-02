@@ -1,0 +1,1818 @@
+//! macOS-style bottom dock (Liquid Glass).
+//!
+//! Two windows: `bg` (Composition blur, clipped by an antialiased rounded rect) and `fg`
+//! (layered, per-pixel alpha, holding the glass + icons). Icons are "baked" once into
+//! bitmaps (icon + shadow), so each animation frame only copies bitmaps. The shell icons
+//! themselves are loaded on background threads (`icons::IconLoader`); until they arrive a
+//! neutral glass tile with the app's initial stands in, then the icon fades in.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use windows::core::Interface;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::system::sysinfo;
+use crate::ui::backdrop::GlassHost;
+use crate::ui::gfx::*;
+use crate::ui::icons::{self, IconLoader, Pixels};
+use crate::ui::lens::{self, Lens};
+
+/// Posted to the dock window when background icon loads finished (call `collect_icons`).
+pub const WM_APP_ICONS: u32 = WM_APP + 30;
+
+/// Empty space on each side of an icon (fraction of the slot size), like the macOS icon grid.
+const ICON_INSET: f32 = 0.075;
+
+/// One bounce hop (s); bounces always end after whole hops (back on the ground).
+const BOUNCE_PERIOD: f32 = 0.62;
+/// Attention request (a flashing window): this many hops, then it stays still (macOS).
+const ATTENTION_HOPS: f32 = 3.0;
+/// Launch feedback: hop until a window appears, at most this many hops.
+const LAUNCH_HOPS: f32 = 16.0;
+/// Icon fade-in once its image arrives from the loader (s).
+const ICON_FADE: f32 = 0.18;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Pinned,
+    Running,
+    Trash,
+}
+
+#[derive(Clone, Debug)]
+pub enum Launch {
+    Path(String),
+    Aumid(String),
+    None,
+}
+
+/// Shadow margin around a baked tile (fraction of the tile size).
+const TILE_MARGIN: f32 = 0.16;
+
+pub struct Item {
+    pub kind: Kind,
+    pub key: String,
+    pub alt: String,
+    pub name: String,
+    pub launch: Launch,
+    pub icon_src: String,
+    pub windows: Vec<HWND>,
+    tile_small: Option<ID2D1Bitmap>,
+    tile_big: Option<ID2D1Bitmap>,
+    /// What the current tiles were baked from/for ("src|base|big|dark|squircle").
+    tile_sig: String,
+    /// The `tile_sig` the last render wanted (current sizes, palette and shape).
+    want_sig: String,
+    /// Pixels delivered by the loader, waiting to be baked: (load signature, [(size, pixels)]).
+    px: Option<(String, Vec<(i32, Option<Pixels>)>)>,
+    /// Load signature requested from the loader and not answered yet.
+    icon_pending: Option<String>,
+    /// Load signature that produced no icon at all (don't ask again).
+    icon_failed: Option<String>,
+    /// The first real icon arrived at this moment (fade-in).
+    icon_fade: Option<Instant>,
+    pub scale: f32,
+    appear: f32,
+    pub leaving: bool,
+    /// (start, duration, ends when a window appears)
+    bounce: Option<(Instant, f32, bool)>,
+    /// The app asked for attention (flashing window) and hasn't been activated since.
+    attention: bool,
+    /// An attention request came in during another bounce: its hops start when that one ends.
+    attention_queued: bool,
+    /// Visual offset (px) that eases back to 0: neighbours sliding after a reorder, a drop.
+    xoff: f32,
+    yoff: f32,
+    /// Spring velocities of scale, appear, xoff, yoff (they keep their speed when retargeted).
+    vel: [f32; 4],
+}
+
+impl Item {
+    pub fn new(kind: Kind, key: String, name: String, launch: Launch, icon_src: String) -> Item {
+        Item {
+            kind,
+            alt: name.to_lowercase(),
+            key,
+            name,
+            launch,
+            icon_src,
+            windows: Vec::new(),
+            tile_small: None,
+            tile_big: None,
+            tile_sig: String::new(),
+            want_sig: String::new(),
+            px: None,
+            icon_pending: None,
+            icon_failed: None,
+            icon_fade: None,
+            scale: 1.0,
+            appear: 1.0,
+            leaving: false,
+            bounce: None,
+            attention: false,
+            attention_queued: false,
+            xoff: 0.0,
+            yoff: 0.0,
+            vel: [0.0; 4],
+        }
+    }
+
+    pub fn pin_spec(&self) -> Option<String> {
+        match &self.launch {
+            Launch::Path(p) => Some(p.clone()),
+            Launch::Aumid(a) => Some(format!("aumid:{a}")),
+            Launch::None => None,
+        }
+    }
+
+    /// Source handed to the icon loader (the Trash asks for its current full/empty state).
+    fn request_src(&self) -> &str {
+        if self.kind == Kind::Trash {
+            icons::TRASH_QUERY
+        } else {
+            &self.icon_src
+        }
+    }
+}
+
+pub fn make_pin(spec: &str) -> Item {
+    if let Some(a) = spec.strip_prefix("aumid:") {
+        let src = format!("shell:AppsFolder\\{a}");
+        let name = sysinfo::shell_display_name(&src).unwrap_or_else(|| a.to_string());
+        return Item::new(Kind::Pinned, a.to_lowercase(), name, Launch::Aumid(a.to_string()), src);
+    }
+    if spec.to_lowercase().ends_with(".lnk") {
+        let target = sysinfo::resolve_lnk(spec);
+        let key = target.as_deref().unwrap_or(spec).to_lowercase();
+        let name = sysinfo::file_stem(spec);
+        return Item::new(Kind::Pinned, key, name, Launch::Path(spec.to_string()), spec.to_string());
+    }
+    let name = sysinfo::exe_display_name(spec);
+    Item::new(Kind::Pinned, spec.to_lowercase(), name, Launch::Path(spec.to_string()), spec.to_string())
+}
+
+pub fn make_trash() -> Item {
+    Item::new(Kind::Trash, "::trash".into(), "Trash".into(), Launch::Path("shell:RecycleBinFolder".into()), icons::TRASH_EMPTY.into())
+}
+
+/// `wins` ordered by the live z-order: the most recently used window first.
+pub fn z_sorted(wins: &[HWND]) -> Vec<HWND> {
+    if wins.len() < 2 {
+        return wins.to_vec();
+    }
+    let mut out = Vec::with_capacity(wins.len());
+    unsafe {
+        let mut h = GetTopWindow(None).unwrap_or_default();
+        let mut guard = 0;
+        while !h.is_invalid() && out.len() < wins.len() && guard < 50_000 {
+            if wins.contains(&h) && !out.contains(&h) {
+                out.push(h);
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+            guard += 1;
+        }
+    }
+    for &w in wins {
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// May window commands (minimize, zoom, close, ...) be sent to `h`? Never to the desktop or
+/// taskbar (WM_CLOSE to Progman opens the Shut Down dialog).
+pub fn is_command_target(h: HWND) -> bool {
+    !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() } && !sysinfo::is_shell_window(h)
+}
+
+pub struct RunWin {
+    pub hwnd: HWND,
+    pub key: String,
+    pub launch: Launch,
+    pub icon_src: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Geo {
+    pub s: f32,
+    pub base: f32,
+    pub mag: f32,
+    pub spacing: f32,
+    pub padx: f32,
+    pub pad_top: f32,
+    pub pad_bottom: f32,
+    pub sep_w: f32,
+    pub bg_h: f32,
+    pub margin: f32,
+    pub radius: f32,
+    pub label_h: f32,
+    pub ov_x: i32,
+    pub ov_y: i32,
+    pub ov_w: i32,
+    pub ov_h: i32,
+    /// Width of the monitor the dock is on.
+    pub mon_w: f32,
+}
+
+impl Geo {
+    pub fn reserve(&self) -> i32 {
+        (self.margin + self.bg_h).ceil() as i32 + 2
+    }
+}
+
+/// Left button held on an icon: a click, or (after moving a few pixels) a drag.
+struct Press {
+    key: String,
+    x0: f32,
+    y0: f32,
+    /// Pointer x minus the icon's left edge at the press.
+    grab: f32,
+    x: f32,
+    y: f32,
+    dragging: bool,
+    /// The order changed during this drag.
+    moved: bool,
+}
+
+/// What a left-button release on the dock means.
+pub enum DockUp {
+    None,
+    Click(usize),
+    /// A drag ended: the order (and maybe the pinned set) changed -> persist `pin_specs()`.
+    Reordered,
+    /// A pinned icon was dragged off the dock: unpin it.
+    Remove(usize),
+}
+
+pub struct Dock {
+    pub bg: HWND,
+    pub fg: HWND,
+    pub host: GlassHost,
+    surf: Surface,
+    pub items: Vec<Item>,
+    pub geo: Geo,
+    mouse: Option<(f32, f32)>,
+    pub tracking: bool,
+    press: Option<Press>,
+    /// A drag changed the order and it hasn't been saved yet (see `take_order_dirty`).
+    order_dirty: bool,
+    /// The dragged icon moved since the last frame (one redraw per frame, not per event).
+    drag_moved: bool,
+    last_tick: Instant,
+    intro: Option<Instant>,
+    /// Baked dock background glass: (bitmap, shadow padding, cap width, key).
+    bg_cache: Option<(ID2D1Bitmap, f32, f32, (u64, u32))>,
+    /// Baked capsule label: (name, palette key, bitmap, width, height).
+    /// Baked hover labels, most recent first (a sweep across the dock re-shows the same few;
+    /// each bake pays the shadow and rim).
+    label_cache: Vec<(String, u64, ID2D1Bitmap, f32, f32)>,
+    label_fmt: IDWriteTextFormat,
+    letter_fmt: IDWriteTextFormat,
+    pub squircle: bool,
+    /// Slide-away state: value goes 0 (shown) .. 1 (hidden), tweened from `hide_from` to `hide_to`.
+    hide_from: f32,
+    hide_to: f32,
+    hide_start: Option<Instant>,
+    /// Pointer is resting on the bottom-edge trigger while the dock is hidden.
+    pub hot: bool,
+    /// Keyboard focus (Ctrl+Alt+F3): the item with the focus ring.
+    pub kbd: Option<usize>,
+    /// Files are dragged over this item and it would take them (drawn darkened, like macOS).
+    pub drop_hl: Option<usize>,
+    /// Apps or folders dragged onto the dock would be pinned in front of this item (a marker
+    /// shows the slot, macOS "drag into the Dock to add").
+    pub drop_gap: Option<usize>,
+    /// A window-preview card is open above the dock (suppresses the name label).
+    pub preview_open: bool,
+    loader: IconLoader,
+    /// First-seen order of every window (stable order for click-to-cycle).
+    seen: HashMap<isize, u64>,
+    seen_next: u64,
+    /// Last Recycle Bin state query (rate limit).
+    trash_checked: Option<Instant>,
+    /// `tiles_key` after the last full `ensure_tiles` pass.
+    tiles_done: Option<u64>,
+    /// The blur window is faded out because the glass is entirely below the screen edge.
+    bg_clipped: bool,
+    /// Liquid edge: refraction band baked from the wallpaper, under the glass.
+    pub lens: Lens,
+}
+
+const SHOW_SECS: f32 = 0.34;
+const HIDE_SECS: f32 = 0.24;
+
+/// Ease-out with a small overshoot: the dock pops up slightly past its rest line and settles.
+fn ease_out_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let c1 = 1.15;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Everything in the palette that changes how a baked label looks.
+fn pal_key(pal: &Palette) -> u64 {
+    pal.look_key()
+}
+
+impl Dock {
+    pub fn new(g: &Gfx, host: GlassHost, fg: HWND) -> windows::core::Result<Dock> {
+        Ok(Dock {
+            bg: host.hwnd,
+            fg,
+            host,
+            surf: Surface::new(g, 1, 1)?,
+            items: Vec::new(),
+            geo: Geo::default(),
+            mouse: None,
+            tracking: false,
+            press: None,
+            order_dirty: false,
+            drag_moved: false,
+            last_tick: Instant::now(),
+            intro: None,
+            bg_cache: None,
+            label_cache: Vec::new(),
+            label_fmt: g.text_format(13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            letter_fmt: g.text_format(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            squircle: true,
+            hide_from: 0.0,
+            hide_to: 0.0,
+            hide_start: None,
+            hot: false,
+            kbd: None,
+            drop_hl: None,
+            drop_gap: None,
+            preview_open: false,
+            loader: IconLoader::new(fg, WM_APP_ICONS),
+            seen: HashMap::new(),
+            seen_next: 0,
+            trash_checked: None,
+            tiles_done: None,
+            bg_clipped: false,
+            lens: Lens::new(fg),
+        })
+    }
+
+    /// Item under the pointer (none while pressed or hidden).
+    pub fn hovered(&self) -> Option<usize> {
+        if self.press.is_some() {
+            return None;
+        }
+        self.mouse.and_then(|(x, y)| self.hit(x, y))
+    }
+
+    fn index_of(&self, key: &str) -> Option<usize> {
+        self.items.iter().position(|it| it.key == key)
+    }
+
+    // ------------------------------------------------------------ slide away (smart hide)
+
+    /// Current slide value: 0 = fully shown, 1 = fully hidden (may dip below 0 on the overshoot).
+    pub fn hide_value(&self) -> f32 {
+        let Some(t0) = self.hide_start else { return self.hide_to };
+        let showing = self.hide_to < self.hide_from;
+        let dur = if showing { SHOW_SECS } else { HIDE_SECS };
+        let t = t0.elapsed().as_secs_f32() / dur;
+        // Reduce Motion: no overshoot, just a plain ease.
+        let e = if showing && !crate::ui::appearance::reduce_motion() { ease_out_back(t) } else { ease_in_out(t) };
+        self.hide_from + (self.hide_to - self.hide_from) * e
+    }
+
+    /// Ask the dock to slide away (true) or come back (false). Returns true when it changes.
+    pub fn set_hidden(&mut self, hidden: bool) -> bool {
+        let to = if hidden { 1.0 } else { 0.0 };
+        if to == self.hide_to {
+            return false;
+        }
+        self.hide_from = self.hide_value().clamp(0.0, 1.0);
+        self.hide_to = to;
+        self.hide_start = Some(Instant::now());
+        if hidden {
+            self.mouse = None;
+            self.cancel_drag();
+            self.press = None;
+            // No bouncing behind the screen edge (the pill shows the attention request).
+            for it in &mut self.items {
+                it.bounce = None;
+                it.attention_queued = false;
+            }
+        }
+        self.hot = false;
+        true
+    }
+
+    pub fn wants_hidden(&self) -> bool {
+        self.hide_to > 0.5
+    }
+
+    /// Hidden and at rest: the blur window can be switched off entirely.
+    pub fn fully_hidden(&self) -> bool {
+        self.wants_hidden() && self.hide_start.is_none()
+    }
+
+    fn hide_offset(&self) -> f32 {
+        self.hide_value() * (self.geo.bg_h + self.geo.margin + 20.0 * self.geo.s)
+    }
+
+    /// Bottom-edge trigger strip (overlay coordinates) while hidden: generous (at least a
+    /// quarter of the monitor, centered on the dock) so the pointer finds it easily.
+    fn hot_zone(&self) -> D2D_RECT_F {
+        let (_, bg_left, total, _) = self.layout(&vec![1.0; self.items.len()]);
+        let s = self.geo.s;
+        let ov_w = self.geo.ov_w as f32;
+        let w = (self.geo.mon_w * 0.25).max(total + 40.0 * s).min(ov_w);
+        let l = clampf(bg_left + total / 2.0 - w / 2.0, 0.0, ov_w - w);
+        let h = (3.0 * s).max(2.0).round();
+        rf(l, self.geo.ov_h as f32 - h, l + w, self.geo.ov_h as f32)
+    }
+
+    fn pill_rect(&self) -> D2D_RECT_F {
+        let s = self.geo.s;
+        let (_, bg_left, total, _) = self.layout(&vec![1.0; self.items.len()]);
+        let w = (total * 0.30).clamp(90.0 * s, 220.0 * s) * if self.hot { 1.18 } else { 1.0 };
+        let h = 5.0 * s;
+        let cx = bg_left + total / 2.0;
+        let b = self.geo.ov_h as f32 - 3.0 * s;
+        rf(cx - w / 2.0, b - h, cx + w / 2.0, b)
+    }
+
+    /// The pill plus a small margin (clickable: it is painted with alpha 1/255).
+    fn pill_hit_rect(&self) -> D2D_RECT_F {
+        let p = self.pill_rect();
+        let pad = 5.0 * self.geo.s;
+        // Full (widened) pill size, so the area doesn't shrink while the pointer is on it.
+        let cx = (p.left + p.right) / 2.0;
+        let w = (p.right - p.left) * if self.hot { 1.0 } else { 1.18 };
+        rf(cx - w / 2.0 - pad, p.top - pad, cx + w / 2.0 + pad, self.geo.ov_h as f32)
+    }
+
+    /// Is the overlay point on the hidden-dock trigger (strip or pill)?
+    pub fn in_hot_zone(&self, x: f32, y: f32) -> bool {
+        let inside = |r: D2D_RECT_F| x >= r.left && x <= r.right && y >= r.top - 1.0 && y <= r.bottom + 1.0;
+        inside(self.hot_zone()) || inside(self.pill_hit_rect())
+    }
+
+    /// Screen rect of the dock at rest (unmagnified, fully shown).
+    pub fn rest_bounds(&self) -> RECT {
+        let (_, bg_left, total, _) = self.layout(&vec![1.0; self.items.len()]);
+        let g = &self.geo;
+        let bottom = g.ov_y + g.ov_h - g.margin as i32;
+        RECT {
+            left: g.ov_x + bg_left as i32,
+            top: bottom - g.bg_h as i32,
+            right: g.ov_x + (bg_left + total) as i32,
+            bottom,
+        }
+    }
+
+    /// Screen rect of an icon at rest (where a genie animation lands).
+    pub fn item_rest_rect(&self, i: usize) -> RECT {
+        let n = self.items.len();
+        let (lefts, _, _, _) = self.layout(&vec![1.0; n]);
+        let g = &self.geo;
+        let size = if i < n { self.width_of(i, 1.0).max(g.base * 0.5) } else { g.base };
+        let inset = size * ICON_INSET;
+        let bottom = g.ov_h as f32 - g.margin - g.pad_bottom;
+        let l = g.ov_x as f32 + lefts.get(i).copied().unwrap_or(0.0) + inset;
+        let b = g.ov_y as f32 + bottom - inset;
+        RECT { left: l as i32, top: (b - size + 2.0 * inset) as i32, right: (l + size - 2.0 * inset) as i32, bottom: b as i32 }
+    }
+
+    /// Screen rect of the pill shown while the dock is hidden.
+    pub fn pill_screen_rect(&self) -> RECT {
+        let p = self.pill_rect();
+        let (x, y) = (self.geo.ov_x as f32, self.geo.ov_y as f32);
+        RECT { left: (x + p.left) as i32, top: (y + p.top) as i32, right: (x + p.right) as i32, bottom: (y + p.bottom) as i32 }
+    }
+
+    pub fn set_pins(&mut self, specs: &[String]) {
+        let mut items: Vec<Item> = Vec::new();
+        for spec in specs {
+            let it = make_pin(spec);
+            if !items.iter().any(|x| x.key == it.key) {
+                items.push(it);
+            }
+        }
+        items.push(make_trash());
+        self.press = None;
+        self.items = items;
+    }
+
+    pub fn pin_specs(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| i.kind == Kind::Pinned && !i.leaving)
+            .filter_map(|i| i.pin_spec())
+            .collect()
+    }
+
+    pub fn configure(&mut self, g: &Gfx, mon: RECT, s: f32, icon_size: f32, mag: f32) {
+        let mon_w = (mon.right - mon.left) as f32;
+        let n = self.items.iter().filter(|i| !i.leaving).count().max(1) as f32;
+        let sep = self.items.len() > 1 && self.items.iter().any(|i| i.kind == Kind::Trash);
+        // Too many icons for the screen: shrink them (like macOS) instead of running off the edges.
+        // Width at rest = base * (2*0.10 padding + n icons + (n-1)*0.035 spacing + 0.28 separator).
+        let avail = (mon_w - 2.0 * (8.0 * s).round()).max(32.0);
+        let per = 0.20 + n + (n - 1.0) * 0.035 + if sep { 0.28 } else { 0.0 };
+        let want = (icon_size * s).round().max(8.0);
+        let fit = (avail / (per * 1.02)).floor();
+        let base = want.min(fit).max(want.min((16.0 * s).round()));
+        let mut geo = Geo {
+            s,
+            base,
+            mag: mag.max(1.0),
+            spacing: (base * 0.035).round(),
+            padx: (base * 0.10).round(),
+            pad_top: (base * 0.075).round(),
+            pad_bottom: (base * 0.10).round(),
+            sep_w: (base * 0.28).round(),
+            margin: (6.0 * s).round(),
+            label_h: (27.0 * s).round(),
+            mon_w,
+            ..Default::default()
+        };
+        geo.bg_h = base + geo.pad_top + geo.pad_bottom;
+        geo.radius = (geo.bg_h * 0.34).round();
+        let normal_w = geo.padx * 2.0 + n * (base + geo.spacing) + geo.sep_w;
+        // Magnified icons widen the dock by ~2.6 icons x (mag - 1): keep that on the screen too.
+        let room = (avail - normal_w).max(0.0);
+        if base * (geo.mag - 1.0) * 2.6 > room {
+            geo.mag = clampf(1.0 + room / (base * 2.6), 1.0, geo.mag);
+        }
+        let grow = base * (geo.mag - 1.0) * 3.4;
+        // Wide enough for the hidden-dock trigger strip (a quarter of the screen) as well.
+        let hot_w = (mon_w * 0.25).max(normal_w + 40.0 * s);
+        let ov_w = (normal_w + grow + 200.0 * s).max(hot_w + 4.0).min(mon_w).ceil() as i32;
+        let lift = (base * (geo.mag - 1.0)).max(base * 0.55);
+        let ov_h = (geo.margin + geo.bg_h + lift + geo.label_h + 30.0 * s).ceil() as i32;
+        geo.ov_w = ov_w;
+        geo.ov_h = ov_h;
+        geo.ov_x = mon.left + ((mon_w as i32 - ov_w) / 2);
+        geo.ov_y = mon.bottom - ov_h;
+        self.geo = geo;
+        if let Ok(f) = g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL) {
+            let _ = unsafe { f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
+            self.label_fmt = f;
+        }
+        if let Ok(f) = g.text_format(base * 0.42, DWRITE_FONT_WEIGHT_SEMI_BOLD) {
+            let _ = unsafe { f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
+            self.letter_fmt = f;
+        }
+        let _ = self.surf.resize(ov_w, ov_h);
+        self.host.invalidate();
+        let (h, radius) = (self.geo.bg_h as i32, self.geo.radius);
+        self.lens.configure(lens::Spec { mon, top: self.top_screen(), h, radius, s });
+    }
+
+    /// Where the liquid edge needs pure wallpaper: the glass at rest, widened by how far
+    /// magnification can grow it (screen px).
+    pub fn lens_zone(&self) -> RECT {
+        let mut r = self.rest_bounds();
+        let grow = (self.geo.base * (self.geo.mag - 1.0) * 1.4).ceil() as i32;
+        r.left -= grow;
+        r.right += grow;
+        r
+    }
+
+    /// The dock background glass is baked once, then drawn as a 9-slice (left/right caps
+    /// as-is, middle stretched) -> animation frames are very cheap.
+    fn ensure_bg(&mut self, g: &Gfx, pal: &Palette) {
+        // The whole look (not only dark + opacity): turning transparency off or a contrast theme
+        // must re-bake it.
+        let key = (pal.look_key(), self.geo.bg_h as u32);
+        if matches!(&self.bg_cache, Some((_, _, _, k)) if *k == key) {
+            return;
+        }
+        let s = self.geo.s;
+        let h = self.geo.bg_h;
+        let pad = (18.0 * s).ceil();
+        let cap = (glass_corner(self.geo.radius, f32::MAX, h) + 3.0 * s).ceil();
+        let w0 = cap * 2.0 + 16.0;
+        unsafe {
+            let Ok(brt) = self.surf.rt.CreateCompatibleRenderTarget(
+                Some(&D2D_SIZE_F { width: w0 + pad * 2.0, height: h + pad * 2.0 }),
+                None,
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            ) else {
+                return;
+            };
+            brt.BeginDraw();
+            brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            draw_glass_as(Glass::Clear, g, &brt, rf(pad, pad, pad + w0, pad + h), self.geo.radius, s, pal, pal.glass, true);
+            if brt.EndDraw(None, None).is_ok() {
+                if let Ok(b) = brt.GetBitmap() {
+                    self.bg_cache = Some((b, pad, cap, key));
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_bg(&self, rt: &ID2D1RenderTarget, l: f32, t: f32, r: f32, b: f32) {
+        let Some((bmp, pad, cap, _)) = &self.bg_cache else { return };
+        let (pad, cap) = (*pad, *cap);
+        let sz = bmp.GetSize();
+        let (sw, sh) = (sz.width, sz.height);
+        let (dt, db) = (t - pad, b + pad);
+        let near = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        rt.DrawBitmap(bmp, Some(&rf(l - pad, dt, l + cap, db)), 1.0, near, Some(&rf(0.0, 0.0, pad + cap, sh)));
+        if r - cap > l + cap {
+            rt.DrawBitmap(bmp, Some(&rf(l + cap, dt, r - cap, db)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&rf(pad + cap, 0.0, sw - pad - cap, sh)));
+        }
+        rt.DrawBitmap(bmp, Some(&rf(r - cap, dt, r + pad, db)), 1.0, near, Some(&rf(sw - pad - cap, 0.0, sw, sh)));
+    }
+
+    fn ensure_label(&mut self, g: &Gfx, pal: &Palette, name: &str) {
+        // The look and the scale (a DPI change resizes the capsule).
+        let pk = pal_key(pal) ^ (self.geo.s.to_bits() as u64).rotate_left(17);
+        if let Some(i) = self.label_cache.iter().position(|(n, k, ..)| n == name && *k == pk) {
+            let e = self.label_cache.remove(i);
+            self.label_cache.insert(0, e);
+            return;
+        }
+        let s = self.geo.s;
+        let tw = g.measure(&self.label_fmt, name);
+        let (bw, bh) = ((tw + 24.0 * s).ceil(), self.geo.label_h);
+        let pad = (14.0 * s).ceil();
+        unsafe {
+            let Ok(brt) = self.surf.rt.CreateCompatibleRenderTarget(
+                Some(&D2D_SIZE_F { width: bw + pad * 2.0, height: bh + pad * 2.0 }),
+                None,
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            ) else {
+                return;
+            };
+            brt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            brt.BeginDraw();
+            brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            let r = rf(pad, pad, pad + bw, pad + bh);
+            draw_glass_as(Glass::Solo, g, &brt, r, bh * 0.42, s, pal, pal.menu_glass, true);
+            if let Ok(brush) = brt.CreateSolidColorBrush(&pal.text, None) {
+                let text: Vec<u16> = name.encode_utf16().collect();
+                brt.DrawText(&text, &self.label_fmt, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+            if brt.EndDraw(None, None).is_ok() {
+                if let Ok(b) = brt.GetBitmap() {
+                    self.label_cache.insert(0, (name.to_string(), pk, b, bw + pad * 2.0, bh + pad * 2.0));
+                    self.label_cache.truncate(8);
+                }
+            }
+        }
+    }
+
+    fn width_of(&self, i: usize, scale: f32) -> f32 {
+        self.geo.base * scale * self.items[i].appear
+    }
+
+    fn total_width(&self, scales: &[f32]) -> f32 {
+        let g = &self.geo;
+        let mut x = g.padx * 2.0;
+        let n = self.items.len();
+        for i in 0..n {
+            if self.items[i].kind == Kind::Trash && i > 0 {
+                x += g.sep_w;
+            }
+            x += self.width_of(i, scales[i]);
+            if i + 1 < n {
+                x += g.spacing * self.items[i].appear;
+            }
+        }
+        x
+    }
+
+    fn layout(&self, scales: &[f32]) -> (Vec<f32>, f32, f32, Option<f32>) {
+        let g = &self.geo;
+        let total = self.total_width(scales).round();
+        let bg_left = ((g.ov_w as f32 - total) / 2.0).floor();
+        let mut x = bg_left + g.padx;
+        let mut lefts = Vec::with_capacity(self.items.len());
+        let mut sep = None;
+        let n = self.items.len();
+        for i in 0..n {
+            if self.items[i].kind == Kind::Trash && i > 0 {
+                sep = Some(x - g.spacing / 2.0 + g.sep_w / 2.0);
+                x += g.sep_w;
+            }
+            lefts.push(x);
+            x += self.width_of(i, scales[i]);
+            if i + 1 < n {
+                x += g.spacing * self.items[i].appear;
+            }
+        }
+        (lefts, bg_left, total, sep)
+    }
+
+    fn intro_offset(&self) -> f32 {
+        match self.intro {
+            Some(t0) => {
+                let t = t0.elapsed().as_secs_f32() / 0.42;
+                (1.0 - ease_out(t)) * (self.geo.bg_h + self.geo.margin + 14.0 * self.geo.s)
+            }
+            None => 0.0,
+        }
+    }
+
+    fn bg_bottom(&self) -> f32 {
+        (self.geo.ov_h as f32 - self.geo.margin + self.intro_offset() + self.hide_offset()).round()
+    }
+
+    fn targets(&self) -> Vec<f32> {
+        let n = self.items.len();
+        let g = &self.geo;
+        let Some((mx, _)) = self.mouse else { return vec![1.0; n] };
+        if g.mag <= 1.001 || self.wants_hidden() {
+            return vec![1.0; n];
+        }
+        let (lefts, _, _, _) = self.layout(&vec![1.0; n]);
+        let range = g.base * 2.6;
+        lefts
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let c = l + self.width_of(i, 1.0) / 2.0;
+                let d = ((c - mx).abs() / range).min(1.0);
+                let w = (d * std::f32::consts::FRAC_PI_2).cos();
+                1.0 + (g.mag - 1.0) * w * w
+            })
+            .collect()
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.wants_hidden() {
+            return None;
+        }
+        let scales: Vec<f32> = self.items.iter().map(|i| i.scale).collect();
+        let (lefts, bg_left, total, _) = self.layout(&scales);
+        let bb = self.bg_bottom();
+        let maxs = scales.iter().cloned().fold(1.0f32, f32::max);
+        let top = bb - self.geo.pad_bottom - self.geo.base * maxs - 4.0 * self.geo.s;
+        if x < bg_left || x > bg_left + total || y < top || y > self.geo.ov_h as f32 {
+            return None;
+        }
+        let half = self.geo.spacing / 2.0;
+        for (i, l) in lefts.iter().enumerate() {
+            if self.items[i].leaving {
+                continue;
+            }
+            let w = self.width_of(i, scales[i]);
+            if x >= l - half - 0.5 && x <= l + w + half + 0.5 {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn find_by_hwnd(&self, hwnd: HWND) -> Option<usize> {
+        self.items.iter().position(|it| it.windows.contains(&hwnd))
+    }
+
+    /// Screen center-x and screen top edge of an item — for placing menus.
+    pub fn item_anchor(&self, i: usize) -> (i32, i32) {
+        let scales: Vec<f32> = self.items.iter().map(|i| i.scale).collect();
+        let (lefts, _, _, _) = self.layout(&scales);
+        let top = self.bg_bottom() - self.geo.bg_h;
+        let Some(l) = lefts.get(i) else { return (self.geo.ov_x + self.geo.ov_w / 2, self.geo.ov_y + top as i32) };
+        let w = self.width_of(i, scales[i]);
+        (self.geo.ov_x + (l + w / 2.0) as i32, self.geo.ov_y + top as i32)
+    }
+
+    pub fn top_screen(&self) -> i32 {
+        self.geo.ov_y + (self.geo.ov_h as f32 - self.geo.margin - self.geo.bg_h) as i32
+    }
+
+    // ------------------------------------------------------------ running windows
+
+    /// Re-map windows to items. true = an item appeared/disappeared (animation must run).
+    /// Never touches a press/drag in progress (items are tracked by key, not index).
+    pub fn apply_windows(&mut self, wins: Vec<RunWin>) -> bool {
+        for it in &mut self.items {
+            it.windows.clear();
+        }
+        let mut changed = false;
+        for w in wins {
+            let id = w.hwnd.0 as isize;
+            if !self.seen.contains_key(&id) {
+                self.seen.insert(id, self.seen_next);
+                self.seen_next += 1;
+            }
+            let idx = self
+                .items
+                .iter()
+                .position(|it| it.key == w.key && it.kind != Kind::Trash)
+                .or_else(|| {
+                    let n = w.name.to_lowercase();
+                    self.items.iter().position(|it| it.kind == Kind::Pinned && !n.is_empty() && it.alt == n)
+                });
+            match idx {
+                Some(i) => {
+                    let it = &mut self.items[i];
+                    it.windows.push(w.hwnd);
+                    if it.leaving {
+                        it.leaving = false;
+                        changed = true;
+                    }
+                }
+                None => {
+                    let mut it = Item::new(Kind::Running, w.key, w.name, w.launch, w.icon_src);
+                    it.windows.push(w.hwnd);
+                    it.appear = 0.0;
+                    let pos = self.items.iter().position(|x| x.kind == Kind::Trash).unwrap_or(self.items.len());
+                    self.items.insert(pos, it);
+                    changed = true;
+                }
+            }
+        }
+        let now = Instant::now();
+        for it in &mut self.items {
+            if it.kind == Kind::Running && it.windows.is_empty() && !it.leaving {
+                it.leaving = true;
+                changed = true;
+            }
+            if let Some((start, dur, until_running)) = it.bounce {
+                if until_running && !it.windows.is_empty() {
+                    // The app is up: finish the current hop instead of freezing mid-air.
+                    let t = (now - start).as_secs_f32();
+                    let end = ((t / BOUNCE_PERIOD).floor() + 1.0) * BOUNCE_PERIOD;
+                    it.bounce = Some((start, end.min(dur), false));
+                }
+            }
+            if it.windows.is_empty() {
+                it.attention = false;
+                it.attention_queued = false;
+            }
+        }
+        // Forget windows that are gone.
+        let live: Vec<isize> = self.items.iter().flat_map(|it| it.windows.iter().map(|h| h.0 as isize)).collect();
+        self.seen.retain(|k, _| live.contains(k));
+        self.refresh_trash(false);
+        changed
+    }
+
+    /// The window to bring up when the app's icon is clicked while it is already active:
+    /// the one after `current` in a stable (first-seen) order, wrapping — repeated clicks
+    /// cycle through all of the app's windows.
+    pub fn next_window(&self, i: usize, current: &[HWND]) -> Option<HWND> {
+        let it = self.items.get(i)?;
+        let mut v = it.windows.clone();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by_key(|h| self.seen.get(&(h.0 as isize)).copied().unwrap_or(u64::MAX));
+        let pos = v.iter().position(|h| current.contains(h)).unwrap_or(v.len() - 1);
+        Some(v[(pos + 1) % v.len()])
+    }
+
+    /// Bounce an item. `attention` = a window is flashing (bounces a few times, once per
+    /// request, never while hidden); otherwise launch feedback (until a window appears).
+    /// Returns true when something must be redrawn.
+    pub fn start_bounce(&mut self, i: usize, attention: bool) -> bool {
+        // Reduce Motion (HIG): no hops. Attention still shows as the larger orange dot.
+        let hidden = self.wants_hidden() || crate::ui::appearance::reduce_motion();
+        let Some(it) = self.items.get_mut(i) else { return false };
+        if attention {
+            if it.attention {
+                // Already asked (FlashWindow repeats HSHELL_FLASH): no restart.
+                return false;
+            }
+            it.attention = true;
+            if it.bounce.is_some() {
+                // A launch bounce (or a finishing hop) is running: the dot turns orange now,
+                // the attention hops follow when it ends (see `tick`).
+                it.attention_queued = !hidden;
+            } else if !hidden {
+                it.bounce = Some((Instant::now(), ATTENTION_HOPS * BOUNCE_PERIOD, false));
+            }
+            true
+        } else {
+            if hidden {
+                return false;
+            }
+            it.bounce = Some((Instant::now(), LAUNCH_HOPS * BOUNCE_PERIOD, true));
+            true
+        }
+    }
+
+    /// Item `i` is bouncing because it was just launched and has no window yet.
+    pub fn launching(&self, i: usize) -> bool {
+        self.items.get(i).is_some_and(|it| matches!(it.bounce, Some((_, _, true))))
+    }
+
+    /// The app owning `hwnd` became active: its attention request is answered.
+    pub fn stop_attention_for(&mut self, hwnd: HWND) -> bool {
+        match self.find_by_hwnd(hwnd) {
+            Some(i) => self.stop_attention(i),
+            None => false,
+        }
+    }
+
+    /// Clear item `i`'s attention request (the current hop finishes). true = redraw needed.
+    pub fn stop_attention(&mut self, i: usize) -> bool {
+        let Some(it) = self.items.get_mut(i) else { return false };
+        if !it.attention {
+            return false;
+        }
+        it.attention = false;
+        it.attention_queued = false;
+        if let Some((start, dur, false)) = it.bounce {
+            let t = start.elapsed().as_secs_f32();
+            let end = ((t / BOUNCE_PERIOD).floor() + 1.0) * BOUNCE_PERIOD;
+            it.bounce = Some((start, end.min(dur), false));
+        }
+        true
+    }
+
+    pub fn start_intro(&mut self) {
+        // Reduce Motion (HIG): no slide-in, the dock is simply there.
+        self.intro = if crate::ui::appearance::reduce_motion() { None } else { Some(Instant::now()) };
+    }
+
+    // ------------------------------------------------------------ icons (background loader)
+
+    /// Take finished icon loads. true = something new arrived (render the dock).
+    pub fn collect_icons(&mut self) -> bool {
+        let mut any = false;
+        for r in self.loader.drain() {
+            let sizes: Vec<i32> = r.px.iter().map(|(s, _)| *s).collect();
+            let sig = load_sig(&r.req, &sizes);
+            let failed = r.px.iter().all(|(_, p)| p.is_none());
+            for it in self.items.iter_mut().filter(|it| it.request_src() == r.req) {
+                if it.icon_pending.as_deref() == Some(sig.as_str()) {
+                    it.icon_pending = None;
+                }
+                if failed {
+                    it.icon_failed = Some(sig.clone());
+                    any = true;
+                    continue;
+                }
+                // Same state, and the tiles were baked from exactly this load with the wanted
+                // look (palette, shape): keep them. Anything else (theme/shape/size change) bakes.
+                let current = it.tile_sig == it.want_sig && it.tile_sig.strip_prefix(sig.as_str()).is_some_and(|rest| rest.starts_with('|'));
+                if it.kind == Kind::Trash && it.icon_src == r.src && it.tile_small.is_some() && current {
+                    continue;
+                }
+                it.icon_src = r.src.clone();
+                it.px = Some((sig.clone(), r.px.clone()));
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Ask for the Recycle Bin state (empty/full icon) — off the UI thread, at most every 1.5 s
+    /// unless `force`.
+    pub fn refresh_trash(&mut self, force: bool) {
+        if !force && self.trash_checked.map(|t| t.elapsed().as_secs_f32() < 1.5).unwrap_or(false) {
+            return;
+        }
+        let Some(i) = self.items.iter().position(|it| it.kind == Kind::Trash) else { return };
+        if self.items[i].tile_small.is_none() || self.items[i].icon_pending.is_some() {
+            // Not loaded yet (the first render requests it anyway), or a query is still
+            // unanswered: at most one in flight.
+            return;
+        }
+        self.trash_checked = Some(Instant::now());
+        let sizes = self.icon_sizes();
+        let sig = load_sig(icons::TRASH_QUERY, &sizes);
+        self.items[i].icon_pending = Some(sig);
+        self.loader.request(icons::TRASH_QUERY, sizes);
+    }
+
+    fn icon_sizes(&self) -> Vec<i32> {
+        let base = self.geo.base as i32;
+        if self.geo.mag > 1.05 {
+            vec![base, (self.geo.base * self.geo.mag).round() as i32]
+        } else {
+            vec![base]
+        }
+    }
+
+    // ------------------------------------------------------------ input
+
+    /// Pointer moved. true = a drag just started (the caller should capture the mouse).
+    pub fn on_move(&mut self, x: f32, y: f32) -> bool {
+        self.mouse = Some((x, y));
+        let s = self.geo.s;
+        let mut started = false;
+        let Some(p) = &mut self.press else { return false };
+        p.x = x;
+        p.y = y;
+        if !p.dragging {
+            if (x - p.x0).hypot(y - p.y0) < 6.0 * s {
+                return false;
+            }
+            let key = p.key.clone();
+            match self.index_of(&key) {
+                Some(i) if self.items[i].kind != Kind::Trash && !self.items[i].leaving => {}
+                _ => return false,
+            }
+            if let Some(p) = &mut self.press {
+                p.dragging = true;
+            }
+            started = true;
+        }
+        self.drag_moved = true;
+        self.drag_reorder();
+        started
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.press.as_ref().map(|p| p.dragging).unwrap_or(false)
+    }
+
+    /// A freshly loaded icon is fading in (baked during a render): the animation loop must
+    /// run until it is done, whatever triggered that render.
+    pub fn icon_fading(&self) -> bool {
+        self.items.iter().any(|it| it.icon_fade.is_some())
+    }
+
+    /// Dragged far enough above the dock to be removed on release (pinned icons only)?
+    fn drag_removes(&self) -> bool {
+        let Some(p) = &self.press else { return false };
+        p.dragging && p.y0 - p.y > 1.5 * self.geo.base && self.index_of(&p.key).map(|i| self.items[i].kind == Kind::Pinned).unwrap_or(false)
+    }
+
+    /// How far the dragged icon follows the pointer upward, kept inside the overlay (with room
+    /// for the "Remove" label above it while it would be removed).
+    fn drag_lift(&self, size: f32, bb: f32) -> f32 {
+        let Some(p) = &self.press else { return 0.0 };
+        let reserve = if self.drag_removes() { self.geo.label_h + 12.0 * self.geo.s } else { 0.0 };
+        (p.y0 - p.y).max(0.0).min((bb - self.geo.pad_bottom - size - 2.0 - reserve).max(0.0))
+    }
+
+    /// Move the dragged icon to the slot under the pointer; neighbours slide out of the way.
+    fn drag_reorder(&mut self) {
+        let Some(p) = &self.press else { return };
+        if !p.dragging {
+            return;
+        }
+        let key = p.key.clone();
+        let Some(i) = self.index_of(&key) else { return };
+        let n = self.items.len();
+        let rest = vec![1.0; n];
+        let (lefts, _, _, _) = self.layout(&rest);
+        let center = p.x - p.grab + self.width_of(i, 1.0) / 2.0;
+        let mut k = 0;
+        for j in 0..n {
+            if j == i || self.items[j].kind == Kind::Trash {
+                continue;
+            }
+            if lefts[j] + self.width_of(j, 1.0) / 2.0 < center {
+                k += 1;
+            }
+        }
+        if k == i {
+            return;
+        }
+        let old: HashMap<String, f32> = self.items.iter().zip(&lefts).map(|(it, l)| (it.key.clone(), *l)).collect();
+        let it = self.items.remove(i);
+        let trash = self.items.iter().position(|x| x.kind == Kind::Trash).unwrap_or(self.items.len());
+        self.items.insert(k.min(trash), it);
+        let (lefts, _, _, _) = self.layout(&rest);
+        for (it, l) in self.items.iter_mut().zip(&lefts) {
+            if it.key != key {
+                if let Some(o) = old.get(&it.key) {
+                    it.xoff += o - l;
+                }
+            }
+        }
+        if let Some(p) = &mut self.press {
+            p.moved = true;
+        }
+    }
+
+    /// End a drag without a drop (capture lost, dock hidden): the icon settles into its slot.
+    /// Returns true when the order changed (persist it).
+    pub fn cancel_drag(&mut self) -> bool {
+        let Some(p) = self.press.take() else { return false };
+        if !p.dragging {
+            return false;
+        }
+        self.settle_dragged(&p);
+        if p.moved {
+            self.order_dirty = true;
+        }
+        p.moved
+    }
+
+    /// The dragged icon eases from where it was dropped into its slot.
+    fn settle_dragged(&mut self, p: &Press) {
+        let Some(i) = self.index_of(&p.key) else { return };
+        let scales: Vec<f32> = self.items.iter().map(|i| i.scale).collect();
+        let (lefts, _, _, _) = self.layout(&scales);
+        let it = &mut self.items[i];
+        it.xoff = (p.x - p.grab) - lefts[i];
+        it.yoff = (p.y0 - p.y).max(0.0);
+    }
+
+    /// A drag changed the order since the last call (save `pin_specs()`).
+    pub fn take_order_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.order_dirty)
+    }
+
+    pub fn on_leave(&mut self) {
+        self.mouse = None;
+        self.tracking = false;
+        self.cancel_drag();
+        self.press = None;
+    }
+
+    pub fn on_down(&mut self, x: f32, y: f32) {
+        self.press = self.hit(x, y).map(|i| {
+            let scales: Vec<f32> = self.items.iter().map(|i| i.scale).collect();
+            let (lefts, _, _, _) = self.layout(&scales);
+            Press { key: self.items[i].key.clone(), x0: x, y0: y, grab: x - lefts[i], x, y, dragging: false, moved: false }
+        });
+    }
+
+    pub fn on_up(&mut self, x: f32, y: f32) -> DockUp {
+        let removes = self.drag_removes();
+        let Some(p) = self.press.take() else { return DockUp::None };
+        if p.dragging {
+            self.settle_dragged(&p);
+            let Some(i) = self.index_of(&p.key) else { return DockUp::None };
+            if removes {
+                // Poof: it fades out where it was dropped.
+                return DockUp::Remove(i);
+            }
+            // A running app dropped among the pinned ones is kept in the dock.
+            if self.items[i].kind == Kind::Running && self.items[i].pin_spec().is_some() && self.items[i + 1..].iter().any(|x| x.kind == Kind::Pinned) {
+                self.items[i].kind = Kind::Pinned;
+                // An app that quit while being dragged was fading out: as a pin it stays
+                // (otherwise pin_specs() skips it and tick() removes it).
+                self.items[i].leaving = false;
+                self.items[i].appear = 1.0;
+                return DockUp::Reordered;
+            }
+            if p.moved {
+                return DockUp::Reordered;
+            }
+            // Barely moved and released on the same icon: a (shaky) click after all.
+            if (x - p.x0).hypot(y - p.y0) < self.geo.base * 0.4 && self.hit(x, y) == Some(i) {
+                return DockUp::Click(i);
+            }
+            return DockUp::None;
+        }
+        match self.hit(x, y) {
+            Some(h) if self.items[h].key == p.key => DockUp::Click(h),
+            _ => DockUp::None,
+        }
+    }
+
+    pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.hit(x, y)
+    }
+
+    /// Files dragged over the dock at (x, y): the item under the pointer with how far across
+    /// it the pointer is (0..1), and the slot a new pin would take there (an index into
+    /// `items`, never past the pinned ones). None = not over the dock.
+    pub fn drop_spot(&self, x: f32, y: f32) -> Option<(Option<(usize, f32)>, usize)> {
+        if self.wants_hidden() {
+            return None;
+        }
+        let scales: Vec<f32> = self.items.iter().map(|i| i.scale).collect();
+        let (lefts, bg_left, total, _) = self.layout(&scales);
+        let maxs = scales.iter().cloned().fold(1.0f32, f32::max);
+        let top = self.bg_bottom() - self.geo.pad_bottom - self.geo.base * maxs - 4.0 * self.geo.s;
+        if x < bg_left || x > bg_left + total || y < top || y > self.geo.ov_h as f32 {
+            return None;
+        }
+        let over = self.hit(x, y).map(|i| (i, ((x - lefts[i]) / self.width_of(i, scales[i]).max(1.0)).clamp(0.0, 1.0)));
+        let pinned_end = self.items.iter().rposition(|it| it.kind == Kind::Pinned).map(|p| p + 1).unwrap_or(0);
+        let slot = (0..self.items.len())
+            .find(|&j| self.items[j].kind != Kind::Trash && lefts[j] + self.width_of(j, scales[j]) / 2.0 >= x)
+            .unwrap_or(self.items.len())
+            .min(pinned_end);
+        Some((over, slot))
+    }
+
+    /// Pin `spec` (an exe, a shortcut or a folder dropped on the dock) in front of item `at`.
+    /// An item already in the dock for it moves there instead. Returns the slot after it.
+    pub fn insert_pin(&mut self, spec: &str, at: usize) -> usize {
+        let mut it = make_pin(spec);
+        let at = at.min(self.items.iter().position(|x| x.kind == Kind::Trash).unwrap_or(self.items.len()));
+        match self.index_of(&it.key) {
+            Some(i) => {
+                let mut old = self.items.remove(i);
+                old.kind = Kind::Pinned;
+                old.leaving = false;
+                let at = if i < at { at - 1 } else { at };
+                self.items.insert(at, old);
+                at + 1
+            }
+            None => {
+                it.appear = 0.0;
+                self.items.insert(at, it);
+                at + 1
+            }
+        }
+    }
+
+    pub fn sync_mouse(&mut self) {
+        unsafe {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let x = (p.x - self.geo.ov_x) as f32;
+            let y = (p.y - self.geo.ov_y) as f32;
+            let inside = x >= 0.0 && y >= 0.0 && x < self.geo.ov_w as f32 && y < self.geo.ov_h as f32 && self.hit(x, y).is_some();
+            if !inside {
+                self.on_leave();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ animation
+
+    /// Advance the animation. Returns (still moving, structure changed).
+    pub fn tick(&mut self) -> (bool, bool) {
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f32().clamp(0.0, 0.05);
+        self.last_tick = now;
+        let targets = self.targets();
+        // Springs (motion.rs): magnification follows the pointer closely without the kinks
+        // of an exponential chase; icons appearing, leaving and sliding settle smoothly.
+        let mag = crate::ui::motion::smooth(0.16);
+        let pop = crate::ui::motion::smooth(0.34);
+        let slide = crate::ui::motion::Curve::new(0.36, 0.08).tamed();
+        let hidden = self.wants_hidden();
+        let dragged = self.press.as_ref().filter(|p| p.dragging).map(|p| p.key.clone());
+        let mut moving = std::mem::take(&mut self.drag_moved);
+        for (it, t) in self.items.iter_mut().zip(targets) {
+            let [vs, va, vx, vy] = &mut it.vel;
+            moving |= crate::ui::motion::step(&mut it.scale, vs, t, mag, dt, 0.001);
+            let ta = if it.leaving { 0.0 } else { 1.0 };
+            moving |= crate::ui::motion::step(&mut it.appear, va, ta, pop, dt, 0.002);
+            it.appear = it.appear.max(0.0);
+            // Slide offsets spring back (a removed icon stays where it was dropped while it fades).
+            if dragged.as_deref() == Some(it.key.as_str()) {
+                *vx = 0.0;
+                *vy = 0.0;
+            } else if !it.leaving {
+                moving |= crate::ui::motion::step(&mut it.xoff, vx, 0.0, slide, dt, 0.25);
+                moving |= crate::ui::motion::step(&mut it.yoff, vy, 0.0, slide, dt, 0.25);
+            }
+            if let Some((start, dur, _)) = it.bounce {
+                if hidden || (now - start).as_secs_f32() > dur {
+                    it.bounce = None;
+                    // An attention request that came in during this bounce gets its hops now.
+                    if std::mem::take(&mut it.attention_queued) && it.attention && !hidden {
+                        it.bounce = Some((now, ATTENTION_HOPS * BOUNCE_PERIOD, false));
+                    }
+                }
+                moving = true;
+            }
+            if let Some(t0) = it.icon_fade {
+                if (now - t0).as_secs_f32() >= ICON_FADE {
+                    it.icon_fade = None;
+                }
+                moving = true;
+            }
+        }
+        if let Some(t0) = self.intro {
+            if t0.elapsed().as_secs_f32() > 0.42 {
+                self.intro = None;
+            }
+            moving = true;
+        }
+        if let Some(t0) = self.hide_start {
+            let dur = if self.hide_to < self.hide_from { SHOW_SECS } else { HIDE_SECS };
+            if t0.elapsed().as_secs_f32() >= dur {
+                self.hide_start = None;
+            }
+            moving = true;
+        }
+        // Liquid edge: shown only while the dock rests (fades over 200 ms, then no frames).
+        let rest = self.hide_start.is_none() && !self.wants_hidden() && self.intro.is_none();
+        moving |= self.lens.step(dt, rest);
+        let before = self.items.len();
+        let pressed = self.press.as_ref().map(|p| p.key.clone());
+        self.items.retain(|it| !(it.leaving && it.appear <= 0.004) || pressed.as_deref() == Some(it.key.as_str()));
+        (moving, before != self.items.len())
+    }
+
+    pub fn reset_clock(&mut self) {
+        self.last_tick = Instant::now();
+    }
+
+    // ------------------------------------------------------------ icon -> tile
+
+    fn bake(&self, g: &Gfx, pal: &Palette, px: &Pixels, tile: f32) -> Option<ID2D1Bitmap> {
+        let m = (tile * TILE_MARGIN).ceil();
+        let canvas = tile + m * 2.0;
+        unsafe {
+            let brt = self
+                .surf
+                .rt
+                .CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: canvas, height: canvas }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)
+                .ok()?;
+            let icon = icons::to_bitmap(&brt, px)?;
+            let (bx0, by0, bx1, by1) = px.bbox;
+            let src = rf(bx0 as f32, by0 as f32, bx1 as f32, by1 as f32);
+            let (bw, bh) = ((bx1 - bx0) as f32, (by1 - by0) as f32);
+            // Icons are shown as-is (no "white box"), inside a grid like macOS.
+            let vis = tile * (1.0 - 2.0 * ICON_INSET);
+            let (cx, cy) = (m + tile / 2.0, m + tile / 2.0);
+            let px1 = (tile / 64.0).max(0.75);
+            brt.BeginDraw();
+            brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            let brush = brt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None).ok()?;
+            if px.full {
+                // Filled square icon: clip it into a squircle (the macOS icon shape).
+                let (l, t, r, b) = (cx - vis / 2.0, cy - vis / 2.0, cx + vis / 2.0, cy + vis / 2.0);
+                let radius = vis * 0.225;
+                soft_shadow(&brt, &brush, rf(l + vis * 0.03, t + vis * 0.05, r - vis * 0.03, b), radius, px1 * 0.8, 0.55 * pal.shadow, vis * 0.02);
+                let geom = g.squircle(l, t, r, b, if self.squircle { radius } else { vis * 0.04 })?;
+                with_clip(&brt, &geom, || {
+                    brt.DrawBitmap(&icon, Some(&rf(l - 0.5, t - 0.5, r + 0.5, b + 0.5)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+                });
+                // Thin glass edge, like Liquid Glass icons.
+                if let Some(rim) = linear(
+                    &brt,
+                    pt(0.0, t),
+                    pt(0.0, b),
+                    &[(0.0, col(1.0, 1.0, 1.0, 0.45)), (0.45, col(1.0, 1.0, 1.0, 0.04)), (1.0, col(1.0, 1.0, 1.0, 0.14))],
+                ) {
+                    brt.DrawGeometry(&geom, &rim, px1, None);
+                }
+            } else {
+                // Free-form icon: the shadow follows its silhouette (opacity mask).
+                let k = vis / bw.max(bh).max(1.0);
+                let (dw, dh) = (bw * k, bh * k);
+                let dest = rf(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0);
+                brt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                let blur = tile * 0.03;
+                let dy = tile * 0.022;
+                let ring: [(f32, f32); 13] = [
+                    (0.0, 0.0),
+                    (1.0, 0.0),
+                    (-1.0, 0.0),
+                    (0.0, 1.0),
+                    (0.0, -1.0),
+                    (0.7, 0.7),
+                    (-0.7, 0.7),
+                    (0.7, -0.7),
+                    (-0.7, -0.7),
+                    (2.0, 0.0),
+                    (-2.0, 0.0),
+                    (0.0, 2.0),
+                    (0.0, -1.6),
+                ];
+                brush.SetColor(&col(0.0, 0.0, 0.0, 0.05 * pal.shadow));
+                for (ox, oy) in ring {
+                    let d = rf(dest.left + ox * blur, dest.top + dy + oy * blur, dest.right + ox * blur, dest.bottom + dy + oy * blur);
+                    brt.FillOpacityMask(&icon, &brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&d), Some(&src));
+                }
+                brt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                brt.DrawBitmap(&icon, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+            }
+            brt.EndDraw(None, None).ok()?;
+            brt.GetBitmap().ok()
+        }
+    }
+
+    /// Bake delivered icons; ask the loader for missing/outdated ones (never blocks).
+    fn ensure_tiles(&mut self, g: &Gfx, pal: &Palette) {
+        // Also picks up results whose notification got lost (e.g. posted before startup ended).
+        self.collect_icons();
+        // Nothing delivered and nothing that decides the tiles changed since the last pass:
+        // skip the per-item signature strings (this runs on every magnification frame).
+        let key = self.tiles_key(pal);
+        if self.tiles_done == Some(key) && self.items.iter().all(|it| it.px.is_none()) {
+            return;
+        }
+        self.tiles_done = None;
+        let sizes = self.icon_sizes();
+        let (base, big) = (self.geo.base, (self.geo.base * self.geo.mag).round());
+        let now = Instant::now();
+        for i in 0..self.items.len() {
+            let load = load_sig(self.items[i].request_src(), &sizes);
+            let want = format!("{load}|{}|{}", pal.look_key(), self.squircle);
+            if let Some((sig, px)) = self.items[i].px.take() {
+                let first = self.items[i].tile_small.is_none() && self.items[i].tile_big.is_none();
+                let mut small = None;
+                let mut large = None;
+                for (sz, p) in &px {
+                    let Some(p) = p else { continue };
+                    if *sz as f32 >= big - 0.5 && self.geo.mag > 1.05 && sizes.len() > 1 {
+                        large = self.bake(g, pal, p, big);
+                    } else {
+                        small = self.bake(g, pal, p, base);
+                    }
+                }
+                if small.is_none() {
+                    // Only the big image came back: use it for the small tile too.
+                    if let Some(p) = px.iter().rev().find_map(|(_, p)| p.as_ref()) {
+                        small = self.bake(g, pal, p, base);
+                    }
+                }
+                let it = &mut self.items[i];
+                if small.is_some() {
+                    it.tile_small = small;
+                    it.tile_big = large;
+                    it.tile_sig = format!("{sig}|{}|{}", pal.look_key(), self.squircle);
+                    if first {
+                        it.icon_fade = Some(now);
+                    }
+                } else {
+                    // Couldn't be baked: don't ask for it again (no load loop).
+                    it.icon_failed = Some(sig);
+                }
+            }
+            let it = &mut self.items[i];
+            if it.tile_sig == want {
+                it.want_sig = want;
+                continue;
+            }
+            it.want_sig = want;
+            // One request per item at a time: a load still in flight (even for older sizes)
+            // is answered first; its result is re-checked against `want` on the next render.
+            if it.icon_pending.is_none() && it.icon_failed.as_deref() != Some(load.as_str()) {
+                it.icon_pending = Some(load);
+                let src = it.request_src().to_string();
+                if src.is_empty() {
+                    it.icon_failed = it.icon_pending.take();
+                    continue;
+                }
+                if it.kind == Kind::Trash {
+                    self.trash_checked = Some(now);
+                }
+                self.loader.request(&src, sizes.clone());
+            }
+        }
+        self.tiles_done = Some(self.tiles_key(pal));
+    }
+
+    /// Hash of what `ensure_tiles` decides from: look, shape, sizes, and per item its source
+    /// and load state (no allocation).
+    fn tiles_key(&self, pal: &Palette) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (pal.look_key(), self.squircle, self.geo.base.to_bits(), self.geo.mag.to_bits(), self.items.len()).hash(&mut h);
+        for it in &self.items {
+            (it.request_src(), &it.tile_sig, it.icon_pending.is_some(), it.icon_failed.is_some()).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    // ------------------------------------------------------------ render
+
+    /// Icon placeholder: a neutral glass tile with the app's initial while the image loads,
+    /// a coloured one when the app has no icon at all.
+    unsafe fn draw_placeholder(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, it: &Item, dest: D2D_RECT_F, size: f32, opacity: f32) {
+        let i = size * ICON_INSET;
+        let dest = rf(dest.left + i, dest.top + i, dest.right - i, dest.bottom - i);
+        let loading = it.icon_failed.is_none();
+        if let Some(geom) = g.squircle(dest.left, dest.top, dest.right, dest.bottom, size * 0.2) {
+            if loading {
+                let base = if pal.dark { col(1.0, 1.0, 1.0, 0.16 * opacity) } else { col(1.0, 1.0, 1.0, 0.55 * opacity) };
+                let low = if pal.dark { col(1.0, 1.0, 1.0, 0.07 * opacity) } else { col(1.0, 1.0, 1.0, 0.30 * opacity) };
+                if let Some(grad) = linear(rt, pt(0.0, dest.top), pt(0.0, dest.bottom), &[(0.0, base), (1.0, low)]) {
+                    rt.FillGeometry(&geom, &grad, None);
+                }
+                brush.SetColor(&col(1.0, 1.0, 1.0, 0.35 * opacity));
+                rt.DrawGeometry(&geom, brush, (size / 64.0).max(0.75), None);
+            } else {
+                let h = it.name.bytes().fold(7u32, |a, c| a.wrapping_mul(31).wrapping_add(c as u32));
+                let (r, gg, b) = hsv((h % 360) as f32 / 360.0, 0.55, 0.85);
+                if let Some(grad) = linear(rt, pt(0.0, dest.top), pt(0.0, dest.bottom), &[(0.0, col(r, gg, b, opacity)), (1.0, col(r * 0.7, gg * 0.7, b * 0.7, opacity))]) {
+                    rt.FillGeometry(&geom, &grad, None);
+                }
+            }
+        }
+        let c = if loading { with_a(pal.text, pal.text.a * 0.55 * opacity) } else { col(1.0, 1.0, 1.0, 0.95 * opacity) };
+        brush.SetColor(&c);
+        let letter: Vec<u16> = it.name.chars().next().unwrap_or('?').to_uppercase().collect::<String>().encode_utf16().collect();
+        rt.DrawText(&letter, &self.letter_fmt, &dest, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    }
+
+    pub fn render(&mut self, g: &Gfx, pal: &Palette) {
+        crate::ui::motion::prof_phase(crate::ui::motion::PH_RENDER, || self.render_inner(g, pal));
+    }
+
+    fn render_inner(&mut self, g: &Gfx, pal: &Palette) {
+        self.ensure_tiles(g, pal);
+        self.ensure_bg(g, pal);
+        let hovered = self.mouse.and_then(|(x, y)| self.hit(x, y)).or(self.kbd.filter(|&i| i < self.items.len()));
+        let removing = self.drag_removes();
+        let dragged = self.press.as_ref().filter(|p| p.dragging).and_then(|p| self.index_of(&p.key));
+        let show_label = hovered.filter(|&i| self.press.is_none() && self.items[i].bounce.is_none() && !self.preview_open);
+        let label_text = if removing {
+            Some("Remove".to_string())
+        } else {
+            show_label.map(|i| self.items[i].name.clone())
+        };
+        if let Some(t) = &label_text {
+            self.ensure_label(g, pal, t);
+        }
+        let geo = self.geo;
+        let s = geo.s;
+        let scales: Vec<f32> = self.items.iter().map(|i| i.scale).collect();
+        let (lefts, bg_left, total, sep) = self.layout(&scales);
+        let bb = self.bg_bottom();
+        let bt = bb - geo.bg_h;
+        let now = Instant::now();
+        let attention = self.items.iter().any(|it| it.attention);
+        let rt: &ID2D1RenderTarget = &self.surf.rt;
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            let Ok(brush) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+
+            let hv = self.hide_value();
+            if self.wants_hidden() {
+                // Invisible trigger (alpha 1/255 = receives the mouse, looks empty): the
+                // bottom-edge strip and the pill with a small margin around it.
+                brush.SetColor(&col(0.0, 0.0, 0.0, 1.0 / 255.0));
+                rt.FillRectangle(&self.hot_zone(), &brush);
+                rt.FillRectangle(&self.pill_hit_rect(), &brush);
+            }
+            // Home-indicator pill: grows in from the center as the dock leaves.
+            let pv = smoothstep(0.45, 1.0, hv);
+            if pv > 0.01 {
+                let p = self.pill_rect();
+                let cx = (p.left + p.right) / 2.0;
+                let w = (p.right - p.left) * (0.35 + 0.65 * pv);
+                let r = rf(cx - w / 2.0, p.top, cx + w / 2.0, p.bottom);
+                let rad = (p.bottom - p.top) / 2.0;
+                let a = if self.hot { 1.0 } else { 0.82 } * pv;
+                // Dark halo keeps it readable on white windows, white core on dark ones.
+                brush.SetColor(&col(0.0, 0.0, 0.0, 0.22 * a));
+                rt.FillRoundedRectangle(&rr(r.left - s, r.top - s, r.right + s, r.bottom + s, rad + s), &brush);
+                // An app asking for attention tints the pill (the dock doesn't bounce while hidden).
+                let core = if attention { with_a(pal.orange, 0.95 * a) } else { col(1.0, 1.0, 1.0, 0.92 * a) };
+                brush.SetColor(&core);
+                rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), &brush);
+            }
+
+            // Hover zone (alpha 1/255) so the mouse stays on the dock while icons grow.
+            if self.mouse.is_some() && !self.wants_hidden() {
+                let maxs = scales.iter().cloned().fold(1.0f32, f32::max);
+                let top = bb - geo.pad_bottom - geo.base * maxs - 6.0 * s;
+                brush.SetColor(&col(0.0, 0.0, 0.0, 1.0 / 255.0));
+                rt.FillRectangle(&rf(bg_left, top, bg_left + total, geo.ov_h as f32), &brush);
+            }
+
+            // Liquid edge under the glass tint and rim (same rect as the blur window).
+            // Clipped to the glass outline (continuous corners), like the blur and the rim.
+            if self.lens.visible() {
+                let outline = crate::ui::gfx::glass_outline(bg_left, bt, bg_left + total, bb, geo.radius);
+                let clip = rt.GetFactory().ok().and_then(|f| crate::ui::gfx::path_from_points(&f, &[outline]));
+                match clip {
+                    Some(c) => {
+                        let params = D2D1_LAYER_PARAMETERS {
+                            // Only the glass rect: the software renderer sizes the layer by
+                            // these bounds (unbounded = the whole dock surface each frame).
+                            contentBounds: rf(bg_left - 1.0, bt - 1.0, bg_left + total + 1.0, bb + 1.0),
+                            geometricMask: std::mem::ManuallyDrop::new(c.cast().ok()),
+                            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                            maskTransform: windows_numerics::Matrix3x2::identity(),
+                            opacity: 1.0,
+                            opacityBrush: std::mem::ManuallyDrop::new(None),
+                            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                        };
+                        rt.PushLayer(&params, None);
+                        self.lens.draw(rt, bg_left, bt, total, geo.ov_x);
+                        rt.PopLayer();
+                        let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+                    }
+                    None => self.lens.draw(rt, bg_left, bt, total, geo.ov_x),
+                }
+            }
+            self.draw_bg(rt, bg_left, bt, bg_left + total, bb);
+
+            if let Some(sx) = sep {
+                brush.SetColor(&pal.separator);
+                let h = geo.bg_h * 0.58;
+                rt.DrawLine(pt(sx, bt + (geo.bg_h - h) / 2.0), pt(sx, bt + (geo.bg_h + h) / 2.0), &brush, s.max(1.0), None);
+            }
+
+            let mut order: Vec<usize> = (0..self.items.len()).filter(|&i| Some(i) != dragged).collect();
+            if let Some(d) = dragged {
+                // The dragged icon is drawn last, on top of its neighbours.
+                order.push(d);
+            }
+            for i in order {
+                let it = &self.items[i];
+                let size = geo.base * it.scale * it.appear;
+                if size < 1.0 {
+                    continue;
+                }
+                let mut lift = it.yoff;
+                if let Some((start, _, _)) = it.bounce {
+                    // macOS-style parabolic bounce (fast rise, falls with gravity).
+                    let p = ((now - start).as_secs_f32() % BOUNCE_PERIOD) / BOUNCE_PERIOD;
+                    lift += geo.base * 0.55 * 4.0 * p * (1.0 - p);
+                }
+                let mut x = lefts[i] + it.xoff;
+                let mut op = 1.0;
+                if Some(i) == dragged {
+                    if let Some(p) = &self.press {
+                        x = p.x - p.grab;
+                        lift = self.drag_lift(size, bb);
+                    }
+                    if removing {
+                        op = 0.55;
+                    }
+                }
+                // Keep it inside the overlay (the surface ends there).
+                lift = lift.min((bb - geo.pad_bottom - size - 2.0).max(0.0));
+                let bottom = bb - geo.pad_bottom - lift;
+                let dest = rf(x, bottom - size, x + size, bottom);
+                let pressed = self.press.as_ref().map(|p| !p.dragging && p.key == it.key).unwrap_or(false) && hovered == Some(i);
+                let opacity = if pressed { 0.62 } else { 1.0 } * it.appear.min(1.0) * op;
+                let bmp = if size > geo.base + 0.5 { it.tile_big.as_ref().or(it.tile_small.as_ref()) } else { it.tile_small.as_ref().or(it.tile_big.as_ref()) };
+                match bmp {
+                    Some(b) => {
+                        let fade = it.icon_fade.map(|t0| ease_out((now - t0).as_secs_f32() / ICON_FADE)).unwrap_or(1.0);
+                        if fade < 1.0 {
+                            self.draw_placeholder(g, rt, &brush, pal, it, dest, size, opacity * (1.0 - fade));
+                        }
+                        let m = size * TILE_MARGIN;
+                        let d = rf(dest.left - m, dest.top - m, dest.right + m, dest.bottom + m);
+                        rt.DrawBitmap(b, Some(&d), opacity * fade, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    }
+                    None => self.draw_placeholder(g, rt, &brush, pal, it, dest, size, opacity),
+                }
+                if self.drop_hl == Some(i) {
+                    // Drop target: the icon darkens under the dragged files.
+                    brush.SetColor(&col(0.0, 0.0, 0.0, 0.32));
+                    rt.FillRoundedRectangle(&rr(dest.left, dest.top, dest.right, dest.bottom, size * 0.24), &brush);
+                }
+                if self.kbd == Some(i) {
+                    // Keyboard focus ring (HIG: visible focus for full keyboard access).
+                    let m = 3.0 * s;
+                    brush.SetColor(&pal.accent);
+                    rt.DrawRoundedRectangle(&rr(dest.left - m, dest.top - m, dest.right + m, dest.bottom + m, size * 0.25 + m), &brush, 2.5 * s, None);
+                }
+                if !it.windows.is_empty() && !it.leaving && Some(i) != dragged {
+                    // Running dot (orange while the app asks for attention).
+                    // Attention: orange *and* a larger dot (HIG: never colour alone).
+                    let c = if it.attention { with_a(pal.orange, 0.95) } else { pal.dot };
+                    brush.SetColor(&with_a(c, c.a * it.appear));
+                    let r = (1.9 * s).max(1.5) * if it.attention { 1.35 } else { 1.0 };
+                    let dy = (geo.pad_bottom + geo.base * ICON_INSET) * 0.5;
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(lefts[i] + it.xoff + size / 2.0, bb - dy), radiusX: r, radiusY: r }, &brush);
+                }
+            }
+
+            if let Some(k) = self.drop_gap.filter(|&k| k < lefts.len()) {
+                // Pin slot for apps / folders dragged onto the dock: an accent bar between icons.
+                let x = lefts[k] - geo.spacing / 2.0;
+                let (h, w) = (geo.base * 0.8, (3.0 * s).max(2.0));
+                let bottom = bb - geo.pad_bottom - geo.base * 0.1;
+                brush.SetColor(&pal.accent);
+                rt.FillRoundedRectangle(&rr(x - w / 2.0, bottom - h, x + w / 2.0, bottom, w / 2.0), &brush);
+            }
+
+            // Glass capsule label (cached bitmap) above the hovered icon ("Remove" while dragging off).
+            let label_at = if removing { dragged } else { show_label };
+            if let (Some(i), Some(text), Some((name, _, bmp, lw, lh))) = (label_at, &label_text, self.label_cache.first()) {
+                if name == text {
+                    let size = geo.base * self.items[i].scale;
+                    let (cx, lift) = match (&self.press, removing) {
+                        (Some(p), true) => (p.x - p.grab + size / 2.0, self.drag_lift(size, bb)),
+                        _ => (lefts[i] + size / 2.0, 0.0),
+                    };
+                    let l = clampf(cx - lw / 2.0, 0.0, geo.ov_w as f32 - lw).round();
+                    let pad = (lh - geo.label_h) / 2.0;
+                    let t = (bb - geo.pad_bottom - size - lift - 10.0 * s - geo.label_h - pad).max(-pad).round();
+                    rt.DrawBitmap(bmp, Some(&rf(l, t, l + lw, t + lh)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                }
+            }
+
+            let _ = rt.EndDraw(None, None);
+        }
+        // Blur window: exactly the same rounded rect as the glass (whole-pixel coordinates),
+        // cut at the screen edge while it slides away so it never reaches a monitor below.
+        let vis_h = (geo.ov_h as f32 - bt).min(geo.bg_h).floor() as i32;
+        if vis_h >= 1 {
+            if self.bg_clipped {
+                self.bg_clipped = false;
+                self.host.set_opacity(1.0);
+            }
+            self.host.place(geo.ov_x + bg_left as i32, geo.ov_y + bt as i32, total as i32, vis_h, geo.radius, false);
+        } else if !self.bg_clipped {
+            self.bg_clipped = true;
+            self.host.set_opacity(0.0);
+            self.host.place(geo.ov_x + bg_left as i32, geo.ov_y + geo.ov_h - 1, total as i32, 1, 0.0, false);
+        }
+        self.surf.present(self.fg, geo.ov_x, geo.ov_y, 255);
+    }
+}
+
+/// Load signature: what was asked of the icon loader.
+fn load_sig(src: &str, sizes: &[i32]) -> String {
+    let s: Vec<String> = sizes.iter().map(|v| v.to_string()).collect();
+    format!("{src}|{}", s.join("x"))
+}
+
+fn hsv(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let i = (h * 6.0).floor();
+    let f = h * 6.0 - i;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - f * s), v * (1.0 - (1.0 - f) * s));
+    match i as i32 % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+/// `aroot --dock-bench`: what one magnification frame costs (tick + software render + the
+/// push to a layered window), measured off-screen with a dock of real app icons. No window is
+/// shown; the pointer sweeps over the icons like a hand moving along the dock.
+pub fn bench() -> String {
+    let mut log = String::new();
+    let g = match Gfx::new() {
+        Ok(g) => g,
+        Err(e) => return format!("Direct2D failed: {e}\n"),
+    };
+    let pal = Palette::new(true, 0.26, crate::config::Accent::Blue);
+    let Ok(mut d) = Dock::new(&g, GlassHost::new(None, HWND::default(), true), HWND::default()) else { return "dock failed\n".into() };
+    let sys = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let exes = ["notepad.exe", "explorer.exe", "regedit.exe", "System32\\calc.exe", "System32\\cmd.exe", "System32\\taskmgr.exe", "System32\\mspaint.exe", "System32\\charmap.exe", "System32\\mmc.exe", "System32\\control.exe", "System32\\msinfo32.exe", "System32\\magnify.exe", "System32\\osk.exe", "System32\\snippingtool.exe"];
+    for (i, e) in exes.iter().enumerate() {
+        let p = format!("{sys}\\{e}");
+        d.items.push(Item::new(Kind::Pinned, format!("k{i}"), e.to_string(), Launch::Path(p.clone()), p));
+    }
+    let mon = unsafe {
+        let m = windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO { cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32, ..Default::default() };
+        let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(m, &mut mi);
+        mi.rcMonitor
+    };
+    let s = std::env::var("AROOT_BENCH_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.6f32);
+    d.configure(&g, mon, s, 48.0, 1.75);
+    // Icons load on background threads: wait for them (the tiles are baked on render).
+    let t0 = Instant::now();
+    while t0.elapsed().as_secs_f32() < 4.0 {
+        d.render(&g, &pal);
+        if d.items.iter().all(|it| it.tile_small.is_some() || it.icon_failed.is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let baked = d.items.iter().filter(|it| it.tile_small.is_some()).count();
+    log.push_str(&format!("icons baked {baked}/{} ({:.0} ms), overlay {}x{} px, s {s}\n", d.items.len(), t0.elapsed().as_secs_f32() * 1000.0, d.geo.ov_w, d.geo.ov_h));
+    let scales: Vec<f32> = d.items.iter().map(|i| i.scale).collect();
+    let (_, bg_left, total, _) = d.layout(&scales);
+    let y = d.geo.ov_h as f32 - d.geo.pad_bottom - d.geo.base * 0.5;
+    let frames = 480;
+    // Like the app while frames run (AROOT_BENCH_QOS=0: the default scheduling).
+    let qos = std::env::var("AROOT_BENCH_QOS").map(|v| v != "0").unwrap_or(true);
+    crate::ui::motion::high_qos(qos);
+    log.push_str(&format!("high qos: {qos}\n"));
+    let (mut tick, mut render, mut worst) = (0.0f64, 0.0f64, 0.0f64);
+    d.reset_clock();
+    for f in 0..frames {
+        // Back and forth across the dock, ~1.5 s per pass at 165 frames/s.
+        let p = (f as f32 / 240.0) * std::f32::consts::PI;
+        let x = bg_left + total * (0.5 - 0.5 * p.cos());
+        d.on_move(x, y);
+        let a = Instant::now();
+        d.tick();
+        let b = Instant::now();
+        d.render(&g, &pal);
+        let c = Instant::now();
+        tick += (b - a).as_secs_f64();
+        render += (c - b).as_secs_f64();
+        worst = worst.max((c - a).as_secs_f64());
+        if (c - a).as_secs_f64() > 0.005 {
+            log.push_str(&format!("  slow frame {f}: {:.2} ms (x {x:.0}, max scale {:.2})\n", (c - a).as_secs_f64() * 1000.0, d.items.iter().map(|i| i.scale).fold(0.0f32, f32::max)));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(6000));
+    }
+    log.push_str(&format!(
+        "per frame: tick {:.3} ms, render {:.3} ms, worst {:.3} ms ({frames} frames)\n",
+        tick * 1000.0 / frames as f64,
+        render * 1000.0 / frames as f64,
+        worst * 1000.0
+    ));
+    log
+}

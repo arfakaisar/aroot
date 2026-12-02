@@ -1,0 +1,922 @@
+//! macOS-style top menu bar: fully transparent (or glass), text adapts to the wallpaper.
+//! Left: logo, app name (bold), then the front app's menu titles (ui/appmenus.rs).
+//! Right: battery, Wi-Fi, Spotlight, Control Center, date & time.
+//! Event-driven: clock once per minute, battery/network via Windows notifications.
+
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::System::Power::*;
+
+use crate::ui::gfx::*;
+use crate::ui::icons;
+use crate::util::from_wide;
+
+/// Titles shown before the front app is known.
+pub const DEFAULT_TITLES: [&str; 4] = ["File", "Edit", "Window", "Help"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Seg {
+    Logo,
+    App,
+    /// Title `i` of `Bar::titles` (the front app's menus).
+    Menu(u8),
+    Battery,
+    Wifi,
+    Search,
+    Control,
+    Clock,
+    /// Workflow item `i` of `Bar::extras` (status items, a local extension's item).
+    Extra(u8),
+    /// Tray icon `i` of `Bar::tray` (an app's notification-area icon, ADR-009).
+    Tray(u8),
+    /// The overflow chevron: every tray icon that isn't in the menu bar.
+    TrayMore,
+}
+
+impl Seg {
+    pub fn is_menu(self) -> bool {
+        matches!(self, Seg::Logo | Seg::App | Seg::Menu(_) | Seg::Extra(_))
+    }
+}
+
+/// A tray icon as the bar draws it.
+#[derive(Clone)]
+pub struct BarTray {
+    pub id: u64,
+    pub gen: u64,
+    pub px: std::sync::Arc<icons::Pixels>,
+}
+
+pub struct Bar {
+    pub bg: HWND,
+    pub fg: HWND,
+    pub host: crate::ui::backdrop::GlassHost,
+    surf: Surface,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    s: f32,
+    segs: Vec<(Seg, f32, f32)>,
+    /// Segment whose menu is open (highlighted with a capsule).
+    pub active: Option<Seg>,
+    pub pressed: Option<Seg>,
+    pub tracking: bool,
+    pub app_name: String,
+    /// The front app's menu titles after the app name (File, Edit, ..., Window, Help).
+    pub titles: Vec<String>,
+    /// (percent, power state): see `draw_battery`.
+    pub battery: Option<(u8, Power)>,
+    pub net_level: i32,
+    pub show_percent: bool,
+    pub glass: bool,
+    /// Workflow items shown left of the status icons (src/features).
+    pub extras: Vec<crate::features::Extra>,
+    /// Tray icons in the menu bar (right of the extras), and whether the overflow chevron shows.
+    pub tray: Vec<BarTray>,
+    pub tray_more: bool,
+    /// Tray icons that didn't fit at the last layout (they are listed in the overflow menu).
+    pub tray_dropped: Vec<u64>,
+    tray_bmps: std::collections::HashMap<u64, (u64, ID2D1Bitmap)>,
+    /// Dot before the clock: Some(true) = a vault date within 2 days (orange), Some(false) =
+    /// one coming up soon (quiet, text colour). See `features::Workflow::clock_dot`.
+    pub clock_dot: Option<bool>,
+    /// White text (dark wallpaper) or black text (light wallpaper).
+    pub light_text: bool,
+    /// Wallpaper-tone bookkeeping (see `App::update_wallpaper_tone`): what the last tone was
+    /// computed for, and a generation number so late answers of older requests are ignored.
+    pub tone_key: String,
+    pub tone_gen: isize,
+    logo_px: Option<icons::Pixels>,
+    logo_bmp: Option<ID2D1Bitmap>,
+    fmt: IDWriteTextFormat,
+    fmt_bold: IDWriteTextFormat,
+    /// The highlight capsule (open menu / pressed item): its edges and opacity follow springs,
+    /// so it glides from title to title while the pointer slides along the bar and fades in
+    /// and out instead of blinking.
+    hl_x0: Spring,
+    hl_x1: Spring,
+    hl_a: Spring,
+    /// The front app's name and titles fade in when they change (another app came forward).
+    left_a: Spring,
+    /// Travel copy: Windows' desktop switcher (4-finger swipe) covers the screen and draws only
+    /// windows that belong to the desktops, never tool windows like this bar. This twin is not a
+    /// tool window and not excluded from capture, so the switcher draws it on both desktops as they
+    /// slide: each desktop seems to have its own bar. Empty (alpha 0) except while sliding.
+    /// The switcher only draws windows that already show when it starts (a later constant-alpha
+    /// or position change is ignored; new pixels are not): so the copy always sits on the bar
+    /// with alpha 255 and this empty surface, and only its pixels change for a slide.
+    pub travel_hwnd: HWND,
+    travel: bool,
+    travel_shown: bool,
+    travel_empty: Surface,
+    left_key: u64,
+    clock: crate::ui::motion::Clock,
+    /// Unibody fill (ui/barfill.rs): one premultiplied colour per column, cross-faded from
+    /// `fill_from` to `fill_to` by `fill_t` (0..1). All zero = the bar is clear.
+    fill_from: Vec<[f32; 4]>,
+    fill_to: Vec<[f32; 4]>,
+    fill_t: Spring,
+    /// The fade under way ends clear (drop the all-zero row when it arrives).
+    fill_clear_after: bool,
+}
+
+use crate::ui::motion::Spring;
+
+/// The menu bar's screen rect (left, top, right, bottom), for `over_bar`.
+static BAR_RECT: [std::sync::atomic::AtomicI32; 4] = [const { std::sync::atomic::AtomicI32::new(0) }; 4];
+
+/// Is the screen point on the menu bar? Menus and panels hanging under the bar reach over it
+/// with their transparent shadow margin; there the bar must get the mouse (sliding from title to
+/// title, clicking the next title), not the menu window.
+pub fn over_bar(x: i32, y: i32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [l, t, r, b] = BAR_RECT.each_ref().map(|a| a.load(Relaxed));
+    r > l && x >= l && x < r && y >= t && y < b
+}
+
+/// Screen y of the menu bar's bottom edge (0 = no bar laid out yet).
+pub fn bar_bottom() -> i32 {
+    BAR_RECT[3].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Bar {
+    pub fn new(g: &Gfx, host: crate::ui::backdrop::GlassHost, fg: HWND) -> Result<Bar> {
+        Ok(Bar {
+            bg: host.hwnd,
+            fg,
+            host,
+            surf: Surface::new(g, 1, 1)?,
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            s: 1.0,
+            segs: Vec::new(),
+            active: None,
+            pressed: None,
+            tracking: false,
+            app_name: String::new(),
+            titles: DEFAULT_TITLES.iter().map(|t| t.to_string()).collect(),
+            battery: None,
+            net_level: 0,
+            show_percent: true,
+            glass: false,
+            extras: Vec::new(),
+            tray: Vec::new(),
+            tray_more: false,
+            tray_dropped: Vec::new(),
+            tray_bmps: std::collections::HashMap::new(),
+            clock_dot: None,
+            light_text: true,
+            tone_key: String::new(),
+            tone_gen: 0,
+            logo_px: None,
+            logo_bmp: None,
+            fmt: g.text_format(13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_bold: g.text_format(13.0, DWRITE_FONT_WEIGHT_BOLD)?,
+            hl_x0: Spring::at(0.0),
+            hl_x1: Spring::at(0.0),
+            hl_a: Spring::at(0.0),
+            left_a: Spring::at(1.0),
+            travel_hwnd: HWND::default(),
+            travel: false,
+            travel_shown: true,
+            travel_empty: Surface::new(g, 1, 1)?,
+            left_key: 0,
+            clock: crate::ui::motion::Clock::default(),
+            fill_from: Vec::new(),
+            fill_to: Vec::new(),
+            fill_t: Spring::at(1.0),
+            fill_clear_after: false,
+        })
+    }
+
+    /// Something in the bar is still moving (the next frame must render it).
+    pub fn animating(&self) -> bool {
+        let busy = |sp: &Spring| sp.x != sp.target || sp.v != 0.0;
+        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t)
+    }
+
+    /// Desktops start sliding (true): the travel copy shows the bar without the front app's name
+    /// and menus (they belong to one desktop). Arrived (false): they fade in.
+    pub fn set_travel(&mut self, on: bool) {
+        if self.travel == on {
+            return;
+        }
+        self.travel = on;
+        if !on {
+            if crate::ui::appearance::reduce_motion() {
+                self.left_a = Spring::at(1.0);
+            } else {
+                self.left_a = Spring::at(0.0);
+                self.left_a.set(1.0);
+            }
+        }
+    }
+
+    /// The fill as shown right now (premultiplied, one entry per column; empty = clear).
+    fn fill_view(&self) -> Vec<[f32; 4]> {
+        let t = self.fill_t.x.clamp(0.0, 1.0);
+        if t >= 1.0 || self.fill_from.len() != self.fill_to.len() {
+            return self.fill_to.clone();
+        }
+        self.fill_from.iter().zip(&self.fill_to).map(|(a, b)| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t)).collect()
+    }
+
+    /// New unibody fill: straight colours per column (alpha 0 = clear there), or None = clear.
+    /// Cross-fades from what is shown now (200 ms, instant with Reduce Motion). true = changed.
+    pub fn set_fill(&mut self, row: Option<Vec<[f32; 4]>>, instant: bool) -> bool {
+        let w = self.w.max(1) as usize;
+        let to: Vec<[f32; 4]> = match row {
+            Some(r) if r.iter().any(|c| c[3] > 0.0) => (0..w).map(|i| r.get(i).map(|c| [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]).unwrap_or([0.0; 4])).collect(),
+            _ => Vec::new(),
+        };
+        let same = if to.is_empty() || self.fill_to.is_empty() {
+            // Already clear, or already fading out to clear (don't restart that fade).
+            to.is_empty() && (self.fill_to.is_empty() || self.fill_clear_after)
+        } else {
+            to.len() == self.fill_to.len() && to.iter().zip(&self.fill_to).all(|(a, b)| (0..4).all(|k| (a[k] - b[k]).abs() < 2.5 / 255.0))
+        };
+        if same {
+            return false;
+        }
+        let blank = vec![[0.0f32; 4]; w];
+        let mut from = self.fill_view();
+        if from.len() != w {
+            from = blank.clone();
+        }
+        self.fill_to = if to.is_empty() { Vec::new() } else { to };
+        if instant || crate::ui::appearance::reduce_motion() {
+            self.fill_t = Spring::at(1.0);
+            self.fill_from.clear();
+        } else {
+            self.fill_from = from;
+            if self.fill_to.is_empty() {
+                // Fading out: fade towards an all-clear row of the same width.
+                self.fill_to = blank;
+                self.fill_t = Spring::at(0.0);
+                self.fill_t.set(1.0);
+                self.fill_clear_after = true;
+                return true;
+            }
+            self.fill_t = Spring::at(0.0);
+            self.fill_t.set(1.0);
+        }
+        self.fill_clear_after = false;
+        true
+    }
+
+    /// One animation step. true = something moved (render again).
+    pub fn tick(&mut self) -> bool {
+        if !self.animating() {
+            self.clock.reset();
+            return false;
+        }
+        let dt = self.clock.dt();
+        let s = self.s.max(0.5);
+        // Gliding between titles: quick and without overshoot (the capsule never passes the
+        // title it is heading for). Fading: in fast, out a little slower (HIG).
+        let glide = crate::ui::motion::smooth(0.2);
+        let fade = if self.hl_a.target > self.hl_a.x { crate::ui::motion::smooth(0.1) } else { crate::ui::motion::smooth(0.24) };
+        let mut moving = self.hl_x0.step(glide, dt, 0.2 * s);
+        moving |= self.hl_x1.step(glide, dt, 0.2 * s);
+        moving |= self.hl_a.step(fade, dt, 0.004);
+        moving |= self.left_a.step(crate::ui::motion::smooth(0.22), dt, 0.004);
+        // Unibody fill: the same 200 ms MyDockFinder uses, without its clear-frame flash.
+        let filling = self.fill_t.step(crate::ui::motion::smooth(0.2), dt, 0.002);
+        if !filling && self.fill_clear_after {
+            self.fill_clear_after = false;
+            self.fill_to.clear();
+            self.fill_from.clear();
+        }
+        moving | filling
+    }
+
+    pub fn configure(&mut self, g: &Gfx, mon: RECT, s: f32, height: f32, logo_path: &str) {
+        self.s = s;
+        self.x = mon.left;
+        self.y = mon.top;
+        self.w = mon.right - mon.left;
+        self.h = (height * s).round() as i32;
+        if let Ok(f) = g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_MEDIUM) {
+            self.fmt = f;
+        }
+        if let Ok(f) = g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_BOLD) {
+            self.fmt_bold = f;
+        }
+        let px = (self.h as f32 * 0.62).round() as u32;
+        self.logo_px = if logo_path.is_empty() { None } else { icons::load_image(logo_path, px, px) };
+        self.logo_bmp = None;
+        let _ = self.surf.resize(self.w, self.h);
+        // A fresh DIB is all zero: the travel copy's empty face, re-placed with the bar.
+        if let Ok(e) = Surface::new(g, self.w, self.h) {
+            self.travel_empty = e;
+        }
+        self.travel_shown = true;
+        if self.fill_to.len() != self.w.max(1) as usize {
+            self.fill_to.clear();
+            self.fill_from.clear();
+            self.fill_t = Spring::at(1.0);
+            self.fill_clear_after = false;
+        }
+    }
+
+    pub fn update_battery(&mut self) -> bool {
+        let mut st = SYSTEM_POWER_STATUS::default();
+        let new = unsafe {
+            if GetSystemPowerStatus(&mut st).is_ok() && st.BatteryFlag != 128 && st.BatteryFlag != 255 && st.BatteryLifePercent <= 100 {
+                // Bit 8 = charging. On AC but full (or held at a charge limit) is not charging.
+                let power = if st.ACLineStatus != 1 {
+                    Power::Battery
+                } else if st.BatteryFlag & 8 != 0 {
+                    Power::Charging
+                } else {
+                    Power::Plugged
+                };
+                Some((st.BatteryLifePercent, power))
+            } else {
+                None
+            }
+        };
+        let changed = new != self.battery;
+        self.battery = new;
+        changed
+    }
+
+    /// Render into the bar's surface only (no window is shown) and save it as a PNG
+    /// (`aroot --menus-render`).
+    pub fn snapshot(&mut self, g: &Gfx, pal: &Palette, path: &std::path::Path) -> Result<()> {
+        self.render(g, pal);
+        self.surf.save_png(path)
+    }
+
+    /// Is the segment laid out (shown) right now? Narrow screens drop some menu titles.
+    pub fn has_seg(&self, seg: Seg) -> bool {
+        self.segs.iter().any(|(s, _, _)| *s == seg)
+    }
+
+    /// Every laid-out segment as screen x ranges (demo scripts point at them).
+    pub fn seg_list(&self) -> String {
+        self.segs.iter().map(|(s, a, b)| format!("{s:?}={}..{}", self.x + *a as i32, self.x + *b as i32)).collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn seg_at(&self, x: f32) -> Option<Seg> {
+        self.segs.iter().find(|(_, a, b)| x >= *a && x <= *b).map(|(s, _, _)| *s)
+    }
+
+    /// Left screen x of a segment, for positioning menus.
+    pub fn seg_screen_x(&self, seg: Seg) -> i32 {
+        self.segs.iter().find(|(s, _, _)| *s == seg).map(|(_, a, _)| self.x + *a as i32).unwrap_or(self.x)
+    }
+
+    /// Right screen x of a segment, for positioning status panels.
+    pub fn seg_screen_right(&self, seg: Seg) -> i32 {
+        self.segs.iter().find(|(s, _, _)| *s == seg).map(|(_, _, b)| self.x + *b as i32).unwrap_or(self.x + self.w)
+    }
+
+    pub fn render(&mut self, g: &Gfx, pal: &Palette) {
+        let s = self.s;
+        let (w, h) = (self.w as f32, self.h as f32);
+        let hpad = 10.0 * s;
+        let mut segs = Vec::new();
+
+        // ---- right (laid out right to left)
+        let clock = clock_text();
+        let clock_w = g.measure(&self.fmt, &clock);
+        let mut r = w - 10.0 * s;
+        let clock_dot_w = if self.clock_dot.is_some() { 11.0 * s } else { 0.0 };
+        let clock_x = r - clock_w - clock_dot_w - hpad * 2.0;
+        segs.push((Seg::Clock, clock_x, r));
+        r = clock_x;
+        let icon_w = 18.0 * s + hpad * 2.0;
+        let cc_x = r - icon_w;
+        segs.push((Seg::Control, cc_x, r));
+        r = cc_x;
+        let search_x = r - icon_w;
+        segs.push((Seg::Search, search_x, r));
+        r = search_x;
+        let wifi_x = r - icon_w;
+        segs.push((Seg::Wifi, wifi_x, r));
+        r = wifi_x;
+        let pct = self.battery.map(|(p, _)| format!("{p}%")).unwrap_or_default();
+        let pct_w = if self.battery.is_some() && self.show_percent { g.measure(&self.fmt, &pct) + 6.0 * s } else { 0.0 };
+        let batt_x = if self.battery.is_some() {
+            let bx = r - (24.0 * s + pct_w + hpad * 2.0);
+            segs.push((Seg::Battery, bx, r));
+            bx
+        } else {
+            r
+        };
+
+        // ---- tray icons (menu bar extras of other apps, ADR-009): right to left before the
+        // status icons. They give way first when space is short (into the overflow menu).
+        let tpad = 6.0 * s;
+        let tray_w = 16.0 * s + tpad * 2.0;
+        let mut tray_pos: Vec<(usize, f32)> = Vec::new();
+        let mut tx = batt_x;
+        self.tray_dropped.clear();
+        for (i, t) in self.tray.iter().enumerate().rev() {
+            if tx - tray_w < w * 0.55 {
+                self.tray_dropped.push(t.id);
+                continue;
+            }
+            tx -= tray_w;
+            segs.push((Seg::Tray(i as u8), tx, tx + tray_w));
+            tray_pos.push((i, tx));
+        }
+        self.tray_bmps.retain(|id, _| self.tray.iter().any(|t| t.id == *id));
+
+        // ---- workflow extras (status items, a local extension's item): right to left before the
+        // status icons; they give way before ever crowding the app menus.
+        let mut extra_pos: Vec<(usize, f32, f32)> = Vec::new();
+        let mut extras_x = tx;
+        for (i, e) in self.extras.iter().enumerate().rev() {
+            let dot_w = if e.dot.is_some() { 11.0 * s } else { 0.0 };
+            let x0 = extras_x - (g.measure(&self.fmt, &e.text) + dot_w + hpad * 2.0);
+            if x0 < w * 0.42 {
+                break;
+            }
+            segs.push((Seg::Extra(i as u8), x0, extras_x));
+            extra_pos.push((i, x0, dot_w));
+            extras_x = x0;
+        }
+        // The overflow chevron, leftmost of the extras (always reachable).
+        let more_x = if self.tray_more || !self.tray_dropped.is_empty() {
+            let x0 = extras_x - tray_w;
+            segs.push((Seg::TrayMore, x0, extras_x));
+            extras_x = x0;
+            Some(x0)
+        } else {
+            None
+        };
+
+        // ---- left: never runs into the right group. When space is short the app name is
+        // shortened first (with an ellipsis), then menu titles are dropped from the end.
+        let limit = extras_x - 12.0 * s;
+        let mut x = 10.0 * s;
+        let logo = (h * 0.56).round();
+        segs.push((Seg::Logo, x, x + logo + hpad * 2.0));
+        let logo_x = x + hpad;
+        x += logo + hpad * 2.0;
+        let full_app = if self.app_name.is_empty() { 0.0 } else { g.measure(&self.fmt_bold, &self.app_name) };
+        // When space is short the spacing between titles narrows first (HIG), then the app name
+        // is shortened, then titles are dropped.
+        let raw: Vec<f32> = self.titles.iter().map(|t| g.measure(&self.fmt, t)).collect();
+        // (`mpad`: the right group keeps its own spacing, `hpad`.)
+        let mpad = [hpad, 7.0 * s, 5.0 * s]
+            .into_iter()
+            .find(|p| x + full_app + p * 2.0 + raw.iter().map(|w| w + p * 2.0).sum::<f32>() <= limit)
+            .unwrap_or(5.0 * s);
+        let titles: Vec<f32> = raw.iter().map(|w| w + mpad * 2.0).collect();
+        let mut n_menus = self.titles.len().min(u8::MAX as usize);
+        let mut app_w = full_app;
+        loop {
+            let room = limit - x - titles[..n_menus].iter().sum::<f32>();
+            if full_app <= 0.0 {
+                if room >= 0.0 || n_menus == 0 {
+                    break;
+                }
+                n_menus -= 1;
+                continue;
+            }
+            if full_app + mpad * 2.0 <= room {
+                break;
+            }
+            let min_app = (70.0 * s).min(full_app);
+            if room - mpad * 2.0 >= min_app || n_menus == 0 {
+                app_w = (room - mpad * 2.0).max(0.0);
+                break;
+            }
+            n_menus -= 1;
+        }
+        let app_text = if app_w >= full_app { self.app_name.clone() } else { fit_text(g, &self.fmt_bold, &self.app_name, app_w) };
+        let app_w = if app_text.is_empty() { 0.0 } else { g.measure(&self.fmt_bold, &app_text).min(app_w.max(0.0)) };
+        let app_x = x;
+        if app_w > 0.0 {
+            segs.push((Seg::App, x, x + app_w + mpad * 2.0));
+            x += app_w + mpad * 2.0;
+        }
+        let mut menu_x = Vec::new();
+        for (i, tw) in titles.iter().enumerate().take(n_menus) {
+            segs.push((Seg::Menu(i as u8), x, x + tw));
+            menu_x.push(x);
+            x += tw;
+        }
+        self.segs = segs;
+
+        // Highlight capsule: the open menu, else the pressed item.
+        let want = [self.active, self.pressed].into_iter().flatten().find_map(|seg| self.segs.iter().find(|(x, _, _)| *x == seg).map(|(_, a, b)| (*a, *b)));
+        match want {
+            Some((a, b)) => {
+                if self.hl_a.x < 0.02 && self.hl_a.target < 0.5 {
+                    // Appearing from nothing: in place (only a move between titles glides).
+                    self.hl_x0 = Spring::at(a);
+                    self.hl_x1 = Spring::at(b);
+                } else {
+                    self.hl_x0.set(a);
+                    self.hl_x1.set(b);
+                }
+                self.hl_a.set(1.0);
+            }
+            None => self.hl_a.set(0.0),
+        }
+        // Another app came forward: its name and titles fade in.
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.app_name.hash(&mut h);
+            self.titles.hash(&mut h);
+            h.finish()
+        };
+        if key != self.left_key {
+            if self.left_key != 0 && !crate::ui::appearance::reduce_motion() {
+                self.left_a = Spring::at(0.0);
+                self.left_a.set(1.0);
+            }
+            self.left_key = key;
+        }
+        let left_a = if self.travel { 0.0 } else { self.left_a.x.clamp(0.0, 1.0) };
+
+        // Unibody fill (none in a contrast theme: its own colours rule there).
+        let view = if pal.hc { Vec::new() } else { self.fill_view() };
+        let (glass, light_wall) = (self.glass, self.light_text);
+        // Text colours for the columns a..b: over the fill its own luminance decides and there is
+        // no shadow (a flat title-bar colour needs none); over the wallpaper, the wallpaper tone.
+        // So with two snapped windows each half of the bar gets the text that reads on it.
+        let tone_for = |a: f32, b: f32| -> Tone {
+            let (mut acc, mut n) = ([0f32; 4], 0f32);
+            if !view.is_empty() {
+                let i0 = (a.max(0.0) as usize).min(view.len());
+                let i1 = (b.max(0.0).ceil() as usize).min(view.len());
+                for c in &view[i0..i1] {
+                    for k in 0..4 {
+                        acc[k] += c[k];
+                    }
+                    n += 1.0;
+                }
+            }
+            let cover = if n > 0.0 { (acc[3] / n).clamp(0.0, 1.0) } else { 0.0 };
+            let light = if cover >= 0.5 { crate::ui::barfill::luminance(&[acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], 1.0]) <= 0.18 } else { light_wall };
+            let fg = if pal.hc && !glass {
+                pal.text
+            } else if light {
+                col(1.0, 1.0, 1.0, 0.96)
+            } else {
+                col(0.0, 0.0, 0.0, 0.88)
+            };
+            // No text shadow in a contrast theme (HIG Increase Contrast: no decorative effects).
+            let mut sh = if pal.hc {
+                col(0.0, 0.0, 0.0, 0.0)
+            } else if light {
+                col(0.0, 0.0, 0.0, 0.28)
+            } else {
+                col(1.0, 1.0, 1.0, 0.22)
+            };
+            sh.a *= 1.0 - cover;
+            Tone { fg, sh, light }
+        };
+        // Status colours follow the tone under them (white text = dark variants), not the theme.
+        let status = |t: &Tone| crate::ui::gfx::Palette::new(t.light, 0.0, crate::config::Accent::Blue);
+        let rt: &ID2D1RenderTarget = &self.surf.rt;
+        if self.logo_bmp.is_none() {
+            if let Some(px) = &self.logo_px {
+                self.logo_bmp = icons::to_bitmap(rt, px);
+            }
+        }
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            let Ok(brush) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0 / 255.0), None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            // The glass face is drawn by DWM behind; without it (no Composition) tint here.
+            if self.glass && !crate::ui::backdrop::dwm_face() {
+                brush.SetColor(&pal.glass);
+            }
+            // Transparent, but still clickable (alpha 1/255).
+            rt.FillRectangle(&rf(0.0, 0.0, w, h), &brush);
+            // Unibody fill: one row of colours stretched over the bar's height (nearest
+            // neighbour: exact columns, no fading at the top and bottom edges).
+            if view.iter().any(|c| c[3] > 0.002) {
+                let bytes: Vec<u8> = view.iter().flat_map(|c| [(c[2] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[0] * 255.0).round() as u8, (c[3] * 255.0).round() as u8]).collect();
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let size = D2D_SIZE_U { width: view.len() as u32, height: 1 };
+                let made = rt.CreateBitmap(size, Some(bytes.as_ptr() as *const _), view.len() as u32 * 4, &props);
+                if let Ok(bmp) = made {
+                    rt.DrawBitmap(&bmp, Some(&rf(0.0, 0.0, view.len() as f32, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&rf(0.0, 0.0, view.len() as f32, 1.0)));
+                }
+            }
+
+            // Highlight capsule for the open / pressed menu (a full capsule, like the macOS menu
+            // bar), on its springs.
+            let ha = self.hl_a.x.clamp(0.0, 1.0);
+            if ha > 0.003 && self.hl_x1.x > self.hl_x0.x {
+                let m = 2.0 * s;
+                let mut c = if pal.hc {
+                    pal.accent
+                } else if tone_for(self.hl_x0.x, self.hl_x1.x).light {
+                    col(1.0, 1.0, 1.0, 0.24)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.10)
+                };
+                c.a *= ha;
+                brush.SetColor(&c);
+                let rad = (h - 2.0 * m) / 2.0;
+                rt.FillRoundedRectangle(&rr(self.hl_x0.x, m, self.hl_x1.x, h - m, rad), &brush);
+            }
+
+            let text_a = |brush: &ID2D1SolidColorBrush, t: &str, f: &IDWriteTextFormat, x: f32, a: f32, tn: &Tone| {
+                let v: Vec<u16> = t.encode_utf16().collect();
+                if tn.sh.a > 0.002 {
+                    brush.SetColor(&D2D1_COLOR_F { a: tn.sh.a * a, ..tn.sh });
+                    rt.DrawText(&v, f, &rf(x, 0.6 * s, x + 2000.0, h + 0.6 * s), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                brush.SetColor(&D2D1_COLOR_F { a: tn.fg.a * a, ..tn.fg });
+                rt.DrawText(&v, f, &rf(x, 0.0, x + 2000.0, h), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            };
+            let text = |brush: &ID2D1SolidColorBrush, t: &str, f: &IDWriteTextFormat, x: f32, tn: &Tone| text_a(brush, t, f, x, 1.0, tn);
+
+            // Logo
+            let tn_logo = tone_for(logo_x, logo_x + logo);
+            let ly = ((h - logo) / 2.0).round();
+            if let Some(bmp) = &self.logo_bmp {
+                rt.DrawBitmap(bmp, Some(&rf(logo_x, ly, logo_x + logo, ly + logo)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            } else {
+                let q = logo * 0.40;
+                let gap = logo * 0.12;
+                let o = (logo - q * 2.0 - gap) / 2.0;
+                for (sh, c) in [(0.6 * s, tn_logo.sh), (0.0, tn_logo.fg)] {
+                    brush.SetColor(&c);
+                    for (dx, dy) in [(0.0, 0.0), (q + gap, 0.0), (0.0, q + gap), (q + gap, q + gap)] {
+                        let (x0, y0) = (logo_x + o + dx, ly + o + dy + sh);
+                        rt.FillRoundedRectangle(&rr(x0, y0, x0 + q, y0 + q, q * 0.3), &brush);
+                    }
+                }
+            }
+
+            if app_w > 0.0 {
+                text_a(&brush, &app_text, &self.fmt_bold, app_x + mpad, left_a, &tone_for(app_x, app_x + app_w + mpad * 2.0));
+            }
+            for ((t, mx), tw) in self.titles.iter().zip(&menu_x).zip(&titles) {
+                text_a(&brush, t, &self.fmt, mx + mpad, left_a, &tone_for(*mx, mx + tw));
+            }
+            let tn_clock = tone_for(clock_x, w);
+            if let Some(urgent) = self.clock_dot {
+                // Urgent = filled orange dot; soon = a ring in the text colour (shape, not only colour).
+                let d = 3.4 * s;
+                let e = |dy: f32| D2D1_ELLIPSE { point: pt(clock_x + hpad + d, h / 2.0 + dy), radiusX: d, radiusY: d };
+                let ring = |dy: f32| D2D1_ELLIPSE { point: pt(clock_x + hpad + d, h / 2.0 + dy), radiusX: d - 0.6 * s, radiusY: d - 0.6 * s };
+                if urgent {
+                    brush.SetColor(&tn_clock.sh);
+                    rt.FillEllipse(&e(0.6 * s), &brush);
+                    brush.SetColor(&status(&tn_clock).orange);
+                    rt.FillEllipse(&e(0.0), &brush);
+                } else {
+                    brush.SetColor(&tn_clock.sh);
+                    rt.DrawEllipse(&ring(0.6 * s), &brush, 1.2 * s, None);
+                    brush.SetColor(&tn_clock.fg);
+                    rt.DrawEllipse(&ring(0.0), &brush, 1.2 * s, None);
+                }
+            }
+            text(&brush, &clock, &self.fmt, clock_x + hpad + clock_dot_w, &tn_clock);
+
+            let cy = h / 2.0;
+            let pair = |tn: &Tone| [(0.6 * s, tn.sh), (0.0, tn.fg)];
+            for (sh, c) in pair(&tone_for(cc_x, clock_x)) {
+                brush.SetColor(&c);
+                draw_control_center(rt, &brush, cc_x + hpad, cy + sh, s);
+            }
+            for (sh, c) in pair(&tone_for(search_x, cc_x)) {
+                brush.SetColor(&c);
+                draw_search(rt, &brush, g, search_x + hpad, cy + sh, s);
+            }
+            for (sh, c) in pair(&tone_for(wifi_x, search_x)) {
+                brush.SetColor(&c);
+                let online = self.net_level == 0 || self.net_level == 3 || self.net_level == 4;
+                draw_wifi(rt, &brush, g, wifi_x + hpad + 9.0 * s, cy + sh, s, if self.net_level == 1 { 0 } else if online { 3 } else { 1 }, c);
+            }
+
+            if let Some((p, power)) = self.battery {
+                let tn = tone_for(batt_x, wifi_x);
+                if self.show_percent {
+                    text(&brush, &pct, &self.fmt, batt_x + hpad, &tn);
+                }
+                let bx = batt_x + hpad + pct_w;
+                let st = status(&tn);
+                for (sh, c) in pair(&tn) {
+                    brush.SetColor(&c);
+                    draw_battery(rt, &brush, bx, cy + sh, s, p, power, c, sh == 0.0, st.green, st.red);
+                }
+            }
+
+            // Tray icons in their own colours (B11), dimmed a touch while pressed.
+            for (i, x0) in &tray_pos {
+                let t = &self.tray[*i];
+                let fresh = self.tray_bmps.get(&t.id).map(|(g, _)| *g == t.gen).unwrap_or(false);
+                if !fresh {
+                    if let Some(b) = icons::to_bitmap(rt, &t.px) {
+                        self.tray_bmps.insert(t.id, (t.gen, b));
+                    }
+                }
+                if let Some((_, b)) = self.tray_bmps.get(&t.id) {
+                    let sz = 16.0 * s;
+                    let (l, tp) = ((x0 + tpad).round(), (cy - sz / 2.0).round());
+                    let op = if self.pressed == Some(Seg::Tray(*i as u8)) { 0.6 } else { 1.0 };
+                    rt.DrawBitmap(b, Some(&rf(l, tp, l + sz, tp + sz)), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+            }
+            if let Some(mx) = more_x {
+                if let Ok(f) = g.icon_format_shared((10.0 * s).round()) {
+                    let v: Vec<u16> = "\u{E70D}".encode_utf16().collect();
+                    for (sh, c) in pair(&tone_for(mx, mx + tray_w)) {
+                        brush.SetColor(&c);
+                        rt.DrawText(&v, &f, &rf(mx, sh, mx + tray_w, h + sh), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                }
+            }
+
+            for (i, x0, dot_w) in &extra_pos {
+                let e = &self.extras[*i];
+                let tn = tone_for(*x0, x0 + hpad * 2.0 + dot_w + g.measure(&self.fmt, &e.text));
+                if let Some((r, gc, b)) = e.dot {
+                    let d = 3.6 * s;
+                    brush.SetColor(&tn.sh);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x0 + hpad + d, cy + 0.6 * s), radiusX: d, radiusY: d }, &brush);
+                    brush.SetColor(&col(r, gc, b, 1.0));
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x0 + hpad + d, cy), radiusX: d, radiusY: d }, &brush);
+                }
+                text(&brush, &e.text, &self.fmt, x0 + hpad + dot_w, &tn);
+            }
+
+            let _ = rt.EndDraw(None, None);
+        }
+        // While sliding only the travel copy shows (the bar itself is under the switcher; two
+        // stacked copies would double every soft edge when it goes).
+        self.surf.present(self.fg, self.x, self.y, if self.travel { 0 } else { 255 });
+        if !self.travel_hwnd.is_invalid() {
+            if self.travel {
+                self.surf.present(self.travel_hwnd, self.x, self.y, 255);
+                self.travel_shown = true;
+            } else if self.travel_shown {
+                self.travel_empty.present(self.travel_hwnd, self.x, self.y, 255);
+                self.travel_shown = false;
+            }
+        }
+        for (a, v) in BAR_RECT.iter().zip([self.x, self.y, self.x + self.w, self.y + self.h]) {
+            a.store(v, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Text and shadow colours for one part of the bar (see `Bar::render`).
+#[derive(Clone, Copy)]
+struct Tone {
+    fg: D2D1_COLOR_F,
+    sh: D2D1_COLOR_F,
+    light: bool,
+}
+
+/// White or black menu-bar text for a background of relative luminance `y` (HIG: pick the one
+/// with more contrast; 0.18 is where both are equal). `current` adds hysteresis so a wallpaper
+/// near the middle doesn't flip back and forth.
+pub fn light_text_for(y: f32, current: Option<bool>) -> bool {
+    match current {
+        Some(true) => y <= 0.21,
+        Some(false) => y < 0.15,
+        None => y <= 0.18,
+    }
+}
+
+/// Where the power comes from (macOS battery icon states).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Power {
+    Battery,
+    /// On the adapter but not charging (full, or held at a charge limit).
+    Plugged,
+    Charging,
+}
+
+/// Battery glyph. Charging = green fill + bolt; plugged in but not charging = a bolt in the
+/// glyph colour (never colour alone, HIG); `ok`/`low` are the green and red for the background
+/// it sits on.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_battery(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, cy: f32, s: f32, p: u8, power: Power, c: D2D1_COLOR_F, fill: bool, ok: D2D1_COLOR_F, low: D2D1_COLOR_F) {
+    let charging = power == Power::Charging;
+    let (bw, bh) = (21.0 * s, 10.5 * s);
+    let y = cy - bh / 2.0;
+    brush.SetColor(&with_a(c, c.a * 0.45));
+    rt.DrawRoundedRectangle(&rr(x + 0.5, y + 0.5, x + bw - 0.5, y + bh - 0.5, 3.2 * s), brush, (1.1 * s).max(1.0), None);
+    rt.FillRoundedRectangle(&rr(x + bw + 1.0 * s, cy - 2.0 * s, x + bw + 2.6 * s, cy + 2.0 * s, 1.0 * s), brush);
+    if !fill {
+        return;
+    }
+    let inset = 2.1 * s;
+    let fw = (bw - inset * 2.0) * (p as f32 / 100.0).clamp(0.08, 1.0);
+    let f = if charging {
+        ok
+    } else if p <= 20 {
+        low
+    } else {
+        c
+    };
+    brush.SetColor(&f);
+    rt.FillRoundedRectangle(&rr(x + inset, y + inset, x + inset + fw, y + bh - inset, 1.6 * s), brush);
+    if power != Power::Battery {
+        // Bolt, centred in the body; the outline is knocked out in the fill colour's contrast.
+        let (cx, h) = (x + bw / 2.0, bh * 0.84);
+        let k = h / 8.0;
+        let pts = [(0.6, -4.0), (-2.4, 0.6), (-0.2, 0.6), (-0.8, 4.0), (2.4, -0.8), (0.2, -0.8)];
+        if let Ok(path) = g_factory(rt).and_then(|f| f.CreatePathGeometry()) {
+            if let Ok(sink) = path.Open() {
+                sink.BeginFigure(pt(cx + pts[0].0 * k, cy + pts[0].1 * k), D2D1_FIGURE_BEGIN_FILLED);
+                for &(px, py) in &pts[1..] {
+                    sink.AddLine(pt(cx + px * k, cy + py * k));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                let _ = sink.Close();
+                let knock = if c.r > 0.5 { col(0.0, 0.0, 0.0, 0.55) } else { col(1.0, 1.0, 1.0, 0.85) };
+                brush.SetColor(&knock);
+                rt.DrawGeometry(&path, brush, 1.2 * s, None);
+                brush.SetColor(&c);
+                rt.FillGeometry(&path, brush, None);
+            }
+        }
+    }
+}
+
+/// The factory that created `rt` (to build a path geometry inside a draw call).
+unsafe fn g_factory(rt: &ID2D1RenderTarget) -> windows::core::Result<ID2D1Factory> {
+    rt.GetFactory()
+}
+
+pub unsafe fn draw_wifi(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32, bars: u8, c: D2D1_COLOR_F) {
+    let base = cy + 5.5 * s;
+    let dim = with_a(c, c.a * 0.30);
+    brush.SetColor(if bars > 0 { &c } else { &dim });
+    let d = 1.7 * s;
+    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, base - d * 0.4), radiusX: d, radiusY: d }, brush);
+    for (k, r) in [4.6f32, 8.2, 11.8].iter().enumerate() {
+        brush.SetColor(if (k as u8) < bars { &c } else { &dim });
+        arc(g, rt, brush, cx, base, r * s, 2.0 * s);
+    }
+}
+
+unsafe fn draw_search(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, x: f32, cy: f32, s: f32) {
+    let r = 5.2 * s;
+    let (cx, ccy) = (x + 7.6 * s, cy - 1.2 * s);
+    rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, ccy), radiusX: r, radiusY: r }, brush, 1.7 * s, None);
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    rt.DrawLine(pt(cx + r * k, ccy + r * k), pt(cx + r * k + 4.4 * s, ccy + r * k + 4.4 * s), brush, 2.0 * s, &g.round);
+}
+
+unsafe fn draw_control_center(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, cy: f32, s: f32) {
+    // Two stacked capsule switches (the Control Center icon).
+    let (w, h) = (17.0 * s, 6.6 * s);
+    let gap = 1.8 * s;
+    let t1 = cy - gap / 2.0 - h;
+    let t2 = cy + gap / 2.0;
+    let sw = (1.1 * s).max(1.0);
+    rt.DrawRoundedRectangle(&rr(x + 0.5, t1 + 0.5, x + w - 0.5, t1 + h - 0.5, h / 2.0), brush, sw, None);
+    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x + h / 2.0, t1 + h / 2.0), radiusX: h / 2.0 - 1.3 * s, radiusY: h / 2.0 - 1.3 * s }, brush);
+    rt.DrawRoundedRectangle(&rr(x + 0.5, t2 + 0.5, x + w - 0.5, t2 + h - 0.5, h / 2.0), brush, sw, None);
+    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x + w - h / 2.0, t2 + h / 2.0), radiusX: h / 2.0 - 1.3 * s, radiusY: h / 2.0 - 1.3 * s }, brush);
+}
+
+/// A ±45° arc above the point (cx, cy).
+unsafe fn arc(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, cx: f32, cy: f32, r: f32, width: f32) {
+    let Ok(path) = g.d2d.CreatePathGeometry() else { return };
+    let Ok(sink) = path.Open() else { return };
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    sink.BeginFigure(pt(cx - r * k, cy - r * k), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddArc(&D2D1_ARC_SEGMENT {
+        point: pt(cx + r * k, cy - r * k),
+        size: D2D_SIZE_F { width: r, height: r },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    });
+    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    let _ = sink.Close();
+    rt.DrawGeometry(&path, brush, width, &g.round);
+}
+
+/// "Sat 28 Nov  19:00": English day/month names, time in the user's regional format.
+pub fn clock_text() -> String {
+    let mut d = [0u16; 64];
+    let mut t = [0u16; 32];
+    unsafe {
+        GetDateFormatEx(w!("en-US"), ENUM_DATE_FORMATS_FLAGS(0), None, w!("ddd d MMM"), Some(&mut d), PCWSTR::null());
+        GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut t));
+    }
+    format!("{}  {}", from_wide(&d), from_wide(&t))
+}

@@ -1,0 +1,20 @@
+/target/
+*.log
+*.pdb
+.vscode/
+.idea/
+
+# Obsidian: keep shared vault settings, ignore per-device UI state
+vault/.obsidian/workspace*.json
+vault/.obsidian/cache
+vault/.trash/
+
+# Local before/after screenshots
+/z-*.png
+
+# Machine-local extensions (see src/features/ext.rs) and internal notes
+/src/features/local/
+/vault/Dev Log/
+/vault/Audits/
+/vault/Inbox/
+/vault/Guides/Workflow Features.md

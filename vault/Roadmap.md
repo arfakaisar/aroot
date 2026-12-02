@@ -1,0 +1,61 @@
+---
+tags: [planning]
+---
+# Roadmap
+
+Design reference: [[Design Guidelines]] (Apple HIG, [[ADR-008 Follow Apple HIG]]). Bugs: the 2026-12-01 code audit.
+Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
+
+## Built 2026-12-01 (all six areas; waiting for Arfa's look, see [[Testing Checklist]])
+1. **Foundation**: safety and data-loss bugs, HIG visual tokens ([[HIG Visual System]]).
+2. **Menus**: new engine (one-level submenus with a safe pointer path, headers, subtitles, icons, ✓/◆, Alt
+   alternates, type-select, Home/End/PageUp/Down, scrolling, row blink + fade-out); every menu rebuilt to
+   [[HIG Menu Bar and Menus]] D1–D8; keystroke items dimmed when the front app can't receive them (desktop,
+   elevated app); About opens the exe's Details; Exit Full Screen; Recent Items ▸; window lists ✓/◆; Dock
+   menus with Options ▸ (Keep in Dock, Open at Login, Show in File Explorer), Show All Windows, Hide (Alt: Hide
+   Others); projects as a submenu.
+3. **Menu bar extras**: tray host ([[ADR-009 Tray host]]) with icons in the menu bar and a ⌄ overflow **strip**
+   (glass row of icons under the bar: click, double-click, right-click behave as on the taskbar).
+4. **Panels**: Settings window (General, Dock, Menu Bar, Games, Workflow); Quick Capture keeps its draft and
+   confirms saves; Now Playing dims its buttons when nothing plays; Nearby Sharing labelled as a link.
+5. **Keyboard**: Ctrl+Alt+F2 = menu bar, Ctrl+Alt+F3 = Dock (focus ring, ←/→, Return, ↑ for the menu, Esc);
+   panels: Tab/Shift+Tab focus ring, Space/Return, ←/→ step sliders 1/16.
+6. **Dock**: drop files on an app (open with it), on Trash (to the Recycle Bin), on a folder (copy); a pinned
+   folder opens as a stack; a hidden dock comes up while an app asks for attention. (Arfa doesn't want a
+   Downloads item: config v7 removes the one v6 added.)
+
+## Still open (next)
+- Vanguard/Valorant session with the tray host on ([[ADR-009 Tray host]]).
+- Camera/mic privacy indicator and input-language indicator in the menu bar (area 3).
+- Control Center: Bluetooth device list in place, Now Playing artwork, height animation; Wi-Fi/Battery/Calendar
+  loading and error states with Retry; TaskDialog confirmations instead of MessageBox (area 4).
+- Windows text-size scaling (area 5). Not wanted: Narrator / UI Automation (Arfa, 2026-12-01).
+- Jump Lists in dock menus; multi-monitor dock/bar; virtual desktops; genie fixes (Mica windows, transparency
+  off, two monitors) (area 6). Not wanted: a Downloads stack.
+
+## Still to verify by hand
+- [ ] Bug-fix pass of 2026-11-30 (see [[Testing Checklist]])
+- [ ] Real-game session with Valorant/Vanguard; confirm game mode hides everything
+- [ ] Wi-Fi password entry inside the panel (today: secured networks without a profile hand off to Windows)
+- [ ] Live brightness updates from the keyboard keys while the panel is open (WMI event sink)
+
+## Later
+- [ ] Per-app menu bar menus (classic Win32 `GetMenu`, otherwise UI Automation)
+- [ ] App badges (notification counts) from the shell
+- [ ] Release pipeline: GitHub Actions build + signed release artifact
+- [ ] Split `app.rs` and `genie.rs` into modules; one JSON reader
+
+## Done
+- [x] Smart hide, genie, live window previews ([[Smart Dock]])
+- [x] Drag to reorder dock icons (persists to `pin=` order) — 2026-11-30
+- [x] Now Playing in Control Center, live panels via notifications — 2026-11-30
+- [x] Full bug-fix pass: crashes, config safety, taskbar restore, PID reuse, UI-thread blocking — 2026-11-30
+- [x] Workflow features: Projects, own calendar panel with vault dates, Quick Capture, automation CLI, dev loop
+  ([[ADR-007 Workflow features and IPC]]) — 2026-11-30
+- [x] Full code audit + Apple HIG analysis into the vault — 2026-12-01
+
+## Ideas
+- Liquid Glass refraction (displacement) on the dock edge: not adopted while it needs GPU sampling ([[HIG Visual System]])
+- Briefly reveal the hidden dock when an app requests attention (now part of area 6)
+- Calendar: Windows notifications inside Aroot's own panel (needs the notification listener permission)
+- "Minimize into app icon" vs. separate minimized-window tiles on the right of the dock

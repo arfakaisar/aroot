@@ -1,0 +1,219 @@
+<div align="center">
+
+<img src="docs/media/hero.jpg" alt="Aroot: Liquid Glass dock and menu bar on Windows 11" width="100%">
+
+# Aroot
+
+### A macOS-style Liquid Glass dock and menu bar for Windows 11
+
+Native Rust on Win32. Built to Apple's Human Interface Guidelines.<br>
+Uses **0% CPU when idle** and stays out of the way of games and anti-cheat.
+
+[![Release](https://img.shields.io/github/v/release/arfakaisar/aroot?style=flat-square&color=0A84FF&label=release)](https://github.com/arfakaisar/aroot/releases/latest)
+![Windows 11](https://img.shields.io/badge/Windows%2011-0078D4?style=flat-square&logo=windows11&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat-square&logo=rust&logoColor=white)
+![Size](https://img.shields.io/badge/one%20exe-2.9%20MB-8E8E93?style=flat-square)
+![Idle CPU](https://img.shields.io/badge/idle%20CPU-0%25-34C759?style=flat-square)
+![Anti-cheat safe](https://img.shields.io/badge/no%20injection%2C%20no%20hooks-34C759?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0A84FF?style=flat-square)](LICENSE)
+
+**[Download](https://github.com/arfakaisar/aroot/releases/latest)** ·
+[Features](#features) · [Game safety](#built-to-stay-out-of-the-way-of-games) · [Install](#install) ·
+[Usage](#usage) · [Build from source](#build-from-source) · [Docs](#docs)
+
+</div>
+
+---
+
+## Why Aroot
+
+Most "Mac dock for Windows" apps are skins: a picture of a dock on top of the taskbar, built on Electron or
+injected into Explorer. Aroot is a native desktop shell layer written from scratch in Rust.
+
+|  |  |
+|---|---|
+| 🫧 **Real Liquid Glass** | The glass bends and blurs a live copy of what is behind it, with a specular rim. It is drawn on the GPU and stops as soon as nothing moves. |
+| 🍎 **Follows Apple's HIG** | Menus, panels, motion, spacing and keyboard behaviour are built to the Human Interface Guidelines. Every deviation is written down with a reason. |
+| 🪶 **One small exe** | About 2.9 MB. No runtime, no Electron, no background service, no admin rights. |
+| 🎮 **Safe with games** | No injection, no global hooks, no handles to game processes. Everything hides while a game runs. |
+
+## Features
+
+### The dock
+
+<div align="center"><img src="docs/media/dock.webp" alt="Dock magnification over Liquid Glass" width="88%"></div>
+
+- **Liquid Glass**: a clear centre, content bending into the rim, a specular edge and a soft shadow.
+- **Magnification**, a launch bounce, smooth add and remove, and dots under running apps.
+- **Live window previews** on hover: click one to switch to it, × or middle-click to close it.
+- **Smart hide**: the dock slides away when a window covers it and comes back when you touch the bottom edge.
+  You can also set it to Always Show or Auto-Hide.
+- **Drag and drop**: reorder icons; drop a file on an app, on the Trash or on a folder. Pinned folders open as
+  stacks.
+
+### Genie minimize and restore
+
+<div align="center"><img src="docs/media/genie.webp" alt="Genie effect into and out of the dock" width="88%"></div>
+
+A window pours into its own dock icon and back out, like on macOS. The animation runs on the GPU only while it
+plays, and the window is shown again only after it has redrawn, so it never flashes stale content.
+
+### The menu bar
+
+<div align="center"><img src="docs/media/menus.webp" alt="Menu bar menus sliding from title to title" width="88%"></div>
+
+- **The front app's menus** (File, Edit, View, Window, Help). Classic Win32 menus are mirrored.
+- **Glass menus** with submenus, shortcuts, Alt alternates, type-select and full keyboard navigation.
+- **Slide between titles**: with one menu open, move along the bar and every menu opens at once, as on macOS.
+- **Tray icons in the bar**, with a ⌄ overflow strip. Click, double-click and right-click work as on the taskbar.
+- **Matches the wallpaper**: the bar is clear over the desktop and takes the colour of a window that touches it.
+
+### Control Center and status panels
+
+<div align="center"><img src="docs/media/control-center.png" alt="Control Center in light and dark" width="80%"><br><br><img src="docs/media/battery.webp" alt="Battery panel opening from the menu bar" width="80%"></div>
+
+| Panel | What it does |
+|---|---|
+| **Control Center** | Wi-Fi, Bluetooth with pairing, Hotspot, Focus, Dark Mode, Screen Mirroring, brightness, volume and Now Playing |
+| **Wi-Fi** | Turn Wi-Fi on or off, see networks and join one with the password sheet |
+| **Battery** | Level, power source, time remaining and the Windows power mode |
+| **Calendar** | A month grid and upcoming dates, with a dot by the clock when one is near |
+
+Panels open from their icon with a bloom and update live. Slow system calls run on background threads, so the
+UI never waits for them.
+
+### Spotlight, dialogs and Settings
+
+<div align="center"><img src="docs/media/spotlight.png" alt="Spotlight with an instant maths answer" width="72%"></div>
+
+- **Spotlight** (Ctrl+Space): apps, files, actions and clipboard in one glass window, with instant answers such
+  as maths and unit conversions.
+- **About This PC** and **Force Quit**, drawn as macOS-style dialogs.
+- **Settings** with General, Dock, Menu Bar, Games and Workflow panes. Every change applies at once.
+
+### Motion
+
+Animation is paced on the compositor clock with spring physics, at your display's refresh rate. It stops the
+moment nothing moves. Aroot respects Windows' *Animation effects*, *Transparency effects* and contrast settings.
+
+▶️ **[Watch the full demo video](docs/media/aroot-demo.mp4)**
+
+## Built to stay out of the way of games
+
+| What gets similar apps into trouble | Aroot |
+|---|---|
+| DLL injection into Explorer or other processes | **None.** It draws only in its own windows. |
+| Global hooks (`SetWindowsHookEx`) | **None.** Events come from ShellHook and out-of-context WinEvents. |
+| Handles to game processes | **Never** for anything in the game list. Process names come from a snapshot. |
+| Overlays on top of games | When a game or full-screen app is in front, every window is **hidden** and drawing stops. |
+| Animation loops that never stop | Event-driven: 0 FPS and 0% CPU while idle. |
+| Using the GPU | Only for Liquid Glass and while the genie plays. Both are released in game mode. The rest is software Direct2D. |
+| Competing with the game for cores | **EcoQoS**: Windows keeps Aroot on efficiency cores with low memory priority. |
+
+Measured on an i7-14700HX: 0.000 s of CPU over 10 s while idle, the same with a full-screen game in front.
+
+These rules are written down in [Game and Anti-cheat Safety](vault/Principles/Game%20and%20Anti-cheat%20Safety.md).
+Breaking any of them requires a written decision record.
+
+## Install
+
+1. Download **`aroot.exe`** from the [latest release](https://github.com/arfakaisar/aroot/releases/latest).
+2. Put it in a folder of its own, for example `%LOCALAPPDATA%\Programs\aroot\`, and run it.
+3. To start it at every login, choose **Open Aroot at Login** in the logo menu.
+
+Requirements: Windows 11 on x64. No admin rights are needed. Aroot hides the Windows taskbar while it
+runs and brings it back when it quits.
+
+> The exe is not code-signed yet, so SmartScreen may warn the first time. Choose **More info ▸ Run anyway**, or
+> [build it yourself](#build-from-source).
+
+**Uninstall:** turn off *Open Aroot at Login*, choose **Quit Aroot** in the logo menu and delete the exe. Settings live in `%APPDATA%\aroot`.
+
+## Usage
+
+| Action | Result |
+|---|---|
+| Click a dock icon | Open, focus or minimize. Click again to cycle through the app's windows. |
+| Middle-click a dock icon | New window |
+| Right-click a dock icon | Window list, New Window, Options ▸ (Keep in Dock, Open at Login, Show in File Explorer), Quit |
+| Right-click empty dock space | Magnification, genie, previews, dock mode, glass level |
+| Logo menu | About This PC, Settings, Recent Items, Force Quit, Sleep, Restart, Shut Down, Lock, Dock ▸, Aroot Settings…, Open at Login, Quit |
+| Battery, Wi-Fi, Control Center or clock | Opens its panel. Slide along the bar to switch between them. |
+| Ctrl+Space | Spotlight |
+| Ctrl+Alt+F2 / Ctrl+Alt+F3 | Keyboard focus to the menu bar / the dock |
+
+**Command line** (sent to the running instance):
+
+```powershell
+aroot.exe --panel battery|wifi|control|calendar|close
+aroot.exe --quit
+aroot.exe --restore-taskbar        # bring the Windows taskbar back after a crash
+```
+
+**Configuration:** use the Settings window. Keys it doesn't show are in `%APPDATA%\aroot\config.ini` and listed in
+[Configuration](vault/Guides/Configuration.md). After editing the file, hold Alt on **Aroot Settings…** in the logo
+menu and choose **Reload Aroot**.
+
+**Troubleshooting:** the log is at `%APPDATA%\aroot\aroot.log`. Set `AROOT_DEBUG=1` for verbose logging. If the
+taskbar is missing after a crash, run `aroot.exe --restore-taskbar` or restart Explorer.
+
+## Build from source
+
+Toolchain: Rust `stable-x86_64-pc-windows-gnu` with WinLibs MinGW. Visual Studio is not needed.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1       # -> target\release\aroot.exe
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1     # build, install for this user, start at login
+powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1   # remove (-Purge also deletes settings)
+```
+
+`install.ps1` copies the exe to `%LOCALAPPDATA%\Programs\aroot\aroot.exe` and registers it to run at login. Run it
+again after changing the code: it closes the running copy cleanly, replaces the exe and starts it again. Details
+are in [Build and Install](vault/Guides/Build%20and%20Install.md).
+
+<details>
+<summary><b>Project layout</b></summary>
+
+```
+aroot/
+├─ src/
+│  ├─ main.rs, app.rs   entry point, single instance, message loop, state, commands
+│  ├─ config.rs         %APPDATA%\aroot\config.ini
+│  ├─ ui/               everything visible
+│  │  ├─ liquid.rs, lens.rs, backdrop.rs, gfx.rs     Liquid Glass and rendering
+│  │  ├─ shaders/                                    HLSL for the glass and the genie
+│  │  ├─ dock.rs, genie*.rs, preview.rs              dock, genie, window previews
+│  │  ├─ bar.rs, barfill.rs, menu.rs, appmenus.rs    menu bar and menus
+│  │  ├─ traystrip.rs, panel.rs, panel/              tray strip, Control Center, status panels
+│  │  ├─ spotlight.rs, dialog.rs, settings.rs        Spotlight, dialogs, Settings
+│  │  └─ motion.rs, appearance.rs, icons.rs          pacing and springs, system appearance, icons
+│  ├─ system/           Windows integration: controls, Wi-Fi, Bluetooth, display, tray, shell, search
+│  └─ features/         workflow extras, IPC
+├─ scripts/             build, install, uninstall, shaders, dev loop
+├─ docs/media/          README images and demo video
+└─ vault/               Obsidian vault: architecture, design, decisions
+```
+
+</details>
+
+## Docs
+
+Everything about how Aroot works lives in an Obsidian vault in [`vault/`](vault/). Open the folder as a vault
+and start at [Home](vault/Home.md).
+
+| | |
+|---|---|
+| [Architecture Overview](vault/Architecture/Architecture%20Overview.md) | Modules, windows and data flow |
+| [Rendering and Glass](vault/Architecture/Rendering%20and%20Glass.md) | Liquid Glass, rendering and motion |
+| [Design Guidelines](vault/Design/Design%20Guidelines.md) | How Apple's HIG maps to Windows |
+| [Decisions](vault/Decisions/) | ADR-001 to ADR-015 |
+| [Roadmap](vault/Roadmap.md) | What is done and what comes next |
+
+## License
+
+Aroot is released under the [MIT License](LICENSE).
+
+<div align="center">
+<sub>Aroot is an independent project. It is not affiliated with Apple or Microsoft. macOS, Liquid Glass and Spotlight
+are trademarks of Apple Inc.; Windows is a trademark of Microsoft.</sub>
+</div>

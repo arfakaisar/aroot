@@ -1,0 +1,72 @@
+---
+tags: [design, hig, moc]
+date: 2026-12-01
+---
+# Design Guidelines (Apple HIG for Aroot)
+
+**Rule (Arfa, 2026-12-01): Aroot follows Apple's Human Interface Guidelines as closely as Windows allows, and every
+detail is polished.** The full HIG (173 pages, crawled 2026-12-01 from developer.apple.com) was read and turned into
+four working notes. Each one gives the rules in our words, the Windows adaptations, and a gap audit with file:line:
+
+| Note | Covers |
+|---|---|
+| [[HIG Visual System]] | Liquid Glass + materials, colour tokens, dark mode, contrast, typography, symbols, radii, spacing |
+| [[HIG Menu Bar and Menus]] | Menu bar order, every standard menu, dock menus, menu bar extras (tray), writing, shortcuts, exact menu specs |
+| [[HIG Panels and Controls]] | Popovers/panels, switches, sliders, segments, loading/empty/error states, Settings window spec, Control Center spec |
+| [[HIG Motion, Input and Accessibility]] | Design principles, motion + Reduce Motion, keyboard access, focus, UI Automation, drag and drop, attention, privacy, games |
+
+## Precedence
+1. [[Game and Anti-cheat Safety]]: always wins. No HIG rule may add injection, hooks, idle work, or GPU rendering in
+   our process (the genie's short GPU path is the only exception, [[ADR-006 Genie via DWM thumbnail strips]]).
+2. Arfa's decisions in this vault (Decisions, Dev Log).
+3. This note and the four HIG notes.
+4. macOS behaviour that the HIG does not write down (marked *(macOS behaviour)* in the notes).
+
+## The eight HIG principles, applied to Aroot
+- **Purpose**: the dock and menu bar exist to switch, launch and glance. Everything else is secondary.
+- **Agency**: stay out of the way; every action can be undone (unpin → drag back, toggles revert on failure).
+- **Responsibility**: no data loss, no silent failures, privacy indicators stay visible when the taskbar is hidden.
+- **Familiarity**: macOS layout and wording first; Windows names where the user presses Windows keys.
+- **Flexibility**: keyboard, Narrator, contrast themes, Reduce Motion / Transparency, text size, multi-monitor.
+- **Simplicity**: one item = one job; context-menu commands also live in the menu bar.
+- **Craft**: ellipsis on every truncation, nested radii, one palette, no inline colours.
+- **Delight**: the genie, magnification and spring motion, but always interruptible and brief.
+
+## Decided adaptations (binding)
+| Topic | Decision | Why |
+|---|---|---|
+| Shortcut labels | Windows names: `Ctrl+Shift+S`, `Win+L`; order Win, Ctrl, Alt, Shift, key; arrows as glyphs; right-aligned in secondary colour | The keys on the keyboard say Ctrl/Alt/Win; ⌘ would point to a key that doesn't exist |
+| Alternate items | Alt plays Option (Hide → Hide Others, Quit → Force Quit…) | Same role, read only while our own menu has focus |
+| Menu bar height | 24 DIP (HIG), was 26 | HIG states 24 pt |
+| Menu bar over full-size windows | The bar takes the top-edge colour of a maximized/snapped window under it, per column, text per segment; a title bar dropped under the bar is moved below it ([[ADR-015 Unibody menu bar]]) | On Windows maximized windows are the normal way of working and their title areas are coloured; a wallpaper strip above them looked broken. macOS keeps windows out from under the bar the same way |
+| Menu bar title weight | Medium, not Regular | Segoe renders thinner than SF on a transparent bar (exception) |
+| Light secondary text | black 0.56, not Apple's 0.50 | Reaches 4.5:1 over glass (exception) |
+| Glass on text surfaces | Menus and panels always use the *regular* glass; `glass_tint` drives the dock only | HIG: text-heavy surfaces use regular glass |
+| Accent colour | Follow the Windows accent; fallback macOS blue | HIG: respect the user's accent choice |
+| Symbols | Segoe Fluent Icons or our own vector drawing; never text glyphs that fall back to another font | No SF Symbols on Windows |
+| Keyboard entry points | `RegisterHotKey` only (unregistered in game mode): Ctrl+Alt+F2 menu bar, Ctrl+Alt+F3 dock | Win+B/T/Alt-tap need a low-level hook (forbidden) |
+| Tray icons | Shown as menu bar extras, original colours; the rest in a ⌄ **icon strip** under the bar (like the macOS Ice/Bartender bar), not a menu ([[ADR-009 Tray host]]). Shown by default: what Windows shows on its taskbar (`IsPromoted`) | Windows tray icons are coloured, and their apps expect real single/double/right clicks, which a menu row can't give |
+| Stacks | A pinned folder opens as a list of its 14 newest items (macOS stack "List" view). No Downloads item by default (Arfa) | A list reuses the menu engine (keyboard, icons, scrolling) |
+| App menus | After the bold app name: the front app's real Win32 menu bar (mirrored, picks post `WM_COMMAND`), else a curated profile with that app's real titles and shortcuts (browsers, File Explorer as Finder, VS Code, Terminal, Discord, Spotify, Studio, OBS, Blender, Steam, Obsidian, Office…), else a short fallback with **no View menu**. Window and Help are always last; Help starts with a menu-search field | Generic File/Edit/View stand-ins confused Arfa ("I don't know what they do") and often did nothing |
+| Spotlight | Aroot's own window (`src/ui/spotlight.rs`): field top at 22% of the screen, 680 DIP, apps, open windows, System Settings, files (Windows Search index), projects, commands, calculator, units, dev helpers, paths/URLs/`>` commands, clipboard history; Ctrl+K action list; Ctrl+1–4 filters; Ctrl+Space (`spotlight_hotkey`). Replaces PowerToys Command Palette (uninstalled) | Moving the Windows Search flyout was fragile and sat too high |
+| Control Center | macOS grid: Wi‑Fi / Bluetooth / Mobile Hotspot, Focus, Dark Mode, Screen Mirroring, Display, Sound, Now Playing; label or right-click opens a detail view (device lists). Output switch via `IPolicyConfig`, BT audio connect via KS one-shot | Arfa needs to pick devices in place; Nearby Sharing has no reliable toggle; the hotspot API is public. Energy Mode was tried and dropped (Arfa: the Battery panel already has the power modes) |
+| Settings window | Windows caption (close only), opaque window background in the theme, toolbar panes | No traffic lights (would feel broken on Windows); software D2D, no Mica (needs DWM-composited GPU content) |
+| Recent Items | Windows' Recent folder, URI activations (`ms-…`) filtered out | Those entries are protocol launches, not documents |
+| Dangerous actions | Aroot's own alert with a verb button (Shut Down / Cancel) and a 60 s countdown, never OK/Cancel; task dialog only as fallback | HIG alerts; Arfa: no Windows UI from the menu bar |
+| System windows | About This PC and Force Quit Applications are Aroot windows (`ui/dialog.rs`); "More Info…" opens Windows Settings like macOS opens System Settings | [[ADR-010 Force Quit]] |
+| Liquid Glass refraction | Not adopted (static lens edge + rim only) | Needs GPU sampling and continuous redraw |
+
+## Build order (deep first, then wide)
+Each area is finished, checked by eye and shown to Arfa before the next one starts.
+1. **Foundation**: game-safety and data-loss bugs from the 2026-12-01 code audit, then the visual tokens
+   (contrast, accent, contrast themes, reduced transparency, Reduce Motion, ellipsis, 24 DIP bar).
+2. **Menus**: submenu engine, then the menu specs D1–D6 in [[HIG Menu Bar and Menus]].
+3. **Menu bar extras**: tray host ([[ADR-009 Tray host]]), overflow menu, privacy indicator.
+4. **Panels**: Control Center layout, Wi-Fi/Battery/Calendar polish, Settings window.
+5. **Keyboard and accessibility**: hotkeys, focus rings, panel keys, UI Automation providers.
+6. **Dock behaviour**: drop target, Downloads stack, attention levels, Bring All to Front, multi-monitor.
+
+## How to check a change
+- Screenshot before and after, side by side, on a light and a dark wallpaper.
+- Toggle Windows dark/light, transparency effects, animation effects and a contrast theme.
+- Idle CPU stays 0.000 s / 10 s with everything closed ([[Testing Checklist]]).
