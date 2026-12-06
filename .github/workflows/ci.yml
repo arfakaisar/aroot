@@ -16,14 +16,17 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      # rust-toolchain.toml pins stable-x86_64-pc-windows-gnu; the runner's MinGW-w64 provides the linker.
+      # rust-toolchain.toml names stable-x86_64-pc-windows-gnu for local builds; newer rustup refuses a
+      # target tuple there, so CI pins the same toolchain itself. The runner's MinGW-w64 provides the linker.
       - name: Toolchain
         shell: pwsh
         run: |
-          rustup show active-toolchain
-          rustup component add clippy
+          Remove-Item rust-toolchain.toml
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc --version
           gcc --version | Select-Object -First 1
 
       - uses: Swatinem/rust-cache@v2
@@ -43,7 +46,7 @@ jobs:
           $exe = Get-Item target\release\aroot.exe
           "aroot.exe: {0:N0} bytes" -f $exe.Length >> $env:GITHUB_STEP_SUMMARY
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aroot-${{ github.sha }}
           path: target/release/aroot.exe
