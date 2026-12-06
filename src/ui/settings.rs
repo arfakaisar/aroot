@@ -15,11 +15,13 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Accent, Config, DockMode, Theme, Tri};
 use crate::ui::gfx::*;
+use crate::ui::widgets::fx::{self, Fx};
+use crate::ui::widgets::{self as wg, segmented, slider};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -124,6 +126,12 @@ pub struct Settings {
     drag_x: f32,
     /// Keyboard focus (Tab / Shift+Tab): a widget index, drawn as a focus ring.
     focus: Option<usize>,
+    /// The control the left button went down on (and the part: a chip's ×). Only a release on
+    /// the same control and part acts.
+    press: Option<(usize, bool)>,
+    /// Space / Return that last pressed a control: (key, its toggle bit then). The same pair
+    /// again is the key's auto-repeat, which never presses again.
+    held: Option<(u16, bool)>,
     /// WM_MOUSELEAVE requested (TrackMouseEvent).
     tracking: bool,
     /// The pane the widgets were laid out for (indices mean nothing on another pane).
@@ -134,13 +142,26 @@ pub struct Settings {
     fmt_head: IDWriteTextFormat,
     fmt_seg: IDWriteTextFormat,
     icon: IDWriteTextFormat,
+    /// Switch knobs on their springs (the Control Center's switch), by the switch's action.
+    fx: Vec<(Act, Fx)>,
+    clock: crate::ui::motion::Clock,
 }
 
 /// Not in the `windows` crate's WindowsAndMessaging (as in app.rs).
-pub const WM_MOUSELEAVE: u32 = 0x02A3;
+pub use crate::ui::widgets::WM_MOUSELEAVE;
+
+/// A frame of the switch animation: one-shot, re-armed by `paint` while a knob still moves.
+const ANIM_TIMER: usize = 0x5345;
+const FRAME_MS: u32 = 16;
 
 fn slider_value(r: &D2D_RECT_F, x: f32) -> f32 {
-    ((x - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0)
+    slider::value_at(r, 0.0, x)
+}
+
+/// `ANIM_TIMER` fired: repaint (WM_PAINT draws the next frame).
+unsafe extern "system" fn anim_tick(h: HWND, _msg: u32, id: usize, _time: u32) {
+    let _ = KillTimer(Some(h), id);
+    let _ = InvalidateRect(Some(h), None, false);
 }
 
 impl Settings {
@@ -174,6 +195,8 @@ impl Settings {
             drag: None,
             drag_x: 0.0,
             focus: None,
+            press: None,
+            held: None,
             tracking: false,
             laid_pane: None,
             pane_hits: Vec::new(),
@@ -182,6 +205,8 @@ impl Settings {
             fmt_head: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             fmt_seg: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
             icon: g.icon_format((19.0 * s).round())?,
+            fx: Vec::new(),
+            clock: crate::ui::motion::Clock::new(),
         };
         unsafe {
             let _ = st.fmt_seg.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -223,6 +248,7 @@ impl Settings {
             // widget indices (a drag would move the new pane's control `i`).
             self.laid_pane = Some(self.pane);
             self.end_drag();
+            self.end_press();
             self.hover = None;
             self.focus = None;
         }
@@ -360,14 +386,41 @@ impl Settings {
             }
         }
         let bottom = *b.y + 24.0 * s;
-        // A removed game chip: the focus moves on to the next one (or the last widget).
+        // A removed game chip: the focus stays in place (on the next chip; see `on_key`).
         self.focus = self.focus.map(|i| i.min(self.widgets.len().saturating_sub(1))).filter(|_| !self.widgets.is_empty());
+        if self.press.is_some_and(|(i, _)| i >= self.widgets.len()) {
+            self.end_press();
+        }
         self.content_h = bottom.max(240.0 * s).ceil();
         self.h = self.content_h.min(self.max_h).floor();
         self.scroll = self.scroll.clamp(0.0, (self.content_h - self.h).max(0.0));
     }
 
+    /// Advance the switch springs (new switches start at rest). true = a knob still moves.
+    fn step_fx(&mut self) -> bool {
+        let dt = self.clock.dt();
+        let curves = fx::Curves::now();
+        let mut moving = false;
+        let mut next = Vec::with_capacity(self.fx.len());
+        for (i, w) in self.widgets.iter().enumerate() {
+            let Kind::Switch(on, _) = w.kind else { continue };
+            let t = fx::Target { on: on as u8 as f32, press: self.press.is_some_and(|(p, _)| p == i) as u8 as f32, ..Default::default() };
+            let mut f = self.fx.iter().find(|(a, _)| *a == w.act).map(|(_, f)| *f).unwrap_or_else(|| Fx::rest(&t));
+            moving |= f.step(&t, &curves, dt);
+            next.push((w.act, f));
+        }
+        self.fx = next;
+        moving
+    }
+
     pub fn paint(&mut self, g: &Gfx, pal: &Palette) {
+        if self.step_fx() {
+            unsafe {
+                SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, Some(anim_tick));
+            }
+        } else {
+            self.clock.reset();
+        }
         let s = self.s;
         let dark = pal.dark;
         let bg = if dark { col(0.118, 0.118, 0.125, 1.0) } else { col(0.925, 0.925, 0.935, 1.0) };
@@ -432,55 +485,21 @@ impl Settings {
                 let hot = self.hover == Some(i) || self.drag == Some(i);
                 match &w.kind {
                     Kind::Switch(on, en) => {
-                        // Disabled: drawn at reduced opacity and ignores clicks (HIG).
-                        let a = if *en { 1.0 } else { 0.4 };
-                        let h = r.bottom - r.top;
-                        let track = if *on { pal.accent } else { control };
-                        brush.SetColor(&with_a(track, track.a * a));
-                        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, h / 2.0), &brush);
-                        let kr = h / 2.0 - 2.0 * s;
-                        let kx = if *on { r.right - h / 2.0 } else { r.left + h / 2.0 };
-                        brush.SetColor(&col(0.0, 0.0, 0.0, 0.18 * a));
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(kx, r.top + h / 2.0 + 0.7 * s), radiusX: kr, radiusY: kr }, &brush);
-                        brush.SetColor(&col(1.0, 1.0, 1.0, if *en { 1.0 } else { 0.6 }));
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(kx, r.top + h / 2.0), radiusX: kr, radiusY: kr }, &brush);
+                        // The Control Center's switch: the knob springs across; held, it lifts
+                        // into glass. Disabled: faded, ignores clicks (HIG).
+                        let f = self.fx.iter().find(|(a, _)| *a == w.act).map(|(_, f)| *f);
+                        let st = wg::switch::State { on: f.map(|f| f.on).unwrap_or(*on as u8 as f32), press: f.map(|f| f.press).unwrap_or(0.0), pending: false, enabled: *en };
+                        wg::switch::draw(&rt, &brush, &r, st, pal, s);
                     }
                     Kind::Seg(labels, sel) => {
-                        let h = r.bottom - r.top;
-                        brush.SetColor(&control);
-                        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, 7.0 * s), &brush);
-                        let n = labels.len().max(1) as f32;
-                        let sw = (r.right - r.left) / n;
-                        for (k, l) in labels.iter().enumerate() {
-                            let x0 = r.left + sw * k as f32;
-                            if k == *sel {
-                                brush.SetColor(&col(0.0, 0.0, 0.0, 0.12));
-                                rt.FillRoundedRectangle(&rr(x0 + 2.0 * s, r.top + 2.5 * s, x0 + sw - 2.0 * s, r.bottom - 1.5 * s, 5.5 * s), &brush);
-                                brush.SetColor(&raised);
-                                rt.FillRoundedRectangle(&rr(x0 + 2.0 * s, r.top + 2.0 * s, x0 + sw - 2.0 * s, r.bottom - 2.0 * s, 5.5 * s), &brush);
-                            } else if k > 0 && k != sel + 1 {
-                                brush.SetColor(&line);
-                                rt.FillRectangle(&rf(x0, r.top + h * 0.28, x0 + s.max(1.0), r.bottom - h * 0.28), &brush);
-                            }
+                        let label = |l: &str, lr: &D2D_RECT_F| {
                             brush.SetColor(&pal.text);
                             let v: Vec<u16> = l.encode_utf16().collect();
-                            rt.DrawText(&v, &self.fmt_seg, &rf(x0, r.top, x0 + sw, r.bottom), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-                        }
+                            rt.DrawText(&v, &self.fmt_seg, lr, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                        };
+                        segmented::draw_inset(&rt, &brush, &r, labels, *sel, (control, raised, line), &label, s);
                     }
-                    Kind::Slider(v, en) => {
-                        let cy = (r.top + r.bottom) / 2.0;
-                        let th = 4.0 * s;
-                        brush.SetColor(&control);
-                        rt.FillRoundedRectangle(&rr(r.left, cy - th / 2.0, r.right, cy + th / 2.0, th / 2.0), &brush);
-                        let kx = r.left + (r.right - r.left) * v;
-                        brush.SetColor(&if *en { pal.accent } else { pal.text3 });
-                        rt.FillRoundedRectangle(&rr(r.left, cy - th / 2.0, kx.max(r.left + th), cy + th / 2.0, th / 2.0), &brush);
-                        let kr = 9.0 * s;
-                        brush.SetColor(&col(0.0, 0.0, 0.0, 0.22));
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(kx, cy + 0.8 * s), radiusX: kr, radiusY: kr }, &brush);
-                        brush.SetColor(&if *en { col(1.0, 1.0, 1.0, 1.0) } else { col(0.8, 0.8, 0.8, 1.0) });
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(kx, cy), radiusX: kr, radiusY: kr }, &brush);
-                    }
+                    Kind::Slider(v, en) => slider::draw_inline(&rt, &brush, &r, *v, *en, control, pal, s),
                     Kind::Button(t) => {
                         brush.SetColor(&if hot { with_a(control, control.a * 1.8) } else { control });
                         rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, 6.0 * s), &brush);
@@ -512,17 +531,16 @@ impl Settings {
                 let r = w.r;
                 let h = r.bottom - r.top;
                 let (r, rad) = match &w.kind {
-                    Kind::Switch(..) | Kind::Chip(_) => (r, h / 2.0),
-                    Kind::Seg(..) => (r, 7.0 * s),
+                    Kind::Switch(..) => (r, wg::switch::radius(&r)),
+                    Kind::Chip(_) => (r, h / 2.0),
+                    Kind::Seg(..) => (r, segmented::INSET_RADIUS * s),
                     Kind::Button(_) => (r, 6.0 * s),
                     Kind::Slider(v, _) => {
-                        let (kx, cy, kr) = (r.left + (r.right - r.left) * v, (r.top + r.bottom) / 2.0, 9.0 * s);
-                        (rf(kx - kr, cy - kr, kx + kr, cy + kr), kr)
+                        let k = slider::inline_knob(&r, *v, s);
+                        (k, (k.bottom - k.top) / 2.0)
                     }
                 };
-                brush.SetColor(&with_a(pal.accent, if pal.hc { 1.0 } else { 0.55 }));
-                let o = 2.5 * s;
-                rt.DrawRoundedRectangle(&rr(r.left - o, r.top - o, r.right + o, r.bottom + o, rad + o), &brush, 3.0 * s, None);
+                wg::focus_ring(&rt, &brush, &r, rad, pal, s);
             }
             rt.SetTransform(&windows_numerics::Matrix3x2::identity());
             rt.PopAxisAlignedClip();
@@ -559,6 +577,7 @@ impl Settings {
         }
     }
 
+    #[cfg(aroot_dev)]
     /// `aroot --menu settings<N> --shot`: draw the pane into a PNG without showing the window.
     pub fn snapshot(&mut self, g: &Gfx, pal: &Palette, path: &std::path::Path) {
         self.paint(g, pal);
@@ -595,7 +614,7 @@ impl Settings {
             (Kind::Slider(..), Act::Mag(_)) => Act::Mag(1.2 + slider_value(&w.r, x) * 1.3),
             (Kind::Slider(..), Act::Reveal(_)) => Act::Reveal((slider_value(&w.r, x) * 2000.0 / 50.0).round() * 50.0),
             (Kind::Seg(labels, _), a) => {
-                let k = (((x - w.r.left) / (w.r.right - w.r.left).max(1.0)) * labels.len() as f32).floor().clamp(0.0, labels.len() as f32 - 1.0) as u8;
+                let k = segmented::segment_at(&w.r, labels.len(), x) as u8;
                 match a {
                     Act::Theme(_) => Act::Theme(k),
                     Act::Accent(_) => Act::Accent(k),
@@ -624,9 +643,32 @@ impl Settings {
         self.value_act(i, self.drag_x)
     }
 
+    /// Forget the pressed control (and let go of our capture).
+    fn end_press(&mut self) {
+        if self.press.take().is_some() {
+            unsafe {
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
+                }
+                // A held switch knob springs back.
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    /// A chip's × (remove) area: the right end, where the glyph is drawn.
+    fn on_close_mark(&self, i: usize, x: f32) -> bool {
+        self.widgets.get(i).is_some_and(|w| matches!(w.act, Act::RemoveGame(_)) && x >= w.r.right - 26.0 * self.s)
+    }
+
     /// WM_CAPTURECHANGED: another window took the mouse mid-drag. The drag ends where it was,
-    /// saved like a release.
+    /// saved like a release. A pressed control is let go without acting.
     pub fn capture_lost(&mut self) -> Outcome {
+        if self.press.take().is_some() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
         match self.end_drag() {
             Some(a) => Outcome::Set(a, true),
             None => Outcome::None,
@@ -663,8 +705,7 @@ impl Settings {
                     return Outcome::None;
                 }
                 if !self.tracking {
-                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-                    self.tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
+                    self.tracking = wg::track_leave(self.hwnd);
                 }
                 let h = self.hit(x, y);
                 if h != self.hover {
@@ -691,6 +732,8 @@ impl Settings {
                         return Outcome::None;
                     }
                 }
+                self.held = None;
+                self.end_press();
                 if let Some(i) = self.hit(x, y) {
                     if self.widgets.get(i).is_some_and(|w| matches!(w.kind, Kind::Slider(_, true))) {
                         self.drag = Some(i);
@@ -701,6 +744,16 @@ impl Settings {
                         if let Some(a) = self.value_act(i, x) {
                             return Outcome::Set(a, false);
                         }
+                    } else if self.widgets.get(i).is_some_and(|w| !matches!(w.kind, Kind::Slider(..))) {
+                        // Acts on release over the same control (and part), like a button.
+                        self.press = Some((i, self.on_close_mark(i, x)));
+                        unsafe {
+                            SetCapture(self.hwnd);
+                            // A switch knob stretches while held (Control Center switch).
+                            if matches!(self.widgets[i].kind, Kind::Switch(..)) {
+                                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                            }
+                        }
                     }
                 }
                 Outcome::None
@@ -710,12 +763,24 @@ impl Settings {
                     self.drag_x = x;
                     return self.capture_lost();
                 }
-                match self.hit(x, y) {
-                    Some(i) if self.widgets.get(i).is_some_and(|w| !matches!(w.kind, Kind::Slider(..))) => match self.value_act(i, x) {
-                        Some(a) => Outcome::Set(a, true),
-                        None => Outcome::None,
-                    },
-                    _ => Outcome::None,
+                // Taken before the capture goes (its WM_CAPTURECHANGED clears it).
+                let press = self.press;
+                self.end_press();
+                let Some((i, mark)) = press else { return Outcome::None };
+                if self.hit(x, y) != Some(i) || self.on_close_mark(i, x) != mark {
+                    return Outcome::None;
+                }
+                if matches!(self.widgets[i].act, Act::RemoveGame(_)) && !mark {
+                    // A game chip's body selects it (Delete then removes it); only its × removes.
+                    self.focus = Some(i);
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                    return Outcome::None;
+                }
+                match self.value_act(i, x) {
+                    Some(a) => Outcome::Set(a, true),
+                    None => Outcome::None,
                 }
             }
             _ => Outcome::None,
@@ -723,8 +788,9 @@ impl Settings {
     }
 
     /// Ctrl+Tab / Ctrl+Shift+Tab switch panes; Esc and Ctrl+W close. Tab / Shift+Tab move the
-    /// focus ring over the controls; Space / Return press a switch, button or chip; Left / Right
-    /// step a slider (1/16) or a segmented control.
+    /// focus ring over the controls; Space / Return press a switch, button or the Add chip
+    /// (never again from a held key's auto-repeat); Delete / Backspace remove the focused game
+    /// chip; Left / Right step a slider (1/16) or a segmented control.
     pub fn on_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> Outcome {
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
         let vk = VIRTUAL_KEY(vk);
@@ -747,30 +813,43 @@ impl Settings {
             return Outcome::None;
         }
         if vk == VK_TAB {
+            self.held = None;
             self.move_focus(shift);
+            return Outcome::None;
+        }
+        if self.press.is_some() {
             return Outcome::None;
         }
         let Some(i) = self.focus else { return Outcome::None };
         let Some(w) = self.widgets.get(i) else { return Outcome::None };
         let r = w.r;
+        let game = matches!(w.act, Act::RemoveGame(_));
         let a = match (&w.kind, vk) {
-            (Kind::Switch(..) | Kind::Button(_) | Kind::Chip(_), VK_SPACE | VK_RETURN) => self.value_act(i, r.left),
-            (Kind::Slider(v, true), VK_LEFT | VK_RIGHT) => {
-                let step = if vk == VK_LEFT { -1.0 / 16.0 } else { 1.0 / 16.0 };
-                let nv = (v + step).clamp(0.0, 1.0);
-                if (nv - v).abs() < 1e-4 {
+            (Kind::Switch(..) | Kind::Button(_) | Kind::Chip(_), VK_SPACE | VK_RETURN) if !game => {
+                // The toggle bit flips on every real press, not on auto-repeat.
+                let t = unsafe { GetKeyState(vk.0 as i32) } & 1 != 0;
+                if self.held == Some((vk.0, t)) {
                     return Outcome::None;
                 }
-                self.value_act(i, r.left + (r.right - r.left) * nv)
+                self.held = Some((vk.0, t));
+                self.value_act(i, r.left)
+            }
+            (Kind::Chip(_), VK_DELETE | VK_BACK) if game => {
+                // The next chip takes the focus; after the last one, the one before it.
+                let last = !self.widgets.get(i + 1).is_some_and(|w| matches!(w.act, Act::RemoveGame(_)));
+                if last && i > 0 && self.widgets.get(i - 1).is_some_and(|w| matches!(w.act, Act::RemoveGame(_))) {
+                    self.focus = Some(i - 1);
+                }
+                self.value_act(i, r.left)
+            }
+            (Kind::Slider(v, true), VK_LEFT | VK_RIGHT) => {
+                let Some(nv) = slider::stepped(*v, if vk == VK_LEFT { -1.0 } else { 1.0 }) else { return Outcome::None };
+                self.value_act(i, slider::knob_x(&r, 0.0, nv))
             }
             (Kind::Seg(labels, sel), VK_LEFT | VK_RIGHT) => {
                 let n = labels.len();
-                let k = if vk == VK_LEFT { sel.saturating_sub(1) } else { (sel + 1).min(n.saturating_sub(1)) };
-                if k == *sel || n == 0 {
-                    return Outcome::None;
-                }
-                let sw = (r.right - r.left) / n as f32;
-                self.value_act(i, r.left + sw * (k as f32 + 0.5))
+                let Some(k) = segmented::step(*sel, n, if vk == VK_LEFT { -1 } else { 1 }) else { return Outcome::None };
+                self.value_act(i, segmented::segment_center(&r, n, k))
             }
             _ => None,
         };

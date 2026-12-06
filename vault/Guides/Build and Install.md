@@ -21,6 +21,14 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -NoBuild
 powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1
 ```
 
+## Published build and CI
+- `AROOT_PUBLIC_BUILD=1` (use `CARGO_TARGET_DIR=target\public`) builds the exe as published: no machine-local
+  extensions and no developer tooling (`cfg(aroot_dev)` off).
+- `.github/workflows/ci.yml`: every push to `main` and every pull request builds, tests and runs
+  `cargo clippy -- -D warnings` on `windows-latest` (published configuration) and keeps the exe as an artifact.
+- `.github/workflows/release.yml`: pushing a tag `vX.Y.Z` (must match `Cargo.toml`) builds, tests, and attaches
+  `aroot.exe` + `SHA256SUMS.txt` to a **draft** release; write the notes and publish it by hand.
+
 ## Dev loop
 1. Edit code.
 2. `scripts\install.ps1` — it runs `aroot.exe --quit` on the running copy (which restores the taskbar),

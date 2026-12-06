@@ -121,7 +121,8 @@ per frame. In use it looked blocky and glitchy:
   failures the GPU is skipped until the device is next released. A failed `begin` never leaves the acrylic
   layer visible.
 - **Memory between animations.** `end()` clears the D3D pipeline state and flushes, so the MSAA target and the
-  snapshot texture (~130 MB for a 4K area) are really freed; overlays above 3840×2400 px skip MSAA. The device
+  snapshot texture are really freed. MSAA by area (2026-12-05): 4x up to 3840×1600 px, 2x up to 3840×2400 (a maximized
+  4K window: ~66 MB instead of ~133 MB), none above. Textures over 8192 px a side use the CPU warp. The device
   itself is released 8 s after the last animation **and 8 s after any prewarm** that led to none.
 - **Game mode.** Entering it ends the genie without activating any window (a restore no longer pops in front of
   the game) and drops all snapshots; minimize/restore events during it drop that window's snapshot too.

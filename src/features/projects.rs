@@ -8,6 +8,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::settings::Settings;
+use crate::system::quick::url_encode as percent;
 use crate::util::log;
 
 #[derive(Clone, Debug)]
@@ -81,14 +82,16 @@ fn places(dir: &Path) -> Vec<String> {
     }
 }
 
-fn project(dir: &Path) -> Project {
+/// A project from its folder; `vault` when already looked up.
+fn project(dir: &Path, vault: Option<Option<PathBuf>>) -> Project {
     let git = dir.join(".git").exists();
+    let vault = vault.unwrap_or_else(|| find_vault(dir));
     Project {
         name: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.to_string_lossy().into_owned()),
         path: dir.to_string_lossy().into_owned(),
         git,
         branch: if git { git_branch(dir) } else { None },
-        vault: find_vault(dir).map(|p| p.to_string_lossy().into_owned()),
+        vault: vault.map(|p| p.to_string_lossy().into_owned()),
         places: places(dir),
     }
 }
@@ -101,18 +104,62 @@ pub fn scan(s: &Settings) -> Vec<Project> {
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !skip(p)).collect();
         dirs.sort_by_key(|p| p.to_string_lossy().to_lowercase());
         for d in dirs {
-            if d.join(".git").exists() || find_vault(&d).is_some() {
-                v.push(project(&d));
+            if d.join(".git").exists() {
+                v.push(project(&d, None));
+            } else if let Some(vault) = find_vault(&d) {
+                v.push(project(&d, Some(Some(vault))));
             }
         }
     }
     for p in &s.projects {
         let d = Path::new(p);
         if d.is_dir() && !skip(d) {
-            v.push(project(d));
+            v.push(project(d, None));
         }
     }
     v
+}
+
+fn mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// The last scan, reused while nothing it depends on changed: the settings, the modification
+/// times of the roots (a project folder added or removed) and of each project folder (a vault
+/// or `.git` added). Branches are read again every time (one small file each).
+#[derive(Default)]
+pub struct Cache {
+    key: Vec<(String, Option<std::time::SystemTime>)>,
+    projects: Vec<Project>,
+}
+
+impl Cache {
+    fn key_of(s: &Settings, projects: &[Project]) -> Vec<(String, Option<std::time::SystemTime>)> {
+        let mut k: Vec<(String, Option<std::time::SystemTime>)> = Vec::new();
+        k.extend(s.project_roots.iter().map(|r| (format!("root:{r}"), mtime(Path::new(r)))));
+        k.extend(s.projects.iter().map(|p| (format!("project:{p}"), mtime(Path::new(p)))));
+        k.extend(s.project_skip.iter().map(|p| (format!("skip:{p}"), None)));
+        for p in projects {
+            let dir = Path::new(&p.path);
+            k.push((p.path.clone(), mtime(dir)));
+            // Places live in build/ (a new .rbxl there doesn't touch the project folder).
+            k.push((format!("{}\\build", p.path), mtime(&dir.join("build"))));
+        }
+        k
+    }
+
+    pub fn scan(&mut self, s: &Settings) -> Vec<Project> {
+        let key = Cache::key_of(s, &self.projects);
+        if key != self.key || self.key.is_empty() {
+            self.projects = scan(s);
+            self.key = Cache::key_of(s, &self.projects);
+        } else {
+            for p in self.projects.iter_mut().filter(|p| p.git) {
+                p.branch = git_branch(Path::new(&p.path));
+            }
+        }
+        self.projects.clone()
+    }
 }
 
 fn run(file: &str, params: &str, dir: &str) -> bool {
@@ -136,18 +183,20 @@ fn wt_available() -> bool {
 fn wt_default_profile() -> Option<String> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     let pkgs = Path::new(&local).join("Packages");
-    for e in std::fs::read_dir(pkgs).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with("Microsoft.WindowsTerminal") {
-            continue;
-        }
-        let text = std::fs::read_to_string(e.path().join("LocalState\\settings.json")).ok()?;
+    // Stable, Preview and Canary each have their own package: the first one with a profile wins
+    // (stable first: it has the shortest name).
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(pkgs)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("Microsoft.WindowsTerminal"))
+        .map(|e| e.path())
+        .collect();
+    dirs.sort_by_key(|d| (d.as_os_str().len(), d.clone()));
+    dirs.iter().find_map(|d| {
+        let text = std::fs::read_to_string(d.join("LocalState\\settings.json")).ok()?;
         let g = super::winfind::json_str(&text, "defaultProfile")?;
-        if g.starts_with('{') && g.ends_with('}') && g.len() == 38 {
-            return Some(g);
-        }
-    }
-    None
+        (g.starts_with('{') && g.ends_with('}') && g.len() == 38).then_some(g)
+    })
 }
 
 /// A PowerShell 7 window in the project running `script` (`;`-separated statements).
@@ -180,18 +229,6 @@ pub fn open(p: &Project, s: &Settings) {
 
 pub fn open_terminal(p: &Project) {
     open_pwsh(p, "");
-}
-
-fn percent(s: &str) -> String {
-    let mut o = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            o.push(b as char);
-        } else {
-            o.push_str(&format!("%{b:02X}"));
-        }
-    }
-    o
 }
 
 pub fn open_vault(vault: &str) {

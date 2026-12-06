@@ -61,45 +61,6 @@ fn pump(ms: u64) {
     }
 }
 
-/// Screen pixels (x, y, w, h) as an opaque PNG.
-pub(crate) unsafe fn grab(x: i32, y: i32, w: i32, h: i32, path: &std::path::Path) -> Result<()> {
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::*;
-    let screen = GetDC(None);
-    let mem = CreateCompatibleDC(Some(screen));
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    let bmp = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-    let old = SelectObject(mem, bmp.into());
-    let _ = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
-    let n = (w * h * 4) as usize;
-    let data = std::slice::from_raw_parts_mut(bits as *mut u8, n);
-    for px in data.chunks_mut(4) {
-        px[3] = 255;
-    }
-    let copy = data.to_vec();
-    SelectObject(mem, old);
-    let _ = DeleteObject(bmp.into());
-    let _ = DeleteDC(mem);
-    ReleaseDC(None, screen);
-    let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-    let b = wic.CreateBitmapFromMemory(w as u32, h as u32, &GUID_WICPixelFormat32bppBGRA, (w * 4) as u32, &copy)?;
-    let stream = wic.CreateStream()?;
-    stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
-    let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-    enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
-    let mut frame = None;
-    enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-    let frame = frame.ok_or(Error::from(E_FAIL))?;
-    frame.Initialize(None)?;
-    frame.WriteSource(&b, std::ptr::null())?;
-    frame.Commit()?;
-    enc.Commit()
-}
-
 struct Sample {
     host: GlassHost,
     fg: HWND,
@@ -230,13 +191,14 @@ unsafe fn run(dir: &std::path::Path, scale: Option<f32>, liquid: bool, log: &mut
             log.push_str(&format!("draw_glass {w}x{h}px: {:.2} ms per draw\n", t0.elapsed().as_secs_f64() * 1000.0 / 20.0));
         }
     }
-    grab(region.0, region.1, region.2, region.3, &dir.join("peek-under.png"))?;
+    save_screen_png(region.0, region.1, region.2, region.3, &dir.join("peek-under.png"))?;
     // The frozen frame arrives and every sample renders from it.
     pump(300);
     let before = last_input();
     // On screen: ~450 ms in all (effects compile inside DWM on first use).
     for sm in &samples {
         let _ = ShowWindow(sm.host.hwnd, SW_SHOWNOACTIVATE);
+        sm.host.shown();
         let _ = ShowWindow(sm.fg, SW_SHOWNOACTIVATE);
         // Content above its blur window (`GlassHost::place` raises the blur on its own).
         let _ = SetWindowPos(sm.fg, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -245,7 +207,7 @@ unsafe fn run(dir: &std::path::Path, scale: Option<f32>, liquid: bool, log: &mut
     let c0 = cpu_ms();
     pump(200);
     let c1 = cpu_ms();
-    let shot = grab(region.0, region.1, region.2, region.3, &dir.join("peek-glass.png"));
+    let shot = save_screen_png(region.0, region.1, region.2, region.3, &dir.join("peek-glass.png"));
     for sm in &samples {
         let _ = ShowWindow(sm.fg, SW_HIDE);
         let _ = ShowWindow(sm.host.hwnd, SW_HIDE);
@@ -266,8 +228,6 @@ unsafe fn run(dir: &std::path::Path, scale: Option<f32>, liquid: bool, log: &mut
     crate::ui::liquid::shutdown();
     Ok(())
 }
-
-
 
 // ---------------------------------------------------------------- --liquid-bench
 
@@ -306,13 +266,11 @@ pub fn bench(dir: &std::path::Path) -> String {
     let _ = std::fs::create_dir_all(dir);
     let idle = unsafe { GetTickCount() }.wrapping_sub(last_input());
     if idle < 5000 {
-        return format!("user active (idle {idle} ms): skipped
-");
+        return format!("user active (idle {idle} ms): skipped\n");
     }
     let mut log = String::new();
     if let Err(e) = unsafe { bench_run(&mut log) } {
-        log.push_str(&format!("error: {e:?}
-"));
+        log.push_str(&format!("error: {e:?}\n"));
     }
     crate::ui::liquid::shutdown();
     log
@@ -327,8 +285,7 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
     RegisterClassExW(&wc2);
     let bd = Backdrop::new()?;
     let ok = crate::ui::liquid::start(&bd.compositor(), 30, false);
-    log.push_str(&format!("liquid: {ok}
-"));
+    log.push_str(&format!("liquid: {ok}\n"));
     let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(mon, &mut mi);
@@ -354,8 +311,7 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
         }
         let (f, r) = crate::ui::liquid::take_stats();
         let p = PAINTS.swap(0, std::sync::atomic::Ordering::Relaxed);
-        log.push_str(&format!("{name}: {ms} ms, {p} paints, {f} frames, {r} renders, cpu {:.0} ms
-", cpu_ms() - c0));
+        log.push_str(&format!("{name}: {ms} ms, {p} paints, {f} frames, {r} renders, cpu {:.0} ms\n", cpu_ms() - c0));
         last_input() == before
     };
     pump(300);
@@ -368,8 +324,7 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
         ok = phase("3 still", 3000, log);
     }
     if !ok {
-        log.push_str("input arrived: stopped
-");
+        log.push_str("input arrived: stopped\n");
     }
     let _ = DestroyWindow(anim);
     drop(host);

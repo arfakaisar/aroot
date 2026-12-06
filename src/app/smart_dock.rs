@@ -1,0 +1,197 @@
+//! Smart dock: does the front window cover the dock, reveal/conceal, the liquid edge check and
+//! the location hook that follows the front app.
+
+use super::*;
+
+impl App {
+    pub(super) fn should_hide_dock(&self) -> bool {
+        let menu_on_dock = self.menu.is_open() && matches!(self.menu_ctx, Some(MenuCtx::Item(_)) | Some(MenuCtx::DockBg));
+        if menu_on_dock || self.preview.open {
+            return false;
+        }
+        match self.cfg.dock_mode {
+            DockMode::Always => false,
+            DockMode::Smart => self.cover && !self.revealed,
+            DockMode::AutoHide => !self.revealed,
+        }
+    }
+
+    pub(super) fn update_dock_visibility(&mut self) {
+        if self.ui_hidden {
+            return;
+        }
+        let hide = self.should_hide_dock();
+        if !self.dock.set_hidden(hide) {
+            return;
+        }
+        if !hide && !self.dock_bg_visible {
+            self.dock_bg_visible = true;
+            if !self.game_mode {
+                unsafe {
+                    let _ = ShowWindow(self.dock.bg, SW_SHOWNOACTIVATE);
+                }
+                self.dock.host.shown();
+            }
+        }
+        if hide {
+            self.kill(TIMER_PREVIEW);
+            self.preview_wait = None;
+        }
+        self.start_anim();
+    }
+
+    /// Smart mode: does the active window overlap the dock? Also caches its rect for the genie.
+    /// A window of the front app moved or changed size (coalesced, see WM_APP_LOCATION).
+    pub(super) fn on_location(&mut self) {
+        self.kill(TIMER_LOCATION);
+        self.last_location = Some(Instant::now());
+        if !self.game_mode {
+            self.evaluate_cover();
+            self.lens_check(false);
+            self.bar_fill(false);
+        }
+    }
+
+    pub(super) fn evaluate_cover(&mut self) {
+        let cover = self.compute_cover();
+        if cover != self.cover {
+            self.cover = cover;
+            if !cover {
+                self.revealed = false;
+                self.kill(TIMER_CONCEAL);
+            }
+            self.update_dock_visibility();
+        }
+    }
+
+    pub(super) fn compute_cover(&mut self) -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() || self.is_own(fg) || sysinfo::is_shell_window(fg) {
+                return false;
+            }
+            let root = GetAncestor(fg, GA_ROOT);
+            let root = if root.is_invalid() { fg } else { root };
+            if !IsWindowVisible(root).as_bool() || IsIconic(root).as_bool() || sysinfo::is_cloaked(root) {
+                return false;
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(root, &mut wr).is_err() || wr.left <= -30000 {
+                return false;
+            }
+            // Visible frame (without the invisible resize borders).
+            let mut fr = wr;
+            let _ = DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fr as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32);
+            self.remember_rect(root, wr, fr);
+            // Genie: have the capture view waiting behind the active window (no blink on minimize).
+            let in_dock = self.dock.find_by_hwnd(root).is_some();
+            if crate::util::debug() {
+                log(&format!("cover: fg {:?} in_dock={in_dock}", root.0));
+            }
+            if self.genie_enabled() && !self.game_mode && in_dock && !moving() {
+                let radius = self.corner_radius(root, fr);
+                self.genie.prepare(root, wr, fr, radius);
+            }
+            if self.cfg.dock_mode != DockMode::Smart || self.flyout_place(root).is_some() {
+                return false;
+            }
+            let mut z = self.dock.rest_bounds();
+            z.bottom = self.mon.bottom;
+            fr.left < z.right && fr.right > z.left && fr.top < z.bottom && fr.bottom > z.top
+        }
+    }
+
+    /// Liquid edge: is anything but the wallpaper under the dock? `full` = scan every window
+    /// (window shown/hidden/created/destroyed, focus change); otherwise only the foreground
+    /// window moved (its coalesced LOCATIONCHANGE): one rect check against the cached rest.
+    pub(super) fn lens_check(&mut self, full: bool) {
+        if self.game_mode || !self.dock.lens.active() {
+            return;
+        }
+        let zone = self.dock.lens_zone();
+        let fg = unsafe {
+            let f = GetForegroundWindow();
+            let root = GetAncestor(f, GA_ROOT);
+            if root.is_invalid() { f } else { root }
+        };
+        if full {
+            self.lens_others = crate::ui::lens::windows_over(zone, fg);
+        }
+        let covered = self.lens_others || crate::ui::lens::window_over(fg, zone);
+        if self.dock.lens.set_covered(covered) {
+            self.start_anim();
+        }
+    }
+
+    pub(super) fn remember_rect(&mut self, h: HWND, r: RECT, frame: RECT) {
+        if self.rects.len() > 256 {
+            self.rects.retain(|&k, _| unsafe { IsWindow(Some(HWND(k as *mut _))).as_bool() });
+        }
+        self.rects.insert(h.0 as isize, (r, frame));
+    }
+
+    /// Follow position changes of the foreground app only (re-targeted on focus change).
+    pub(super) fn retarget_location_hook(&mut self) {
+        let fg = unsafe { GetForegroundWindow() };
+        let wanted = self.cfg.dock_mode == DockMode::Smart || self.cfg.genie || self.dock.lens.enabled() || (self.bar.is_some() && self.cfg.menubar_match);
+        let pid = if self.game_mode || !wanted || fg.is_invalid() || self.is_own(fg) {
+            0
+        } else {
+            sysinfo::window_pid(fg)
+        };
+        if self.sys.loc_hook.map(|(_, p)| p) == Some(pid) || (pid == 0 && self.sys.loc_hook.is_none()) {
+            return;
+        }
+        if let Some((h, _)) = self.sys.loc_hook.take() {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+        if pid != 0 {
+            let h = unsafe { SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(loc_event), pid, 0, WINEVENT_OUTOFCONTEXT) };
+            if !h.is_invalid() {
+                self.sys.loc_hook = Some((h, pid));
+            }
+        }
+    }
+
+    pub(super) fn cursor_local(&self) -> (f32, f32) {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        ((p.x - self.dock.geo.ov_x) as f32, (p.y - self.dock.geo.ov_y) as f32)
+    }
+
+    /// Pointer over the shown dock (incl. the room magnified icons and labels use).
+    pub(super) fn cursor_over_dock(&self) -> bool {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        if self.preview.contains_screen(p) {
+            return true;
+        }
+        let b = self.dock.rest_bounds();
+        let lift = (self.dock.geo.base * (self.dock.geo.mag - 1.0)).max(0.0) as i32 + (8.0 * self.scale) as i32;
+        p.x >= b.left - (24.0 * self.scale) as i32 && p.x <= b.right + (24.0 * self.scale) as i32 && p.y >= b.top - lift && p.y <= self.mon.bottom
+    }
+
+    /// While revealed over a window: keep checking (2x/s) until the pointer has left.
+    pub(super) fn arm_conceal(&self, ms: u32) {
+        if self.revealed {
+            self.one_shot(TIMER_CONCEAL, ms);
+        }
+    }
+
+    /// Dock mode changed (menu or config reload): reserved space, hooks and visibility.
+    pub(super) fn apply_dock_mode(&mut self) {
+        self.revealed = false;
+        self.kill(TIMER_CONCEAL);
+        self.set_appbar_positions();
+        self.retarget_location_hook();
+        self.cover = self.compute_cover();
+        self.update_dock_visibility();
+        self.start_anim();
+    }
+}

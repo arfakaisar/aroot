@@ -12,7 +12,8 @@ Uses **0% CPU when idle** and stays out of the way of games and anti-cheat.
 [![Release](https://img.shields.io/github/v/release/arfakaisar/aroot?style=flat-square&color=0A84FF&label=release)](https://github.com/arfakaisar/aroot/releases/latest)
 ![Windows 11](https://img.shields.io/badge/Windows%2011-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat-square&logo=rust&logoColor=white)
-![Size](https://img.shields.io/badge/one%20exe-2.9%20MB-8E8E93?style=flat-square)
+[![CI](https://img.shields.io/github/actions/workflow/status/arfakaisar/aroot/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/arfakaisar/aroot/actions/workflows/ci.yml)
+![Size](https://img.shields.io/badge/one%20exe-2.8%20MB-8E8E93?style=flat-square)
 ![Idle CPU](https://img.shields.io/badge/idle%20CPU-0%25-34C759?style=flat-square)
 ![Anti-cheat safe](https://img.shields.io/badge/no%20injection%2C%20no%20hooks-34C759?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0A84FF?style=flat-square)](LICENSE)
@@ -34,7 +35,7 @@ injected into Explorer. Aroot is a native desktop shell layer written from scrat
 |---|---|
 | 🫧 **Real Liquid Glass** | The glass bends and blurs a live copy of what is behind it, with a specular rim. It is drawn on the GPU and stops as soon as nothing moves. |
 | 🍎 **Follows Apple's HIG** | Menus, panels, motion, spacing and keyboard behaviour are built to the Human Interface Guidelines. Every deviation is written down with a reason. |
-| 🪶 **One small exe** | About 2.9 MB. No runtime, no Electron, no background service, no admin rights. |
+| 🪶 **One small exe** | About 2.8 MB. No runtime, no Electron, no background service, no admin rights. |
 | 🎮 **Safe with games** | No injection, no global hooks, no handles to game processes. Everything hides while a game runs. |
 
 ## Features
@@ -167,6 +168,10 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1     # build, instal
 powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1   # remove (-Purge also deletes settings)
 ```
 
+Every push is built, tested and linted on GitHub Actions; pushing a `v*` tag builds the release exe and its
+checksum into a draft release. Builds from source also carry developer tooling (off-screen renders, benches,
+`--menu … --shot`); the published exe (`AROOT_PUBLIC_BUILD=1`) leaves it out.
+
 `install.ps1` copies the exe to `%LOCALAPPDATA%\Programs\aroot\aroot.exe` and registers it to run at login. Run it
 again after changing the code: it closes the running copy cleanly, replaces the exe and starts it again. Details
 are in [Build and Install](vault/Guides/Build%20and%20Install.md).
@@ -177,15 +182,17 @@ are in [Build and Install](vault/Guides/Build%20and%20Install.md).
 ```
 aroot/
 ├─ src/
-│  ├─ main.rs, app.rs   entry point, single instance, message loop, state, commands
+│  ├─ main.rs           entry point, single instance, command line
+│  ├─ app/              state, message loop, dispatch, game mode, smart dock, menus, commands
 │  ├─ config.rs         %APPDATA%\aroot\config.ini
 │  ├─ ui/               everything visible
 │  │  ├─ liquid.rs, lens.rs, backdrop.rs, gfx.rs     Liquid Glass and rendering
 │  │  ├─ shaders/                                    HLSL for the glass and the genie
-│  │  ├─ dock.rs, genie*.rs, preview.rs              dock, genie, window previews
-│  │  ├─ bar.rs, barfill.rs, menu.rs, appmenus.rs    menu bar and menus
-│  │  ├─ traystrip.rs, panel.rs, panel/              tray strip, Control Center, status panels
-│  │  ├─ spotlight.rs, dialog.rs, settings.rs        Spotlight, dialogs, Settings
+│  │  ├─ dock.rs, genie/, genie_gpu.rs, preview.rs   dock, genie, window previews
+│  │  ├─ bar.rs, barfill.rs, menu.rs, appmenus/      menu bar and menus
+│  │  ├─ traystrip.rs, panel/                        tray strip, Control Center, status panels
+│  │  ├─ spotlight/, dialog/, settings.rs            Spotlight, dialogs, Settings
+│  │  ├─ widgets/                                    shared controls: switch, slider, field, focus ring
 │  │  └─ motion.rs, appearance.rs, icons.rs          pacing and springs, system appearance, icons
 │  ├─ system/           Windows integration: controls, Wi-Fi, Bluetooth, display, tray, shell, search
 │  └─ features/         workflow extras, IPC

@@ -19,15 +19,17 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::*;
-use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind, DeviceInformationUpdate, DeviceWatcher};
-use windows::Foundation::TypedEventHandler;
+use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
 use windows_collections::IIterable;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
 use windows::Win32::System::Registry::*;
 
-use super::controls::{post, wait, Res, Worker};
+use super::controls::{post, Res, Worker};
+#[cfg(aroot_dev)]
+use super::controls::wait;
+use super::devices::DevWatch;
 use crate::util::from_wide;
 
 /// Topology changes and HDR (SetDisplayConfig can take a few seconds), and the wireless-display
@@ -363,6 +365,7 @@ pub struct Hdr {
 
 impl Hdr {
     /// Sample data for the off-screen renders (no display behind it).
+    #[cfg(aroot_dev)]
     pub fn sample(on: bool, name: &str) -> Hdr {
         Hdr { on, name: name.into(), adapter: LUID::default(), id: 0, v2: true }
     }
@@ -542,14 +545,9 @@ static SINKS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static SINK_GEN: AtomicU32 = AtomicU32::new(0);
 static SINK_READY: AtomicBool = AtomicBool::new(false);
 
-struct Watch {
-    w: DeviceWatcher,
-    tokens: [i64; 4],
-}
-
 thread_local! {
     /// DISP worker only.
-    static WATCHER: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    static WATCHER: RefCell<Option<DevWatch>> = const { RefCell::new(None) };
 }
 
 fn sinks_publish() {
@@ -563,13 +561,7 @@ fn sinks_publish() {
 pub fn sinks_watch(on: bool) {
     let gen = SINK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     DISP.run(move || {
-        if let Some(w) = WATCHER.with(|w| w.borrow_mut().take()) {
-            let _ = w.w.Stop();
-            let _ = w.w.RemoveAdded(w.tokens[0]);
-            let _ = w.w.RemoveUpdated(w.tokens[1]);
-            let _ = w.w.RemoveRemoved(w.tokens[2]);
-            let _ = w.w.RemoveEnumerationCompleted(w.tokens[3]);
-        }
+        drop(WATCHER.with(|w| w.borrow_mut().take()));
         SINK_READY.store(false, Ordering::Release);
         SINKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !on {
@@ -584,43 +576,41 @@ pub fn sinks_watch(on: bool) {
             }
         };
         let live = move || SINK_GEN.load(Ordering::Acquire) == gen;
-        let added = w.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
-            if let (true, Ok(info)) = (live(), info.ok()) {
-                let id = info.Id().map(|s| s.to_string()).unwrap_or_default();
-                let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
-                let mut l = SINKS.lock().unwrap_or_else(|e| e.into_inner());
-                l.retain(|x| x.0 != id);
-                l.push((id, name));
-                drop(l);
-                if SINK_READY.load(Ordering::Acquire) {
+        let watch = DevWatch::start(
+            w,
+            move |info| {
+                if live() {
+                    let id = info.Id().map(|s| s.to_string()).unwrap_or_default();
+                    let name = info.Name().map(|s| s.to_string()).unwrap_or_default();
+                    let mut l = SINKS.lock().unwrap_or_else(|e| e.into_inner());
+                    l.retain(|x| x.0 != id);
+                    l.push((id, name));
+                    drop(l);
+                    if SINK_READY.load(Ordering::Acquire) {
+                        sinks_publish();
+                    }
+                }
+            },
+            |_| {},
+            move |u| {
+                if live() {
+                    let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
+                    SINKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != id);
+                    if SINK_READY.load(Ordering::Acquire) {
+                        sinks_publish();
+                    }
+                }
+            },
+            Some(Box::new(move || {
+                if live() {
+                    SINK_READY.store(true, Ordering::Release);
                     sinks_publish();
                 }
-            }
-            Ok(())
-        }));
-        let updated = w.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(|_, _| Ok(())));
-        let removed = w.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
-            if let (true, Ok(u)) = (live(), u.ok()) {
-                let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
-                SINKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != id);
-                if SINK_READY.load(Ordering::Acquire) {
-                    sinks_publish();
-                }
-            }
-            Ok(())
-        }));
-        let done = w.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
-            if live() {
-                SINK_READY.store(true, Ordering::Release);
-                sinks_publish();
-            }
-            Ok(())
-        }));
-        match (added, updated, removed, done) {
-            (Ok(a), Ok(b), Ok(c), Ok(d)) if w.Start().is_ok() => {
-                WATCHER.with(|x| *x.borrow_mut() = Some(Watch { w, tokens: [a, b, c, d] }));
-            }
-            _ => post(Res::Display(Msg::Sinks(None))),
+            })),
+        );
+        match watch {
+            Some(w) => WATCHER.with(|x| *x.borrow_mut() = Some(w)),
+            None => post(Res::Display(Msg::Sinks(None))),
         }
     });
 }
@@ -628,12 +618,10 @@ pub fn sinks_watch(on: bool) {
 // ---------------------------------------------------------------- read-only probe (--cc-render)
 
 /// What this PC has, read without changing anything (for `aroot --cc-render`).
+#[cfg(aroot_dev)]
 pub fn probe() -> String {
-    let t = std::thread::spawn(|| {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
-        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    let t = super::spawn_com("aroot-probe", false, || {
+        let hex =|b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
         let mut log = String::new();
         let state = reg_read(NL_STATE);
         let settings = reg_read(NL_SETTINGS);
@@ -660,7 +648,7 @@ pub fn probe() -> String {
         }
         log
     });
-    t.join().unwrap_or_else(|_| "display probe panicked\n".into())
+    t.ok().and_then(|t| t.join().ok()).unwrap_or_else(|| "display probe panicked\n".into())
 }
 
 #[cfg(test)]

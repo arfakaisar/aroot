@@ -16,7 +16,8 @@ function Get-Aroot { @(Get-Process aroot -ErrorAction SilentlyContinue | Where-O
 $running = Get-Aroot
 foreach ($p in $running) { & $p.Path --quit }
 if ($running) {
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    # A clean exit (taskbar, AppBars, tray hand-back) can take a while on a busy PC.
+    $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
     if (Get-Aroot) { throw 'aroot did not exit; quit it from the logo menu and retry.' }
 }
 

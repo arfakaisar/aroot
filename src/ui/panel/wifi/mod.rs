@@ -11,12 +11,19 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, MapWindowPoints, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, HFONT, OUT_DEFAULT_PRECIS};
+use windows::Win32::Graphics::Gdi::{MapWindowPoints, HFONT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_CONTROL, VK_MENU};
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 
 use super::*;
 use crate::system::wlan::{self, Details, JoinErr, JoinReq, Sec, WlanRes};
+use crate::ui::widgets::inside;
+use crate::ui::widgets::text_field::{self as tf, EM_LIMITTEXT, EM_SETPASSWORDCHAR, EM_SETSEL};
+
+#[cfg(aroot_dev)]
+mod shots; // off-screen renders (--wifi-render)
+#[cfg(aroot_dev)]
+pub use shots::render_wifi_shots;
 
 // Element ids (900..1000 belong to this module).
 const W_FIELD: u32 = 900; // + field index (0, 1)
@@ -32,10 +39,6 @@ pub(super) fn owns(id: u32) -> bool {
     (900..1000).contains(&id)
 }
 
-const EM_GETSEL: u32 = 0x00B0;
-const EM_SETSEL: u32 = 0x00B1;
-const EM_LIMITTEXT: u32 = 0x00C5;
-const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const CARET_TIMER: usize = 0x5746;
 
 /// The EDITs changed (text, selection, focus, caret blink): the panel re-reads them.
@@ -163,14 +166,20 @@ pub(super) struct WifiUi {
     /// Network rows: (rect, profile name) for the right-click menu.
     pub(super) rows: Vec<(D2D_RECT_F, String)>,
     /// The join spinner started (it turns static after 10 s, HIG adaptation).
-    spin: Option<Instant>,
+    pub(super) spin: Option<Instant>,
     shake: Option<Instant>,
     /// Opened with Alt held (macOS Option-click): connection details.
     alt: bool,
     details: Option<Details>,
     caret_on: bool,
     fmts: Option<Fmts>,
+    /// Text laid out for drawing, kept until the next rebuild: (text, kind, width, height
+    /// bits, layout). Frames (shake, hover) draw these instead of laying out again.
+    lays: std::cell::RefCell<Vec<LayEntry>>,
 }
+
+/// A cached text layout: (text, kind, width bits, height bits, layout).
+type LayEntry = (String, u8, u32, u32, IDWriteTextLayout);
 
 /// One drawn element of this module (inside `El::Wifi`).
 #[derive(Clone)]
@@ -189,10 +198,6 @@ pub(super) enum WEl {
     MenuBg { r: D2D_RECT_F },
     MenuItem { r: D2D_RECT_F, label: String, check: bool, enabled: bool, id: u32 },
     MenuSep { r: D2D_RECT_F },
-}
-
-fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
-    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
 fn badge_d(r: &D2D_RECT_F) -> f32 {
@@ -315,7 +320,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         // Return / Esc / Tab / Ctrl+A would beep or insert a box.
         WM_CHAR if matches!(wp.0, 0x0D | 0x1B | 0x09 | 0x01 | 0x7F | 0x0A) => return LRESULT(0),
-        WM_CHAR | WM_KEYUP | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+        m if tf::changes(m) => {
             let r = DefSubclassProc(hwnd, msg, wp, lp);
             notify();
             return r;
@@ -323,7 +328,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_SETFOCUS => {
             let r = DefSubclassProc(hwnd, msg, wp, lp);
             CARET_ON.store(true, Ordering::Release);
-            SetTimer(Some(hwnd), CARET_TIMER, GetCaretBlinkTime().clamp(300, 1200), None);
+            SetTimer(Some(hwnd), CARET_TIMER, tf::blink_ms(), None);
             notify();
             return r;
         }
@@ -347,17 +352,6 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
-fn edit_text(edit: HWND) -> (String, (u32, u32)) {
-    unsafe {
-        let n = GetWindowTextLengthW(edit).max(0) as usize;
-        let mut buf = vec![0u16; n + 1];
-        let got = GetWindowTextW(edit, &mut buf).max(0) as usize;
-        let (mut a, mut b) = (0u32, 0u32);
-        SendMessageW(edit, EM_GETSEL, Some(WPARAM(&mut a as *mut u32 as usize)), Some(LPARAM(&mut b as *mut u32 as isize)));
-        (String::from_utf16_lossy(&buf[..got]), (a, b))
-    }
-}
-
 /// An error text for a failed join.
 fn join_error(kind: SheetKind, err: JoinErr) -> String {
     match err {
@@ -373,7 +367,7 @@ impl Panel {
     // ------------------------------------------------------------ state
 
     /// The Wi‑Fi list is on screen (the Wi‑Fi panel or the Control Center's Wi‑Fi view).
-    fn wifi_shown(&self) -> bool {
+    pub(super) fn wifi_shown(&self) -> bool {
         self.kind == Some(PanelKind::Wifi) || (self.kind == Some(PanelKind::Control) && self.view == CcView::Wifi)
     }
 
@@ -403,6 +397,7 @@ impl Panel {
     /// Before a rebuild: text formats for this scale, fresh row list.
     pub(super) fn wifi_prepare(&mut self, g: &Gfx) {
         self.wfx.rows.clear();
+        self.wfx.lays.borrow_mut().clear();
         if self.wfx.fmts.as_ref().map(|f| (f.s - self.s).abs() > 0.001).unwrap_or(true) {
             self.wfx.fmts = Fmts::new(g, self.s);
         }
@@ -412,41 +407,48 @@ impl Panel {
         }
     }
 
-    /// A frame is needed (join spinner, shake).
+    /// A frame is needed (the wrong-password shake; the join spinner has its own timer).
     pub(super) fn wifi_animating(&self) -> bool {
-        let spin = self.connecting.is_some() && self.wifi_shown() && self.wfx.spin.map(|t| t.elapsed().as_secs_f32() < 10.0).unwrap_or(false);
-        let shake = self.wfx.shake.map(|t| t.elapsed().as_secs_f32() < SHAKE_SECS).unwrap_or(false);
-        spin || shake
+        self.wfx.shake.map(|t| t.elapsed().as_secs_f32() < SHAKE_SECS).unwrap_or(false)
+    }
+
+    /// A layout of `t` from the cache (`kind`: 0 title, 1 small, 2 field), made on a miss.
+    fn cached_layout(&self, t: &str, kind: u8, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        let f = self.wfx.fmts.as_ref()?;
+        let (wb, hb) = (w.to_bits(), h.to_bits());
+        if let Some(l) = self.wfx.lays.borrow().iter().find(|e| e.1 == kind && e.2 == wb && e.3 == hb && e.0 == t).map(|e| e.4.clone()) {
+            return Some(l);
+        }
+        let l = match kind {
+            2 => unsafe { f.dw.CreateTextLayout(&wtext(t), &f.field, w, h).ok()? },
+            _ => f.layout(t, kind == 1, w, h)?,
+        };
+        let mut lays = self.wfx.lays.borrow_mut();
+        // Bounded: a rebuild clears it; typing in a field rebuilds.
+        if lays.len() >= 32 {
+            lays.clear();
+        }
+        lays.push((t.to_string(), kind, wb, hb, l.clone()));
+        Some(l)
     }
 
     fn ensure_edits(&mut self) -> bool {
         if self.offscreen || self.fg.is_invalid() {
             return false;
         }
-        unsafe {
-            for i in 0..2 {
-                if self.wfx.edits[i].is_invalid() {
-                    let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
-                    let Ok(e) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 10, 10, Some(self.fg), None, Some(hinst.into()), None)
-                    else {
-                        return false;
-                    };
-                    let _ = SetWindowSubclass(e, Some(edit_proc), 1, 0);
-                    self.wfx.edits[i] = e;
-                }
+        for i in 0..2 {
+            if self.wfx.edits[i].is_invalid() {
+                let Ok(e) = tf::create_edit(self.fg, false, Some(edit_proc)) else {
+                    return false;
+                };
+                self.wfx.edits[i] = e;
             }
-            if (self.wfx.font_s - self.s).abs() > 0.001 {
-                // Only for the IME's windows (the field itself is drawn by us).
-                let f = CreateFontW(-(13.0 * self.s).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
-                for e in self.wfx.edits {
-                    SendMessageW(e, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(0)));
-                }
-                if !self.wfx.font.is_invalid() {
-                    let _ = DeleteObject(self.wfx.font.into());
-                }
-                self.wfx.font = f;
-                self.wfx.font_s = self.s;
-            }
+        }
+        if (self.wfx.font_s - self.s).abs() > 0.001 {
+            // Only for the IME's windows (the field itself is drawn by us).
+            let edits = self.wfx.edits;
+            tf::set_font(&edits, &mut self.wfx.font, 13.0 * self.s, w!("Segoe UI"));
+            self.wfx.font_s = self.s;
         }
         true
     }
@@ -559,7 +561,8 @@ impl Panel {
             if edits[i].is_invalid() {
                 continue;
             }
-            let (t, sel) = edit_text(edits[i]);
+            let (t, a, b) = tf::edit_text(edits[i]);
+            let sel = (a, b);
             if t != sh.text[i] || sel != sh.sel[i] {
                 sh.text[i] = t;
                 sh.sel[i] = sel;
@@ -617,7 +620,7 @@ impl Panel {
     /// A connection attempt started: the row's spinner turns (at most 10 s).
     pub(super) fn wifi_spin(&mut self) {
         self.wfx.spin = Some(Instant::now());
-        self.anim_kick = true;
+        // (Its step timer is armed by the relayout that shows it: `arm_spin`.)
     }
 
     fn start_join(&mut self, g: &Gfx, pal: &Palette, req: JoinReq, mut retry: Sheet) {
@@ -1063,15 +1066,10 @@ impl Panel {
 
     /// Layout of field `i`'s text and its x offset (scrolled so the caret stays visible).
     fn field_layout(&self, i: usize, secret: bool, r: &D2D_RECT_F) -> Option<(IDWriteTextLayout, f32)> {
-        let f = self.wfx.fmts.as_ref()?;
         let text = self.field_display(i, secret);
-        let l = unsafe { f.dw.CreateTextLayout(&wtext(&text), &f.field, 100_000.0, r.bottom - r.top).ok()? };
+        let l = self.cached_layout(&text, 2, 100_000.0, r.bottom - r.top)?;
         let caret = self.wfx.sheet.as_ref().map(|s| s.sel[i].1).unwrap_or(0);
-        let (mut cx, mut cy) = (0.0f32, 0.0f32);
-        let mut m = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            let _ = l.HitTestTextPosition(caret, false, &mut cx, &mut cy, &mut m);
-        }
+        let (cx, _, _) = tf::caret_pos(&l, caret);
         let pad = 7.0 * self.s;
         let avail = r.right - r.left - pad * 2.0;
         let scroll = (cx - avail).max(0.0);
@@ -1086,12 +1084,7 @@ impl Panel {
             return 0;
         };
         let Some((l, x0)) = self.field_layout(i, secret, &r) else { return 0 };
-        let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
-        let mut m = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            let _ = l.HitTestPoint(lx - x0, (r.bottom - r.top) / 2.0, &mut trailing, &mut inside, &mut m);
-        }
-        m.textPosition + if trailing.as_bool() { m.length } else { 0 }
+        tf::index_at(&l, lx - x0, (r.bottom - r.top) / 2.0)
     }
 
     // ------------------------------------------------------------ drawing
@@ -1133,40 +1126,15 @@ impl Panel {
         let text = |t: &str, f: Font, a: Align, r: &D2D_RECT_F, c: D2D1_COLOR_F| {
             if let Some(fmt) = self.font(f, a) {
                 brush.SetColor(&c);
-                rt.DrawText(&wtext(t), fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                draw_str(rt, t, fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         };
         let focused = |id: u32| live && self.kbd_focus == Some(id);
         let pressed = |id: u32| live && self.pressed == Some(id) && self.hover == Some(id);
         // Keyboard focus ring hugging the control's own corners.
-        let ring = |r: &D2D_RECT_F, rad: f32| {
-            let m = 2.5 * s;
-            brush.SetColor(&with_a(pal.accent, 0.9));
-            rt.DrawRoundedRectangle(&rr(r.left - m, r.top - m, r.right + m, r.bottom + m, rad + m), brush, 2.0 * s, None);
-        };
+        let ring = |r: &D2D_RECT_F, rad: f32| wg::focus_ring(rt, brush, r, rad, pal, s);
         // macOS push button / pop-up face.
-        let face = |r: &D2D_RECT_F, rad: f32, down: bool| {
-            if !pal.dark && !pal.hc {
-                brush.SetColor(&col(0.0, 0.0, 0.0, 0.10));
-                rt.FillRoundedRectangle(&rr(r.left, r.top + 0.8 * s, r.right, r.bottom + 0.8 * s, rad), brush);
-            }
-            brush.SetColor(&if pal.hc {
-                pal.control
-            } else if pal.dark {
-                col(1.0, 1.0, 1.0, if down { 0.30 } else { 0.20 })
-            } else {
-                col(1.0, 1.0, 1.0, 1.0)
-            });
-            rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
-            if down && !pal.dark {
-                brush.SetColor(&col(0.0, 0.0, 0.0, 0.08));
-                rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
-            }
-            let edge = if pal.hc { pal.text } else if pal.dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.10) };
-            brush.SetColor(&edge);
-            let i = 0.5;
-            rt.DrawRoundedRectangle(&rr(r.left + i, r.top + i, r.right - i, r.bottom - i, rad - i), brush, 1.0, None);
-        };
+        let face = |r: &D2D_RECT_F, rad: f32, down: bool| wg::button::draw_bezel(rt, brush, r, rad, down, pal, s);
         match e {
             WEl::Icon { r, lock } => {
                 let d = r.bottom - r.top;
@@ -1189,7 +1157,7 @@ impl Panel {
                 glyph(G_LOCK, &rf(bc.X - bd / 2.0, bc.Y - bd / 2.0, bc.X + bd / 2.0, bc.Y + bd / 2.0), bd * 0.52, pal.text);
             }
             WEl::Para { r, t, small, tone } => {
-                if let Some(l) = self.wfx.fmts.as_ref().and_then(|f| f.layout(t, *small, r.right - r.left, r.bottom - r.top)) {
+                if let Some(l) = self.cached_layout(t, *small as u8, r.right - r.left, r.bottom - r.top) {
                     brush.SetColor(match tone {
                         1 => &pal.text2,
                         2 => &pal.red,
@@ -1221,29 +1189,10 @@ impl Panel {
                 rt.PushAxisAlignedClip(&inner, D2D1_ANTIALIAS_MODE_ALIASED);
                 if let Some((l, x0)) = self.field_layout(*idx, *secret, r) {
                     let (a, b) = sh.sel[*idx];
-                    let pos = |k: u32| {
-                        let (mut x, mut y) = (0.0f32, 0.0f32);
-                        let mut m = DWRITE_HIT_TEST_METRICS::default();
-                        let _ = l.HitTestTextPosition(k, false, &mut x, &mut y, &mut m);
-                        (x, m.top, m.height)
-                    };
-                    if a != b {
-                        let (xa, top, h) = pos(a.min(b));
-                        let (xb, _, _) = pos(a.max(b));
-                        brush.SetColor(&with_a(pal.accent, if foc { 0.32 } else { 0.16 }));
-                        rt.FillRectangle(&rf(x0 + xa, r.top + top, x0 + xb, r.top + top + h), brush);
-                    }
-                    brush.SetColor(&pal.text);
-                    rt.DrawTextLayout(pt(x0, r.top), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     let caret_on = self.wfx.caret_on || self.offscreen;
-                    if a == b && foc && caret_on {
-                        let (cx, top, h) = pos(b);
-                        let (top, h) = if h > 0.0 { (top, h) } else { ((r.bottom - r.top) * 0.2, (r.bottom - r.top) * 0.6) };
-                        let cw = (1.5 * s).round().max(1.0);
-                        brush.SetColor(&pal.accent);
-                        let x = (x0 + cx).round();
-                        rt.FillRectangle(&rf(x, (r.top + top).round(), x + cw, (r.top + top + h).round()), brush);
-                    }
+                    let h = r.bottom - r.top;
+                    let look = tf::Look { sel: (a, b), caret: (foc && caret_on).then_some(b), focused: foc, caret_w: (1.5 * s).round().max(1.0), empty_line: (h * 0.2, h * 0.6) };
+                    tf::draw(rt, brush, &l, x0, r.top, &look, pal.text, pal);
                 }
                 rt.PopAxisAlignedClip();
             }
@@ -1266,24 +1215,9 @@ impl Panel {
             WEl::Button { r, label, id, default, enabled } => {
                 let rad = 6.0 * s;
                 let down = pressed(*id);
-                if *default && *enabled && !pal.hc {
-                    brush.SetColor(&col(0.0, 0.0, 0.0, 0.12));
-                    rt.FillRoundedRectangle(&rr(r.left, r.top + 0.8 * s, r.right, r.bottom + 0.8 * s, rad), brush);
-                    brush.SetColor(&pal.accent);
-                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
-                    // A touch of light from above (macOS default button), darker while pressed.
-                    if let Some(b) = linear(rt, pt(0.0, r.top), pt(0.0, r.bottom), &[(0.0, col(1.0, 1.0, 1.0, 0.14)), (1.0, col(1.0, 1.0, 1.0, 0.0))]) {
-                        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), &b);
-                    }
-                    if down {
-                        brush.SetColor(&col(0.0, 0.0, 0.0, 0.16));
-                        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
-                    }
-                    text(label, Font::Body, Align::Center, r, pal.on_accent);
-                } else if *default && *enabled {
-                    brush.SetColor(&pal.accent);
-                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
-                    text(label, Font::Body, Align::Center, r, pal.on_accent);
+                if *default && *enabled {
+                    let tc = wg::button::draw_default_bezel(rt, brush, r, rad, down, pal, s);
+                    text(label, Font::Body, Align::Center, r, tc);
                 } else {
                     face(r, rad, down);
                     text(label, Font::Body, Align::Center, r, if *enabled { pal.text } else { pal.text3 });
@@ -1316,20 +1250,13 @@ impl Panel {
                 }
             }
             WEl::Spinner { r } => {
-                let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-                let rad = 6.5 * s;
+                // Turns for at most 10 s (then still), never off-screen.
                 let step = match self.wfx.spin {
-                    Some(t) if t.elapsed().as_secs_f32() < 10.0 && !self.offscreen => (t.elapsed().as_secs_f32() * 12.0) as i32,
+                    Some(t) if t.elapsed().as_secs_f32() < wg::spinner::MAX_SECS && !self.offscreen => (t.elapsed().as_secs_f32() * 12.0) as i64,
                     _ => 0,
                 };
-                for k in 0..8 {
-                    let a = k as f32 * std::f32::consts::TAU / 8.0 - std::f32::consts::FRAC_PI_2;
-                    let age = (step - k).rem_euclid(8) as f32;
-                    let alpha = 1.0 - age / 8.0 * 0.8;
-                    brush.SetColor(&with_a(pal.text2, pal.text2.a * alpha));
-                    let (cs, sn) = (a.cos(), a.sin());
-                    rt.DrawLine(pt(c.X + cs * rad * 0.45, c.Y + sn * rad * 0.45), pt(c.X + cs * rad, c.Y + sn * rad), brush, (1.6 * s).max(1.0), &g.round);
-                }
+                let (cx, cy) = wg::center(r);
+                wg::spinner::draw(rt, brush, g, cx, cy, 7.5 * s, step, pal, s);
             }
             WEl::MenuBg { r } => {
                 // Solid: there is no blur behind a menu drawn inside the panel.
@@ -1369,157 +1296,3 @@ const SHAKE_SECS: f32 = 0.45;
 const MENU_ROW: f32 = 24.0;
 /// `DOT11_AUTH_ALGO_80211_SHARED_KEY`: WEP with shared-key authentication.
 const DOT11_SHARED_KEY: i32 = 2;
-
-// ---------------------------------------------------------------- off-screen check (--wifi-render)
-
-/// `aroot --wifi-render <dir>`: the Wi‑Fi sheets, menus and states (light and dark, scale 1.5) to
-/// PNGs without a window or any network change, plus sample profile XML to check by eye.
-pub fn render_wifi_shots(dir: &std::path::Path) -> String {
-    let mut log = String::new();
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        return format!("cannot create {}: {e}\n", dir.display());
-    }
-    let g = match Gfx::new() {
-        Ok(g) => g,
-        Err(e) => return format!("Direct2D failed: {e}\n"),
-    };
-    let net = |ssid: &str, auth: i32| WifiNet { ssid: ssid.into(), raw: ssid.as_bytes().to_vec(), signal: 70, secure: true, auth, cipher: 4, ..Default::default() };
-    for dark in [false, true] {
-        let pal = Palette::new(dark, 0.5, crate::config::Accent::Blue);
-        let theme = if dark { "dark" } else { "light" };
-        let mut shot = |name: &str, kind: PanelKind, view: CcView, f: &dyn Fn(&mut Panel, &Gfx, &Palette)| {
-            let Ok(mut p) = Panel::offscreen(&g, dark) else { return };
-            p.sample(dark);
-            p.kind = Some(kind);
-            p.view = view;
-            p.s = 1.5;
-            p.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
-            p.anchor_right = 3000;
-            p.top = 40;
-            p.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });
-            set_sim_backdrop(p.shot_bg);
-            p.relayout(&g, &pal);
-            f(&mut p, &g, &pal);
-            p.relayout(&g, &pal);
-            let path = dir.join(format!("wifi-{name}-{theme}.png"));
-            match p.surf.save_png(&path) {
-                Ok(()) => log.push_str(&format!("{} ({}x{} px)\n", path.display(), p.surf.w, p.surf.h)),
-                Err(e) => log.push_str(&format!("{}: {e}\n", path.display())),
-            }
-        };
-        let open = |p: &mut Panel, g: &Gfx, pal: &Palette, n: &WifiNet| {
-            let _ = p.wifi_join_net(g, pal, n);
-        };
-        let typed = |p: &mut Panel, i: usize, t: &str| {
-            if let Some(sh) = &mut p.wfx.sheet {
-                let n = t.encode_utf16().count() as u32;
-                sh.text[i] = t.into();
-                sh.sel[i] = (n, n);
-            }
-        };
-        let legion = net("LAPTOP-HOTSPOT 8128", 7);
-        shot("list", PanelKind::Wifi, CcView::Main, &|_, _, _| {});
-        shot("password-empty", PanelKind::Wifi, CcView::Main, &|p, g, pal| open(p, g, pal, &legion));
-        shot("password-typed", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
-            open(p, g, pal, &legion);
-            typed(p, 0, "correct-horse1!");
-        });
-        shot("password-short", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
-            open(p, g, pal, &net("IndiHome-7F21", 9));
-            typed(p, 0, "abc12");
-        });
-        shot("password-shown", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
-            open(p, g, pal, &legion);
-            typed(p, 0, "correct-horse1!");
-            if let Some(sh) = &mut p.wfx.sheet {
-                sh.show_pw = true;
-            }
-        });
-        shot("password-incorrect", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
-            open(p, g, pal, &legion);
-            typed(p, 0, "correct-horse0");
-            if let Some(sh) = &mut p.wfx.sheet {
-                sh.error = Some(join_error(SheetKind::Password, JoinErr::Failed { reason: windows::Win32::NetworkManagement::WiFi::WLAN_REASON_CODE_MSMSEC_BASE + 25 }));
-                sh.sel[0] = (0, 10);
-            }
-        });
-        shot("password-wep", PanelKind::Wifi, CcView::Main, &|p, g, pal| open(p, g, pal, &WifiNet { cipher: 257, ..net("Rumah Lama", 1) }));
-        shot("enterprise", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
-            open(p, g, pal, &net("Kampus-Secure", 6));
-            typed(p, 0, "student@school.ac.id");
-            typed(p, 1, "secret12");
-            p.kbd_focus = Some(W_FIELD + 1);
-        });
-        shot("other", PanelKind::Wifi, CcView::Main, &|p, _, _| {
-            p.wifi_open_other();
-            typed(p, 0, "Lab Tersembunyi");
-            typed(p, 1, "rahasia123");
-            p.kbd_focus = Some(W_FIELD + 1);
-        });
-        shot("other-none", PanelKind::Wifi, CcView::Main, &|p, _, _| {
-            p.wifi_open_other();
-            if let Some(sh) = &mut p.wfx.sheet {
-                sh.other_sec = 0;
-            }
-        });
-        shot("other-security-menu", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
-            p.wifi_open_other();
-            typed(p, 0, "Lab Tersembunyi");
-            p.relayout(g, pal);
-            let _ = p.wifi_click(g, pal, W_SEC);
-        });
-        shot("row-menu", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
-            p.relayout(g, pal);
-            let (r, prof) = p.wfx.rows.first().cloned().unwrap_or((rf(0.0, 0.0, 0.0, 0.0), String::new()));
-            p.wfx.menu = Some(Menu {
-                kind: MenuKind::Network(prof),
-                x: r.left + 120.0 * p.s,
-                y: (r.top + r.bottom) / 2.0,
-                min_w: 0.0,
-                items: vec![
-                    MItem { label: "Auto-Join".into(), check: true, enabled: true, sep_before: false },
-                    MItem { label: "Forget This Network".into(), check: false, enabled: true, sep_before: true },
-                ],
-            });
-            p.hover = Some(W_MENU + 1);
-        });
-        shot("connecting", PanelKind::Wifi, CcView::Main, &|p, _, _| {
-            p.connecting = Some(("LAPTOP-HOTSPOT 8128".into(), Instant::now()));
-            p.wfx.spin = Some(Instant::now());
-        });
-        shot("details", PanelKind::Wifi, CcView::Main, &|p, _, _| {
-            p.wfx.alt = true;
-            p.wfx.details = Some(Details {
-                ip: "192.168.1.23".into(),
-                router: "192.168.1.1".into(),
-                security: "WPA2 Personal".into(),
-                bssid: "a4:2b:b0:11:9c:3e".into(),
-                channel: "149 (5 GHz)".into(),
-                rssi: Some(-52),
-                tx_mbps: 866,
-                phy: "802.11ac",
-            });
-        });
-        shot("cc-password", PanelKind::Control, CcView::Wifi, &|p, g, pal| {
-            open(p, g, pal, &legion);
-            typed(p, 0, "wrong-pass");
-        });
-    }
-    // Sample profiles (no network is touched): check them with an XML parser.
-    let req = |sec: Sec, key: &str, hidden: bool| JoinReq { ssid: "Café & <Lab>".into(), raw: "Café & <Lab>".as_bytes().to_vec(), sec, cipher: 4, key: key.into(), user: "KAMPUS\\student".into(), hidden, ..Default::default() };
-    for (name, r) in [
-        ("wpa2", req(Sec::Wpa2, "correct-horse1!", false)),
-        ("wpa3", req(Sec::Wpa3, "correct-horse1!", false)),
-        ("wep", req(Sec::Wep, "abcde", false)),
-        ("open-hidden", req(Sec::Open, "", true)),
-        ("enterprise", req(Sec::Wpa2Ent, "p@ss<word>", false)),
-    ] {
-        let path = dir.join(format!("profile-{name}.xml"));
-        let _ = std::fs::write(&path, wlan::profile_xml(&r.ssid, &r));
-        log.push_str(&format!("{}\n", path.display()));
-    }
-    let path = dir.join("profile-enterprise-user.xml");
-    let _ = std::fs::write(&path, wlan::eap_user_xml("KAMPUS\\student", "p@ss<word>"));
-    log.push_str(&format!("{}\n", path.display()));
-    log
-}

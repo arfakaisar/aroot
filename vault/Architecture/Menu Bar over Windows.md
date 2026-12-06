@@ -90,6 +90,6 @@ test windows and screen captures every ~50 ms:
 
 ## Code
 `src/ui/barfill.rs` (layout walk, `sample_row`, `span_colors`), `src/ui/bar.rs` (`set_fill`, fill drawing, `Tone`),
-`src/app.rs` (`bar_fill`, `on_move_end`), `src/system/tray.rs` (`forward_own_appbar`).
+`src/app/unibody.rs` (`bar_fill`, `on_move_end`), `src/system/tray.rs` (`forward_own_appbar`).
 
 Related: [[Smart Dock]], [[HIG Menu Bar and Menus]], [[Liquid Glass Analysis]], [[Game and Anti-cheat Safety]]

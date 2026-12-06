@@ -70,6 +70,13 @@ pub fn ensure_file() {
 
 impl Settings {
     pub fn load() -> Settings {
+        let mtime = mtime();
+        // UTF-8 with or without BOM, UTF-16 (PowerShell 5 `>`), or ANSI: decoded like config.ini.
+        let text = std::fs::read(path()).map(|b| crate::config::decode(&b)).unwrap_or_default();
+        Settings::parse(&text, mtime)
+    }
+
+    fn parse(text: &str, mtime: Option<SystemTime>) -> Settings {
         let mut s = Settings {
             project_roots: Vec::new(),
             projects: Vec::new(),
@@ -79,11 +86,10 @@ impl Settings {
             capture_hotkey: "ctrl+alt+space".into(),
             capture: Vec::new(),
             extra: Vec::new(),
-            mtime: mtime(),
+            mtime,
         };
-        let text = std::fs::read_to_string(path()).unwrap_or_default();
         for line in text.lines() {
-            let line = line.trim();
+            let line = line.trim_start_matches('\u{feff}').trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -132,5 +138,24 @@ impl Settings {
             })
             .collect::<Vec<_>>()
             .join("+")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_bom_and_utf16_files_parse() {
+        let text = "project_root=C:\\Proyek\r\ncapture=i|Idé|C:\\n.md\r\n";
+        let mut bom = b"\xEF\xBB\xBF".to_vec();
+        bom.extend_from_slice(text.as_bytes());
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(text.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        for bytes in [bom, utf16] {
+            let s = Settings::parse(&crate::config::decode(&bytes), None);
+            assert_eq!(s.project_roots, vec!["C:\\Proyek".to_string()]);
+            assert_eq!(s.capture.first().map(|c| c.name.as_str()), Some("Idé"));
+        }
     }
 }

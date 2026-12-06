@@ -58,9 +58,10 @@ reference recording `references/dockrefpc.mp4` (MyDockFinder on this PC, 46 s, 1
 
 ## Code
 - `src/ui/dock.rs`: `set_hidden`, `hide_value` (tween), `in_hot_zone`, pill drawing, `rest_bounds`, `item_rest_rect`
-- `src/ui/genie.rs`: genie animator (capture, matting, CPU warp, animation state); `src/ui/genie_gpu.rs`: GPU renderer
+- `src/ui/genie/`: genie animator (`mod.rs` state machine, `capture.rs`, `pixels.rs` matting, `warp.rs` CPU warp,
+  `settle.rs`, `terminal.rs`); `src/ui/genie_gpu.rs`: GPU renderer
 - `src/ui/preview.rs`: preview card
-- `src/app.rs`: `compute_cover`, `update_dock_visibility`, `retarget_location_hook`, `on_minimize_event`,
-  `restore_with_genie`, reveal/conceal timers
+- `src/app/smart_dock.rs`: `compute_cover`, `update_dock_visibility`, reveal/conceal; `src/app/genie_glue.rs`:
+  `on_minimize_event`, `restore_with_genie`; `src/app/hooks.rs`: the location hook
 
 Related: [[Event Model]], [[Rendering and Glass]], [[Game and Anti-cheat Safety]]

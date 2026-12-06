@@ -41,6 +41,9 @@ on *Aroot Settings…*).
 | `spotlight_hotkey=` | text | Spotlight shortcut, default `ctrl+space` (config v8 moves `alt+space` to it); `off` = none |
 
 ### Command line (for scripts and checks)
+Everything below except `--screenshot`, `--record` and `--panel` is developer tooling: it exists in builds from
+source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] › Builds).
+
 - `aroot --menu logo|app|file|edit|view|window|help|menu<N>|dock|item<N>|extra0|extra1|tray [row] [--alt]` opens a
   menu (row = the root row whose submenu opens). file/edit/view = the front app's first three menus,
   window/help = the last two, `menu<N>` = any. Add `--shot` to render it to `%APPDATA%\aroot\shots\` (root.png,

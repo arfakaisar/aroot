@@ -44,7 +44,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 use windows_collections::{IIterable, IMapView};
 
-use super::controls::{post, wait, Res, Worker};
+use super::controls::{coalesced, post, wait, Res, Worker};
 
 /// Bluetooth list + KS requests, and Nearby Devices discovery (`btpair`).
 pub(super) static BT: Worker = Worker::keeping("aroot-bt", bt_busy, release_bt);
@@ -125,14 +125,78 @@ static BT_READY: AtomicBool = AtomicBool::new(false);
 /// A publish is already queued (watcher events come in bursts).
 static BT_PUBLISH: AtomicBool = AtomicBool::new(false);
 
-struct Watch {
+/// A running `DeviceWatcher` with its handlers (Bluetooth, nearby devices, wireless displays).
+/// Dropping it stops the watcher and takes the handlers off.
+pub(super) struct DevWatch {
     w: DeviceWatcher,
-    tokens: [i64; 4],
+    added: Option<i64>,
+    updated: Option<i64>,
+    removed: Option<i64>,
+    done: Option<i64>,
+}
+
+impl DevWatch {
+    /// Hook the handlers to `w` and start it. `done` = after the first enumeration (optional).
+    /// None = a handler or the start failed (nothing is left hooked).
+    pub(super) fn start(
+        w: DeviceWatcher,
+        added: impl Fn(&DeviceInformation) + Send + 'static,
+        updated: impl Fn(&DeviceInformationUpdate) + Send + 'static,
+        removed: impl Fn(&DeviceInformationUpdate) + Send + 'static,
+        done: Option<Box<dyn Fn() + Send>>,
+    ) -> Option<DevWatch> {
+        let a = w.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
+            if let Ok(info) = info.ok() {
+                added(info);
+            }
+            Ok(())
+        }));
+        let u = w.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, x| {
+            if let Ok(x) = x.ok() {
+                updated(x);
+            }
+            Ok(())
+        }));
+        let r = w.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, x| {
+            if let Ok(x) = x.ok() {
+                removed(x);
+            }
+            Ok(())
+        }));
+        let d = done.map(|f| {
+            w.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
+                f();
+                Ok(())
+            }))
+        });
+        let ok = a.is_ok() && u.is_ok() && r.is_ok() && d.as_ref().is_none_or(|d| d.is_ok());
+        let watch = DevWatch { added: a.ok(), updated: u.ok(), removed: r.ok(), done: d.and_then(|d| d.ok()), w };
+        // On failure the watch is dropped here: handlers off again.
+        (ok && watch.w.Start().is_ok()).then_some(watch)
+    }
+}
+
+impl Drop for DevWatch {
+    fn drop(&mut self) {
+        let _ = self.w.Stop();
+        if let Some(t) = self.added {
+            let _ = self.w.RemoveAdded(t);
+        }
+        if let Some(t) = self.updated {
+            let _ = self.w.RemoveUpdated(t);
+        }
+        if let Some(t) = self.removed {
+            let _ = self.w.RemoveRemoved(t);
+        }
+        if let Some(t) = self.done {
+            let _ = self.w.RemoveEnumerationCompleted(t);
+        }
+    }
 }
 
 thread_local! {
     /// BT worker only.
-    static BT_WATCHER: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    static BT_WATCHER: RefCell<Option<DevWatch>> = const { RefCell::new(None) };
     /// BT worker only: the Bluetooth audio KS filters of this watch session (walking every
     /// endpoint's topology is the slow part of a publish).
     static BT_FILTERS: RefCell<Option<Vec<Filter>>> = const { RefCell::new(None) };
@@ -355,15 +419,37 @@ fn filter_matches(e: &Entry, f: &Filter) -> bool {
         }
     }
     // A2DP filter paths carry the device address ("…_AABBCCDDEEFF_C00000000#…").
-    let hex: String = e.address.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase();
-    hex.len() == 12 && f.id.to_ascii_uppercase().contains(&hex)
+    let hex = address_key(&e.address);
+    !hex.is_empty() && f.id.to_ascii_uppercase().contains(&hex)
+}
+
+/// The device's address as 12 upper-case hex digits ("" when unknown).
+pub(super) fn address_key(address: &str) -> String {
+    let hex: String = address.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_uppercase();
+    if hex.len() == 12 && hex != "000000000000" {
+        hex
+    } else {
+        String::new()
+    }
+}
+
+/// Two endpoints of the same physical device: same container id or same address. Never by
+/// name: two headsets of one model (or two "Unknown device"s) share it.
+fn same_device(a: &Entry, b: &Entry) -> bool {
+    let ka = a.container.filter(|g| *g != GUID::zeroed());
+    let kb = b.container.filter(|g| *g != GUID::zeroed());
+    if ka.is_some() && ka == kb {
+        return true;
+    }
+    let (aa, ab) = (address_key(&a.address), address_key(&b.address));
+    !aa.is_empty() && aa == ab
 }
 
 /// One row per physical device (classic + LE endpoints merged), connected first.
 fn devices_from(entries: &[Entry], filters: &[Filter]) -> Vec<BtDev> {
     let mut sorted: Vec<&Entry> = entries.iter().collect();
     sorted.sort_by_key(|e| e.le);
-    let mut out: Vec<(Option<GUID>, BtDev)> = Vec::new();
+    let mut out: Vec<(&Entry, BtDev)> = Vec::new();
     for e in sorted {
         let dev = BtDev {
             id: e.id.clone(),
@@ -372,8 +458,7 @@ fn devices_from(entries: &[Entry], filters: &[Filter]) -> Vec<BtDev> {
             kind: kind_of(e),
             audio: filters.iter().any(|f| filter_matches(e, f)),
         };
-        let key = e.container.filter(|g| *g != GUID::zeroed());
-        if let Some((_, d)) = out.iter_mut().find(|(k, d)| (key.is_some() && *k == key) || d.name == dev.name) {
+        if let Some((_, d)) = out.iter_mut().find(|(first, _)| same_device(first, e)) {
             d.connected |= dev.connected;
             d.audio |= dev.audio;
             if d.kind == BtKind::Other {
@@ -381,7 +466,7 @@ fn devices_from(entries: &[Entry], filters: &[Filter]) -> Vec<BtDev> {
             }
             continue;
         }
-        out.push((key, dev));
+        out.push((e, dev));
     }
     let mut v: Vec<BtDev> = out.into_iter().map(|(_, d)| d).collect();
     v.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -389,12 +474,8 @@ fn devices_from(entries: &[Entry], filters: &[Filter]) -> Vec<BtDev> {
 }
 
 fn bt_publish() {
-    if BT_PUBLISH.swap(true, Ordering::AcqRel) {
-        return;
-    }
     let gen = BT_GEN.load(Ordering::Acquire);
-    BT.run(move || {
-        BT_PUBLISH.store(false, Ordering::Release);
+    coalesced(&BT_PUBLISH, &BT, move || {
         if BT_GEN.load(Ordering::Acquire) != gen {
             return;
         }
@@ -407,13 +488,7 @@ fn bt_publish() {
 pub fn bt_watch(on: bool) {
     let gen = BT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     BT.run(move || {
-        if let Some(w) = BT_WATCHER.with(|w| w.borrow_mut().take()) {
-            let _ = w.w.Stop();
-            let _ = w.w.RemoveAdded(w.tokens[0]);
-            let _ = w.w.RemoveUpdated(w.tokens[1]);
-            let _ = w.w.RemoveRemoved(w.tokens[2]);
-            let _ = w.w.RemoveEnumerationCompleted(w.tokens[3]);
-        }
+        drop(BT_WATCHER.with(|w| w.borrow_mut().take()));
         BT_READY.store(false, Ordering::Release);
         BT_LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // A new session reads the filters again (a device may have been paired meanwhile).
@@ -434,53 +509,49 @@ pub fn bt_watch(on: bool) {
             }
         };
         let live = move || BT_GEN.load(Ordering::Acquire) == gen;
-        let added = w.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
-            if let (true, Ok(info)) = (live(), info.ok()) {
-                if let Some(e) = entry(info) {
-                    let mut l = BT_LIST.lock().unwrap_or_else(|e| e.into_inner());
-                    l.retain(|x| x.id != e.id);
-                    l.push(e);
-                }
-                if BT_READY.load(Ordering::Acquire) {
-                    bt_publish();
-                }
-            }
-            Ok(())
-        }));
-        let updated = w.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
-            if let (true, Ok(u)) = (live(), u.ok()) {
-                let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
-                if let Some(e) = BT_LIST.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|e| e.id == id) {
-                    apply_update(e, u);
-                }
-                if BT_READY.load(Ordering::Acquire) {
-                    bt_publish();
-                }
-            }
-            Ok(())
-        }));
-        let removed = w.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
-            if let (true, Ok(u)) = (live(), u.ok()) {
-                let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
-                BT_LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
-                if BT_READY.load(Ordering::Acquire) {
-                    bt_publish();
-                }
-            }
-            Ok(())
-        }));
-        let done = w.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(move |_, _| {
-            if live() {
-                BT_READY.store(true, Ordering::Release);
+        let publish = || {
+            if BT_READY.load(Ordering::Acquire) {
                 bt_publish();
             }
-            Ok(())
-        }));
-        match (added, updated, removed, done) {
-            (Ok(a), Ok(b), Ok(c), Ok(d)) if w.Start().is_ok() => {
-                BT_WATCHER.with(|x| *x.borrow_mut() = Some(Watch { w, tokens: [a, b, c, d] }));
-            }
-            _ => post(Res::BtDevices(None)),
+        };
+        let watch = DevWatch::start(
+            w,
+            move |info| {
+                if live() {
+                    if let Some(e) = entry(info) {
+                        let mut l = BT_LIST.lock().unwrap_or_else(|e| e.into_inner());
+                        l.retain(|x| x.id != e.id);
+                        l.push(e);
+                    }
+                    publish();
+                }
+            },
+            move |u| {
+                if live() {
+                    let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
+                    if let Some(e) = BT_LIST.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|e| e.id == id) {
+                        apply_update(e, u);
+                    }
+                    publish();
+                }
+            },
+            move |u| {
+                if live() {
+                    let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
+                    BT_LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
+                    publish();
+                }
+            },
+            Some(Box::new(move || {
+                if live() {
+                    BT_READY.store(true, Ordering::Release);
+                    bt_publish();
+                }
+            })),
+        );
+        match watch {
+            Some(w) => BT_WATCHER.with(|x| *x.borrow_mut() = Some(w)),
+            None => post(Res::BtDevices(None)),
         }
     });
 }
@@ -490,8 +561,7 @@ pub fn bt_watch(on: bool) {
 pub fn device_ids(id: &str) -> Vec<String> {
     let l = BT_LIST.lock().unwrap_or_else(|e| e.into_inner());
     let Some(e) = l.iter().find(|e| e.id == id) else { return vec![id.to_string()] };
-    let key = e.container.filter(|g| *g != GUID::zeroed());
-    l.iter().filter(|x| x.id == e.id || (key.is_some() && x.container == key) || x.name == e.name).map(|x| x.id.clone()).collect()
+    l.iter().filter(|x| x.id == e.id || same_device(x, e)).map(|x| x.id.clone()).collect()
 }
 
 /// Connect (`true`) or disconnect a Bluetooth audio device -> `Res::BtOp` (request sent or
@@ -602,13 +672,7 @@ static OUT_QUERY: AtomicBool = AtomicBool::new(false);
 
 /// Read the active outputs (coalesced) -> `Res::Outputs`.
 pub fn outputs_read() {
-    if OUT_QUERY.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    AUDIO.run(|| {
-        OUT_QUERY.store(false, Ordering::Release);
-        post(Res::Outputs(outputs()));
-    });
+    coalesced(&OUT_QUERY, &AUDIO, || post(Res::Outputs(outputs())));
 }
 
 /// Make `id` the default output for all roles -> `Res::OutputSet` + `Res::Outputs`.
@@ -618,7 +682,12 @@ pub fn output_set(id: String) {
             match CoCreateInstance::<_, policy::IPolicyConfig>(&policy::CLSID_POLICY_CONFIG, None, CLSCTX_ALL) {
                 Ok(pc) => {
                     let w = HSTRING::from(id.as_str());
-                    [eConsole, eMultimedia, eCommunications].iter().fold(true, |ok, r| pc.SetDefaultEndpoint(PCWSTR(w.as_ptr()), *r).is_ok() && ok)
+                    // Every role is tried, even after a failure.
+                    let mut ok = true;
+                    for r in [eConsole, eMultimedia, eCommunications] {
+                        ok &= pc.SetDefaultEndpoint(PCWSTR(w.as_ptr()), r).is_ok();
+                    }
+                    ok
                 }
                 Err(_) => false,
             }
@@ -806,6 +875,7 @@ pub fn decode_art(r: &IRandomAccessStreamReference, size: u32) -> Option<Art> {
 // ---------------------------------------------------------------- read-only probe (--cc-render)
 
 /// What this PC really has, read without changing anything (for `aroot --cc-render`).
+#[cfg(aroot_dev)]
 pub struct Probe {
     pub bt: Option<Vec<BtDev>>,
     pub outputs: Vec<AudioOut>,
@@ -815,11 +885,9 @@ pub struct Probe {
 }
 
 /// Runs on its own MTA thread and waits for it (CLI only, never in the running shell).
+#[cfg(aroot_dev)]
 pub fn probe() -> Probe {
-    let t = std::thread::spawn(|| {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+    let t = super::spawn_com("aroot-probe", false, || {
         let mut log = String::new();
         let bt = bt_selector().and_then(|aqs| {
             log.push_str(&format!("bluetooth selector: {aqs}\n"));
@@ -863,5 +931,40 @@ pub fn probe() -> Probe {
         log.push_str(&format!("focus supported: {:?}, active: {focus:?}\n", FocusSessionManager::IsSupported()));
         Probe { bt, outputs, hotspot, focus, log }
     });
-    t.join().unwrap_or_else(|_| Probe { bt: None, outputs: Vec::new(), hotspot: Hotspot::default(), focus: None, log: "probe thread panicked\n".into() })
+    t.ok().and_then(|t| t.join().ok()).unwrap_or_else(|| Probe { bt: None, outputs: Vec::new(), hotspot: Hotspot::default(), focus: None, log: "probe thread panicked\n".into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(id: &str, name: &str, le: bool, address: &str, container: Option<u128>) -> Entry {
+        Entry {
+            id: id.into(),
+            name: name.into(),
+            connected: false,
+            le,
+            address: address.into(),
+            container: container.map(GUID::from_u128),
+            major: 0,
+            minor: 0,
+            appearance: 0,
+        }
+    }
+
+    #[test]
+    fn same_name_is_not_the_same_device() {
+        // Two headsets of one model: two rows, and forgetting one leaves the other.
+        let l = vec![ep("a", "WH-1000XM4", false, "aa:bb:cc:dd:ee:01", Some(1)), ep("b", "WH-1000XM4", false, "aa:bb:cc:dd:ee:02", Some(2))];
+        assert_eq!(devices_from(&l, &[]).len(), 2);
+        assert!(!same_device(&l[0], &l[1]));
+        // Classic + LE endpoints of one device: by container, or by address.
+        let l = vec![ep("a", "Buds", false, "aa:bb:cc:dd:ee:01", Some(7)), ep("b", "Buds LE", true, "11:22:33:44:55:66", Some(7))];
+        assert_eq!(devices_from(&l, &[]).len(), 1);
+        let l = vec![ep("a", "Pad", false, "aa:bb:cc:dd:ee:01", None), ep("b", "Pad", true, "AABBCCDDEE01", None)];
+        assert_eq!(devices_from(&l, &[]).len(), 1);
+        // Nothing known but the name: kept apart.
+        let l = vec![ep("a", "Unknown device", false, "", None), ep("b", "Unknown device", false, "", Some(0))];
+        assert_eq!(devices_from(&l, &[]).len(), 2);
+    }
 }

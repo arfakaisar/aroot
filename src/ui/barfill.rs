@@ -14,7 +14,6 @@
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// How far (px) a window's top may sit from the bar's bottom and still count as touching it.
@@ -171,42 +170,7 @@ pub fn fits_appearance(cols: &[Rgba], dark: bool) -> bool {
 
 /// One screen row (`w` px from `x`, at `y`) as sRGB bytes.
 pub fn sample_row(x: i32, y: i32, w: i32) -> Option<Vec<[u8; 3]>> {
-    if w <= 0 {
-        return None;
-    }
-    unsafe {
-        let screen = GetDC(None);
-        if screen.is_invalid() {
-            return None;
-        }
-        let mem = CreateCompatibleDC(Some(screen));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -1,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let mut out = None;
-        if let Ok(bmp) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            let old = SelectObject(mem, bmp.into());
-            if BitBlt(mem, 0, 0, w, 1, Some(screen), x, y, SRCCOPY).is_ok() && !bits.is_null() {
-                let px = std::slice::from_raw_parts(bits as *const u8, w as usize * 4);
-                out = Some(px.chunks_exact(4).map(|c| [c[2], c[1], c[0]]).collect());
-            }
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp.into());
-        }
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        out
-    }
+    crate::ui::gfx::read_screen(x, y, w, 1, false, |px| px.iter().map(|&p| [(p >> 16) as u8, (p >> 8) as u8, p as u8]).collect())
 }
 
 /// The colours of one window's columns `x0..x1` from the sampled row (monitor-relative `px`).
@@ -267,11 +231,11 @@ pub fn span_colors(px: &[[u8; 3]], sp: &Span, radius: i32) -> Vec<Rgba> {
                 pre[i + 1][k] = pre[i][k] + row[i][k];
             }
         }
-        for i in 0..n {
+        for (i, px) in row.iter_mut().enumerate() {
             let (lo, hi) = (i.saturating_sub(r), (i + r + 1).min(n));
             let c = (hi - lo) as f32;
             for k in 0..3 {
-                row[i][k] = (pre[hi][k] - pre[lo][k]) / c;
+                px[k] = (pre[hi][k] - pre[lo][k]) / c;
             }
         }
     }
@@ -280,8 +244,7 @@ pub fn span_colors(px: &[[u8; 3]], sp: &Span, radius: i32) -> Vec<Rgba> {
 
 /// Relative luminance (WCAG) of an sRGB colour.
 pub fn luminance(c: &Rgba) -> f32 {
-    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    crate::ui::appearance::luminance(c[0], c[1], c[2])
 }
 
 #[cfg(test)]

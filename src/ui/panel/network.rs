@@ -1,0 +1,112 @@
+//! The Wi‑Fi network list (the Wi‑Fi panel and the Control Center's Wi‑Fi view).
+
+use super::*;
+
+impl Panel {
+    pub(super) fn build_wifi(&mut self) -> (f32, f32) {
+        let s = self.s;
+        let w = 300.0;
+        let (p, wr) = (14.0 * s, w * s - 14.0 * s);
+        let mut y = 10.0 * s;
+        self.text(rf(p, y, wr, y + 30.0 * s), "Wi‑Fi", Font::Title, false, Align::Left);
+        if self.wifi.present {
+            let sh = 22.0 * s;
+            let cy = y + 15.0 * s;
+            let pending = self.wifi_pending.is_some();
+            self.els.push(El::Switch { r: rf(wr - 38.0 * s, cy - sh / 2.0, wr, cy + sh / 2.0), on: self.wifi.radio_on, id: A_WIFI, pending });
+        }
+        y += 34.0 * s;
+        // A password / Join Other Network sheet takes the list's place (macOS).
+        if self.wfx.sheet.is_some() {
+            return (w, self.sheet_layout(y, w));
+        }
+        y = self.wifi_list(y, w);
+        y += 4.0 * s;
+        self.els.push(El::Sep(p, wr, y));
+        y += 6.0 * s;
+        y = self.row(y, w, G_GEAR, "Wi‑Fi Settings…", A_WIFI_SETTINGS);
+        (w, y + 8.0 * s)
+    }
+
+    /// The network list (Wi‑Fi panel and the Control Center's Wi‑Fi view).
+    pub(super) fn wifi_list(&mut self, mut y: f32, w: f32) -> f32 {
+        let s = self.s;
+        let (p, wr) = (14.0 * s, w * s - 14.0 * s);
+        if !self.wifi.present {
+            let msg = if self.wifi_loaded { "No Wi‑Fi adapter" } else { "Loading…" };
+            self.text(rf(p, y, wr, y + 18.0 * s), msg, Font::Small, true, Align::Left);
+            y += 22.0 * s;
+        } else if self.wifi.radio_on {
+            let nets = self.wifi.nets.clone();
+            if let Some(c) = nets.iter().find(|n| n.connected) {
+                self.text(rf(p, y, wr, y + 16.0 * s), "Connected Network", Font::SmallBold, true, Align::Left);
+                y += 19.0 * s;
+                y = self.net_row(y, w, c, true, 0);
+                // Opened with Alt (Option-click): the connection details.
+                y = self.wifi_details(y, w);
+            }
+            let others: Vec<&WifiNet> = nets.iter().filter(|n| !n.connected).take(8).collect();
+            if !others.is_empty() {
+                y += 4.0 * s;
+                self.text(rf(p, y, wr, y + 16.0 * s), "Other Networks", Font::SmallBold, true, Align::Left);
+                y += 19.0 * s;
+                for n in others {
+                    let id = A_NET + self.net_rows.len() as u32;
+                    self.net_rows.push(n.ssid.clone());
+                    y = self.net_row(y, w, n, false, id);
+                }
+            } else if nets.is_empty() {
+                let msg = if self.wifi.scanning || !self.wifi_loaded { "Searching for networks…" } else { "No networks found" };
+                self.text(rf(p, y, wr, y + 18.0 * s), msg, Font::Small, true, Align::Left);
+                y += 22.0 * s;
+            }
+            // Join Other Network (hidden networks), in aroot's own sheet.
+            y = self.wifi_other_row(y, w, A_WIN_NETS);
+        } else {
+            self.text(rf(p, y, wr, y + 18.0 * s), "Wi‑Fi is off", Font::Small, true, Align::Left);
+            y += 22.0 * s;
+        }
+        y
+    }
+
+    /// `on` = the connected network (gets a Disconnect button; the row itself does nothing,
+    /// like macOS). Other rows connect on click (`id`).
+    pub(super) fn net_row(&mut self, y: f32, w: f32, n: &WifiNet, on: bool, id: u32) -> f32 {
+        let s = self.s;
+        let (p, wr) = (14.0 * s, w * s - 14.0 * s);
+        let h = 34.0 * s;
+        let bw = 78.0 * s;
+        // Right-click on a saved network: Auto-Join / Forget This Network.
+        self.wfx.rows.push((rf(6.0 * s, y, w * s - 6.0 * s, y + h), n.profile.clone()));
+        if on {
+            self.els.push(El::Row { r: rf(wr - bw, y + 5.0 * s, wr + 6.0 * s, y + h - 5.0 * s), id: A_DISCONNECT });
+            self.text(rf(wr - bw, y, wr + 6.0 * s, y + h), "Disconnect", Font::Small, true, Align::Center);
+        } else {
+            self.els.push(El::Row { r: rf(6.0 * s, y, w * s - 6.0 * s, y + h), id });
+        }
+        let d = 26.0 * s;
+        let bars = if n.signal >= 67 { 3 } else if n.signal >= 34 { 2 } else { 1 };
+        self.els.push(El::Circle { r: rf(p, y + (h - d) / 2.0, p + d, y + (h + d) / 2.0), ch: G_WIFI, on, flat: false, wifi: Some(bars), id: 0, pending: false });
+        let f = if on { Font::BodyBold } else { Font::Body };
+        let status = match (&self.connecting, &self.connect_failed) {
+            (Some((c, _)), _) if *c == n.ssid => Some("Connecting…"),
+            (_, Some(c)) if *c == n.ssid => Some("Couldn’t connect"),
+            _ => None,
+        };
+        let tx = p + d + 10.0 * s;
+        let right = if on { wr - bw - 6.0 * s } else { wr - 22.0 * s };
+        match status {
+            Some(st) => {
+                self.text(rf(tx, y + 2.0 * s, right, y + h / 2.0 + 3.0 * s), n.ssid.clone(), f, false, Align::Left);
+                self.text(rf(tx, y + h / 2.0 + 1.0 * s, right, y + h - 2.0 * s), st, Font::Tiny, true, Align::Left);
+            }
+            None => self.text(rf(tx, y, right, y + h), n.ssid.clone(), f, false, Align::Left),
+        }
+        if status == Some("Connecting…") {
+            self.els.push(El::Wifi(wifi::WEl::Spinner { r: rf(wr - 16.0 * s, y, wr, y + h) }));
+        } else if n.secure && !on {
+            self.glyph(rf(wr - 16.0 * s, y, wr, y + h), G_LOCK, 12.0 * s, true);
+        }
+        y + h
+    }
+}

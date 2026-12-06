@@ -7,8 +7,9 @@ Each blob is compiled with d3dcompiler_47.dll's D3DCompile, with exactly the ent
 targets and flags the Rust code uses at runtime (no source name, no macros, no include handler,
 D3DCOMPILE_OPTIMIZATION_LEVEL3), so it is byte for byte what the runtime compile would give.
 Next to the blobs, `<module>.fnv` holds the FNV-1a 64 hash of the SHADER source they were built
-from. The Rust code uses the blobs only while that hash matches its current SHADER string; an
-edited shader without regenerated blobs falls back to the runtime compile, so it never breaks.
+from. The Rust code uses the blobs only while that hash matches its current SHADER string. An
+edited shader without regenerated blobs falls back to the runtime compile in debug builds; a
+release build stops with a compile-time error until this script has been run.
 """
 
 import ctypes

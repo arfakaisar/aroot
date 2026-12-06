@@ -33,39 +33,12 @@ fn main() {
     if features::ipc::run_cli(&args) {
         return;
     }
-    if let Some(i) = args.iter().position(|a| a == "--menus-render") {
-        // Off-screen check of an app's menus: PNGs only, no window, no running instance touched.
-        // --menus-render <dir> <exe|desktop|mirror-sample> [dark]
-        let out = args.get(i + 1).cloned().unwrap_or_else(|| "menus".into());
-        let exe = args.get(i + 2).cloned().unwrap_or_else(|| "chrome.exe".into());
-        app::render_menus(&out, &exe, args.iter().any(|a| a == "dark"));
+    // Developer tooling: off-screen renders, benches, menu and tray checks.
+    if dev_command(&args) {
         return;
     }
     if args.iter().any(|a| a == "--restore-taskbar") {
         shell::restore_taskbar();
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--cc-render") {
-        // Check the Control Center by eye without touching the screen: every view is rendered
-        // to PNGs (no window, no taskbar change, no instance mutex, no setting changed) plus
-        // cc-report.txt with a read-only probe of this PC's devices. Default: %APPDATA%\aroot\shots.
-        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        let report = ui::panel::render_cc_shots(&dir);
-        let _ = std::fs::write(dir.join("cc-report.txt"), report);
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--wifi-render") {
-        // The Wi‑Fi sheets (password, enterprise, Join Other Network), menus and states as PNGs,
-        // plus sample profile XML: no window, no network joined, no profile saved.
-        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        let report = ui::panel::render_wifi_shots(&dir);
-        let _ = std::fs::write(dir.join("wifi-report.txt"), report);
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--panel") {
@@ -86,157 +59,6 @@ fn main() {
                 let _ = PostMessageW(Some(h), app::WM_APP_PANEL, WPARAM(w), LPARAM(0));
             }
         }
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--menu") {
-        // Open a menu in the running instance (for checking menus by eye):
-        // --menu logo|app|file|edit|view|window|help|menu<N>|dock|item<N> [row whose submenu to open]
-        // (file/edit/view = the front app's first three menus, window/help its last two,
-        // menu<N> = its Nth menu title)
-        let w = match args.get(i + 1).map(|s| s.as_str()) {
-            Some("logo") => 0,
-            Some("app") => 1,
-            Some("file") => 2,
-            Some("edit") => 3,
-            Some("view") => 4,
-            Some("window") => 5,
-            Some("help") => 6,
-            Some("dock") => 7,
-            Some("extra0") => 8,
-            Some("extra1") => 9,
-            Some("tray") => 10,
-            Some("strip") => 11,
-            Some(x) if x.starts_with("settings") => 20 + x[8..].parse::<usize>().unwrap_or(0).min(3),
-            Some(x) if x.starts_with("menu") => 40 + x[4..].parse::<usize>().unwrap_or(0).min(19),
-            Some(x) if x.starts_with("item") => 100 + x[4..].parse::<usize>().unwrap_or(0),
-            _ => 99,
-        };
-        let sub = args.get(i + 2).and_then(|s| s.parse::<isize>().ok()).map(|r| r + 1).unwrap_or(0);
-        let sub = sub | if args.iter().any(|a| a == "--peek") { 1 << 16 } else { 0 };
-        let sub = sub | if args.iter().any(|a| a == "--shot") { 1 << 17 } else { 0 };
-        let sub = sub | if args.iter().any(|a| a == "--alt") { 1 << 18 } else { 0 };
-        if let Some(h) = running_instance() {
-            unsafe {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                let _ = AllowSetForegroundWindow(pid);
-                let _ = PostMessageW(Some(h), app::WM_APP_MENU, WPARAM(w), LPARAM(sub));
-            }
-        }
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--tray-list" || a == "--tray-click" || a == "--menu-test") {
-        // Checks without touching the screen: list the hosted tray icons (to the log), send a
-        // click to one, or click a menu row in a menu shown off-screen (dry run, logged).
-        let arg = |k: usize| args.get(i + k).and_then(|s| s.parse::<isize>().ok()).unwrap_or(0);
-        let (op, lp) = match args[i].as_str() {
-            "--tray-list" => (1usize, 0isize),
-            "--tray-click" => {
-                let kind = match args.get(i + 2).map(|s| s.as_str()) {
-                    Some("right") => 3,
-                    Some("double") => 4,
-                    _ => 2,
-                };
-                (kind, arg(1))
-            }
-            _ => {
-                let menu = match args.get(i + 1).map(|s| s.as_str()) {
-                    Some("logo") => 0,
-                    Some("app") => 1,
-                    Some("file") => 2,
-                    Some("edit") => 3,
-                    Some("view") => 4,
-                    Some("window") => 5,
-                    Some("help") => 6,
-                    Some("dock") => 7,
-                    Some("extra0") => 8,
-                    Some("extra1") => 9,
-                    Some("tray") => 10,
-                    Some(x) if x.starts_with("menu") => 40 + x[4..].parse::<isize>().unwrap_or(0).min(19),
-                    Some(x) if x.starts_with("item") => 100 + x[4..].parse::<isize>().unwrap_or(0),
-                    _ => 99,
-                };
-                let row = arg(2);
-                let sub = args.get(i + 3).and_then(|s| s.parse::<isize>().ok()).map(|r| r + 1).unwrap_or(0);
-                (5, (menu << 16) | (row << 8) | sub)
-            }
-        };
-        if let Some(h) = running_instance() {
-            unsafe {
-                let _ = PostMessageW(Some(h), app::WM_APP_TEST, WPARAM(op), LPARAM(lp));
-            }
-        }
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--spotlight-render") {
-        // Check Spotlight by eye without showing anything: `--spotlight-render <dir> [query...]`
-        // writes PNGs (empty, each query, calculator; light + dark) and spotlight-render.txt.
-        let dir = args.get(i + 1).cloned().unwrap_or_else(|| config::dir().join("shots").to_string_lossy().into_owned());
-        let queries: Vec<String> = args.iter().skip(i + 2).cloned().collect();
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        ui::spotlight::render_png(std::path::Path::new(&dir), &queries);
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--dialog-render") {
-        // Check the Apple-menu dialogs by eye without showing anything: `--dialog-render <dir>`
-        // writes PNGs (alerts, About This PC, Force Quit; light + dark, scale 1.5) and
-        // dialog-render.txt. No window, no instance touched, nothing shut down or ended.
-        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        ui::dialog::render_png(&dir);
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--glass-peek" || a == "--liquid-peek") {
-        // Hidden test flag: `--glass-peek <dir> [scale]` shows sample glass for ~0.4 s near the
-        // bottom-left corner (only after 5 s without input; no focus, no input) and saves a
-        // screen grab of it plus glass-peek.txt. The running instance is not touched.
-        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        let scale = args.get(i + 2).and_then(|a| a.parse::<f32>().ok());
-        let report = ui::glasslab::peek(&dir, scale, args[i] == "--liquid-peek");
-        let _ = std::fs::write(dir.join("glass-peek.txt"), report);
-        // Capture / composition threads must not keep the process alive.
-        std::process::exit(0);
-    }
-    if let Some(i) = args.iter().position(|a| a == "--liquid-bench") {
-        // Test only: the liquid glass's cost while something animates under it / away from it.
-        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        let report = ui::glasslab::bench(&dir);
-        let _ = std::fs::write(dir.join("liquid-bench.txt"), report);
-        std::process::exit(0);
-    }
-    if args.iter().any(|a| a == "--dock-bench") {
-        // Off-screen: the cost of one dock magnification frame (no window shown).
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        let report = ui::dock::bench();
-        let _ = std::fs::create_dir_all(config::dir().join("shots"));
-        let _ = std::fs::write(config::dir().join("shots").join("dock-bench.txt"), report);
-        return;
-    }
-    if let Some(i) = args.iter().position(|a| a == "--lens-render") {
-        // Check the dock's liquid edge by eye: `--lens-render <dir>` bakes it from this PC's
-        // wallpaper at scale 1.0/1.25/1.5 and writes PNGs + lens-report.txt. No window.
-        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        }
-        ui::lens::render_png(&dir);
         return;
     }
     if args.iter().any(|a| a == "--screenshot") {
@@ -345,4 +167,196 @@ unsafe extern "system" fn crash_cleanup(info: *mut core::ffi::c_void) -> u32 {
     }
     shell::emergency_restore();
     0
+}
+
+// ---------------------------------------------------------------- developer tooling
+
+/// The published build has no developer flags.
+#[cfg(not(aroot_dev))]
+fn dev_command(_args: &[String]) -> bool {
+    false
+}
+
+#[cfg(aroot_dev)]
+/// Developer and test flags (renders, benches, `--menu`, `--menu-test`, `--tray-*`). true = handled
+/// (the process ends).
+fn dev_command(args: &[String]) -> bool {
+    if let Some(i) = args.iter().position(|a| a == "--menus-render") {
+        // Off-screen check of an app's menus: PNGs only, no window, no running instance touched.
+        // --menus-render <dir> <exe|desktop|mirror-sample> [dark]
+        let out = args.get(i + 1).cloned().unwrap_or_else(|| "menus".into());
+        let exe = args.get(i + 2).cloned().unwrap_or_else(|| "chrome.exe".into());
+        app::render_menus(&out, &exe, args.iter().any(|a| a == "dark"));
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--cc-render") {
+        // Check the Control Center by eye without touching the screen: every view is rendered
+        // to PNGs (no window, no taskbar change, no instance mutex, no setting changed) plus
+        // cc-report.txt with a read-only probe of this PC's devices. Default: %APPDATA%\aroot\shots.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = ui::panel::render_cc_shots(&dir);
+        let _ = std::fs::write(dir.join("cc-report.txt"), report);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--wifi-render") {
+        // The Wi‑Fi sheets (password, enterprise, Join Other Network), menus and states as PNGs,
+        // plus sample profile XML: no window, no network joined, no profile saved.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = ui::panel::render_wifi_shots(&dir);
+        let _ = std::fs::write(dir.join("wifi-report.txt"), report);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--menu") {
+        // Open a menu in the running instance (for checking menus by eye):
+        // --menu logo|app|file|edit|view|window|help|menu<N>|dock|item<N> [row whose submenu to open]
+        // (file/edit/view = the front app's first three menus, window/help its last two,
+        // menu<N> = its Nth menu title)
+        let w = menu_code(args.get(i + 1).map(|s| s.as_str()));
+        let sub = args.get(i + 2).and_then(|s| s.parse::<isize>().ok()).map(|r| r + 1).unwrap_or(0);
+        let sub = sub | if args.iter().any(|a| a == "--peek") { 1 << 16 } else { 0 };
+        let sub = sub | if args.iter().any(|a| a == "--shot") { 1 << 17 } else { 0 };
+        let sub = sub | if args.iter().any(|a| a == "--alt") { 1 << 18 } else { 0 };
+        if let Some(h) = running_instance() {
+            unsafe {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(h), app::WM_APP_MENU, WPARAM(w), LPARAM(sub));
+            }
+        }
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--tray-list" || a == "--tray-click" || a == "--menu-test") {
+        // Checks without touching the screen: list the hosted tray icons (to the log), send a
+        // click to one, or click a menu row in a menu shown off-screen (dry run, logged).
+        let arg = |k: usize| args.get(i + k).and_then(|s| s.parse::<isize>().ok()).unwrap_or(0);
+        let (op, lp) = match args[i].as_str() {
+            "--tray-list" => (1usize, 0isize),
+            "--tray-click" => {
+                let kind = match args.get(i + 2).map(|s| s.as_str()) {
+                    Some("right") => 3,
+                    Some("double") => 4,
+                    _ => 2,
+                };
+                (kind, arg(1))
+            }
+            _ => {
+                let menu = menu_code(args.get(i + 1).map(|s| s.as_str())) as isize;
+                let row = arg(2);
+                let sub = args.get(i + 3).and_then(|s| s.parse::<isize>().ok()).map(|r| r + 1).unwrap_or(0);
+                (5, (menu << 16) | (row << 8) | sub)
+            }
+        };
+        if let Some(h) = running_instance() {
+            unsafe {
+                let _ = PostMessageW(Some(h), app::WM_APP_TEST, WPARAM(op), LPARAM(lp));
+            }
+        }
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--spotlight-render") {
+        // Check Spotlight by eye without showing anything: `--spotlight-render <dir> [query...]`
+        // writes PNGs (empty, each query, calculator; light + dark) and spotlight-render.txt.
+        let dir = args.get(i + 1).cloned().unwrap_or_else(|| config::dir().join("shots").to_string_lossy().into_owned());
+        let queries: Vec<String> = args.iter().skip(i + 2).cloned().collect();
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::spotlight::render_png(std::path::Path::new(&dir), &queries);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--dialog-render") {
+        // Check the Apple-menu dialogs by eye without showing anything: `--dialog-render <dir>`
+        // writes PNGs (alerts, About This PC, Force Quit; light + dark, scale 1.5) and
+        // dialog-render.txt. No window, no instance touched, nothing shut down or ended.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::dialog::render_png(&dir);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--glass-peek" || a == "--liquid-peek") {
+        // Hidden test flag: `--glass-peek <dir> [scale]` shows sample glass for ~0.4 s near the
+        // bottom-left corner (only after 5 s without input; no focus, no input) and saves a
+        // screen grab of it plus glass-peek.txt. The running instance is not touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let scale = args.get(i + 2).and_then(|a| a.parse::<f32>().ok());
+        let report = ui::glasslab::peek(&dir, scale, args[i] == "--liquid-peek");
+        let _ = std::fs::write(dir.join("glass-peek.txt"), report);
+        // Capture / composition threads must not keep the process alive.
+        std::process::exit(0);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--liquid-bench") {
+        // Test only: the liquid glass's cost while something animates under it / away from it.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = ui::glasslab::bench(&dir);
+        let _ = std::fs::write(dir.join("liquid-bench.txt"), report);
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--dock-bench") {
+        // Off-screen: the cost of one dock magnification frame (no window shown).
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = ui::dock::bench();
+        let _ = std::fs::create_dir_all(config::dir().join("shots"));
+        let _ = std::fs::write(config::dir().join("shots").join("dock-bench.txt"), report);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--lens-render") {
+        // Check the dock's liquid edge by eye: `--lens-render <dir>` bakes it from this PC's
+        // wallpaper at scale 1.0/1.25/1.5 and writes PNGs + lens-report.txt. No window.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::lens::render_png(&dir);
+        return true;
+    }
+    false
+}
+
+#[cfg(aroot_dev)]
+/// A menu's code for `--menu` / `--menu-test` (see `App::cli_menu`):
+/// logo|app|file|edit|view|window|help|dock|extra0|extra1|tray|strip|settings<N>|menu<N>|item<N>
+/// (file/edit/view = the front app's first three menus, window/help its last two, menu<N> = its
+/// Nth menu title, item<N> = the Nth dock icon). Unknown: 99 (no menu).
+fn menu_code(name: Option<&str>) -> usize {
+    let num = |x: &str| x.parse::<usize>().unwrap_or(0);
+    match name {
+        Some("logo") => 0,
+        Some("app") => 1,
+        Some("file") => 2,
+        Some("edit") => 3,
+        Some("view") => 4,
+        Some("window") => 5,
+        Some("help") => 6,
+        Some("dock") => 7,
+        Some("extra0") => 8,
+        Some("extra1") => 9,
+        Some("tray") => 10,
+        Some("strip") => 11,
+        Some(x) if x.starts_with("settings") => 20 + num(&x[8..]).min(3),
+        Some(x) if x.starts_with("menu") => 40 + num(&x[4..]).min(19),
+        Some(x) if x.starts_with("item") => 100 + num(&x[4..]),
+        _ => 99,
+    }
 }

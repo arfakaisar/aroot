@@ -10,6 +10,9 @@
 /// Menu commands from here up belong to the extension.
 pub const CMD_EXT_BASE: u32 = 5100;
 
+/// The extension's menu bar item: its text and an optional coloured dot (r, g, b).
+pub type BarItem = (String, Option<(f32, f32, f32)>);
+
 #[cfg(aroot_local)]
 #[path = "local/mod.rs"]
 mod imp;
@@ -35,7 +38,7 @@ mod imp {
             false
         }
         /// The extension's menu bar item: text and an optional coloured dot.
-        pub fn bar_item(&self, _s: &Settings) -> Option<(String, Option<(f32, f32, f32)>)> {
+        pub fn bar_item(&self, _s: &Settings) -> Option<super::BarItem> {
             None
         }
         /// The menu of that item; `projects` = the Projects submenu rows, `tail` = the common

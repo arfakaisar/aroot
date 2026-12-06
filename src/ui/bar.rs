@@ -348,6 +348,7 @@ impl Bar {
         changed
     }
 
+    #[cfg(aroot_dev)]
     /// Render into the bar's surface only (no window is shown) and save it as a PNG
     /// (`aroot --menus-render`).
     pub fn snapshot(&mut self, g: &Gfx, pal: &Palette, path: &std::path::Path) -> Result<()> {
@@ -361,6 +362,7 @@ impl Bar {
     }
 
     /// Every laid-out segment as screen x ranges (demo scripts point at them).
+    #[cfg(aroot_dev)]
     pub fn seg_list(&self) -> String {
         self.segs.iter().map(|(s, a, b)| format!("{s:?}={}..{}", self.x + *a as i32, self.x + *b as i32)).collect::<Vec<_>>().join(" ")
     }
@@ -859,6 +861,7 @@ unsafe fn g_factory(rt: &ID2D1RenderTarget) -> windows::core::Result<ID2D1Factor
     rt.GetFactory()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_wifi(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32, bars: u8, c: D2D1_COLOR_F) {
     let base = cy + 5.5 * s;
     let dim = with_a(c, c.a * 0.30);

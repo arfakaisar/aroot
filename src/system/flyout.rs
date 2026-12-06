@@ -217,7 +217,7 @@ impl Flyouts {
             return true;
         }
         let moved = window_rect(hwnd).map(|r| r != self.last_wr).unwrap_or(true);
-        moved || self.ticks % 3 == 0
+        moved || self.ticks.is_multiple_of(3)
     }
 
     /// Advance the schedule. Returns the delay until the next tick, or None = stop following.

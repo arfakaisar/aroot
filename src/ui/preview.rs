@@ -100,6 +100,7 @@ impl Preview {
 
     /// Show the card for `windows` above the dock: centered on `cx`, bottom edge at `bottom`.
     /// Returns false when nothing could be previewed.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(&mut self, g: &Gfx, pal: &Palette, key: &str, windows: &[HWND], cx: i32, bottom: i32, mon: RECT, s: f32) -> bool {
         self.release();
         self.s = s;
@@ -241,8 +242,7 @@ impl Preview {
             return false;
         }
         let (a, running) = fade_alpha(self.fade);
-        self.host.set_opacity(a);
-        Surface::set_alpha(self.fg, (a * 255.0) as u8);
+        crate::ui::widgets::fade::apply(&self.host, self.fg, a);
         self.place_thumbs(a);
         if !running {
             self.fade = None;
@@ -267,7 +267,6 @@ impl Preview {
                 opacity: (alpha.clamp(0.0, 1.0) * 255.0) as u8,
                 fVisible: true.into(),
                 fSourceClientAreaOnly: false.into(),
-                ..Default::default()
             };
             unsafe {
                 let _ = DwmUpdateThumbnailProperties(e.thumb, &props);
@@ -384,6 +383,12 @@ impl Preview {
 
 /// The part of a window's DWM thumbnail that is actually visible on screen: its extended frame
 /// bounds, so the invisible resize borders don't show as black edges. `sz` = thumbnail source size.
+///
+/// As in the genie's `place_thumb`: the source rect counts from the window rect's corner
+/// (invisible borders included) in the thumbnail's own pixels. Its size is the visible frame's
+/// on Win11 (or the window rect's): one screen pixel is one source pixel then; only a
+/// DPI-scaled app has a smaller source (scale by size / frame). Scaling by size / window rect
+/// stretched the copy ~2%, and clamping to the size cut the far edge.
 fn visible_source(h: HWND, sz: SIZE) -> RECT {
     let full = RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy };
     unsafe {
@@ -406,17 +411,22 @@ fn visible_source(h: HWND, sz: SIZE) -> RECT {
                 return full;
             }
             let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-            if ww <= 0 || wh <= 0 {
+            let (fw, fh) = (fr.right - fr.left, fr.bottom - fr.top);
+            if ww <= 0 || wh <= 0 || fw <= 0 || fh <= 0 {
                 return full;
             }
-            // The thumbnail source may be at another scale than the window rect (DPI virtualization).
-            let (kx, ky) = (sz.cx as f32 / ww as f32, sz.cy as f32 / wh as f32);
-            (
+            let near = |a: i32, b: i32| (a - b).abs() <= 1;
+            let one = (near(sz.cx, fw) && near(sz.cy, fh)) || (near(sz.cx, ww) && near(sz.cy, wh));
+            let (kx, ky) = if one { (1.0, 1.0) } else { (sz.cx as f32 / fw as f32, sz.cy as f32 / fh as f32) };
+            let r = (
                 ((fr.left - wr.left) as f32 * kx).round() as i32,
                 ((fr.top - wr.top) as f32 * ky).round() as i32,
                 ((fr.right - wr.left) as f32 * kx).round() as i32,
                 ((fr.bottom - wr.top) as f32 * ky).round() as i32,
-            )
+            );
+            // (Not clamped to the reported size: it counts from the frame, the rect from the window.)
+            let r = RECT { left: r.0.max(0), top: r.1.max(0), right: r.2, bottom: r.3 };
+            return if r.right - r.left < 8 || r.bottom - r.top < 8 { full } else { r };
         };
         let r = RECT { left: l.max(0), top: t.max(0), right: r.min(sz.cx), bottom: b.min(sz.cy) };
         if r.right - r.left < 8 || r.bottom - r.top < 8 {

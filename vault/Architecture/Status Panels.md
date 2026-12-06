@@ -3,7 +3,7 @@ tags: [architecture, ui]
 ---
 # Status Panels
 
-`src/ui/panel.rs` — one `Panel` (bg + fg window pair) that rebuilds its element list per kind.
+`src/ui/panel/` — one `Panel` (bg + fg window pair) that rebuilds its element list per kind.
 
 | Kind | Width (DIP) | Contents |
 |---|---|---|

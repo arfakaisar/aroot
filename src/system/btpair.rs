@@ -27,8 +27,8 @@ use windows::Devices::Enumeration::{
 use windows::Foundation::{Deferral, TypedEventHandler};
 use windows_collections::IIterable;
 
-use super::controls::{post, wait, Res, Worker};
-use super::devices::{kind_for, lookup, pv_bool, pv_u32, BtKind, BT};
+use super::controls::{coalesced, post, wait, Res, Worker};
+use super::devices::{address_key, kind_for, lookup, pv_bool, pv_u32, BtKind, DevWatch, BT};
 
 /// Pairing / unpairing requests (no state of its own: exits when idle). Discovery shares the
 /// paired-device worker (`devices::BT`): both only start or stop a watcher.
@@ -102,6 +102,8 @@ struct Entry {
     name: String,
     le: bool,
     container: Option<GUID>,
+    /// "aa:bb:cc:dd:ee:ff" ("" when not read).
+    address: String,
     major: u32,
     minor: u32,
     appearance: u32,
@@ -113,6 +115,7 @@ struct Entry {
 const P_PAIRED: &str = "System.Devices.Aep.IsPaired";
 const P_CANPAIR: &str = "System.Devices.Aep.CanPair";
 const P_CONTAINER: &str = "System.Devices.Aep.ContainerId";
+const P_ADDRESS: &str = "System.Devices.Aep.DeviceAddress";
 const P_MAJOR: &str = "System.Devices.Aep.Bluetooth.Cod.Major";
 const P_MINOR: &str = "System.Devices.Aep.Bluetooth.Cod.Minor";
 const P_APPEARANCE: &str = "System.Devices.Aep.Bluetooth.Le.Appearance";
@@ -124,14 +127,9 @@ static GEN: AtomicU32 = AtomicU32::new(0);
 /// A publish is already queued (inquiry results come in bursts).
 static PUBLISH: AtomicBool = AtomicBool::new(false);
 
-struct Watch {
-    w: DeviceWatcher,
-    tokens: [i64; 3],
-}
-
 thread_local! {
     /// BT worker only.
-    static WATCHER: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    static WATCHER: RefCell<Option<DevWatch>> = const { RefCell::new(None) };
 }
 
 /// Discovery is running (BT worker only): the worker must not exit idle meanwhile.
@@ -140,7 +138,7 @@ pub(super) fn scanning() -> bool {
 }
 
 fn props(full: bool) -> IIterable<HSTRING> {
-    let all: &[&str] = if full { &[P_PAIRED, P_CANPAIR, P_CONTAINER, P_MAJOR, P_MINOR, P_APPEARANCE, P_CONNECTABLE] } else { &[P_PAIRED, P_CONTAINER, P_MAJOR, P_MINOR] };
+    let all: &[&str] = if full { &[P_PAIRED, P_CANPAIR, P_CONTAINER, P_ADDRESS, P_MAJOR, P_MINOR, P_APPEARANCE, P_CONNECTABLE] } else { &[P_PAIRED, P_CONTAINER, P_MAJOR, P_MINOR] };
     let v: Vec<HSTRING> = all.iter().map(|s| HSTRING::from(*s)).collect();
     IIterable::from(v)
 }
@@ -162,6 +160,7 @@ fn entry(info: &DeviceInformation) -> Option<Entry> {
         le: id.starts_with("BluetoothLE"),
         name: info.Name().ok().map(|n| n.to_string()).unwrap_or_default(),
         container: lookup(&p, P_CONTAINER).and_then(|v| v.GetGuid().ok()),
+        address: lookup(&p, P_ADDRESS).and_then(|v| v.GetString().ok()).map(|s| s.to_string()).unwrap_or_default(),
         major: pv_u32(lookup(&p, P_MAJOR)).unwrap_or(0),
         minor: pv_u32(lookup(&p, P_MINOR)).unwrap_or(0),
         appearance: pv_u32(lookup(&p, P_APPEARANCE)).unwrap_or(0),
@@ -207,11 +206,13 @@ fn worth_showing(e: &Entry) -> bool {
 /// One row per physical device (a dual-mode device shows up as classic + LE), in discovery
 /// order so rows don't jump while the list grows.
 fn nearby_from(entries: &[Entry]) -> Vec<Nearby> {
-    let mut out: Vec<(Option<GUID>, bool, Nearby)> = Vec::new();
+    // Merged by container id or address, never by name (two speakers of one model are two rows).
+    let mut out: Vec<(Option<GUID>, String, bool, Nearby)> = Vec::new();
     for e in entries.iter().filter(|e| worth_showing(e)) {
         let key = e.container.filter(|g| *g != GUID::zeroed());
+        let addr = address_key(&e.address);
         let dev = Nearby { id: e.id.clone(), name: e.name.trim().to_string(), kind: kind_for(e.appearance, e.major, e.minor) };
-        if let Some((_, le, d)) = out.iter_mut().find(|(k, _, d)| (key.is_some() && *k == key) || d.name.eq_ignore_ascii_case(&dev.name)) {
+        if let Some((_, _, le, d)) = out.iter_mut().find(|(k, a, _, _)| (key.is_some() && *k == key) || (!addr.is_empty() && *a == addr)) {
             // Pair the classic endpoint of a dual-mode device (audio profiles live there).
             if *le && !e.le {
                 d.id = dev.id;
@@ -222,18 +223,14 @@ fn nearby_from(entries: &[Entry]) -> Vec<Nearby> {
             }
             continue;
         }
-        out.push((key, e.le, dev));
+        out.push((key, addr, e.le, dev));
     }
-    out.into_iter().map(|(_, _, d)| d).collect()
+    out.into_iter().map(|(_, _, _, d)| d).collect()
 }
 
 fn publish() {
-    if PUBLISH.swap(true, Ordering::AcqRel) {
-        return;
-    }
     let gen = GEN.load(Ordering::Acquire);
-    BT.run(move || {
-        PUBLISH.store(false, Ordering::Release);
+    coalesced(&PUBLISH, &BT, move || {
         if GEN.load(Ordering::Acquire) != gen {
             return;
         }
@@ -259,12 +256,7 @@ fn create_watcher() -> Option<DeviceWatcher> {
 pub fn scan(on: bool) {
     let gen = GEN.fetch_add(1, Ordering::AcqRel) + 1;
     BT.run(move || {
-        if let Some(w) = WATCHER.with(|w| w.borrow_mut().take()) {
-            let _ = w.w.Stop();
-            let _ = w.w.RemoveAdded(w.tokens[0]);
-            let _ = w.w.RemoveUpdated(w.tokens[1]);
-            let _ = w.w.RemoveRemoved(w.tokens[2]);
-        }
+        drop(WATCHER.with(|w| w.borrow_mut().take()));
         LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !on {
             return;
@@ -274,42 +266,41 @@ pub fn scan(on: bool) {
             return;
         };
         let live = move || GEN.load(Ordering::Acquire) == gen;
-        let added = w.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(move |_, info| {
-            if let (true, Ok(info)) = (live(), info.ok()) {
-                if let Some(e) = entry(info) {
-                    let mut l = LIST.lock().unwrap_or_else(|e| e.into_inner());
-                    match l.iter_mut().find(|x| x.id == e.id) {
-                        Some(x) => *x = e,
-                        None => l.push(e),
+        let watch = DevWatch::start(
+            w,
+            move |info| {
+                if live() {
+                    if let Some(e) = entry(info) {
+                        let mut l = LIST.lock().unwrap_or_else(|e| e.into_inner());
+                        match l.iter_mut().find(|x| x.id == e.id) {
+                            Some(x) => *x = e,
+                            None => l.push(e),
+                        }
                     }
+                    publish();
                 }
-                publish();
-            }
-            Ok(())
-        }));
-        let updated = w.Updated(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
-            if let (true, Ok(u)) = (live(), u.ok()) {
-                let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
-                if let Some(e) = LIST.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|e| e.id == id) {
-                    apply_update(e, u);
+            },
+            move |u| {
+                if live() {
+                    let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
+                    if let Some(e) = LIST.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|e| e.id == id) {
+                        apply_update(e, u);
+                    }
+                    publish();
                 }
-                publish();
-            }
-            Ok(())
-        }));
-        let removed = w.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(move |_, u| {
-            if let (true, Ok(u)) = (live(), u.ok()) {
-                let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
-                LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
-                publish();
-            }
-            Ok(())
-        }));
-        match (added, updated, removed) {
-            (Ok(a), Ok(b), Ok(c)) if w.Start().is_ok() => {
-                WATCHER.with(|x| *x.borrow_mut() = Some(Watch { w, tokens: [a, b, c] }));
-            }
-            _ => send(Event::Nearby(None)),
+            },
+            move |u| {
+                if live() {
+                    let id = u.Id().map(|s| s.to_string()).unwrap_or_default();
+                    LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.id != id);
+                    publish();
+                }
+            },
+            None,
+        );
+        match watch {
+            Some(w) => WATCHER.with(|x| *x.borrow_mut() = Some(w)),
+            None => send(Event::Nearby(None)),
         }
     });
 }
@@ -535,11 +526,9 @@ pub fn forget(ids: Vec<String>, key: String) {
 
 /// Discover for `ms` milliseconds (an inquiry; nothing is paired or connected) and return what
 /// the panel would list, plus a log. CLI only, on its own thread.
+#[cfg(aroot_dev)]
 pub fn probe(ms: u64) -> (Option<Vec<Nearby>>, String) {
-    let t = std::thread::spawn(move || {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
+    let t = super::spawn_com("aroot-probe", false, move || {
         let mut log = format!("nearby selector: {:?}\n", selector(true).map(|s| s.to_string()));
         let Some(w) = create_watcher() else {
             log.push_str("nearby: no watcher\n");
@@ -573,5 +562,5 @@ pub fn probe(ms: u64) -> (Option<Vec<Nearby>>, String) {
         log.push_str(&format!("nearby devices: {list:?}\n"));
         (Some(list), log)
     });
-    t.join().unwrap_or_else(|_| (None, "nearby probe panicked\n".into()))
+    t.ok().and_then(|t| t.join().ok()).unwrap_or_else(|| (None, "nearby probe panicked\n".into()))
 }

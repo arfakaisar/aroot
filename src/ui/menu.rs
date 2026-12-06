@@ -12,23 +12,24 @@
 //! - Opens with a short fade; a chosen row blinks once, then the menu fades out (macOS feel).
 //!
 //! Closes automatically when it loses focus (WM_ACTIVATE): no global mouse hook. If Windows
-//! refuses to make the menu the foreground window (foreground lock), a light 50 ms timer watches
-//! for an outside click or a focus change instead, only while open.
+//! refuses to make the menu the foreground window (foreground lock), a light timer watches for
+//! an outside click or a focus change instead, only while open (50 ms while the user is active,
+//! 500 ms after a few idle seconds: `WatchPace`).
 
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 use crate::ui::icons::Pixels;
+use crate::ui::widgets::fade::{self, Fade as Anim};
+use crate::ui::widgets::outside::OutsideWatch;
 
 /// Menu corner radius (DIP), shared by the glass and the blur.
 pub const MENU_RADIUS: f32 = 12.0;
@@ -40,8 +41,8 @@ const WATCH_TIMER: usize = 0x4D57;
 pub const TIMER_SUB: usize = 0x4D58;
 /// Auto-scroll while the pointer rests on a scroll arrow.
 pub const TIMER_SCROLL: usize = 0x4D59;
-/// Foreground window when the menu opened without getting the focus.
-static WATCH_FG: AtomicIsize = AtomicIsize::new(0);
+/// Watches for an outside click or a focus change while a menu is open without the focus.
+static WATCH: OutsideWatch = OutsideWatch::new(WM_APP_MENU_WATCH, WATCH_TIMER);
 
 /// Mark drawn in the leading column.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -224,13 +225,6 @@ pub enum MenuEvent {
     Switch(i32),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Anim {
-    None,
-    In(Instant),
-    Out(Instant),
-}
-
 const FADE_IN: f32 = 0.09;
 /// Switching between the menu bar's menus and status panels: the new one fades in this fast,
 /// every time (menus and panels alike).
@@ -360,7 +354,8 @@ impl Popup {
         // screen (HIG: truncate with an ellipsis, never clip).
         let max_label = ((mon.right - mon.left) as f32 * 0.45).min(460.0 * s);
         let fit = |g: &Gfx, f: &IDWriteTextFormat, it: &mut MenuItem| {
-            if !it.sep {
+            // (A search field's label is the typed query: never shortened, the field clips it.)
+            if !it.sep && it.search.is_none() {
                 it.label = fit_text(g, f, &it.label, max_label);
                 if !it.detail.is_empty() {
                     it.detail = fit_text(g, &self.fmt_small, &it.detail, max_label);
@@ -463,10 +458,9 @@ impl Popup {
                 let _ = SetFocus(Some(self.fg));
                 if ok {
                     let _ = KillTimer(Some(self.fg), WATCH_TIMER);
-                } else if !self.open || WATCH_FG.load(Ordering::Relaxed) == 0 {
+                } else if !self.open || !WATCH.watching_focus() {
                     // No focus -> no WA_INACTIVE will ever close us: watch clicks / focus changes.
-                    WATCH_FG.store(before.0 as isize, Ordering::Relaxed);
-                    SetTimer(Some(self.fg), WATCH_TIMER, 50, Some(watch_proc));
+                    WATCH.start(self.fg, Some(before), Some(watch_proc));
                 }
             } else {
                 let _ = ShowWindow(self.fg, SW_SHOWNOACTIVATE);
@@ -477,6 +471,7 @@ impl Popup {
     }
 
     /// Draw at (x, top) into the surface only (no window shown) and save it as a PNG.
+    #[cfg(aroot_dev)]
     fn snapshot(&mut self, g: &Gfx, pal: &Palette, x: f32, top: f32, path: &std::path::Path) -> (i32, i32) {
         let sw = (self.mw + self.margin * 2.0) as i32;
         let sh = (self.mh + self.margin * 2.0) as i32;
@@ -509,9 +504,8 @@ impl Popup {
         self.hover = None;
         self.tracking = false;
         unsafe {
-            let _ = KillTimer(Some(self.fg), WATCH_TIMER);
+            WATCH.stop(self.fg);
             let _ = KillTimer(Some(self.fg), TIMER_SCROLL);
-            WATCH_FG.store(0, Ordering::Relaxed);
             let _ = ShowWindow(self.fg, SW_HIDE);
             let _ = ShowWindow(self.bg, SW_HIDE);
         }
@@ -529,9 +523,8 @@ impl Popup {
         self.open = false;
         self.tracking = false;
         unsafe {
-            let _ = KillTimer(Some(self.fg), WATCH_TIMER);
+            WATCH.stop(self.fg);
             let _ = KillTimer(Some(self.fg), TIMER_SCROLL);
-            WATCH_FG.store(0, Ordering::Relaxed);
             set_click_through(self.fg, true);
         }
         self.anim = Anim::Out(Instant::now());
@@ -539,17 +532,10 @@ impl Popup {
 
     /// One fade step. true = still running.
     fn fade_step(&mut self) -> bool {
-        let (a, running) = match self.anim {
-            Anim::None => return false,
-            Anim::In(t0) => {
-                let t = t0.elapsed().as_secs_f32() / FADE_IN;
-                (ease_out(t), t < 1.0)
-            }
-            Anim::Out(t0) => {
-                let t = t0.elapsed().as_secs_f32() / FADE_OUT;
-                (1.0 - ease_out(t), t < 1.0)
-            }
-        };
+        if self.anim == Anim::None {
+            return false;
+        }
+        let (a, running) = self.anim.alpha(FADE_IN, FADE_OUT);
         if !running {
             if matches!(self.anim, Anim::Out(_)) {
                 self.anim = Anim::None;
@@ -558,18 +544,13 @@ impl Popup {
             }
             self.anim = Anim::None;
         }
-        self.host.set_opacity(a);
         // Same pixels, only the opacity changes: no full DIB copy per frame.
-        Surface::set_alpha(self.fg, (a * 255.0) as u8);
+        fade::apply(&self.host, self.fg, a);
         running
     }
 
     fn alpha(&self) -> f32 {
-        match self.anim {
-            Anim::None => 1.0,
-            Anim::In(t0) => ease_out(t0.elapsed().as_secs_f32() / FADE_IN),
-            Anim::Out(t0) => 1.0 - ease_out(t0.elapsed().as_secs_f32() / FADE_OUT),
-        }
+        self.anim.alpha(FADE_IN, FADE_OUT).0
     }
 
     // ---- geometry (screen coordinates)
@@ -943,6 +924,7 @@ impl Menu {
         self.root.open
     }
 
+    #[cfg(aroot_dev)]
     /// `aroot --menu ... --shot`: render the menu (and the submenu of `sub_row`) to PNGs in
     /// `dir` plus `layout.txt` with their screen positions, without showing anything.
     #[allow(clippy::too_many_arguments)]
@@ -987,6 +969,7 @@ impl Menu {
     }
 
     /// Open the submenu of root row `row` with keyboard focus in it (`aroot --menu`, tests).
+    #[cfg(aroot_dev)]
     pub fn open_sub_at(&mut self, g: &Gfx, pal: &Palette, row: usize) {
         if self.root.items.get(row).is_some_and(|it| it.has_sub()) {
             self.root.hover = Some(row);
@@ -1041,6 +1024,7 @@ impl Menu {
     }
 
     /// Client coordinates of the middle of row `row` in the root or submenu window (tests).
+    #[cfg(aroot_dev)]
     pub fn row_center(&self, which: Which, row: usize) -> Option<(f32, f32)> {
         let p = if which == Which::Root { &self.root } else { &self.sub };
         let (a, b) = *p.rows.get(row)?;
@@ -1048,6 +1032,7 @@ impl Menu {
     }
 
     /// Labels of the shown rows (tests).
+    #[cfg(aroot_dev)]
     pub fn labels(&self, which: Which) -> Vec<String> {
         let p = if which == Which::Root { &self.root } else { &self.sub };
         (0..p.items.len()).map(|i| p.shown_item(i).map(|it| it.label.clone()).unwrap_or_default()).collect()
@@ -1158,16 +1143,13 @@ impl Menu {
             Which::Sub => (self.sub.sx, self.sub.sy),
         };
         let p = POINT { x: ox + x as i32, y: oy + y as i32 };
-        const WM_MOUSELEAVE: u32 = 0x02A3;
+        use crate::ui::widgets::WM_MOUSELEAVE;
         match msg {
             WM_MOUSEMOVE => {
                 let pop = if which == Which::Root { &mut self.root } else { &mut self.sub };
                 if !pop.tracking {
                     pop.tracking = true;
-                    let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: pop.fg, dwHoverTime: 0 };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut t);
-                    }
+                    crate::ui::widgets::track_leave(pop.fg);
                 }
                 let prev = self.last_pt;
                 self.last_pt = p;
@@ -1297,13 +1279,11 @@ impl Menu {
             if self.sub.scroll_by(step) {
                 self.sub.render(g, pal);
             }
-        } else if self.root.contains(p) {
-            if self.root.scroll_by(step) {
-                if self.sub.open {
-                    self.close_sub();
-                }
-                self.root.render(g, pal);
+        } else if self.root.contains(p) && self.root.scroll_by(step) {
+            if self.sub.open {
+                self.close_sub();
             }
+            self.root.render(g, pal);
         }
     }
 
@@ -1575,39 +1555,7 @@ impl Menu {
 /// Fallback watcher (only while a menu is open without the focus): an outside click or a
 /// focus change posts `WM_APP_MENU_WATCH` to the menu window, which closes it.
 unsafe extern "system" fn watch_proc(hwnd: HWND, _msg: u32, id: usize, _time: u32) {
-    let fg = GetForegroundWindow();
-    if fg == hwnd || !IsWindowVisible(hwnd).as_bool() {
-        // Got the focus after all (WM_ACTIVATE takes over) or already closed.
-        let _ = KillTimer(Some(hwnd), id);
-        return;
-    }
-    let own = |h: HWND| -> bool {
-        if h.is_invalid() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        pid == GetCurrentProcessId()
-    };
-    let mut close = false;
-    // Focus moved to another app (Alt+Tab, a click that activated something, ...).
-    let start = WATCH_FG.load(Ordering::Relaxed);
-    if !fg.is_invalid() && fg.0 as isize != start && !own(fg) {
-        close = true;
-    }
-    let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0);
-    if down {
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        // Our own windows (menu bar, dock, the menu itself) handle their clicks themselves.
-        if !own(WindowFromPoint(p)) {
-            close = true;
-        }
-    }
-    if close {
-        let _ = KillTimer(Some(hwnd), id);
-        let _ = PostMessageW(Some(hwnd), WM_APP_MENU_WATCH, WPARAM(0), LPARAM(0));
-    }
+    WATCH.tick(hwnd, id, Some(watch_proc));
 }
 
 #[cfg(test)]

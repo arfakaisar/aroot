@@ -1,7 +1,7 @@
 //! GPU renderer for the genie: the snapshot as a texture (full mip chain built on the GPU), the
 //! genie curve as a triangle strip (one pair of vertices per source row sample), sampled with
-//! anisotropic filtering, 4x MSAA edges, and presented through a DirectComposition swap chain
-//! in step with the display (frame-latency waitable, max latency 1).
+//! anisotropic filtering, MSAA edges (4x; 2x on 4K-size areas), and presented through a
+//! DirectComposition swap chain in step with the display (frame-latency waitable, max latency 1).
 //!
 //! See-through apps (Terminal acrylic) need the live blur of what is behind them under the
 //! genie. Then the frame goes into a Windows.UI.Composition drawing surface instead of the swap
@@ -47,7 +47,8 @@ pub struct Vertex {
 }
 
 // Precompiled to src/ui/shaders/genie_*.dxbc by `python -I scripts/build-shaders.py`: run it
-// after editing this source (until then the runtime compile is used, see `blob`).
+// after editing this source (until then debug builds compile it at run time, see `blob`, and
+// release builds don't build).
 const SHADER: &str = r#"
 cbuffer C : register(b0) { float2 view; float opacity; float pad; };
 struct VI { float2 pos : POSITION; float2 uv : TEXCOORD0; };
@@ -64,8 +65,18 @@ float4 ps(VO i) : SV_TARGET { return tex.Sample(smp, i.uv) * opacity; }
 "#;
 
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-/// Above this many pixels the overlay is drawn without MSAA (4x of a 4K area is already ~130 MB).
-const MSAA_MAX_PX: u64 = 3840 * 2400;
+/// MSAA by overlay size: 4x up to the area of a 1440p / 1600p ultrawide (100 % scale displays,
+/// where edge steps show), 2x up to a 4K one (half the memory: 4x of a 4K area alone was ~133 MB;
+/// 4K panels run at 150 % and up, where 2x edges look the same), none above.
+const MSAA_4X_MAX_PX: u64 = 3840 * 1600;
+const MSAA_2X_MAX_PX: u64 = 3840 * 2400;
+/// Largest texture / overlay side every feature level we create (10_0 and up) supports.
+pub const MAX_SIDE: u32 = 8192;
+
+/// Can the GPU draw an overlay of `w` x `h` with a `tw` x `th` snapshot? (Else the CPU warp.)
+pub fn fits(w: u32, h: u32, tw: u32, th: u32) -> bool {
+    [w, h, tw, th].iter().all(|&v| (1..=MAX_SIDE).contains(&v))
+}
 
 struct Frame {
     /// Glass mode (see the module doc): no swap chain, the frame goes into `surface`.
@@ -109,7 +120,8 @@ pub struct Gpu {
     cbuf: ID3D11Buffer,
     vbuf: ID3D11Buffer,
     vcap: usize,
-    samples: u32,
+    /// MSAA the device supports: (2x, 4x).
+    samples: (bool, bool),
     frame: Option<Frame>,
     hwnd: HWND,
     /// Windows.UI.Composition tree for see-through apps (created on the UI thread on first use).
@@ -176,16 +188,18 @@ unsafe fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
 
 /// The blobs in src/ui/shaders were built from this very SHADER (checked at build time).
 const PRECOMPILED: bool = crate::ui::liquid::fnv1a(SHADER) == crate::ui::liquid::hex64(include_str!("shaders/genie.fnv"));
+const VS: &[u8] = include_bytes!("shaders/genie_vs.dxbc");
+const PS: &[u8] = include_bytes!("shaders/genie_ps.dxbc");
+// Release builds never fall back to the runtime compile: after editing SHADER, run
+// `python -I scripts/build-shaders.py`.
+#[cfg(not(debug_assertions))]
+const _: () = assert!(PRECOMPILED && crate::ui::liquid::is_dxbc(VS) && crate::ui::liquid::is_dxbc(PS), "stale src/ui/shaders/genie_*: run python -I scripts/build-shaders.py");
 static BLOBS: [std::sync::OnceLock<Vec<u8>>; 2] = [const { std::sync::OnceLock::new() }; 2];
 
 /// Bytecode of `vs` or `ps` (vs_4_0 / ps_4_0, optimization level 3); thread-safe (the renderer
 /// is built on a worker thread).
 fn blob(vertex: bool) -> Result<&'static [u8]> {
-    let (k, pre, e, t): (usize, &'static [u8], PCSTR, PCSTR) = if vertex {
-        (0, include_bytes!("shaders/genie_vs.dxbc"), s!("vs"), s!("vs_4_0"))
-    } else {
-        (1, include_bytes!("shaders/genie_ps.dxbc"), s!("ps"), s!("ps_4_0"))
-    };
+    let (k, pre, e, t): (usize, &'static [u8], PCSTR, PCSTR) = if vertex { (0, VS, s!("vs"), s!("vs_4_0")) } else { (1, PS, s!("ps"), s!("ps_4_0")) };
     crate::ui::liquid::shader_blob(PRECOMPILED.then_some(pre), &BLOBS[k], || unsafe { compile(e, t) })
 }
 
@@ -328,10 +342,8 @@ impl Gpu {
         let vcap = 2048;
         let vbuf = Self::vertex_buffer(&device, vcap)?;
 
-        let mut samples = 4;
-        if device.CheckMultisampleQualityLevels(FORMAT, 4).unwrap_or(0) == 0 {
-            samples = 1;
-        }
+        let msaa = |n: u32| device.CheckMultisampleQualityLevels(FORMAT, n).unwrap_or(0) > 0;
+        let samples = (msaa(2), msaa(4));
         Ok(Gpu {
             device,
             ctx,
@@ -387,8 +399,17 @@ impl Gpu {
     }
 
     fn begin_inner(&mut self, w: u32, h: u32, px: &[u32], tw: u32, th: u32, glass: Option<GlassReq>) -> Result<()> {
+        // UpdateSubresource reads tw * th pixels from `px`.
+        if !fits(w, h, tw, th) || px.len() < tw as usize * th as usize {
+            return Err(Error::new(E_INVALIDARG, "genie gpu: size out of range"));
+        }
         unsafe {
-            let samples = if w as u64 * h as u64 <= MSAA_MAX_PX { self.samples } else { 1 };
+            let area = w as u64 * h as u64;
+            let samples = match self.samples {
+                (_, true) if area <= MSAA_4X_MAX_PX => 4,
+                (true, _) if area <= MSAA_2X_MAX_PX => 2,
+                _ => 1,
+            };
             let md = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
+pub(crate) use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -20,14 +21,12 @@ const CLASS: PCWSTR = w!("arootWorkflow");
 /// COPYDATASTRUCT.dwData tag ("AROT").
 const TAG: usize = 0x4152_4F54;
 const SEP: char = '\u{1f}';
-
-/// COPYDATASTRUCT (declared here: the `Win32_System_DataExchange` feature isn't enabled).
-#[repr(C)]
-struct COPYDATASTRUCT {
-    dw_data: usize,
-    cb_data: u32,
-    lp_data: *mut core::ffi::c_void,
-}
+/// Status items live at least this long and at most a week (any process can send one).
+pub const STATUS_TTL_MIN: u64 = 5;
+pub const STATUS_TTL_MAX: u64 = 7 * 24 * 3600;
+/// Longest status text and id kept (in characters).
+pub const STATUS_TEXT_MAX: usize = 200;
+const STATUS_ID_MAX: usize = 64;
 
 #[derive(Debug)]
 pub enum Event {
@@ -75,11 +74,23 @@ pub fn destroy_window(h: HWND) {
     }
 }
 
+/// The first `max` characters of `s` (cut on a character boundary).
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => s[..i].to_string(),
+        None => s.to_string(),
+    }
+}
+
 fn parse(text: &str) -> Option<Event> {
     let f: Vec<&str> = text.split(SEP).collect();
     let hwnd = |s: &str| HWND(s.parse::<isize>().unwrap_or(0) as *mut _);
     match *f.first()? {
-        "status" if f.len() >= 4 => Some(Event::Status { id: f[1].into(), ttl: f[2].parse().unwrap_or(1800), text: f[3].into() }),
+        "status" if f.len() >= 4 => Some(Event::Status {
+            id: clip(f[1], STATUS_ID_MAX),
+            ttl: f[2].trim().parse::<u64>().unwrap_or(1800).clamp(STATUS_TTL_MIN, STATUS_TTL_MAX),
+            text: clip(f[3], STATUS_TEXT_MAX),
+        }),
         "focus" if f.len() >= 2 => {
             let h = hwnd(f[1]);
             (!h.is_invalid()).then_some(Event::Focus(h))
@@ -91,24 +102,33 @@ fn parse(text: &str) -> Option<Event> {
     }
 }
 
+/// Queue an event for the app and tell it (`WM_APP_WORKFLOW`).
+fn queue(ev: Event) {
+    QUEUE.with(|q| q.borrow_mut().push(ev));
+    let ctrl = HWND(CTRL.with(|c| c.get()) as *mut _);
+    unsafe {
+        let _ = PostMessageW(Some(ctrl), WM_APP_WORKFLOW, WPARAM(0), LPARAM(0));
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
-            let cds = &*(lp.0 as *const COPYDATASTRUCT);
-            if cds.dw_data != TAG || cds.lp_data.is_null() || cds.cb_data > 1 << 20 {
+            // Any process can send this: no block means nothing to read.
+            let Some(cds) = (lp.0 as *const COPYDATASTRUCT).as_ref() else { return LRESULT(0) };
+            if cds.dwData != TAG || cds.lpData.is_null() || cds.cbData > 1 << 20 {
                 return LRESULT(0);
             }
-            let bytes = std::slice::from_raw_parts(cds.lp_data as *const u8, cds.cb_data as usize);
+            let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
             let text = String::from_utf8_lossy(bytes);
             if let Some(ev) = parse(&text) {
-                QUEUE.with(|q| q.borrow_mut().push(ev));
-                let ctrl = HWND(CTRL.with(|c| c.get()) as *mut _);
-                let _ = PostMessageW(Some(ctrl), WM_APP_WORKFLOW, WPARAM(0), LPARAM(0));
+                queue(ev);
             }
             LRESULT(1)
         }
         WM_HOTKEY => {
-            super::capture::show();
+            // Through the app like `--capture`, so it can hold it back (game mode).
+            queue(Event::Capture);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -131,7 +151,7 @@ fn target() -> Option<HWND> {
 pub fn send(fields: &[&str]) -> bool {
     let Some(h) = target() else { return false };
     let text = fields.join("\u{1f}");
-    let cds = COPYDATASTRUCT { dw_data: TAG, cb_data: text.len() as u32, lp_data: text.as_ptr() as *mut _ };
+    let cds = COPYDATASTRUCT { dwData: TAG, cbData: text.len() as u32, lpData: text.as_ptr() as *mut _ };
     unsafe {
         // The receiver may need foreground rights (focus, capture window).
         let mut pid = 0u32;
@@ -243,4 +263,48 @@ pub fn run_cli(args: &[String]) -> bool {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(fields: &[&str]) -> Option<(String, String, u64)> {
+        match parse(&fields.join("\u{1f}"))? {
+            Event::Status { id, text, ttl } => Some((id, text, ttl)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn status_ttl_is_clamped() {
+        assert_eq!(status(&["status", "a", "18446744073709551615", "x"]).map(|s| s.2), Some(STATUS_TTL_MAX));
+        assert_eq!(status(&["status", "a", "99999999999999999999999", "x"]).map(|s| s.2), Some(1800));
+        assert_eq!(status(&["status", "a", "0", "x"]).map(|s| s.2), Some(STATUS_TTL_MIN));
+        assert_eq!(status(&["status", "a", "-5", "x"]).map(|s| s.2), Some(1800));
+        assert_eq!(status(&["status", "a", " 60 ", "x"]).map(|s| s.2), Some(60));
+    }
+
+    #[test]
+    fn status_text_is_capped_on_a_char_boundary() {
+        let long = "é".repeat(500);
+        let (_, text, _) = status(&["status", "a", "60", &long]).unwrap();
+        assert_eq!(text.chars().count(), STATUS_TEXT_MAX);
+        let emoji = "\u{1F600}".repeat(300);
+        let (id, text, _) = status(&["status", &emoji, "60", &emoji]).unwrap();
+        assert_eq!(text.chars().count(), STATUS_TEXT_MAX);
+        assert_eq!(id.chars().count(), STATUS_ID_MAX);
+        assert_eq!(status(&["status", "a", "60", "ünïcødé ✓"]).unwrap().1, "ünïcødé ✓");
+    }
+
+    #[test]
+    fn parse_edge_cases() {
+        assert!(parse("").is_none());
+        // Too few fields: not a status (an extension's event).
+        assert!(matches!(parse("status"), Some(Event::Ext(_))));
+        assert_eq!(status(&["status", "a", "60", ""]).map(|s| s.1), Some(String::new()));
+        assert!(matches!(parse("capture"), Some(Event::Capture)));
+        assert!(parse("focus\u{1f}0").is_none());
+        assert!(matches!(parse("uihide\u{1f}abc"), Some(Event::HideUi(20))));
+    }
 }

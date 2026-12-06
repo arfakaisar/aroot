@@ -251,7 +251,7 @@ fn read_with_retry(p: &Path) -> std::io::Result<Vec<u8>> {
 /// (e.g. PowerShell 5 `>` / `Out-File`), or the ANSI code page (e.g. Notepad "ANSI").
 pub(crate) fn decode(b: &[u8]) -> String {
     fn utf16(b: &[u8], unit: fn([u8; 2]) -> u16) -> String {
-        let units: Vec<u16> = b.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
+        let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|&c| unit(c)).collect();
         String::from_utf16_lossy(&units)
     }
     fn ansi(b: &[u8]) -> String {
@@ -308,6 +308,17 @@ impl Config {
         if text.chars().all(|c| c.is_whitespace() || c == '\u{feff}') {
             return Config::fresh();
         }
+        let (c, migrated) = Config::parse(&text);
+        // Written back only after a version migration: a file the user edited (own comments,
+        // order, keys of a newer build) is left as it is otherwise.
+        if migrated {
+            c.save();
+        }
+        c
+    }
+
+    /// Settings from config.ini's text. true = an older version was migrated (save it).
+    fn parse(text: &str) -> (Config, bool) {
         let mut c = Config::default();
         let mut games = Vec::new();
         let mut saw_game = false;
@@ -429,12 +440,27 @@ impl Config {
             c.magnification = d.magnification;
             c.menubar_height = d.menubar_height;
         }
-        // Always rewrite so the comments stay current (e.g. after the English rebrand).
-        c.save();
-        c
+        (c, version < CONFIG_VERSION)
     }
 
     pub fn save(&self) {
+        if self.unreadable {
+            log("config.ini could not be read at startup; not overwriting it (fix it, then Reload Aroot)");
+            return;
+        }
+        let s = self.render();
+        let p = path();
+        // Skip the write when nothing changed.
+        if std::fs::read(&p).ok().as_deref() == Some(s.as_bytes()) {
+            return;
+        }
+        if let Err(e) = write_atomic(&p, s.as_bytes()) {
+            log(&format!("failed to save config: {e}"));
+        }
+    }
+
+    /// The file's text, with comments.
+    fn render(&self) -> String {
         let b = |x: bool| if x { "true" } else { "false" };
         let theme = match self.theme {
             Theme::Auto => "auto",
@@ -526,22 +552,15 @@ impl Config {
         for g in &self.games {
             s.push_str(&format!("game={g}\r\n"));
         }
+        if self.games.is_empty() {
+            // An empty list stays empty (without any game= line the defaults would come back).
+            s.push_str("game=\r\n");
+        }
         s.push_str("\r\n# Icons pinned to the dock (in order). A .exe path, a .lnk, or aumid:<AppUserModelID>\r\n");
         for p in &self.pins {
             s.push_str(&format!("pin={p}\r\n"));
         }
-        if self.unreadable {
-            log("config.ini could not be read at startup; not overwriting it (fix it, then Reload Aroot)");
-            return;
-        }
-        let p = path();
-        // Skip the write when nothing changed (load() calls save() every start).
-        if std::fs::read(&p).ok().as_deref() == Some(s.as_bytes()) {
-            return;
-        }
-        if let Err(e) = write_atomic(&p, s.as_bytes()) {
-            log(&format!("failed to save config: {e}"));
-        }
+        s
     }
 
     pub fn is_game(&self, exe_name_lower: &str) -> bool {
@@ -606,4 +625,54 @@ fn default_pins() -> Vec<String> {
     }
     pins.push("aumid:windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into());
     pins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_game_list_survives_a_round_trip() {
+        let c = Config { games: Vec::new(), ..Config::default() };
+        let text = c.render();
+        assert!(text.contains("\r\ngame=\r\n"));
+        let (back, migrated) = Config::parse(&text);
+        assert!(back.games.is_empty(), "defaults came back: {:?}", back.games);
+        assert!(!migrated);
+        // And it stays empty (no empty name, no defaults) over a second round.
+        assert_eq!(Config::parse(&back.render()).0.games, Vec::<String>::new());
+    }
+
+    #[test]
+    fn settings_round_trip() {
+        let c = Config {
+            icon_size: 60.0,
+            theme: Theme::Light,
+            accent: Accent::Blue,
+            reduce_motion: Tri::On,
+            dock_mode: DockMode::AutoHide,
+            spotlight_hotkey: "alt+space".into(),
+            games: vec!["a.exe".into(), "b.exe".into()],
+            pins: vec!["C:\\x\\y.exe".into(), "aumid:app!id".into()],
+            tray_pins: vec!["x.exe#1".into()],
+            tray_hidden: vec!["y.exe#2".into()],
+            ..Config::default()
+        };
+        let text = c.render();
+        let (back, migrated) = Config::parse(&text);
+        assert!(!migrated);
+        assert_eq!(back.render(), text);
+        assert_eq!(back.games, c.games);
+        assert_eq!(back.spotlight_hotkey, "alt+space"); // no migration at the current version
+    }
+
+    #[test]
+    fn missing_game_lines_mean_defaults_and_old_versions_migrate() {
+        let (c, migrated) = Config::parse(&format!("version={CONFIG_VERSION}\r\nicon_size=50\r\n"));
+        assert_eq!(c.games.len(), DEFAULT_GAMES.len());
+        assert!(!migrated);
+        let (c, migrated) = Config::parse("version=7\r\nspotlight_hotkey=alt+space\r\n");
+        assert!(migrated);
+        assert_eq!(c.spotlight_hotkey, "ctrl+space");
+    }
 }

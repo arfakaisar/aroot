@@ -15,10 +15,11 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::DefSubclassProc;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::settings::{CaptureTarget, Settings};
+use crate::ui::widgets::text_field;
 
 const CLASS: PCWSTR = w!("arootCapture");
 const HOTKEY_ID: i32 = 0xA0C1;
@@ -258,7 +259,7 @@ pub fn show() {
             st.hint = st.base_hint.clone();
         });
         let _ = KillTimer(Some(win), TIMER_SAVED);
-        SendMessageW(edit, 0x00B1 /* EM_SETSEL */, Some(WPARAM(0)), Some(LPARAM(-1)));
+        text_field::set_sel(edit, 0, -1);
         let _ = SetForegroundWindow(win);
         let _ = SetFocus(Some(edit));
         let _ = InvalidateRect(Some(win), None, true);
@@ -301,22 +302,7 @@ unsafe fn create(st: &mut State) {
     // Windows 11 look: rounded corners (frame colours: `apply_look`).
     let round: u32 = 2; // DWMWCP_ROUND
     let _ = DwmSetWindowAttribute(win, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
-    let edit = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("EDIT"),
-        w!(""),
-        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        0,
-        0,
-        10,
-        10,
-        Some(win),
-        None,
-        Some(hinst.into()),
-        None,
-    )
-    .unwrap_or_default();
-    let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+    let edit = text_field::create_edit(win, true, Some(edit_proc)).unwrap_or_default();
     st.win = win;
     st.edit = edit;
 }
@@ -326,9 +312,8 @@ fn submit() {
         let st = st.borrow();
         (st.edit, st.targets.clone())
     });
-    let mut buf = [0u16; 2048];
-    let n = unsafe { GetWindowTextW(edit, &mut buf) };
-    let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+    // Sized from the text itself: a long draft is never cut.
+    let (text, _, _) = text_field::edit_text(edit);
     if text.trim().is_empty() {
         hide();
         return;

@@ -117,15 +117,15 @@ unsafe fn hbitmap_to_pixels(hbmp: HBITMAP) -> Option<Pixels> {
     if lines == 0 {
         return None;
     }
-    let any_alpha = data.chunks_exact(4).any(|p| p[3] != 0);
+    let any_alpha = data.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
     if !any_alpha {
-        for p in data.chunks_exact_mut(4) {
+        for p in data.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
     } else {
-        let premul = data.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+        let premul = data.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
         if !premul {
-            for p in data.chunks_exact_mut(4) {
+            for p in data.as_chunks_mut::<4>().0 {
                 let a = p[3] as u32;
                 p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
                 p[1] = ((p[1] as u32 * a + 127) / 255) as u8;

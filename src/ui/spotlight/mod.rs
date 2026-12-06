@@ -1,0 +1,369 @@
+//! Spotlight: aroot's own search window (menu bar magnifier, Help > Search…, a global hotkey,
+//! default Ctrl+Space).
+//!
+//! One glass shape centred on the menu bar's monitor, its top at ~22% of the screen height:
+//! a big search field, and below it (inside the same glass, which grows on a spring) the
+//! results grouped under small headers. Look and motion follow macOS Tahoe Spotlight:
+//!  - Ctrl+1…4 filter to Applications / Files / Actions / Clipboard (a chip in the field).
+//!  - Ctrl+K (or → at the end of the text, or a right-click) shows the selected result's
+//!    actions with their shortcuts; the shortcuts also work straight from the results.
+//!  - The selection glides between rows; new rows fade in; nothing moves while idle.
+//!
+//! Windows, like the menus: a glass host (`GlassHost`, DWM blur) behind a per-pixel-alpha
+//! layered window that draws everything with software Direct2D. The layered window is
+//! activatable; a native EDIT child (never drawn: children of an `UpdateLayeredWindow` window
+//! aren't composed) holds the text, so caret keys, selection, clipboard, undo and IME are the
+//! system's own. The field is drawn from the EDIT's text and selection.
+//!
+//! Safety: no timers while closed (the caret blinks and frames run only while open/animating);
+//! every query runs on the search worker (`system::search`), icons on the icon loader threads.
+//! Closed at once in game mode; the hotkey is `RegisterHotKey`, unregistered with the others.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, ShellExecuteW, SHObjectProperties, SHOP_FILEPATH};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_numerics::{Matrix3x2, Vector2};
+
+use crate::system::search::{self, Act, Engine, Filter, Hit, Icon, Kind, Section, Sys, WinEntry};
+use crate::system::shell;
+use crate::ui::backdrop::{self, Backdrop, GlassHost};
+use crate::ui::gfx::*;
+use crate::ui::icons;
+use crate::util::log;
+
+mod actions; // a result's actions and running them
+mod field; // the search field (hidden EDIT) and its keys
+#[cfg(aroot_dev)]
+mod shots; // off-screen renders (--spotlight-render)
+mod view; // the drawing
+mod window; // windows, frames, open/close, results, icons, window procedure
+
+use actions::*;
+use field::*;
+#[cfg(aroot_dev)]
+pub use shots::render_png;
+use window::*;
+
+/// `RegisterHotKey` id (the window that registered it gets WM_HOTKEY; app.rs routes it here).
+pub const HOTKEY_ID: i32 = 0xA203;
+
+const CLASS: PCWSTR = w!("arootSpotlight");
+
+// Geometry (DIP).
+const W: f32 = 680.0;
+const FIELD_H: f32 = 54.0;
+const ROW_H: f32 = 40.0;
+const ACT_H: f32 = 32.0;
+const HEADER_H: f32 = 26.0;
+const PAD_T: f32 = 4.0;
+const PAD_B: f32 = 8.0;
+/// Field text starts here (after the magnifier) and ends this far from the right edge.
+const TEXT_X: f32 = 54.0;
+const TEXT_R: f32 = 22.0;
+/// Rows visible before the list scrolls.
+const MAX_ROWS: f32 = 9.5;
+/// Field top, as a share of the monitor height (macOS: about a quarter down).
+const TOP_SHARE: f32 = 0.22;
+const SHADOW: f32 = 32.0;
+
+// Motion (s).
+const FADE_IN: f32 = 0.12;
+const FADE_OUT: f32 = 0.10;
+/// Glass height: a critically damped spring (no bounce), settles in ~0.25 s.
+const SPRING_W: f32 = 26.0;
+const GLIDE: f32 = 0.11;
+const ROW_FADE: f32 = 0.14;
+const ROW_STAGGER: f32 = 0.012;
+const SLIDE: f32 = 0.16;
+
+const WM_SPOT_RESULTS: u32 = WM_APP + 60;
+const WM_SPOT_ICONS: u32 = WM_APP + 61;
+const WM_SPOT_LAUNCH: u32 = WM_APP + 62;
+const WM_SPOT_HIDE: u32 = WM_APP + 64;
+const WM_SPOT_SYNC: u32 = WM_APP + 65;
+const TIMER_ANIM: usize = 1;
+const TIMER_CARET: usize = 2;
+
+use crate::ui::widgets::text_field::{self as tf, EM_LIMITTEXT, EM_REPLACESEL, EM_SETSEL, EN_CHANGE};
+
+fn spring(t: f32) -> f32 {
+    let x = SPRING_W * t.max(0.0);
+    1.0 - (1.0 + x) * (-x).exp()
+}
+
+// ---------------------------------------------------------------- actions
+
+/// What can be done with a result (the action list, and the shortcuts that run them directly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Primary,
+    Admin,
+    Reveal,
+    OpenWith,
+    Properties,
+    Terminal,
+    CloseWindow,
+    Vault,
+    Copy,
+}
+
+struct ActRow {
+    action: Action,
+    label: String,
+    hint: &'static str,
+    glyph: char,
+}
+
+// ---------------------------------------------------------------- the drawing
+
+// A header is rare and short-lived: boxing every hit would cost more than the padding.
+#[allow(clippy::large_enum_variant)]
+enum Line {
+    Header(String),
+    Hit(Hit),
+}
+
+struct Row {
+    line: Line,
+    /// Pixels from the top of the list content.
+    top: f32,
+    bottom: f32,
+    /// Name and subtitle fitted to the row (normal, selected width), UTF-16: made when the row
+    /// is first drawn, so once per result set and scale instead of every frame.
+    fit: [OnceCell<(Vec<u16>, Vec<u16>)>; 2],
+    /// More than one action (the selected row shows the way to them).
+    more: OnceCell<bool>,
+}
+
+/// Everything that draws (no windows: `render_png` uses it on its own).
+struct View {
+    gfx: Gfx,
+    pal: Palette,
+    s: f32,
+    surf: Surface,
+    f_field: IDWriteTextFormat,
+    f_name: IDWriteTextFormat,
+    f_sub: IDWriteTextFormat,
+    f_header: IDWriteTextFormat,
+    f_hint: IDWriteTextFormat,
+    f_chip: IDWriteTextFormat,
+    f_glyph: IDWriteTextFormat,
+    f_tile: IDWriteTextFormat,
+    f_small_glyph: IDWriteTextFormat,
+    /// Field text and selection (UTF-16 indices; `caret` is the moving end).
+    text: String,
+    sel: (u32, u32),
+    caret: u32,
+    caret_on: bool,
+    focused: bool,
+    /// The field text laid out, with the text and field height it was made for (a frame,
+    /// the caret blink and `fit_scroll` share it instead of laying it out again).
+    field_lay: std::cell::RefCell<Option<(String, u32, IDWriteTextLayout)>>,
+    scroll_x: f32,
+    filter: Filter,
+    rows: Vec<Row>,
+    content_h: f32,
+    scroll: f32,
+    selected: Option<usize>,
+    /// The action list (the result it belongs to, its rows, the selected one).
+    acts: Option<(Hit, Vec<ActRow>, usize)>,
+    /// Sliding between the results and the action list: (start, towards the actions).
+    slide: Option<(Instant, bool)>,
+    /// The highlight glides from this content y (results or actions) since this moment.
+    glide: Option<(Instant, f32)>,
+    /// Rows that just arrived fade in: row index -> stagger order; since `fresh_t0`.
+    fresh: HashMap<usize, usize>,
+    fresh_t0: Option<Instant>,
+    bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
+    /// Glass size in pixels (h animates).
+    w: f32,
+    h: f32,
+    margin: f32,
+}
+
+// ---------------------------------------------------------------- the window
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fade {
+    None,
+    In(Instant),
+    Out(Instant),
+}
+
+struct Spot {
+    view: View,
+    host: GlassHost,
+    bg: HWND,
+    fg: HWND,
+    edit: HWND,
+    font: HFONT,
+    font_s: f32,
+    engine: Engine,
+    /// Made on the first icon request after opening, dropped on hide (its threads exit).
+    icons: Option<icons::IconLoader>,
+    pending_icons: HashSet<String>,
+    /// TIMER_ANIM is running (re-arming it would push its first tick back: with a steady
+    /// stream of wheel events the glide would never get a frame).
+    anim_timer: bool,
+    /// Glass top-left on screen (before the open/close scale).
+    gx: i32,
+    gy: i32,
+    max_list: f32,
+    fade: Fade,
+    open: bool,
+    shown: bool,
+    h_from: f32,
+    h_to: f32,
+    h_t0: Option<Instant>,
+    gen: u64,
+    /// Generation of the rows on screen (a newer answer for it keeps the selection).
+    rows_gen: u64,
+    last_mouse: (i32, i32),
+    pressed: Option<usize>,
+    drag_anchor: Option<u32>,
+    launch: Option<(Hit, Action)>,
+    sync_queued: bool,
+}
+
+thread_local! {
+    static ST: RefCell<Option<Spot>> = const { RefCell::new(None) };
+    /// (window the hotkey is registered on, last log line)
+    static HK: RefCell<(Option<HWND>, String)> = const { RefCell::new((None, String::new())) };
+    /// The app's control window (Empty Trash tells it when the bin changed).
+    static CTRL: Cell<isize> = const { Cell::new(0) };
+}
+
+pub fn is_open() -> bool {
+    with(|sp| sp.open).unwrap_or(false)
+}
+
+/// One of Spotlight's windows (so the app treats it as its own, not as a foreground app).
+pub fn owns(h: HWND) -> bool {
+    !h.is_invalid() && with(|sp| h == sp.fg || h == sp.bg || h == sp.edit).unwrap_or(false)
+}
+
+enum FrameEnd {
+    More,
+    Done,
+    Hide,
+}
+
+// ---------------------------------------------------------------- public entry points
+
+/// Open Spotlight on the menu bar's monitor (`mon`, scale `s`) with the open `windows` (from the
+/// dock). Must run on the UI thread.
+pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, windows: Vec<WinEntry>) {
+    let exists = ST.with(|c| c.try_borrow().map(|g| g.is_some()).unwrap_or(true));
+    if !exists {
+        match unsafe { create(pal, bd, s) } {
+            Ok(sp) => ST.with(|c| *c.borrow_mut() = Some(sp)),
+            Err(e) => {
+                log(&format!("spotlight: cannot create the window: {e}"));
+                return;
+            }
+        }
+    }
+    if with(|sp| sp.prepare_open(pal, mon, s, windows)) != Some(true) {
+        return;
+    }
+    let Some((bg, fg, edit)) = wins() else { return };
+    // Outside the borrow: these send WM_ACTIVATE / WM_SETFOCUS back to us.
+    unsafe {
+        let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(fg, SW_SHOW);
+        if !(SetForegroundWindow(fg).as_bool() && GetForegroundWindow() == fg) {
+            shell::activate_window(fg);
+        }
+        let _ = SetFocus(Some(edit));
+        // A remembered query is selected, so typing replaces it (macOS).
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    }
+    sync_from_edit();
+}
+
+/// Fade out (Esc, a click elsewhere, the toggle).
+pub fn close() {
+    if with(|sp| sp.begin_close()).is_none() {
+        if let Some(fg) = ST.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.fg))) {
+            unsafe {
+                let _ = PostMessageW(Some(fg), WM_SPOT_HIDE, WPARAM(1), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Hide at once (game mode, display change).
+pub fn hide_now() {
+    let Some((bg, fg)) = with(|sp| {
+        let was = sp.shown;
+        sp.hidden();
+        was.then_some((sp.bg, sp.fg))
+    })
+    .flatten() else {
+        return;
+    };
+    unsafe {
+        let _ = ShowWindow(fg, SW_HIDE);
+        let _ = ShowWindow(bg, SW_HIDE);
+    }
+}
+
+/// Theme / accent / transparency changed.
+pub fn set_palette(pal: &Palette) {
+    with(|sp| {
+        sp.view.pal = *pal;
+        sp.host.set_dark(pal.dark);
+        if sp.shown {
+            sp.draw();
+        }
+    });
+}
+
+/// DWM restart / display change: rebuild the blur (and close, the geometry is stale).
+pub fn recover(bd: Option<&Backdrop>) {
+    hide_now();
+    with(|sp| sp.host.recover(bd));
+}
+
+/// (Un)register the global shortcut on `hwnd` (the app's control window). `spec` like
+/// "ctrl+space"; "" / "off" = none. Logs once when the shortcut is taken by another app.
+pub fn register_hotkey(hwnd: HWND, on: bool, spec: &str) {
+    CTRL.with(|c| c.set(hwnd.0 as isize));
+    HK.with(|hk| {
+        let mut hk = hk.borrow_mut();
+        if let Some(h) = hk.0.take() {
+            unsafe {
+                let _ = UnregisterHotKey(Some(h), HOTKEY_ID);
+            }
+        }
+        let spec = spec.trim().to_lowercase();
+        if !on || hwnd.is_invalid() || spec.is_empty() || matches!(spec.as_str(), "off" | "none" | "false" | "0") {
+            return;
+        }
+        let status = match crate::features::capture::parse_hotkey(&spec) {
+            None => format!("spotlight: spotlight_hotkey '{spec}' is not a shortcut (e.g. ctrl+space)"),
+            Some((mods, vk)) => unsafe {
+                if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods | MOD_NOREPEAT, vk).is_ok() {
+                    hk.0 = Some(hwnd);
+                    format!("spotlight: {spec} opens Spotlight")
+                } else {
+                    format!("spotlight: {spec} is taken by another app; change spotlight_hotkey in config.ini")
+                }
+            },
+        };
+        if status != hk.1 {
+            log(&status);
+            hk.1 = status;
+        }
+    });
+}

@@ -1,71 +1,27 @@
-//! Finding windows from the command line (`aroot --focus`), plus a tiny JSON string reader.
+//! Finding windows from the command line (`aroot --focus`), plus JSON string fields.
 //! A Toolhelp snapshot gives process names: no process handles are opened.
 
 use std::collections::HashMap;
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::util::from_wide;
+// ---------------------------------------------------------------- JSON (string fields)
 
-// ---------------------------------------------------------------- JSON (just string fields)
-
-/// The string value of `"key": "…"` (first occurrence), with JSON escapes decoded.
+/// The string value of a top-level `"key": "…"` (escapes decoded); `None` for invalid JSON.
 pub fn json_str(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let mut from = 0;
-    while let Some(off) = json[from..].find(&pat) {
-        let mut rest = json[from + off + pat.len()..].trim_start();
-        from += off + pat.len();
-        let Some(r) = rest.strip_prefix(':') else { continue };
-        rest = r.trim_start();
-        let Some(r) = rest.strip_prefix('"') else { continue };
-        let mut out = String::new();
-        let mut chars = r.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => return Some(out),
-                '\\' => match chars.next()? {
-                    'n' => out.push('\n'),
-                    't' => out.push('\t'),
-                    'r' => out.push('\r'),
-                    'b' | 'f' => {}
-                    'u' => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        let cp = u32::from_str_radix(&hex, 16).ok()?;
-                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
-                    }
-                    o => out.push(o),
-                },
-                c => out.push(c),
-            }
-        }
-        return None;
-    }
-    None
+    crate::system::json::parse(json).ok()?.get(key)?.str().map(str::to_string)
 }
-
 
 // ---------------------------------------------------------------- window lookup (client side)
 
 /// pid -> (parent pid, lower-case exe name), from a Toolhelp snapshot (no process handles).
 pub fn processes() -> HashMap<u32, (u32, String)> {
     let mut map = HashMap::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return map };
-        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snap, &mut pe).is_ok() {
-            loop {
-                map.insert(pe.th32ProcessID, (pe.th32ParentProcessID, from_wide(&pe.szExeFile).to_lowercase()));
-                if Process32NextW(snap, &mut pe).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
+    crate::system::sysinfo::each_process(|pid, parent, exe| {
+        map.insert(pid, (parent, exe.to_lowercase()));
+    });
     map
 }
 

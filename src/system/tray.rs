@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::features::ipc::COPYDATASTRUCT;
 use crate::ui::icons::Pixels;
 use crate::util::{from_wide, log};
 
@@ -47,14 +47,9 @@ const NIF_GUID: u32 = 0x20;
 const NIS_HIDDEN: u32 = 0x1;
 const NIN_SELECT: u32 = WM_USER;
 const TRAY_SIGNATURE: u32 = 0x3475_3423;
-
-/// COPYDATASTRUCT (declared here: the `Win32_System_DataExchange` feature isn't enabled).
-#[repr(C)]
-struct COPYDATASTRUCT {
-    dw_data: usize,
-    cb_data: u32,
-    lp_data: *mut core::ffi::c_void,
-}
+/// Most icons kept, in all and per process (one app can't fill memory or the menu bar).
+const MAX_ICONS: usize = 256;
+const MAX_ICONS_PER_PROCESS: usize = 32;
 
 #[derive(Clone)]
 pub struct TrayIcon {
@@ -131,7 +126,8 @@ pub fn own_broadcast_recent() -> bool {
 
 static EXPLORER: AtomicIsize = AtomicIsize::new(0);
 
-/// Explorer's own `Shell_TrayWnd` (never ours). Cached while it exists.
+/// Explorer's own `Shell_TrayWnd` (never ours, never another program's window of that class).
+/// Cached while it exists.
 pub fn explorer_tray() -> HWND {
     let c = HWND(EXPLORER.load(Ordering::Relaxed) as *mut _);
     if !c.is_invalid() && unsafe { IsWindow(Some(c)).as_bool() } {
@@ -142,20 +138,26 @@ pub fn explorer_tray() -> HWND {
     h
 }
 
+/// The `Shell_TrayWnd` of the shell's process (the one that owns the desktop window). Any
+/// other process could create a window of that class: its pid gets shared memory from us.
 fn find_explorer_tray() -> HWND {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let out = &mut *(lp.0 as *mut HWND);
-        if crate::system::sysinfo::class_name(h) == "Shell_TrayWnd" && crate::system::sysinfo::window_pid(h) != GetCurrentProcessId() {
+        let (out, shell) = &mut *(lp.0 as *mut (HWND, u32));
+        if crate::system::sysinfo::class_name(h) == "Shell_TrayWnd" && crate::system::sysinfo::window_pid(h) == *shell {
             *out = h;
             return FALSE;
         }
         TRUE
     }
-    let mut h = HWND::default();
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut h as *mut _ as isize));
+    let shell = crate::system::sysinfo::shell_pid();
+    if shell == 0 || shell == unsafe { GetCurrentProcessId() } {
+        return HWND::default();
     }
-    h
+    let mut found = (HWND::default(), shell);
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut _ as isize));
+    }
+    found.0
 }
 
 /// Start hosting (once). `icon_px` = icon size in pixels (16 DIP at the menu bar's scale).
@@ -165,6 +167,8 @@ pub fn start(ctrl: HWND, icon_px: i32) {
     }
     CTRL.store(ctrl.0 as isize, Ordering::Relaxed);
     ICON_PX.store(icon_px.clamp(16, 64), Ordering::Relaxed);
+    // A check posted to a host that closed before reading it.
+    REASSERT_POSTED.store(false, Ordering::Release);
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     std::thread::spawn(move || unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -248,18 +252,24 @@ pub fn set_icon_px(icon_px: i32) {
     }
 }
 
+/// A `WM_TRAY_REASSERT` is on its way (a burst of foreground changes posts one).
+static REASSERT_POSTED: AtomicBool = AtomicBool::new(false);
+
 /// Keep our window first among the `Shell_TrayWnd`s (called on foreground changes: an event,
-/// never a timer).
+/// never a timer). Cheap and idempotent: at most one check is queued, and the tray thread only
+/// acts when Explorer's window got in front. Safe to skip (game mode): the next call catches up.
 pub fn reassert() {
     let h = tray_hwnd();
-    if !h.is_invalid() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_TRAY_REASSERT, WPARAM(0), LPARAM(0));
+    if !h.is_invalid() && !REASSERT_POSTED.swap(true, Ordering::AcqRel) {
+        let posted = unsafe { PostMessageW(Some(h), WM_TRAY_REASSERT, WPARAM(0), LPARAM(0)) }.is_ok();
+        if !posted {
+            REASSERT_POSTED.store(false, Ordering::Release);
         }
     }
 }
 
 /// Every icon we know, hidden ones included (checks).
+#[cfg(aroot_dev)]
 pub fn all_icons() -> Vec<TrayIcon> {
     SHARED.lock().map(|s| s.icons.clone()).unwrap_or_default()
 }
@@ -335,6 +345,7 @@ pub fn click(id: u64, right: bool, anchor: POINT) {
 
 /// A double click, the way the shell reports one: down, up, (select), double-click, up.
 /// Most tray apps open their main window on this.
+#[cfg(aroot_dev)]
 pub fn double_click(id: u64, anchor: POINT) {
     click(id, false, anchor);
     let Some(ic) = SHARED.lock().ok().and_then(|s| s.icons.iter().find(|i| i.id == id).cloned()) else { return };
@@ -428,20 +439,24 @@ unsafe fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// no space. Re-share the block for Explorer (`SHAllocShared` into its process), forward, and copy
 /// Explorer's answer back. Layout of the 64-byte message (x64): APPBARDATA3264 (40 bytes),
 /// dwMessage, padding, hSharedMemory at 48, process id at 56 (the process the handle is valid in).
+///
+/// Only while aroot itself is inside `SHAppBarMessage` for that very window
+/// (`shell::appbar_call_for`): another process can't get us to read or write through a handle
+/// it picked.
 unsafe fn forward_own_appbar(wp: WPARAM, cds: &COPYDATASTRUCT) -> Option<LRESULT> {
     use windows::Win32::UI::Shell::{SHAllocShared, SHFreeShared, SHLockShared, SHUnlockShared};
     const OFF_SHARED: usize = 48;
     const OFF_PID: usize = 56;
     const ABD_SIZE: usize = 40;
-    if cds.cb_data < 64 || cds.lp_data.is_null() {
+    if cds.cbData < 64 || cds.lpData.is_null() {
         return None;
     }
-    let msg = std::slice::from_raw_parts(cds.lp_data as *const u8, cds.cb_data as usize);
+    let msg = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
     let hs = u64::from_le_bytes(msg[OFF_SHARED..OFF_SHARED + 8].try_into().ok()?);
     let pid = u32::from_le_bytes(msg[OFF_PID..OFF_PID + 4].try_into().ok()?);
     let me = GetCurrentProcessId();
     let appbar = HWND(wp.0 as *mut _);
-    if hs == 0 || pid != me || crate::system::sysinfo::window_pid(appbar) != me {
+    if hs == 0 || pid != me || crate::system::sysinfo::window_pid(appbar) != me || !crate::system::shell::appbar_call_for(appbar) {
         return None;
     }
     // A real handle (duplicated into us by an external caller's shell32) is forwarded as it is.
@@ -466,7 +481,7 @@ unsafe fn forward_own_appbar(wp: WPARAM, cds: &COPYDATASTRUCT) -> Option<LRESULT
     let mut copy = msg.to_vec();
     copy[OFF_SHARED..OFF_SHARED + 8].copy_from_slice(&(shared.0 as u64).to_le_bytes());
     copy[OFF_PID..OFF_PID + 4].copy_from_slice(&ex_pid.to_le_bytes());
-    let fwd = COPYDATASTRUCT { dw_data: 0, cb_data: cds.cb_data, lp_data: copy.as_mut_ptr() as *mut _ };
+    let fwd = COPYDATASTRUCT { dwData: 0, cbData: cds.cbData, lpData: copy.as_mut_ptr() as *mut _ };
     let mut res = 0usize;
     let ok = SendMessageTimeoutW(ex, WM_COPYDATA, wp, LPARAM(&fwd as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_NORMAL, 4000, Some(&mut res));
     let back = SHLockShared(shared, ex_pid);
@@ -485,15 +500,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Any process can send this: no block means nothing to read or forward.
             let Some(cds) = (lp.0 as *const COPYDATASTRUCT).as_ref() else { return LRESULT(0) };
             // A host that is stopping (`stop()` cleared TRAY_HWND) records nothing more.
-            if cds.dw_data == 1 && !cds.lp_data.is_null() && cds.cb_data > 0 && hwnd == tray_hwnd() {
-                let data = std::slice::from_raw_parts(cds.lp_data as *const u8, cds.cb_data as usize);
+            if cds.dwData == 1 && !cds.lpData.is_null() && cds.cbData > 0 && hwnd == tray_hwnd() {
+                let data = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
                 let ours = on_notify(data);
                 // Explorer keeps the full state too (its answer is not what the app gets).
                 let _ = forward(msg, wp, lp);
                 return LRESULT(ours as isize);
             }
             // Aroot's own AppBar calls need their answer block re-shared for Explorer.
-            if cds.dw_data == 0 {
+            if cds.dwData == 0 {
                 if let Some(r) = forward_own_appbar(wp, cds) {
                     return r;
                 }
@@ -502,6 +517,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             forward(msg, wp, lp)
         }
         WM_TRAY_REASSERT => {
+            REASSERT_POSTED.store(false, Ordering::Release);
             if !we_are_first(hwnd) {
                 // Explorer came back in front (it re-asserts itself now and then): take the place
                 // back, and have the apps re-add what they sent it meanwhile (at most every 10 s).
@@ -569,7 +585,7 @@ fn rd_wstr(d: &[u8], off: usize, chars: usize) -> String {
     if off >= end {
         return String::new();
     }
-    let w: Vec<u16> = d[off..end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let w: Vec<u16> = d[off..end].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     from_wide(&w)
 }
 
@@ -652,6 +668,10 @@ fn on_notify(d: &[u8]) -> bool {
                         let promoted = is_promoted(&exe);
                         (pid, exe, promoted)
                     });
+                    if s.icons.len() >= MAX_ICONS || s.icons.iter().filter(|i| i.pid == pid).count() >= MAX_ICONS_PER_PROCESS {
+                        // Explorer still gets it (forwarded); we keep no more.
+                        return false;
+                    }
                     let id = s.next_id;
                     s.next_id += 1;
                     let key = match guid {
@@ -740,19 +760,9 @@ fn exe_name(pid: u32) -> String {
 /// pid -> lowercase exe name of every process.
 fn process_names() -> HashMap<u32, String> {
     let mut out = HashMap::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snap, &mut pe).is_ok() {
-            loop {
-                out.insert(pe.th32ProcessID, from_wide(&pe.szExeFile).to_lowercase());
-                if Process32NextW(snap, &mut pe).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
+    crate::system::sysinfo::each_process(|pid, _, exe| {
+        out.insert(pid, exe.to_lowercase());
+    });
     out
 }
 
@@ -848,10 +858,10 @@ fn icon_pixels(hicon: HICON, size: i32) -> Option<Pixels> {
             ok.then_some(data)
         };
         let mut data = draw(DI_NORMAL)?;
-        if !data.chunks_exact(4).any(|p| p[3] != 0) {
+        if !data.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
             // No alpha channel: opaque where the mask is black.
             let mask = draw(DI_MASK)?;
-            for (p, m) in data.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+            for (p, m) in data.as_chunks_mut::<4>().0.iter_mut().zip(mask.as_chunks::<4>().0) {
                 if m[0] < 128 {
                     p[3] = 255;
                 } else {
@@ -862,7 +872,7 @@ fn icon_pixels(hicon: HICON, size: i32) -> Option<Pixels> {
                 }
             }
         }
-        if !data.chunks_exact(4).any(|p| p[3] != 0) {
+        if !data.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
             return None;
         }
         Some(Pixels { w: size as u32, h: size as u32, data, bbox: (0, 0, size as u32, size as u32), full: false })

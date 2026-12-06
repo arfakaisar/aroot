@@ -97,15 +97,54 @@ pub struct Workflow {
     win: HWND,
     pub settings: Settings,
     ext: ext::Ext,
-    status: HashMap<String, (String, Instant)>,
+    status: StatusItems,
     today: today::Today,
     game_mode: bool,
     /// Project list shown by the last Projects menu (indices in menu data refer to it).
     projects: Vec<projects::Project>,
+    /// The last folder scan, reused while the folders are unchanged.
+    project_cache: projects::Cache,
+}
+
+/// Most status items shown at once (any process can add one): the oldest goes first.
+const STATUS_MAX: usize = 16;
+
+/// Status items by id: text, expiry, and when it was set (a counter, for dropping the oldest).
+#[derive(Default)]
+struct StatusItems {
+    items: HashMap<String, (String, Instant, u64)>,
+    seq: u64,
+}
+
+impl StatusItems {
+    /// Set (or with empty text remove) one item.
+    fn set(&mut self, id: String, text: String, ttl: u64, now: Instant) {
+        if text.is_empty() {
+            self.items.remove(&id);
+            return;
+        }
+        let ttl = ttl.clamp(ipc::STATUS_TTL_MIN, ipc::STATUS_TTL_MAX);
+        let until = now.checked_add(Duration::from_secs(ttl)).unwrap_or(now + Duration::from_secs(ipc::STATUS_TTL_MIN));
+        self.seq += 1;
+        self.items.insert(id, (text, until, self.seq));
+        while self.items.len() > STATUS_MAX {
+            let Some(oldest) = self.items.iter().min_by_key(|(_, (_, _, s))| *s).map(|(k, _)| k.clone()) else { break };
+            self.items.remove(&oldest);
+        }
+    }
+
+    /// Sorted by id (stable order in the bar and the menu).
+    fn sorted(&self) -> Vec<(&String, &String)> {
+        let mut v: Vec<_> = self.items.iter().map(|(id, (t, _, _))| (id, t)).collect();
+        v.sort_by(|a, b| a.0.cmp(b.0));
+        v
+    }
 }
 
 impl Workflow {
     /// `ctrl` = the app's control window (receives `WM_APP_WORKFLOW`).
+    // Unit struct in the public build, real state in a local one.
+    #[allow(clippy::default_constructed_unit_structs)]
     pub fn new(ctrl: HWND) -> Workflow {
         let settings = Settings::load();
         let win = ipc::create_window(ctrl);
@@ -117,10 +156,11 @@ impl Workflow {
             win,
             settings,
             ext: ext::Ext::default(),
-            status: HashMap::new(),
+            status: StatusItems::default(),
             today,
             game_mode: false,
             projects: Vec::new(),
+            project_cache: projects::Cache::default(),
         }
     }
 
@@ -149,11 +189,7 @@ impl Workflow {
                     }
                 }
                 ipc::Event::Status { id, text, ttl } => {
-                    if text.is_empty() {
-                        self.status.remove(&id);
-                    } else {
-                        self.status.insert(id, (text, Instant::now() + Duration::from_secs(ttl.max(5))));
-                    }
+                    self.status.set(id, text, ttl, Instant::now());
                     acts.push(Action::Redraw);
                 }
                 ipc::Event::Focus(h) => acts.push(Action::Focus(h)),
@@ -182,9 +218,9 @@ impl Workflow {
     /// Once per minute (the clock tick): expire status items, re-read the dates. true = redraw.
     pub fn minute_tick(&mut self) -> bool {
         let now = Instant::now();
-        let before = self.status.len();
-        self.status.retain(|_, (_, exp)| *exp > now);
-        let mut changed = self.status.len() != before;
+        let before = self.status.items.len();
+        self.status.items.retain(|_, (_, exp, _)| *exp > now);
+        let mut changed = self.status.items.len() != before;
         self.reload_settings();
         changed |= self.today.refresh(&self.settings);
         changed |= self.ext.prune();
@@ -207,10 +243,9 @@ impl Workflow {
     /// The menu bar extras, left to right.
     pub fn bar_extras(&self) -> Vec<Extra> {
         let mut v = Vec::new();
-        let mut items: Vec<_> = self.status.iter().collect();
-        items.sort_by(|a, b| a.0.cmp(b.0));
+        let items = self.status.sorted();
         if !items.is_empty() {
-            let text = items.iter().map(|(_, (t, _))| t.as_str()).collect::<Vec<_>>().join("  ·  ");
+            let text = items.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("  ·  ");
             v.push(Extra { kind: ExtraKind::Status, text, dot: None });
         }
         if let Some((text, dot)) = self.ext.bar_item(&self.settings) {
@@ -234,10 +269,8 @@ impl Workflow {
                 self.ext.menu(projects, tail)
             }
             ExtraKind::Status => {
-                let mut items: Vec<_> = self.status.iter().collect();
-                items.sort_by(|a, b| a.0.cmp(b.0));
                 let mut v = vec![MenuItem::header("Status")];
-                v.extend(items.into_iter().map(|(id, (t, _))| MenuItem::new(t.clone(), 0).detail(id.clone()).enabled(false)));
+                v.extend(self.status.sorted().into_iter().map(|(id, t)| MenuItem::new(t.clone(), 0).detail(id.clone()).enabled(false)));
                 v.push(MenuItem::sep());
                 v.push(MenuItem::new("Clear Status Items", CMD_STATUS_CLEAR));
                 v
@@ -249,7 +282,7 @@ impl Workflow {
     /// with Alt held a row opens a plain terminal. Per-project extras (vault, Studio) belong in
     /// a Projects panel (HIG note P2).
     fn projects_menu(&mut self) -> Vec<MenuItem> {
-        self.projects = projects::scan(&self.settings);
+        self.projects = self.project_cache.scan(&self.settings);
         let mut v = Vec::new();
         if self.projects.is_empty() {
             v.push(MenuItem::new("No Projects", 0).enabled(false).detail("Add project_root= to workflow.ini"));
@@ -311,7 +344,7 @@ impl Workflow {
                 }
             }
             CMD_STATUS_CLEAR => {
-                self.status.clear();
+                self.status.items.clear();
                 return vec![Action::Redraw];
             }
             _ => {}
@@ -323,5 +356,27 @@ impl Workflow {
         capture::unregister_hotkey(self.win);
         capture::hide();
         ipc::destroy_window(self.win);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_items_are_capped_and_never_overflow() {
+        let now = Instant::now();
+        let mut s = StatusItems::default();
+        s.set("a".into(), "x".into(), u64::MAX, now);
+        assert!(s.items["a"].1 <= now + Duration::from_secs(ipc::STATUS_TTL_MAX));
+        for i in 0..40 {
+            s.set(format!("id{i:02}"), "t".into(), 60, now);
+        }
+        assert_eq!(s.items.len(), STATUS_MAX);
+        // The oldest went first ("a", then id00 ...); the newest are kept.
+        assert!(!s.items.contains_key("a") && !s.items.contains_key("id00"));
+        assert!(s.items.contains_key("id39") && s.items.contains_key("id24"));
+        s.set("id39".into(), String::new(), 60, now);
+        assert!(!s.items.contains_key("id39"));
     }
 }

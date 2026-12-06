@@ -373,9 +373,8 @@ impl Surface {
 
     /// Save what was last drawn as a PNG (premultiplied BGRA): `aroot --menu ... --shot`, so
     /// menus and panels can be checked by eye without showing anything on the user's screen.
+    #[cfg(aroot_dev)]
     pub fn save_png(&self, path: &std::path::Path) -> Result<()> {
-        use windows::Win32::Graphics::Imaging::*;
-        use windows::Win32::System::Com::*;
         unsafe {
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -389,23 +388,103 @@ impl Surface {
                 },
                 ..Default::default()
             };
-            let mut data = vec![0u8; (self.w * self.h * 4) as usize];
+            let mut data = vec![0u32; (self.w * self.h) as usize];
             GetDIBits(self.hdc, self.bmp, 0, self.h as u32, Some(data.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
-            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let bmp = wic.CreateBitmapFromMemory(self.w as u32, self.h as u32, &GUID_WICPixelFormat32bppPBGRA, (self.w * 4) as u32, &data)?;
-            let stream = wic.CreateStream()?;
-            stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
-            let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
-            let mut frame = None;
-            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-            let frame = frame.ok_or(Error::from(E_FAIL))?;
-            frame.Initialize(None)?;
-            frame.WriteSource(&bmp, std::ptr::null())?;
-            frame.Commit()?;
-            enc.Commit()?;
+            write_png(path, self.w as u32, self.h as u32, &data, true)
         }
-        Ok(())
+    }
+}
+
+/// Write `w` x `h` BGRA pixels (`premul`: premultiplied alpha, else straight) as a PNG.
+pub fn write_png(path: &std::path::Path, w: u32, h: u32, px: &[u32], premul: bool) -> Result<()> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    if px.len() < w as usize * h as usize {
+        return Err(Error::from(E_INVALIDARG));
+    }
+    unsafe {
+        // SAFETY: plain u32 pixels viewed as their bytes.
+        let bytes = std::slice::from_raw_parts(px.as_ptr() as *const u8, w as usize * h as usize * 4);
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let format = if premul { &GUID_WICPixelFormat32bppPBGRA } else { &GUID_WICPixelFormat32bppBGRA };
+        let bmp = wic.CreateBitmapFromMemory(w, h, format, w * 4, bytes)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
+        let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.ok_or(Error::from(E_FAIL))?;
+        frame.Initialize(None)?;
+        frame.WriteSource(&bmp, std::ptr::null())?;
+        frame.Commit()?;
+        enc.Commit()
+    }
+}
+
+/// Save the screen area (x, y, w, h) as an opaque PNG.
+pub fn save_screen_png(x: i32, y: i32, w: i32, h: i32, path: &std::path::Path) -> Result<()> {
+    let px: Vec<u32> = read_screen(x, y, w, h, true, |px| px.iter().map(|p| p | 0xff00_0000).collect()).ok_or(Error::from(E_FAIL))?;
+    write_png(path, w as u32, h as u32, &px, false)
+}
+
+/// Read the screen area (x, y, w, h) (the composed desktop, from the screen DC: no process
+/// handles) into a fresh 32-bit top-down DIB and hand its BGRA pixels to `read` in place.
+/// `layered`: CAPTUREBLT (layered windows included).
+pub fn read_screen<R>(x: i32, y: i32, w: i32, h: i32, layered: bool, read: impl FnOnce(&[u32]) -> R) -> Option<R> {
+    if w < 1 || h < 1 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let rop = if layered { SRCCOPY | CAPTUREBLT } else { SRCCOPY };
+        let out = read_dib(w, h, |mdc| BitBlt(mdc, 0, 0, w, h, Some(screen), x, y, rop).is_ok(), read);
+        ReleaseDC(None, screen);
+        out
+    }
+}
+
+/// Run `draw` into a fresh 32-bit top-down `w` x `h` DIB and `read` its pixels in place (no
+/// copy of the whole bitmap first).
+pub fn read_dib<R>(w: i32, h: i32, draw: impl FnOnce(HDC) -> bool, read: impl FnOnce(&[u32]) -> R) -> Option<R> {
+    if w < 1 || h < 1 {
+        return None;
+    }
+    unsafe {
+        let mdc = CreateCompatibleDC(None);
+        if mdc.is_invalid() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let out = match CreateDIBSection(Some(mdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) => {
+                let old = SelectObject(mdc, bmp.into());
+                let ok = draw(mdc);
+                // SAFETY: the DIB holds w*h 32-bit pixels while it is alive.
+                let v = if ok && !bits.is_null() { Some(read(std::slice::from_raw_parts(bits as *const u32, w as usize * h as usize))) } else { None };
+                SelectObject(mdc, old);
+                let _ = DeleteObject(bmp.into());
+                v
+            }
+            Err(_) => None,
+        };
+        let _ = DeleteDC(mdc);
+        out
     }
 }
 
@@ -527,6 +606,8 @@ fn normal_tail(z: f32) -> f32 {
 /// peak opacity `a`. Software only: nested rounded rects whose alphas are chosen so their
 /// stacked coverage follows the Gaussian edge profile. `room` = space up to the surface edge
 /// (nothing is drawn past it, so the tail never ends in a hard cut).
+// Plain shape + shadow numbers, each caller computes them differently: no struct worth having.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn glass_shadow(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: D2D_RECT_F, radius: f32, a: f32, sigma: f32, dy: f32, room: f32) {
     if a <= 0.0 || sigma <= 0.0 {
         return;
@@ -628,6 +709,8 @@ unsafe fn glass_rim(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f
 }
 
 /// Liquid Glass material, regular variant (menus, panels, Spotlight, dialogs).
+// The glass functions take the whole material description, as every caller has it at hand.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_glass(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, pal: &Palette, tint: D2D1_COLOR_F, shadow: bool) {
     draw_glass_as(Glass::Regular, g, rt, rect, radius, s, pal, tint, shadow);
 }
@@ -641,10 +724,18 @@ pub unsafe fn draw_glass(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radi
 ///
 /// With no DWM face (Composition unavailable, `Glass::Solo`) `tint` is drawn as the face.
 /// Everything here is vector drawing done only when the surface is rendered; the dock bakes it.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_glass_as(kind: Glass, g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, pal: &Palette, tint: D2D1_COLOR_F, shadow: bool) {
     if chrome_cached(kind, g, rt, rect, radius, s, pal, tint, shadow) {
         return;
     }
+    draw_glass_direct(kind, g, rt, rect, radius, s, pal, tint, shadow);
+}
+
+/// `draw_glass_as` without the chrome cache, for bakes into throw-away render targets: a cache
+/// entry would keep such a target alive and never be hit again. Same pixels.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_glass_uncached(kind: Glass, g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, pal: &Palette, tint: D2D1_COLOR_F, shadow: bool) {
     draw_glass_direct(kind, g, rt, rect, radius, s, pal, tint, shadow);
 }
 
@@ -812,6 +903,7 @@ thread_local! {
 }
 
 /// Benchmarks only (see `CHROME_OFF`).
+#[cfg(aroot_dev)]
 pub fn set_chrome_cache(on: bool) {
     CHROME_OFF.with(|c| c.set(!on));
 }
@@ -948,8 +1040,6 @@ pub struct Palette {
     pub green: D2D1_COLOR_F,
     pub glass: D2D1_COLOR_F,
     pub menu_glass: D2D1_COLOR_F,
-    /// Unused by the glass since the Apple rim (kept: part of the dock's label cache key).
-    pub sheen: f32,
     /// Card rim gradient (`draw_card`).
     pub rim_top: f32,
     pub rim_bottom: f32,
@@ -995,7 +1085,7 @@ impl Palette {
         };
         let c = |c: &D2D1_COLOR_F| [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
         mix(self.dark as u32 | (self.hc as u32) << 1 | (self.opaque.is_some() as u32) << 2);
-        for v in [self.sheen, self.rim_top, self.rim_bottom, self.rim, self.rim_fill, self.contour, self.glass_shadow, self.shadow] {
+        for v in [self.rim_top, self.rim_bottom, self.rim, self.rim_fill, self.contour, self.glass_shadow, self.shadow] {
             mix(v.to_bits());
         }
         for col in [Some(&self.glass), Some(&self.menu_glass), Some(&self.text), Some(&self.accent), self.opaque.as_ref()].into_iter().flatten() {
@@ -1039,7 +1129,6 @@ impl Palette {
             p.track = c(COLOR_BTNFACE);
             p.fill = fg;
             p.on_fill = bg;
-            p.sheen = 0.0;
             p.rim_top = 0.0;
             p.rim_bottom = 0.0;
             p.rim = 0.0;
@@ -1069,7 +1158,6 @@ impl Palette {
                 green: rgb8(48, 209, 88),
                 glass: col(0.08, 0.08, 0.09, 0.06 + 0.60 * t),
                 menu_glass: col(0.10, 0.10, 0.11, 0.70),
-                sheen: 0.10,
                 rim_top: 0.55,
                 rim_bottom: 0.10,
                 rim: 0.34,
@@ -1103,7 +1191,6 @@ impl Palette {
                 green: rgb8(52, 199, 89),
                 glass: col(1.0, 1.0, 1.0, 0.10 + 0.62 * t),
                 menu_glass: col(0.97, 0.97, 0.98, 0.74),
-                sheen: 0.32,
                 rim_top: 0.95,
                 rim_bottom: 0.32,
                 rim: 0.5,
@@ -1151,7 +1238,7 @@ pub fn fit_text(g: &Gfx, fmt: &IDWriteTextFormat, text: &str, max_w: f32) -> Str
     // Binary search for the longest prefix that fits.
     let (mut lo, mut hi) = (0usize, chars.len().saturating_sub(1));
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if g.measure(fmt, &make(mid)) <= max_w {
             lo = mid;
         } else {
@@ -1186,16 +1273,10 @@ pub fn middle_ellipsis(text: &str, max_chars: usize) -> String {
 /// `panic = "abort"` that would take the whole shell down.)
 #[inline]
 pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
-    if !(hi >= lo) {
-        return lo;
-    }
-    if v.is_nan() {
+    if lo.is_nan() || hi.is_nan() || hi < lo || v.is_nan() {
         return lo;
     }
     v.max(lo).min(hi)
 }
 
-pub fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
+pub use crate::ui::motion::ease_out;

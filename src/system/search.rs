@@ -33,6 +33,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::system::quick;
+use crate::system::quick::url_encode_with as encode;
 use crate::util::log;
 
 // ---------------------------------------------------------------- results
@@ -230,8 +231,8 @@ fn edits(a: &[char], b: &[char]) -> usize {
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=m {
-        d[0][j] = j;
+    for (j, v) in d[0].iter_mut().enumerate() {
+        *v = j;
     }
     for i in 1..=n {
         for j in 1..=m {
@@ -337,7 +338,10 @@ const TEAL: (u8, u8, u8) = (48, 176, 199);
 const GRAY: (u8, u8, u8) = (142, 142, 147);
 
 /// (name, URI, keywords, Segoe Fluent glyph, tile colour).
-const SETTINGS: &[(&str, &str, &str, char, (u8, u8, u8))] = &[
+/// Label, keywords, target, glyph, tint.
+type Entry<T> = (&'static str, &'static str, T, char, (u8, u8, u8));
+
+const SETTINGS: &[Entry<&str>] = &[
     ("Bluetooth & devices", "ms-settings:bluetooth", "bluetooth devices pair headphones earbuds speaker controller", '\u{E702}', BLUE),
     ("Wi-Fi", "ms-settings:network-wifi", "wifi wi-fi wireless wlan network internet hotspot", '\u{E701}', BLUE),
     ("Network & internet", "ms-settings:network", "network internet ethernet status ip adapter data usage", '\u{E774}', BLUE),
@@ -417,6 +421,7 @@ fn setting_hits(q: &str, usage: &Usage, out: &mut Vec<Hit>) {
 }
 
 /// Glyphs of the System Settings and command rows (the render check verifies the icon font).
+#[cfg(aroot_dev)]
 pub fn glyphs() -> Vec<(&'static str, char)> {
     SETTINGS.iter().map(|s| (s.0, s.3)).chain(COMMANDS.iter().map(|c| (c.0, c.3))).collect()
 }
@@ -424,7 +429,7 @@ pub fn glyphs() -> Vec<(&'static str, char)> {
 // ---------------------------------------------------------------- system commands
 
 /// (name, keywords, command, glyph, colour)
-const COMMANDS: &[(&str, &str, Sys, char, (u8, u8, u8))] = &[
+const COMMANDS: &[Entry<Sys>] = &[
     ("Lock Screen", "lock screen computer pc away", Sys::Lock, '\u{E72E}', INDIGO),
     ("Sleep", "sleep suspend standby", Sys::Sleep, '\u{E708}', INDIGO),
     ("Restart…", "restart reboot", Sys::Restart, '\u{E777}', ORANGE),
@@ -698,15 +703,20 @@ fn now_unix() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Longest query that is still tried as a calculation or conversion (nobody types one longer;
+/// a pasted wall of text isn't parsed). Developer answers (hashes, base64) take any length.
+const CALC_MAX_CHARS: usize = 512;
+
 /// Calculator / conversion / developer answers: (the top hit, more answers).
 fn quick_hits(q: &str) -> (Option<Hit>, Vec<Hit>) {
-    if let Some(c) = quick::calc(q) {
+    let short = q.chars().count() <= CALC_MAX_CHARS;
+    if let Some(c) = short.then(|| quick::calc(q)).flatten() {
         let mut h = Hit::new(Kind::Calc, format!("= {}", c.shown), format!("{}  ·  Return copies the result", q.trim()), Act::Copy(c.copy.clone()), Icon::Glyph('\u{E8EF}', ORANGE), "calc");
         h.copy = c.copy;
         h.score = 2000;
         return (Some(h), Vec::new());
     }
-    if let Some(c) = quick::convert(q) {
+    if let Some(c) = short.then(|| quick::convert(q)).flatten() {
         let mut h = Hit::new(Kind::Convert, format!("= {}", c.shown), format!("{}  ·  Return copies the result", c.line), Act::Copy(c.copy.clone()), Icon::Glyph('\u{E8AB}', TEAL), "convert");
         h.copy = c.copy;
         h.score = 2000;
@@ -800,10 +810,8 @@ fn path_hits(q: &str, stale: &dyn Fn() -> bool) -> Option<(String, Vec<Hit>)> {
     let (dir, part) = if full.ends_with('\\') {
         (full.clone(), String::new())
     } else {
-        match full.rfind('\\') {
-            Some(i) => (full[..=i].to_string(), full[i + 1..].to_lowercase()),
-            None => return None,
-        }
+        let i = full.rfind('\\')?;
+        (full[..=i].to_string(), full[i + 1..].to_lowercase())
     };
     let mut out = Vec::new();
     let title = format!("In {}", short_path(dir.trim_end_matches('\\'), &home));
@@ -886,18 +894,6 @@ fn shell_hit(cmd: &str) -> Hit {
 }
 
 // ---------------------------------------------------------------- web / File Explorer
-
-fn encode(s: &str, plus: bool) -> String {
-    let mut o = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
-            b' ' if plus => o.push('+'),
-            _ => o.push_str(&format!("%{b:02X}")),
-        }
-    }
-    o
-}
 
 fn search_hits(q: &str, cat: &Catalog) -> Vec<Hit> {
     let q = q.trim();
@@ -1381,7 +1377,7 @@ impl Usage {
         // Keep the 300 most used.
         if self.0.len() > 300 {
             let mut v: Vec<(String, u32)> = self.0.drain().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|a| std::cmp::Reverse(a.1));
             v.truncate(300);
             self.0 = v.into_iter().collect();
         }
@@ -1402,6 +1398,7 @@ impl Usage {
 
 /// Everything at once on the calling thread (COM initialized): `--spotlight-render`.
 /// Returns the sections and a timing line.
+#[cfg(aroot_dev)]
 pub fn search_now(q: &str, filter: Filter, cat: &Catalog, wins: &[WinEntry]) -> (Vec<Section>, String) {
     let usage = Usage::load();
     let t0 = Instant::now();
@@ -1681,10 +1678,7 @@ impl Worker {
         let catalog = Arc::clone(&self.catalog);
         let flag = Arc::clone(&self.refreshing);
         let me = self.me.clone();
-        let _ = std::thread::Builder::new().name("aroot-spotlight-apps".into()).spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-            }
+        let _ = super::spawn_com("aroot-spotlight-apps", true, move || {
             let c = build_catalog();
             if crate::util::debug() {
                 log(&format!("spotlight: {} apps, {} projects in {:.0} ms", c.apps.len(), c.projects.len(), c.ms));
@@ -1694,7 +1688,6 @@ impl Worker {
             }
             flag.store(false, Ordering::SeqCst);
             let _ = me.send(Msg::CatalogReady);
-            unsafe { CoUninitialize() };
         });
     }
 }

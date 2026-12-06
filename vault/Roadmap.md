@@ -42,8 +42,10 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
 ## Later
 - [ ] Per-app menu bar menus (classic Win32 `GetMenu`, otherwise UI Automation)
 - [ ] App badges (notification counts) from the shell
-- [ ] Release pipeline: GitHub Actions build + signed release artifact
-- [ ] Split `app.rs` and `genie.rs` into modules; one JSON reader
+- [x] Release pipeline: GitHub Actions CI (build, test, clippy) and a tag-driven draft release with checksum — 2026-12-05
+- [ ] Code signing for the release exe (SmartScreen)
+- [x] Split `app.rs`, `genie.rs`, `panel.rs`, `spotlight.rs`, `dialog.rs` into modules; one JSON reader; shared widgets — 2026-12-05
+- [ ] Dock: present only the changed area during animation (`UpdateLayeredWindowIndirect` dirty rect)
 
 ## Done
 - [x] Smart hide, genie, live window previews ([[Smart Dock]])

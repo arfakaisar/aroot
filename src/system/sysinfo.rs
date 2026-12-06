@@ -51,26 +51,16 @@ pub struct ProcCache {
 impl ProcCache {
     fn refresh_snapshot(&mut self) {
         let mut fresh: HashMap<u32, ProcInfo> = HashMap::new();
-        unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
-            let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            if Process32FirstW(snap, &mut pe).is_ok() {
-                loop {
-                    let name = from_wide(&pe.szExeFile);
-                    let pid = pe.th32ProcessID;
-                    let parent = pe.th32ParentProcessID;
-                    // Same name and parent: most likely the same process (keep its queried info).
-                    let info = match self.map.remove(&pid) {
-                        Some(old) if old.name == name && old.parent == parent => old,
-                        _ => ProcInfo { name, parent, ..Default::default() },
-                    };
-                    fresh.insert(pid, info);
-                    if Process32NextW(snap, &mut pe).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snap);
+        let ok = each_process(|pid, parent, name| {
+            // Same name and parent: most likely the same process (keep its queried info).
+            let info = match self.map.remove(&pid) {
+                Some(old) if old.name == name && old.parent == parent => old,
+                _ => ProcInfo { name: name.to_string(), parent, ..Default::default() },
+            };
+            fresh.insert(pid, info);
+        });
+        if !ok {
+            return;
         }
         self.map = fresh;
         self.taken = Some(Instant::now());
@@ -162,6 +152,35 @@ pub fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
+}
+
+/// The shell's process (Explorer): owner of the desktop window. 0 while there is none.
+pub fn shell_pid() -> u32 {
+    let h = unsafe { GetShellWindow() };
+    if h.is_invalid() {
+        0
+    } else {
+        window_pid(h)
+    }
+}
+
+/// Every process in a Toolhelp snapshot: `f(pid, parent pid, exe name)`. No process handle is
+/// opened. false = no snapshot could be taken.
+pub fn each_process(mut f: impl FnMut(u32, u32, &str)) -> bool {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                f(pe.th32ProcessID, pe.th32ParentProcessID, &from_wide(&pe.szExeFile));
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    true
 }
 
 pub fn class_name(hwnd: HWND) -> String {

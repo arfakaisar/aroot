@@ -6,8 +6,8 @@
 //!   app's own menu, Ctrl+click = show it in the menu bar / take it out.
 //! - The hovered icon's name shows in a caption line under the icons.
 //! - Non-activating (like the menu bar): apps that open a window on a click get the foreground.
-//!   Closes when the foreground changes, on an outside click (50 ms watcher only while open, as
-//!   the menus do), after a right click, or with the chevron again.
+//!   Closes when the foreground changes, on an outside click (a watcher only while open, paced
+//!   like the menus': `widgets::outside`), after a right click, or with the chevron again.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,16 +16,20 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 use crate::ui::icons::Pixels;
+use crate::ui::widgets::{self as wg, outside::OutsideWatch};
 
 /// Posted to the strip window by its watcher: an outside click happened.
 pub const WM_APP_STRIP_WATCH: u32 = WM_APP + 33;
 const WATCH_TIMER: usize = 0x5357;
+/// The strip fades in this long (s).
+const FADE_IN: f32 = 0.12;
+static WATCH: OutsideWatch = OutsideWatch::new(WM_APP_STRIP_WATCH, WATCH_TIMER);
 
 pub struct StripIcon {
     pub id: u64,
@@ -154,8 +158,8 @@ impl TrayStrip {
         unsafe {
             let _ = ShowWindow(self.bg, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(self.fg, SW_SHOWNOACTIVATE);
-            SetTimer(Some(self.fg), WATCH_TIMER, 50, Some(watch_proc));
         }
+        WATCH.start(self.fg, None, Some(watch_proc));
         self.open = true;
     }
 
@@ -166,8 +170,8 @@ impl TrayStrip {
         self.open = false;
         self.fade = None;
         self.tracking = false;
+        WATCH.stop(self.fg);
         unsafe {
-            let _ = KillTimer(Some(self.fg), WATCH_TIMER);
             let _ = ShowWindow(self.fg, SW_HIDE);
             let _ = ShowWindow(self.bg, SW_HIDE);
         }
@@ -177,24 +181,23 @@ impl TrayStrip {
 
     /// One fade-in step (true = still running).
     pub fn fade_step(&mut self) -> bool {
-        let Some(t0) = self.fade else { return false };
+        if self.fade.is_none() {
+            return false;
+        }
         if !self.open {
             self.fade = None;
             return false;
         }
-        let t = t0.elapsed().as_secs_f32() / 0.12;
-        let a = ease_out(t);
-        self.host.set_opacity(a);
-        Surface::set_alpha(self.fg, (a * 255.0) as u8);
-        if t >= 1.0 {
+        let (a, running) = wg::fade::fade_in(self.fade, FADE_IN);
+        wg::fade::apply(&self.host, self.fg, a);
+        if !running {
             self.fade = None;
-            return false;
         }
-        true
+        running
     }
 
     fn alpha(&self) -> f32 {
-        self.fade.map(|t0| ease_out(t0.elapsed().as_secs_f32() / 0.12)).unwrap_or(1.0)
+        wg::fade::fade_in(self.fade, FADE_IN).0
     }
 
     fn cell_at(&self, x: f32, y: f32) -> (Option<usize>, bool) {
@@ -208,7 +211,7 @@ impl TrayStrip {
     }
 
     pub fn on_mouse(&mut self, g: &Gfx, pal: &Palette, msg: u32, x: f32, y: f32) -> StripEv {
-        const WM_MOUSELEAVE: u32 = 0x02A3;
+        use crate::ui::widgets::WM_MOUSELEAVE;
         if !self.open {
             return StripEv::None;
         }
@@ -217,10 +220,7 @@ impl TrayStrip {
             WM_MOUSEMOVE => {
                 if !self.tracking {
                     self.tracking = true;
-                    let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.fg, dwHoverTime: 0 };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut t);
-                    }
+                    wg::track_leave(self.fg);
                 }
                 if cell != self.hover || more != self.hover_more {
                     self.hover = cell;
@@ -339,6 +339,7 @@ impl TrayStrip {
         self.surf.present(self.fg, self.sx, self.sy, (a * 255.0) as u8);
     }
 
+    #[cfg(aroot_dev)]
     /// `--menu tray --shot`: render into a PNG without showing.
     pub fn snapshot(&mut self, g: &Gfx, pal: &Palette, path: &std::path::Path) -> (i32, i32) {
         self.fade = None;
@@ -350,20 +351,5 @@ impl TrayStrip {
 
 /// Outside click while the strip is open (it never has the focus).
 unsafe extern "system" fn watch_proc(hwnd: HWND, _msg: u32, id: usize, _time: u32) {
-    if !IsWindowVisible(hwnd).as_bool() {
-        let _ = KillTimer(Some(hwnd), id);
-        return;
-    }
-    let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0);
-    if down {
-        let mut p = POINT::default();
-        let _ = GetCursorPos(&mut p);
-        let w = WindowFromPoint(p);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(w, Some(&mut pid));
-        if pid != windows::Win32::System::Threading::GetCurrentProcessId() {
-            let _ = KillTimer(Some(hwnd), id);
-            let _ = PostMessageW(Some(hwnd), WM_APP_STRIP_WATCH, WPARAM(0), LPARAM(0));
-        }
-    }
+    WATCH.tick(hwnd, id, Some(watch_proc));
 }

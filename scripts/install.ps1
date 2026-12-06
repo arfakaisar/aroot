@@ -28,7 +28,8 @@ $running = Get-Mine aroot, dockbar
 foreach ($p in $running) { & $p.Path --quit }
 $legacyKilled = $false
 if ($running) {
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    # A clean exit (taskbar, AppBars, tray hand-back) can take a while on a busy PC.
+    $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
     # Old DockBar builds may not know --quit (it then only started a second copy): stop them.
     $legacyLeft = Get-Mine dockbar
     if ($legacyLeft) {

@@ -21,6 +21,7 @@ use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 use crate::ui::icons::{self, IconLoader, Pixels};
 use crate::ui::lens::{self, Lens};
+use crate::ui::motion::{ease_in_out, smoothstep};
 
 /// Posted to the dock window when background icon loads finished (call `collect_icons`).
 pub const WM_APP_ICONS: u32 = WM_APP + 30;
@@ -54,6 +55,9 @@ pub enum Launch {
 /// Shadow margin around a baked tile (fraction of the tile size).
 const TILE_MARGIN: f32 = 0.16;
 
+/// One icon size the loader delivered (None: the app has no icon at that size).
+type SizedPixels = (i32, Option<Pixels>);
+
 pub struct Item {
     pub kind: Kind,
     pub key: String,
@@ -69,7 +73,7 @@ pub struct Item {
     /// The `tile_sig` the last render wanted (current sizes, palette and shape).
     want_sig: String,
     /// Pixels delivered by the loader, waiting to be baked: (load signature, [(size, pixels)]).
-    px: Option<(String, Vec<(i32, Option<Pixels>)>)>,
+    px: Option<(String, Vec<SizedPixels>)>,
     /// Load signature requested from the loader and not answered yet.
     icon_pending: Option<String>,
     /// Load signature that produced no icon at all (don't ask again).
@@ -282,7 +286,9 @@ pub struct Dock {
     hide_start: Option<Instant>,
     /// Pointer is resting on the bottom-edge trigger while the dock is hidden.
     pub hot: bool,
-    /// Keyboard focus (Ctrl+Alt+F3): the item with the focus ring.
+    /// Keyboard focus (Ctrl+Alt+F3): the item with the focus ring. An index for the app, but it
+    /// follows its item (by key) when the list changes (`keep_kbd`): an app quitting never
+    /// moves it onto another app.
     pub kbd: Option<usize>,
     /// Files are dragged over this item and it would take them (drawn darkened, like macOS).
     pub drop_hl: Option<usize>,
@@ -301,6 +307,8 @@ pub struct Dock {
     tiles_done: Option<u64>,
     /// The blur window is faded out because the glass is entirely below the screen edge.
     bg_clipped: bool,
+    /// The liquid edge's clip (the glass outline) and the rect it was made for.
+    lens_clip: Option<([u32; 5], ID2D1Geometry)>,
     /// Liquid edge: refraction band baked from the wallpaper, under the glass.
     pub lens: Lens,
 }
@@ -314,20 +322,6 @@ fn ease_out_back(t: f32) -> f32 {
     let c1 = 1.15;
     let c3 = c1 + 1.0;
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
-}
-
-fn ease_in_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-    }
-}
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// Everything in the palette that changes how a baked label looks.
@@ -370,6 +364,7 @@ impl Dock {
             trash_checked: None,
             tiles_done: None,
             bg_clipped: false,
+            lens_clip: None,
             lens: Lens::new(fg),
         })
     }
@@ -384,6 +379,18 @@ impl Dock {
 
     fn index_of(&self, key: &str) -> Option<usize> {
         self.items.iter().position(|it| it.key == key)
+    }
+
+    /// The key of the item with the keyboard focus (taken before the list changes).
+    fn kbd_key(&self) -> Option<String> {
+        self.kbd.and_then(|i| self.items.get(i)).map(|it| it.key.clone())
+    }
+
+    /// After the list changed: the keyboard focus stays on its item (by key); if the item is
+    /// gone, on the slot it had.
+    fn keep_kbd(&mut self, key: Option<String>) {
+        let (Some(i), Some(k)) = (self.kbd, key) else { return };
+        self.kbd = Some(self.index_of(&k).unwrap_or(i.min(self.items.len().saturating_sub(1))));
     }
 
     // ------------------------------------------------------------ slide away (smart hide)
@@ -516,7 +523,9 @@ impl Dock {
         }
         items.push(make_trash());
         self.press = None;
+        let kbd = self.kbd_key();
         self.items = items;
+        self.keep_kbd(kbd);
     }
 
     pub fn pin_specs(&self) -> Vec<String> {
@@ -604,6 +613,8 @@ impl Dock {
         if matches!(&self.bg_cache, Some((_, _, _, k)) if *k == key) {
             return;
         }
+        // Baked into a throw-away target: drawn directly, not through the chrome cache (an
+        // entry for this target would keep it alive and never be hit again).
         let s = self.geo.s;
         let h = self.geo.bg_h;
         let pad = (18.0 * s).ceil();
@@ -620,7 +631,7 @@ impl Dock {
             };
             brt.BeginDraw();
             brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            draw_glass_as(Glass::Clear, g, &brt, rf(pad, pad, pad + w0, pad + h), self.geo.radius, s, pal, pal.glass, true);
+            draw_glass_uncached(Glass::Clear, g, &brt, rf(pad, pad, pad + w0, pad + h), self.geo.radius, s, pal, pal.glass, true);
             if brt.EndDraw(None, None).is_ok() {
                 if let Ok(b) = brt.GetBitmap() {
                     self.bg_cache = Some((b, pad, cap, key));
@@ -668,7 +679,8 @@ impl Dock {
             brt.BeginDraw();
             brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
             let r = rf(pad, pad, pad + bw, pad + bh);
-            draw_glass_as(Glass::Solo, g, &brt, r, bh * 0.42, s, pal, pal.menu_glass, true);
+            // (A throw-away target: not through the chrome cache, see `ensure_bg`.)
+            draw_glass_uncached(Glass::Solo, g, &brt, r, bh * 0.42, s, pal, pal.menu_glass, true);
             if let Ok(brush) = brt.CreateSolidColorBrush(&pal.text, None) {
                 let text: Vec<u16> = name.encode_utf16().collect();
                 brt.DrawText(&text, &self.label_fmt, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -807,6 +819,7 @@ impl Dock {
     /// Re-map windows to items. true = an item appeared/disappeared (animation must run).
     /// Never touches a press/drag in progress (items are tracked by key, not index).
     pub fn apply_windows(&mut self, wins: Vec<RunWin>) -> bool {
+        let kbd = self.kbd_key();
         for it in &mut self.items {
             it.windows.clear();
         }
@@ -867,6 +880,7 @@ impl Dock {
         let live: Vec<isize> = self.items.iter().flat_map(|it| it.windows.iter().map(|h| h.0 as isize)).collect();
         self.seen.retain(|k, _| live.contains(k));
         self.refresh_trash(false);
+        self.keep_kbd(kbd);
         changed
     }
 
@@ -1086,9 +1100,11 @@ impl Dock {
             return;
         }
         let old: HashMap<String, f32> = self.items.iter().zip(&lefts).map(|(it, l)| (it.key.clone(), *l)).collect();
+        let kbd = self.kbd_key();
         let it = self.items.remove(i);
         let trash = self.items.iter().position(|x| x.kind == Kind::Trash).unwrap_or(self.items.len());
         self.items.insert(k.min(trash), it);
+        self.keep_kbd(kbd);
         let (lefts, _, _, _) = self.layout(&rest);
         for (it, l) in self.items.iter_mut().zip(&lefts) {
             if it.key != key {
@@ -1210,6 +1226,13 @@ impl Dock {
     /// Pin `spec` (an exe, a shortcut or a folder dropped on the dock) in front of item `at`.
     /// An item already in the dock for it moves there instead. Returns the slot after it.
     pub fn insert_pin(&mut self, spec: &str, at: usize) -> usize {
+        let kbd = self.kbd_key();
+        let r = self.insert_pin_at(spec, at);
+        self.keep_kbd(kbd);
+        r
+    }
+
+    fn insert_pin_at(&mut self, spec: &str, at: usize) -> usize {
         let mut it = make_pin(spec);
         let at = at.min(self.items.iter().position(|x| x.kind == Kind::Trash).unwrap_or(self.items.len()));
         match self.index_of(&it.key) {
@@ -1306,8 +1329,12 @@ impl Dock {
         let rest = self.hide_start.is_none() && !self.wants_hidden() && self.intro.is_none();
         moving |= self.lens.step(dt, rest);
         let before = self.items.len();
-        let pressed = self.press.as_ref().map(|p| p.key.clone());
-        self.items.retain(|it| !(it.leaving && it.appear <= 0.004) || pressed.as_deref() == Some(it.key.as_str()));
+        if self.items.iter().any(|it| it.leaving && it.appear <= 0.004) {
+            let pressed = self.press.as_ref().map(|p| p.key.clone());
+            let kbd = self.kbd_key();
+            self.items.retain(|it| !(it.leaving && it.appear <= 0.004) || pressed.as_deref() == Some(it.key.as_str()));
+            self.keep_kbd(kbd);
+        }
         (moving, before != self.items.len())
     }
 
@@ -1407,7 +1434,7 @@ impl Dock {
         let now = Instant::now();
         for i in 0..self.items.len() {
             let load = load_sig(self.items[i].request_src(), &sizes);
-            let want = format!("{load}|{}|{}", pal.look_key(), self.squircle);
+            let want = format!("{load}|{}|{}", tile_look(pal), self.squircle);
             if let Some((sig, px)) = self.items[i].px.take() {
                 let first = self.items[i].tile_small.is_none() && self.items[i].tile_big.is_none();
                 let mut small = None;
@@ -1430,7 +1457,7 @@ impl Dock {
                 if small.is_some() {
                     it.tile_small = small;
                     it.tile_big = large;
-                    it.tile_sig = format!("{sig}|{}|{}", pal.look_key(), self.squircle);
+                    it.tile_sig = format!("{sig}|{}|{}", tile_look(pal), self.squircle);
                     if first {
                         it.icon_fade = Some(now);
                     }
@@ -1468,7 +1495,7 @@ impl Dock {
     fn tiles_key(&self, pal: &Palette) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (pal.look_key(), self.squircle, self.geo.base.to_bits(), self.geo.mag.to_bits(), self.items.len()).hash(&mut h);
+        (tile_look(pal), self.squircle, self.geo.base.to_bits(), self.geo.mag.to_bits(), self.items.len()).hash(&mut h);
         for it in &self.items {
             (it.request_src(), &it.tile_sig, it.icon_pending.is_some(), it.icon_failed.is_some()).hash(&mut h);
         }
@@ -1479,6 +1506,7 @@ impl Dock {
 
     /// Icon placeholder: a neutral glass tile with the app's initial while the image loads,
     /// a coloured one when the app has no icon at all.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_placeholder(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, it: &Item, dest: D2D_RECT_F, size: f32, opacity: f32) {
         let i = size * ICON_INSET;
         let dest = rf(dest.left + i, dest.top + i, dest.right - i, dest.bottom - i);
@@ -1579,15 +1607,19 @@ impl Dock {
             // Liquid edge under the glass tint and rim (same rect as the blur window).
             // Clipped to the glass outline (continuous corners), like the blur and the rim.
             if self.lens.visible() {
-                let outline = crate::ui::gfx::glass_outline(bg_left, bt, bg_left + total, bb, geo.radius);
-                let clip = rt.GetFactory().ok().and_then(|f| crate::ui::gfx::path_from_points(&f, &[outline]));
-                match clip {
+                // The outline is made again only when the glass moved or changed size.
+                let ck = [bg_left.to_bits(), bt.to_bits(), total.to_bits(), bb.to_bits(), geo.radius.to_bits()];
+                if self.lens_clip.as_ref().map(|c| c.0) != Some(ck) {
+                    let outline = crate::ui::gfx::glass_outline(bg_left, bt, bg_left + total, bb, geo.radius);
+                    self.lens_clip = rt.GetFactory().ok().and_then(|f| crate::ui::gfx::path_from_points(&f, &[outline])).and_then(|p| p.cast::<ID2D1Geometry>().ok()).map(|g| (ck, g));
+                }
+                match self.lens_clip.as_ref().map(|c| c.1.clone()) {
                     Some(c) => {
                         let params = D2D1_LAYER_PARAMETERS {
                             // Only the glass rect: the software renderer sizes the layer by
                             // these bounds (unbounded = the whole dock surface each frame).
                             contentBounds: rf(bg_left - 1.0, bt - 1.0, bg_left + total + 1.0, bb + 1.0),
-                            geometricMask: std::mem::ManuallyDrop::new(c.cast().ok()),
+                            geometricMask: std::mem::ManuallyDrop::new(Some(c)),
                             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                             maskTransform: windows_numerics::Matrix3x2::identity(),
                             opacity: 1.0,
@@ -1664,9 +1696,8 @@ impl Dock {
                 }
                 if self.kbd == Some(i) {
                     // Keyboard focus ring (HIG: visible focus for full keyboard access).
-                    let m = 3.0 * s;
-                    brush.SetColor(&pal.accent);
-                    rt.DrawRoundedRectangle(&rr(dest.left - m, dest.top - m, dest.right + m, dest.bottom + m, size * 0.25 + m), &brush, 2.5 * s, None);
+                    // Further out and bolder than a control's ring: it circles a big icon.
+                    crate::ui::widgets::focus::focus_ring_with(rt, &brush, &dest, size * 0.25, pal, 3.0 * s, 2.5 * s, pal.accent.a);
                 }
                 if !it.windows.is_empty() && !it.leaving && Some(i) != dragged {
                     // Running dot (orange while the app asks for attention).
@@ -1724,6 +1755,12 @@ impl Dock {
     }
 }
 
+/// The part of the palette a baked icon tile shows (its shadow strength): a light / dark or
+/// accent change keeps the tiles (and never reloads icons from disk).
+fn tile_look(pal: &Palette) -> u32 {
+    pal.shadow.to_bits()
+}
+
 /// Load signature: what was asked of the icon loader.
 fn load_sig(src: &str, sizes: &[i32]) -> String {
     let s: Vec<String> = sizes.iter().map(|v| v.to_string()).collect();
@@ -1744,6 +1781,7 @@ fn hsv(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
     }
 }
 
+#[cfg(aroot_dev)]
 /// `aroot --dock-bench`: what one magnification frame costs (tick + software render + the
 /// push to a layered window), measured off-screen with a dock of real app icons. No window is
 /// shown; the pointer sweeps over the icons like a hand moving along the dock.

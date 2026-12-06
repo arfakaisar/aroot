@@ -74,8 +74,12 @@ breaks Safety rule 5 ("no GPU"), so the rule gets an exception under the conditi
   screen recorders use it.
 - At rest Windows sends no frames, so CPU and GPU are 0.
 
-**Fallbacks.** When capture is unsupported or the device is lost, Aroot uses the DWM glass ([[ADR-011 DWM effect
-graph for glass]]). With `liquid_glass=false` it uses the DWM glass permanently. Reduce Transparency, contrast themes
+**Fallbacks.** When capture is unsupported or the device is lost, Aroot uses the DWM glass ([[ADR-011 DWM effect graph for glass]]).
+Capture needs Windows 11 24H2 (dirty regions + a minimum update interval): without them every frame would count as
+changed and our own redraws would feed the next frame, so older builds get the DWM glass from the start (tested once on
+a capture session that is never started). A device lost once restarts the renderer (`WM_APP_LIQUID_LOST`, wParam 0);
+lost again within 10 s, the hosts only recover onto the DWM glass with its tint (wParam 1), no restart loop.
+With `liquid_glass=false` it uses the DWM glass permanently. Reduce Transparency, contrast themes
 and battery saver keep the solid surfaces.
 
 ## Measured (i7-14700HX + iGPU path, 2560×1600)

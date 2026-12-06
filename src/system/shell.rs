@@ -1,6 +1,8 @@
 //! Windows shell interaction. Plain user-mode APIs only:
 //! no DLL injection, no global hooks, no patching of explorer.exe.
 
+use std::sync::atomic::{AtomicIsize, Ordering};
+
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -89,19 +91,21 @@ fn state_file() -> std::path::PathBuf {
 
 fn tray_windows() -> Vec<HWND> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let v = &mut *(lp.0 as *mut Vec<HWND>);
+        let (v, shell) = &mut *(lp.0 as *mut (Vec<HWND>, u32));
         let c = crate::system::sysinfo::class_name(h);
-        // Never our own tray host window (tray.rs), only Explorer's taskbars.
-        if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") && crate::system::sysinfo::window_pid(h) != GetCurrentProcessId() {
+        // Never our own tray host window (tray.rs), only Explorer's taskbars (the shell's
+        // process when it is known: other programs may use these class names).
+        let pid = crate::system::sysinfo::window_pid(h);
+        if (c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd") && pid != GetCurrentProcessId() && (*shell == 0 || pid == *shell) {
             v.push(h);
         }
         TRUE
     }
-    let mut v = Vec::new();
+    let mut found = (Vec::new(), crate::system::sysinfo::shell_pid());
     unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+        let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut _ as isize));
     }
-    v
+    found.0
 }
 
 fn primary_tray() -> HWND {
@@ -190,47 +194,63 @@ pub fn emergency_restore() {
 
 // ---------------------------------------------------------------- appbar (reserved screen space)
 
-pub fn appbar_register(hwnd: HWND, callback: u32) {
-    unsafe {
-        let mut abd = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: hwnd,
-            uCallbackMessage: callback,
-            ..Default::default()
-        };
-        SHAppBarMessage(ABM_NEW, &mut abd);
+/// The AppBar windows aroot is calling `SHAppBarMessage` for right now (0 = free slot). The tray
+/// host re-shares the answer block of these calls only (`tray::forward_own_appbar`). Lock-free:
+/// the crash handler removes AppBars too.
+static APPBAR_CALLS: [AtomicIsize; 4] = [const { AtomicIsize::new(0) }; 4];
+
+/// Is aroot inside an AppBar call for `hwnd` at this moment?
+pub(crate) fn appbar_call_for(hwnd: HWND) -> bool {
+    let h = hwnd.0 as isize;
+    h != 0 && APPBAR_CALLS.iter().any(|s| s.load(Ordering::Acquire) == h)
+}
+
+/// `SHAppBarMessage` for one of our own AppBars, marked as in flight while it runs.
+fn own_appbar_message(msg: u32, abd: &mut APPBARDATA) -> usize {
+    let h = abd.hWnd.0 as isize;
+    let slot = APPBAR_CALLS.iter().find(|s| s.compare_exchange(0, h, Ordering::AcqRel, Ordering::Relaxed).is_ok());
+    let r = unsafe { SHAppBarMessage(msg, abd) };
+    if let Some(s) = slot {
+        s.store(0, Ordering::Release);
     }
+    r
+}
+
+pub fn appbar_register(hwnd: HWND, callback: u32) {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uCallbackMessage: callback,
+        ..Default::default()
+    };
+    own_appbar_message(ABM_NEW, &mut abd);
 }
 
 pub fn appbar_set(hwnd: HWND, top: bool, mon: RECT, thickness: i32) {
-    unsafe {
-        let mut abd = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: hwnd,
-            uEdge: if top { ABE_TOP } else { ABE_BOTTOM },
-            rc: mon,
-            ..Default::default()
-        };
-        if top {
-            abd.rc.bottom = abd.rc.top + thickness;
-        } else {
-            abd.rc.top = abd.rc.bottom - thickness;
-        }
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        if top {
-            abd.rc.bottom = abd.rc.top + thickness;
-        } else {
-            abd.rc.top = abd.rc.bottom - thickness;
-        }
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        uEdge: if top { ABE_TOP } else { ABE_BOTTOM },
+        rc: mon,
+        ..Default::default()
+    };
+    if top {
+        abd.rc.bottom = abd.rc.top + thickness;
+    } else {
+        abd.rc.top = abd.rc.bottom - thickness;
     }
+    own_appbar_message(ABM_QUERYPOS, &mut abd);
+    if top {
+        abd.rc.bottom = abd.rc.top + thickness;
+    } else {
+        abd.rc.top = abd.rc.bottom - thickness;
+    }
+    own_appbar_message(ABM_SETPOS, &mut abd);
 }
 
 pub fn appbar_remove(hwnd: HWND) {
-    unsafe {
-        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
-        SHAppBarMessage(ABM_REMOVE, &mut abd);
-    }
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
+    own_appbar_message(ABM_REMOVE, &mut abd);
 }
 
 // ---------------------------------------------------------------- launching & managing windows
@@ -650,7 +670,6 @@ static CONFIRM_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// with the verb on the default button. The dialog runs on its own thread: a modal loop on the
 /// UI thread would stall aroot's animation loop while it is open.
 pub fn confirm_exit(flags: EXIT_WINDOWS_FLAGS) {
-    use std::sync::atomic::Ordering;
     if CONFIRM_OPEN.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -745,13 +764,8 @@ pub const WM_APP_TRASH: u32 = WM_APP + 63;
 /// progress and the deletion itself never hold up the UI thread.
 pub fn empty_recycle_bin(notify: HWND) {
     let notify = notify.0 as isize;
-    let _ = std::thread::Builder::new().name("aroot-trash".into()).spawn(move || unsafe {
-        use windows::Win32::System::Com::*;
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+    let _ = super::spawn_com("aroot-trash", true, move || unsafe {
         let _ = SHEmptyRecycleBinW(None, PCWSTR::null(), 0);
-        if com {
-            CoUninitialize();
-        }
         let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_APP_TRASH, WPARAM(0), LPARAM(0));
     });
 }
@@ -808,7 +822,7 @@ fn scan_recent(dir: &std::path::Path, n: usize) -> Vec<(String, String)> {
             Some((t, name, p.to_string_lossy().into_owned()))
         })
         .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|a| std::cmp::Reverse(a.0));
     v.into_iter().take(n).map(|(_, n, p)| (n, p)).collect()
 }
 
@@ -845,31 +859,92 @@ fn link_name(name: &str) -> String {
     format!("{}.lnk", clean.trim())
 }
 
+/// The program a Run command starts: `"C:\a b\x.exe" args`, `C:\a b\x.exe args` (unquoted,
+/// up to ".exe"), or the first word.
+fn run_command_program(cmd: &str) -> &str {
+    let cmd = cmd.trim();
+    if let Some(rest) = cmd.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or(rest).trim();
+    }
+    // ASCII lowering keeps byte positions, so the index is valid in `cmd`.
+    match cmd.to_ascii_lowercase().find(".exe") {
+        Some(i) => &cmd[..i + 4],
+        None => cmd.split_whitespace().next().unwrap_or(""),
+    }
+}
+
+/// Does the Run command `cmd` start `exe` (a full path; a bare file name matches by name)?
+fn run_command_starts(cmd: &str, exe: &str) -> bool {
+    let norm = |s: &str| s.trim().replace('/', "\\").to_lowercase();
+    let (prog, exe) = (norm(run_command_program(cmd)), norm(exe));
+    if prog.is_empty() || exe.is_empty() {
+        return false;
+    }
+    if exe.contains('\\') {
+        prog == exe
+    } else {
+        prog.rsplit('\\').next() == Some(exe.as_str())
+    }
+}
+
+/// `%VAR%`s expanded (REG_EXPAND_SZ values); unknown ones stay as they are.
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        let Some(len) = rest[a + 1..].find('%') else { break };
+        let var = &rest[a + 1..a + 1 + len];
+        out.push_str(&rest[..a]);
+        match std::env::var(var) {
+            Ok(v) if !var.is_empty() => out.push_str(&v),
+            _ => out.push_str(&rest[a..a + len + 2]),
+        }
+        rest = &rest[a + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Values of HKCU\...\Run whose command starts `exe` and that Task Manager hasn't disabled.
 fn run_values_for(exe: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let exe_l = exe.to_lowercase();
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_READ, &mut key) != ERROR_SUCCESS {
             return out;
         }
-        for i in 0.. {
-            let mut name = [0u16; 256];
+        // Grown when a value is bigger (long command lines): never stop at ERROR_MORE_DATA.
+        let mut name = vec![0u16; 256];
+        let mut data = vec![0u8; 2048];
+        let mut i = 0;
+        loop {
             let mut nlen = name.len() as u32;
-            let mut data = [0u8; 2048];
             let mut dlen = data.len() as u32;
             let mut ty = 0u32;
             let r = RegEnumValueW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut nlen, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut dlen));
+            if r == ERROR_MORE_DATA {
+                if data.len() >= 1 << 20 {
+                    i += 1; // absurdly large: skip it
+                    continue;
+                }
+                // Value names are at most 16383 characters.
+                name.resize(16384, 0);
+                data.resize((dlen as usize).max(data.len() * 2).min(1 << 20), 0);
+                continue;
+            }
             if r != ERROR_SUCCESS {
                 break;
             }
+            i += 1;
             if ty != REG_SZ.0 && ty != REG_EXPAND_SZ.0 {
                 continue;
             }
-            let wide: Vec<u16> = data[..dlen as usize].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            let cmd = crate::util::from_wide(&wide).to_lowercase();
-            if cmd.contains(&exe_l) {
+            let wide: Vec<u16> = data[..dlen as usize].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+            let mut cmd = crate::util::from_wide(&wide);
+            if ty == REG_EXPAND_SZ.0 {
+                cmd = expand_env(&cmd);
+            }
+            if run_command_starts(&cmd, exe) {
                 let vname = String::from_utf16_lossy(&name[..nlen as usize]);
                 if !startup_disabled(&vname) {
                     out.push(vname);
@@ -1039,9 +1114,7 @@ pub fn file_op(files: Vec<String>, folder: Option<String>, op: FileOp, notify: H
         return;
     }
     let notify = notify.0 as isize;
-    let _ = std::thread::Builder::new().name("aroot-fileop".into()).spawn(move || unsafe {
-        use windows::Win32::System::Com::*;
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+    let _ = super::spawn_com("aroot-fileop", true, move || unsafe {
         let mut from: Vec<u16> = Vec::new();
         for f in &files {
             from.extend(f.encode_utf16());
@@ -1057,15 +1130,12 @@ pub fn file_op(files: Vec<String>, folder: Option<String>, op: FileOp, notify: H
             },
             pFrom: PCWSTR(from.as_ptr()),
             pTo: if op == FileOp::Trash { PCWSTR::null() } else { PCWSTR(to.as_ptr()) },
-            fFlags: (FOF_ALLOWUNDO.0 as u16).into(),
+            fFlags: FOF_ALLOWUNDO.0 as u16,
             ..Default::default()
         };
         let r = SHFileOperationW(&mut sh);
         if r != 0 {
             log(&format!("dock drop: file operation failed ({r})"));
-        }
-        if com {
-            CoUninitialize();
         }
         if op == FileOp::Trash {
             let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_APP_TRASH, WPARAM(0), LPARAM(0));
@@ -1086,9 +1156,8 @@ pub fn same_volume(a: &str, b: &str) -> bool {
 /// Open `files` with a Store app (`aumid`), on a worker thread: `ActivateForFile` may take a
 /// moment while the app starts.
 pub fn open_files_with_app(aumid: String, files: Vec<String>) {
-    let _ = std::thread::Builder::new().name("aroot-openwith".into()).spawn(move || unsafe {
+    let _ = super::spawn_com("aroot-openwith", true, move || unsafe {
         use windows::Win32::System::Com::*;
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         let mut pidls: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> = Vec::new();
         for f in &files {
             let mut pidl: *mut windows::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
@@ -1107,9 +1176,6 @@ pub fn open_files_with_app(aumid: String, files: Vec<String>) {
         }
         for p in pidls {
             CoTaskMemFree(Some(p as *const _));
-        }
-        if com {
-            CoUninitialize();
         }
     });
 }
@@ -1139,6 +1205,36 @@ pub fn stack_entries(dir: &str, n: usize) -> Vec<(String, String)> {
             Some((t, name, e.path().to_string_lossy().into_owned()))
         })
         .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|a| std::cmp::Reverse(a.0));
     v.into_iter().take(n).map(|(_, n, p)| (n, p)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_commands_match_the_exact_program() {
+        let exe = "C:\\Program Files\\App\\app.exe";
+        assert!(run_command_starts("\"C:\\Program Files\\App\\app.exe\" --min", exe));
+        assert!(run_command_starts("C:\\Program Files\\App\\APP.EXE --min", exe));
+        assert!(run_command_starts("C:/Program Files/App/app.exe", exe));
+        // A path that only contains ours, another program that passes ours as an argument.
+        assert!(!run_command_starts("\"C:\\Program Files\\App\\app.exe.bak\"", exe));
+        assert!(!run_command_starts("\"C:\\Program Files\\App\\app.exe2\"", exe));
+        assert!(!run_command_starts("\"C:\\Tools\\launch.exe\" \"C:\\Program Files\\App\\app.exe\"", exe));
+        assert!(!run_command_starts("D:\\Program Files\\App\\app.exe", exe));
+        // A bare file name matches by name only.
+        assert!(run_command_starts("\"C:\\x\\app.exe\" -s", "app.exe"));
+        assert!(!run_command_starts("\"C:\\x\\myapp.exe\"", "app.exe"));
+        assert!(!run_command_starts("", exe));
+    }
+
+    #[test]
+    fn env_vars_expand() {
+        let windir = std::env::var("SystemRoot").unwrap_or_default();
+        assert_eq!(expand_env("%SystemRoot%\\x.exe"), format!("{windir}\\x.exe"));
+        assert_eq!(expand_env("%NO_SUCH_VAR_AROOT%\\x"), "%NO_SUCH_VAR_AROOT%\\x");
+        assert_eq!(expand_env("50% off"), "50% off");
+    }
 }

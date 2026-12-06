@@ -10,6 +10,7 @@ pub mod dock; // bottom dock (incl. smart hide)
 pub mod genie; // genie minimize/restore (snapshot + mesh warp)
 pub mod genie_gpu; // GPU renderer for the genie (Direct3D 11 + DirectComposition)
 pub mod gfx; // Direct2D/DirectWrite, palette, glass drawing
+#[cfg(aroot_dev)]
 pub mod glasslab; // --glass-peek: a brief on-screen check of the DWM glass
 pub mod icons; // app icon extraction & caching
 pub mod lens; // dock liquid edge: refraction band baked from the wallpaper
@@ -21,3 +22,4 @@ pub mod preview; // live window previews above the dock
 pub mod settings; // the Aroot Settings window
 pub mod spotlight; // Spotlight: the search window under the menu bar magnifier
 pub mod traystrip; // tray overflow: a glass strip of icons under the menu bar
+pub mod widgets; // shared controls: switch, slider, segments, buttons, focus ring, spinner, text field

@@ -1,0 +1,382 @@
+//! Layout, rendering, the animation frame, palette and glass of the dock and menu bar.
+
+use super::*;
+
+impl App {
+    pub(super) fn shell_windows(&self) -> Vec<HWND> {
+        let mut v = vec![self.dock.bg, self.dock.fg];
+        if let Some(b) = &self.bar {
+            if b.glass {
+                v.push(b.bg);
+            }
+            v.push(b.fg);
+            v.push(b.travel_hwnd);
+        }
+        v
+    }
+
+    pub(super) fn is_own(&self, h: HWND) -> bool {
+        let v = [
+            self.dock.bg,
+            self.dock.fg,
+            self.menu.root.bg,
+            self.menu.root.fg,
+            self.menu.sub.bg,
+            self.menu.sub.fg,
+            self.strip.bg,
+            self.strip.fg,
+            self.panel.bg,
+            self.panel.fg,
+            self.genie.hwnd,
+            self.genie.snap_hwnd,
+            self.genie.matte_hwnd,
+            self.genie.gpu_hwnd,
+            self.preview.bg,
+            self.preview.fg,
+        ];
+        // No allocation: this runs several times per window event.
+        v.contains(&h)
+            || self.bar.as_ref().is_some_and(|b| h == b.bg || h == b.fg || h == b.travel_hwnd)
+            || crate::ui::spotlight::owns(h)
+            || crate::ui::dialog::owns(h)
+    }
+
+    pub(super) fn register_appbars(&self) {
+        if self.ui_hidden {
+            return;
+        }
+        if let Some(b) = &self.bar {
+            shell::appbar_register(b.fg, WM_APP_APPBAR);
+        }
+        shell::appbar_register(self.dock.bg, WM_APP_APPBAR);
+    }
+
+    pub(super) fn set_appbar_positions(&self) {
+        if let Some(b) = &self.bar {
+            shell::appbar_set(b.fg, true, self.mon, b.h);
+        }
+        // Only "always" reserves space; smart/auto-hide let windows use the full height
+        // and the dock slides over or away instead.
+        let reserve = if self.cfg.dock_mode == DockMode::Always { self.dock.geo.reserve() } else { 0 };
+        shell::appbar_set(self.dock.bg, false, self.mon, reserve);
+    }
+
+    pub(super) fn layout_all(&mut self) {
+        self.layout();
+        self.fill.sig.clear();
+        self.bar_fill(true);
+    }
+
+    /// Monitor, scale, dock and bar geometry, AppBar positions (no unibody pass).
+    pub(super) fn layout(&mut self) {
+        let (mon, scale) = primary_monitor();
+        self.mon = mon;
+        self.scale = scale;
+        self.dock.configure(&self.gfx, mon, scale, self.cfg.icon_size, self.cfg.magnification);
+        if let Some(b) = &mut self.bar {
+            b.glass = self.cfg.menubar_glass;
+            b.configure(&self.gfx, mon, scale, self.cfg.menubar_height, &self.cfg.logo_image);
+            let (x, y, w, h) = (b.x, b.y, b.w, b.h);
+            b.host.invalidate();
+            b.host.place(x, y, w, h, 0.0, true);
+        }
+        self.set_appbar_positions();
+    }
+
+    pub(super) fn update_wallpaper_tone(&mut self) {
+        let dark = self.pal.dark;
+        let Some(b) = &mut self.bar else { return };
+        if b.glass {
+            b.light_text = dark;
+            b.tone_key.clear();
+            return;
+        }
+        // Re-run only when what lies under the bar changed (file, fit mode, colour, size);
+        // solid-colour desktops and every WallpaperStyle are handled in icons::ToneRequest.
+        let (mw, mh) = (self.mon.right - self.mon.left, self.mon.bottom - self.mon.top);
+        let req = icons::ToneRequest::current(shell::wallpaper_path(), mw, mh, b.h);
+        if req.key == b.tone_key {
+            return;
+        }
+        b.tone_key = req.key.clone();
+        b.tone_gen += 1;
+        if b.tone_gen == 1 {
+            // Startup: decide before the first paint.
+            b.light_text = crate::ui::bar::light_text_for(req.luminance(), None);
+        } else {
+            // Decode off the UI thread; the answer arrives as WM_APP_TONE.
+            icons::spawn_tone(req, self.dock.fg, icons::WM_APP_TONE, b.tone_gen);
+        }
+    }
+
+    pub(super) fn show_all(&self, show: bool) {
+        if show && self.ui_hidden {
+            return;
+        }
+        for h in self.shell_windows() {
+            // The dock's glass stays hidden while the dock itself is (smart / auto-hide).
+            let off = !show || (h == self.dock.bg && !self.dock_bg_visible);
+            unsafe {
+                let _ = ShowWindow(h, if off { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            }
+        }
+        if let Some(b) = &self.bar {
+            if !b.glass {
+                unsafe {
+                    let _ = ShowWindow(b.bg, SW_HIDE);
+                }
+            } else if show {
+                b.host.shown();
+            }
+        }
+        // Glass shown again without a move or fade: Liquid Glass restarts the capture it let go.
+        if show && self.dock_bg_visible {
+            self.dock.host.shown();
+        }
+    }
+
+    // Nothing renders in game mode: leaving it redraws everything (set_game_mode).
+    pub(super) fn render_dock(&mut self) {
+        if self.game_mode {
+            return;
+        }
+        self.dock.render(&self.gfx, &self.pal);
+        // The render may have baked a new icon (fade-in): keep frames coming until it is done.
+        if self.dock.icon_fading() {
+            self.start_anim();
+        }
+    }
+
+    pub(super) fn render_bar(&mut self) {
+        if self.game_mode {
+            return;
+        }
+        if let Some(b) = &mut self.bar {
+            // Read again only after the workflow changed (not on every frame of the bar).
+            if std::mem::take(&mut self.extras_dirty) {
+                b.extras = self.wf.bar_extras();
+                b.clock_dot = self.wf.clock_dot();
+            }
+            b.render(&self.gfx, &self.pal);
+            if b.animating() {
+                self.start_anim();
+            }
+        }
+    }
+
+    pub(super) fn render_all(&mut self) {
+        self.render_dock();
+        self.render_bar();
+    }
+
+    pub(super) fn start_anim(&mut self) {
+        if !self.game_mode && !ANIM.with(|a| a.get()) {
+            self.dock.reset_clock();
+            ANIM.with(|a| a.set(true));
+        }
+    }
+
+    /// One animation frame. false = animation finished.
+    pub(super) fn frame(&mut self) -> bool {
+        if self.game_mode {
+            return false;
+        }
+        // A Settings slider drag: its latest value, once per frame (not per mouse move).
+        if let Some(a) = self.pending_setting.take() {
+            self.apply_setting(a, false);
+            self.refresh_settings(false);
+        }
+        let (_, picked) = self.menu.frame(&self.gfx, &self.pal);
+        if let Some(MenuEvent::Pick { cmd, data, secondary }) = picked {
+            self.finish_pick(cmd, data, secondary);
+        }
+        let fading = self.menu.animating() | self.panel.fade_step(&self.gfx, &self.pal) | self.preview.fade_step() | self.strip.fade_step();
+        // Menu bar: the highlight capsule gliding / fading, titles fading in.
+        let bar_moving = self.bar.as_mut().is_some_and(|b| b.tick());
+        if bar_moving {
+            self.render_bar();
+        }
+        let fading = fading | bar_moving;
+        let (moving, structure) = self.dock.tick();
+        if structure {
+            self.relayout_dock();
+        }
+        // Only redraw the dock when it moves itself (not while a menu fades).
+        if moving || structure || self.dock_was_moving {
+            self.render_dock();
+        }
+        self.dock_was_moving = moving;
+        // Hidden and at rest: switch the blur window off (no DWM blur work at all).
+        if self.dock.fully_hidden() && self.dock_bg_visible {
+            self.dock_bg_visible = false;
+            unsafe {
+                let _ = ShowWindow(self.dock.bg, SW_HIDE);
+            }
+        }
+        let mut genie = self.genie.active();
+        if genie {
+            for h in self.genie.step() {
+                self.activate(h);
+            }
+            genie = self.genie.active();
+            if !genie {
+                // Done: get the capture view ready behind the (new) active window again.
+                self.evaluate_cover();
+                self.bar_fill(true);
+                self.one_shot(TIMER_GPU_IDLE, 8000);
+            }
+        }
+        // A fullscreen report that came in during the genie: decide now that it is gone (also
+        // when it ended through abort()/cancel_all() rather than step()).
+        if !genie {
+            self.recheck_deferred_fullscreen();
+        }
+        // The genie paces itself to the display (vsync) instead of the frame timer.
+        VSYNC.with(|v| v.set(genie));
+        moving || fading || genie
+    }
+
+    /// Liquid Glass off and, when `liquid_glass` is on (and no game runs), on again (after a
+    /// display or device reset, game mode). `liquid::start` keeps its parameters for that
+    /// (`start_liquid` sets new ones).
+    pub(super) fn restart_liquid(&mut self) {
+        if self.cfg.liquid_glass && !self.game_mode {
+            crate::ui::liquid::restart();
+        } else {
+            crate::ui::liquid::shutdown();
+        }
+    }
+
+    /// Reload Aroot changed `liquid_glass` / `liquid_fps`: a new renderer with them (or none).
+    /// In game mode nothing starts (no GPU): leaving it does this.
+    pub(super) fn start_liquid(&mut self) {
+        crate::ui::liquid::shutdown();
+        if self.game_mode {
+            self.pend.liquid = true;
+            return;
+        }
+        if let (true, Some(b)) = (self.cfg.liquid_glass, self._backdrop.as_ref()) {
+            crate::ui::liquid::start(&b.compositor(), self.cfg.liquid_fps, false);
+        }
+    }
+
+    /// The dock's liquid edge: only on real glass (not Reduce Transparency, solid or contrast
+    /// themes), and never together with Liquid Glass.
+    pub(super) fn lens_wanted(&self) -> bool {
+        self.cfg.dock_lens && self.pal.opaque.is_none() && !crate::ui::liquid::active()
+    }
+
+    /// Give every glass host fresh composition objects (and the liquid renderer, if it runs).
+    /// Liquid may have started or stopped meanwhile: the liquid edge follows. true = the edge
+    /// was switched (retarget the location hook, check it again).
+    pub(super) fn recover_glass(&mut self) -> bool {
+        let bd = self._backdrop.as_ref();
+        self.dock.host.recover(bd);
+        if let Some(b) = &mut self.bar {
+            b.host.recover(bd);
+        }
+        self.menu.recover(bd);
+        self.strip.host.recover(bd);
+        self.panel.host.recover(bd);
+        self.preview.host.recover(bd);
+        crate::ui::spotlight::recover(bd);
+        crate::ui::dialog::recover(bd);
+        self.genie.recover_glass(bd);
+        let on = self.lens_wanted();
+        self.dock.lens.set_enabled(on)
+    }
+
+    pub(super) fn apply_palette(&mut self) {
+        let was = (self.pal.dark, self.pal.hc, self.pal.opaque.is_some());
+        let lens_switched = self.set_palette();
+        // The window colours under the bar and the wallpaper tone only depend on the appearance:
+        // the steps of a Glass slider drag (one per frame lands here) don't redo them; its
+        // release does.
+        let appearance = !self.palette_drag || was != (self.pal.dark, self.pal.hc, self.pal.opaque.is_some());
+        if lens_switched {
+            self.retarget_location_hook();
+            self.lens_check(true);
+            self.start_anim();
+        }
+        if appearance {
+            self.update_wallpaper_tone();
+            self.bar_fill(true);
+        }
+        self.render_all();
+        if self.panel.open {
+            self.panel.refresh(&self.gfx, &self.pal);
+        }
+        self.menu.render(&self.gfx, &self.pal);
+        self.refresh_settings(false);
+    }
+
+    /// The palette from the settings and the system appearance, handed to every surface
+    /// (nothing redrawn here). true = the liquid edge was switched on or off.
+    pub(super) fn set_palette(&mut self) -> bool {
+        crate::ui::appearance::set_motion_override(self.cfg.reduce_motion);
+        self.pal = Palette::new(want_dark(&self.cfg), self.cfg.glass_tint, self.cfg.accent);
+        // File icons may differ between light and dark.
+        self.stack.icons.clear();
+        backdrop::set_tint(self.cfg.glass_tint);
+        shell::set_menu_theme(self.pal.dark);
+        crate::features::capture::set_dark(self.pal.dark);
+        // Glass fallbacks (accent tint / solid fill when transparency is off) follow the theme.
+        let dark = self.pal.dark;
+        self.dock.host.set_dark(dark);
+        if let Some(b) = &mut self.bar {
+            b.host.set_dark(dark);
+        }
+        self.menu.set_dark(dark);
+        self.strip.host.set_dark(dark);
+        self.panel.host.set_dark(dark);
+        self.preview.host.set_dark(dark);
+        self.genie.set_glass_dark(dark);
+        crate::ui::spotlight::set_palette(&self.pal);
+        crate::ui::dialog::set_palette(&self.pal);
+        let on = self.lens_wanted();
+        self.dock.lens.set_enabled(on)
+    }
+
+    /// `aroot --ui-hide N`: dock + menu bar off and their reserved space released, so
+    /// screenshots and recorded click positions match a plain desktop. Back after N s.
+    /// Nothing in game mode (everything is hidden already).
+    pub(super) fn hide_ui(&mut self, secs: u32) {
+        if self.game_mode {
+            return;
+        }
+        self.ui_hidden = true;
+        self.close_menu(false);
+        self.close_panel(false);
+        self.close_strip();
+        self.close_preview();
+        self.kill(TIMER_PREVIEW);
+        self.preview_wait = None;
+        crate::ui::spotlight::hide_now();
+        self.show_all(false);
+        unsafe {
+            let _ = ShowWindow(self.dock.bg, SW_HIDE);
+        }
+        if let Some(b) = &self.bar {
+            shell::appbar_remove(b.fg);
+        }
+        shell::appbar_remove(self.dock.bg);
+        self.one_shot(crate::features::TIMER_UI_SHOW, secs * 1000);
+    }
+
+    pub(super) fn restore_ui(&mut self) {
+        if self.game_mode {
+            // No AppBars mid-game: leaving game mode brings everything back.
+            self.pend.restore_ui = true;
+            return;
+        }
+        self.ui_hidden = false;
+        self.register_appbars();
+        self.layout_all();
+        // Windows may have moved under the dock meanwhile (smart mode).
+        self.cover = self.compute_cover();
+        self.update_dock_visibility();
+        self.show_all(true);
+        self.render_all();
+        self.start_anim();
+    }
+}

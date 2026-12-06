@@ -77,7 +77,8 @@ fn optics(look: Look) -> Optics {
 // ---------------------------------------------------------------- shaders
 
 // Precompiled to src/ui/shaders/liquid_*.dxbc by `python -I scripts/build-shaders.py`: run it
-// after editing this source (until then the runtime compile is used, see `blob`).
+// after editing this source (until then debug builds compile it at run time, see `blob`, and
+// release builds don't build).
 const SHADER: &str = r#"
 cbuffer C : register(b0) {
     float4 dst;   // viewport x, y; glass w, h (px)
@@ -205,16 +206,28 @@ pub(crate) fn shader_blob(pre: Option<&'static [u8]>, cell: &'static OnceLock<Ve
     Ok(cell.get_or_init(|| b))
 }
 
+/// A precompiled blob looks like DXBC (`build-shaders.py` output, not an empty or foreign file).
+pub(crate) const fn is_dxbc(b: &[u8]) -> bool {
+    b.len() > 32 && b[0] == b'D' && b[1] == b'X' && b[2] == b'B' && b[3] == b'C'
+}
+
 /// The blobs in src/ui/shaders were built from this very SHADER (checked at build time).
 const PRECOMPILED: bool = fnv1a(SHADER) == hex64(include_str!("shaders/liquid.fnv"));
+const VS: &[u8] = include_bytes!("shaders/liquid_vs.dxbc");
+const PS_BLUR: &[u8] = include_bytes!("shaders/liquid_blur1.dxbc");
+const PS_GLASS: &[u8] = include_bytes!("shaders/liquid_glass.dxbc");
+// Release builds never fall back to the runtime compile (d3dcompiler_47.dll, ~100 ms): after
+// editing SHADER, run `python -I scripts/build-shaders.py`.
+#[cfg(not(debug_assertions))]
+const _: () = assert!(PRECOMPILED && is_dxbc(VS) && is_dxbc(PS_BLUR) && is_dxbc(PS_GLASS), "stale src/ui/shaders/liquid_*: run python -I scripts/build-shaders.py");
 static BLOBS: [OnceLock<Vec<u8>>; 3] = [const { OnceLock::new() }; 3];
 
 /// Bytecode of `vs`, `blur1` or `glass` (vs_4_0 / ps_4_0, optimization level 3).
 fn blob(entry: &str) -> Result<&'static [u8]> {
     let (k, pre, e, t): (usize, &'static [u8], PCSTR, PCSTR) = match entry {
-        "vs" => (0, include_bytes!("shaders/liquid_vs.dxbc"), s!("vs"), s!("vs_4_0")),
-        "blur1" => (1, include_bytes!("shaders/liquid_blur1.dxbc"), s!("blur1"), s!("ps_4_0")),
-        _ => (2, include_bytes!("shaders/liquid_glass.dxbc"), s!("glass"), s!("ps_4_0")),
+        "vs" => (0, VS, s!("vs"), s!("vs_4_0")),
+        "blur1" => (1, PS_BLUR, s!("blur1"), s!("ps_4_0")),
+        _ => (2, PS_GLASS, s!("glass"), s!("ps_4_0")),
     };
     shader_blob(PRECOMPILED.then_some(pre), &BLOBS[k], || unsafe { compile(e, t) })
 }
@@ -416,7 +429,8 @@ struct Surf {
     surface: Option<(CompositionDrawingSurface, ICompositionDrawingSurfaceInterop, u32, u32)>,
     /// Scratch textures: the region copy + mips (the vertical blur pass writes back into its
     /// blurred level, which the glass then reads) and the horizontal pass. Freed while the glass
-    /// is at opacity 0: hidden menus, panels and Spotlight keep nothing on the GPU.
+    /// is at opacity 0, together with `surface` and `view` (`Surf::free`): hidden menus, panels
+    /// and Spotlight keep nothing on the GPU.
     src: Option<Tex>,
     tmp1: Option<Tex>,
     /// Something under it changed while its window was hidden (renders were skipped): render
@@ -436,6 +450,18 @@ struct Surf {
     /// Size of the region copied last time: it only grows (until it is far too big), so glass
     /// that resizes every frame (dock magnification, a panel opening) keeps its textures.
     region: (u32, u32),
+}
+
+impl Surf {
+    /// Hidden (opacity 0): everything it holds on the GPU goes, the scratch textures and the
+    /// drawing surface with its view. Made again on the next show, whose render draws it whole.
+    fn free(&mut self) {
+        (self.src, self.tmp1) = (None, None);
+        self.view = None;
+        if self.surface.take().is_some() {
+            let _ = self.sprite.SetBrush(None::<&CompositionBrush>);
+        }
+    }
 }
 
 struct Engine {
@@ -480,10 +506,17 @@ thread_local! {
     static LOST: Cell<bool> = const { Cell::new(false) };
     /// When the app was last asked to restart after a device loss.
     static LOST_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The last reason `start` failed (logged once, not on every display change).
+    static START_ERR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// Render failures in a row (not device loss) before a glass stops trying until it is placed.
 const FAIL_MAX: u32 = 5;
+
+/// `app::WM_APP_LIQUID_LOST` WPARAM: restart the engine, then recover the glass hosts.
+pub const LOST_RESTART: usize = 0;
+/// `app::WM_APP_LIQUID_LOST` WPARAM: only recover the glass hosts (DWM glass), no restart.
+pub const LOST_RECOVER: usize = 1;
 
 fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
     let r = ENGINE.with(|e| match e.try_borrow_mut() {
@@ -497,28 +530,82 @@ fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
     r
 }
 
-/// The device is gone (driver update, GPU reset, TDR). Shut down cleanly, so every glass falls
-/// back to DWM's effect graph *with* its tint (`backdrop::dwm_face` follows `active`) instead of
-/// a plain untinted blur, and ask the app once to restart the renderer and recover the glass
-/// (`app::WM_APP_LIQUID_LOST`). Lost again within 10 s: DWM glass until the next display change,
-/// rather than a restart loop.
+/// The device is gone (driver update, GPU reset, TDR), or capture turned out unsupported. Shut
+/// down cleanly, so every glass falls back to DWM's effect graph *with* its tint
+/// (`backdrop::dwm_face` follows `active`) instead of a plain untinted blur, and ask the app to
+/// restart the renderer and recover the glass (`app::WM_APP_LIQUID_LOST`, `LOST_RESTART`). Lost
+/// again within 10 s (or unsupported): `LOST_RECOVER`, the hosts get their DWM glass and the
+/// renderer stays off until the next display change, rather than a restart loop.
 fn device_lost() {
     shutdown();
     let now = Instant::now();
-    let post = LOST_AT.with(|t| {
-        let ok = t.get().is_none_or(|p| now.duration_since(p) > Duration::from_secs(10));
-        if ok {
-            t.set(Some(now));
-        }
-        ok
-    });
+    let restart = capture_ok() != Some(false)
+        && LOST_AT.with(|t| {
+            let ok = t.get().is_none_or(|p| now.duration_since(p) > Duration::from_secs(10));
+            if ok {
+                t.set(Some(now));
+            }
+            ok
+        });
+    if !restart {
+        crate::util::log("liquid glass: lost again, DWM glass until the next display change");
+    }
     let hwnd = crate::app::ctrl_hwnd();
-    if post && !hwnd.is_invalid() {
+    if !hwnd.is_invalid() {
+        let wp = if restart { LOST_RESTART } else { LOST_RECOVER };
         unsafe {
-            let _ = PostMessageW(Some(hwnd), crate::app::WM_APP_LIQUID_LOST, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), crate::app::WM_APP_LIQUID_LOST, WPARAM(wp), LPARAM(0));
         }
-    } else {
-        crate::util::log("liquid glass: device lost again, DWM glass until the next display change");
+    }
+}
+
+/// Does this Windows report changed rectangles per capture frame and take a frame-rate cap
+/// (`GraphicsCaptureSession.DirtyRegionMode` / `MinUpdateInterval`, Windows 11 24H2+)? Without
+/// them every frame counts as changed everywhere and our own redraw causes the next frame: an
+/// uncapped render loop, so the DWM glass is used instead. None = not probed yet.
+static CAPTURE_OK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn capture_ok() -> Option<bool> {
+    match CAPTURE_OK.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+fn set_capture_ok(ok: bool) {
+    CAPTURE_OK.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ask for changed rectangles and the frame-rate cap on `session` (before it starts).
+fn configure(session: &GraphicsCaptureSession, interval: i64) -> Result<()> {
+    session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)?;
+    session.SetMinUpdateInterval(TimeSpan { Duration: interval })
+}
+
+/// Settle `capture_ok` once per run: the settings tried on a session of the primary monitor
+/// that never starts (a 1x1 pool of one buffer, closed at once). Only a missing interface counts
+/// as unsupported; any other error just fails this start.
+unsafe fn probe(wdev: &IDirect3DDevice, interval: i64) -> Result<()> {
+    let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+    let item: GraphicsCaptureItem = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(mon)?;
+    let pool = Direct3D11CaptureFramePool::Create(wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, SizeInt32 { Width: 1, Height: 1 })?;
+    let r = pool.CreateCaptureSession(&item).and_then(|s| {
+        let r = configure(&s, interval);
+        let _ = s.Close();
+        r
+    });
+    let _ = pool.Close();
+    match r {
+        Ok(()) => {
+            set_capture_ok(true);
+            Ok(())
+        }
+        Err(e) if e.code() == E_NOINTERFACE => {
+            set_capture_ok(false);
+            Err(Error::new(E_NOTIMPL, "capture reports no changed regions (Windows 11 before 24H2)"))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -558,11 +645,16 @@ pub fn start(comp: &Compositor, fps: u32, freeze: bool) -> bool {
             }
             ENGINE.with(|g| *g.borrow_mut() = Some(e));
             bump_generation();
+            START_ERR.with(|s| s.borrow_mut().clear());
             crate::util::log("liquid glass: on");
             true
         }
         Err(e) => {
-            crate::util::log(&format!("liquid glass unavailable, DWM glass: {e:?}"));
+            // Once per reason: an unsupported system fails the same way on every display change.
+            let msg = format!("liquid glass unavailable, DWM glass: {e:?}");
+            if START_ERR.with(|s| std::mem::replace(&mut *s.borrow_mut(), msg.clone()) != msg) {
+                crate::util::log(&msg);
+            }
             false
         }
     }
@@ -622,14 +714,22 @@ pub fn opacity(hwnd: HWND, a: f32) {
                 if a > 0.0 {
                     e.render(i);
                 } else {
-                    // Hidden: its scratch textures go (made again, same size, on the next show).
-                    let s = &mut e.surfs[i];
-                    (s.src, s.tmp1) = (None, None);
+                    e.surfs[i].free();
                 }
-            } else if a > 0.0 && e.surfs[i].stale {
-                // Coming back after renders were skipped while hidden: never show the old picture.
-                e.render(i);
+            } else if a > 0.0 {
+                e.revisit(i);
             }
+        }
+    });
+}
+
+/// The host is (maybe) on screen again without moving or fading (ShowWindow at unchanged
+/// opacity, e.g. the dock coming back): its capture runs again and a stale picture is redrawn.
+/// Cheap when nothing changed.
+pub fn shown(hwnd: HWND) {
+    with(|e| {
+        if let Some(i) = e.find(hwnd) {
+            e.revisit(i);
         }
     });
 }
@@ -638,17 +738,6 @@ pub fn opacity(hwnd: HWND, a: f32) {
 pub fn exclude(hwnd: HWND) {
     EXTRA.with(|x| x.borrow_mut().push(hwnd));
     with(|e| e.exclude(hwnd));
-}
-
-/// Frames received and renders done since the last call (tests).
-pub fn take_stats() -> (u32, u32) {
-    with(|e| {
-        let r = (e.stats.0, e.stats.1);
-        e.stats.0 = 0;
-        e.stats.1 = 0;
-        r
-    })
-    .unwrap_or((0, 0))
 }
 
 fn on_frame(mon: isize) {
@@ -690,7 +779,7 @@ pub fn screenshot(path: &std::path::Path) -> Result<()> {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = unsafe { GetMonitorInfoW(mon, &mut mi) };
         let r = mi.rcMonitor;
-        return unsafe { crate::ui::glasslab::grab(r.left, r.top, r.right - r.left, r.bottom - r.top, path) };
+        return crate::ui::gfx::save_screen_png(r.left, r.top, r.right - r.left, r.bottom - r.top, path);
     }
     unsafe {
         for h in &wins {
@@ -702,7 +791,7 @@ pub fn screenshot(path: &std::path::Path) -> Result<()> {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let r = mi.rcMonitor;
-        let res = crate::ui::glasslab::grab(r.left, r.top, r.right - r.left, r.bottom - r.top, path);
+        let res = crate::ui::gfx::save_screen_png(r.left, r.top, r.right - r.left, r.bottom - r.top, path);
         for h in &wins {
             let _ = SetWindowDisplayAffinity(*h, WDA_EXCLUDEFROMCAPTURE);
         }
@@ -739,6 +828,12 @@ impl Engine {
         }
         let dxgi: IDXGIDevice = device.cast()?;
         let wdev: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+        let interval = 10_000_000 / fps.clamp(15, 60) as i64;
+        match capture_ok() {
+            Some(true) => {}
+            Some(false) => return Err(Error::new(E_NOTIMPL, "capture reports no changed regions (Windows 11 before 24H2)")),
+            None => probe(&wdev, interval)?,
+        }
         let gdev = comp.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
         let (vsb, pbb, pgb) = (blob("vs")?, blob("blur1")?, blob("glass")?);
         let (mut vs, mut pb, mut pg) = (None, None, None);
@@ -782,7 +877,7 @@ impl Engine {
             cbuf: some(cbuf)?,
             caps: Vec::new(),
             surfs: Vec::new(),
-            interval: 10_000_000 / fps.clamp(15, 60) as i64,
+            interval,
             freeze,
             excluded: Vec::new(),
             failed: false,
@@ -953,6 +1048,26 @@ impl Engine {
         self.caps.iter().position(|c| c.mon == mon)
     }
 
+    /// A visible glass whose monitor's capture was released while it was hidden (see `frame`)
+    /// gets it back; one that missed renders meanwhile is drawn now (never the old picture).
+    fn revisit(&mut self, i: usize) {
+        let s = &self.surfs[i];
+        if s.opacity <= 0.0 {
+            return;
+        }
+        if !self.freeze && unsafe { IsWindowVisible(s.hwnd).as_bool() } {
+            // Released = it had frames and has no session now (a capture that never started is
+            // not retried on every fade frame).
+            let released = s.mon.and_then(|m| self.cap_index(m)).is_some_and(|ci| self.caps[ci].session.is_none() && self.caps[ci].frame.is_some());
+            if released {
+                self.sync_caps();
+            }
+        }
+        if self.surfs[i].stale {
+            self.render(i);
+        }
+    }
+
     /// Capture runs only on monitors where some glass is visible.
     fn sync_caps(&mut self) {
         let mut wanted: Vec<HMONITOR> = Vec::new();
@@ -978,6 +1093,9 @@ impl Engine {
             }
         }
         for m in wanted {
+            if self.failed {
+                break;
+            }
             let ci = match self.cap_index(m) {
                 Some(ci) => ci,
                 None => match unsafe { self.new_cap(m) } {
@@ -1032,13 +1150,27 @@ impl Engine {
             on_frame(key);
             Ok(())
         }))?;
-        let session = pool.CreateCaptureSession(&c.item)?;
+        let session = match pool.CreateCaptureSession(&c.item) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = pool.Close();
+                return Err(e);
+            }
+        };
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
-        // Windows 11 24H2+: changed rectangles per frame, and a frame-rate cap.
-        let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: interval });
-        session.StartCapture()?;
+        // Windows 11 24H2+: changed rectangles per frame, and a frame-rate cap (`capture_ok`).
+        if let Err(e) = configure(&session, interval).and_then(|_| session.StartCapture()) {
+            let _ = session.Close();
+            let _ = pool.Close();
+            if e.code() == E_NOINTERFACE {
+                // Not on this system after all: DWM glass (handled once the engine is free).
+                set_capture_ok(false);
+                self.failed = true;
+                LOST.with(|l| l.set(true));
+            }
+            return Err(e);
+        }
         if crate::util::debug() {
             crate::util::log(&format!("liquid: capture started, interval {} us", interval / 10));
         }
@@ -1137,6 +1269,7 @@ impl Engine {
         }
         let mon = self.caps[ci].mon;
         let mut any = false;
+        let mut visible = false;
         for i in 0..self.surfs.len() {
             let s = &self.surfs[i];
             if s.mon != Some(mon) || s.opacity <= 0.0 {
@@ -1152,10 +1285,17 @@ impl Engine {
                 }
                 continue;
             }
+            visible = true;
             if hit {
                 any = true;
                 self.render(i);
             }
+        }
+        if !visible && !self.freeze {
+            // Every glass here was hidden with ShowWindow at its opacity (the smart dock): the
+            // session and pool go like for opacity 0. `place`, `opacity` or `shown` bring them back.
+            self.sync_caps();
+            return;
         }
         // Throttle while the changes are elsewhere; full rate again on the first one that
         // reaches some glass.
@@ -1226,7 +1366,11 @@ impl Engine {
         let Some((_, ftex)) = self.caps[ci].frame.clone() else { return Ok(()) };
         self.exclude_owned(i);
         let (w, h) = (w as u32, h as u32);
-        let (mw, mh) = (self.caps[ci].size.Width.max(1) as u32, self.caps[ci].size.Height.max(1) as u32);
+        // The copy stays inside the frame's own texture: right after a resolution change the
+        // held frame still comes from the old pool, while `size` already has the new content size.
+        let mut fd = D3D11_TEXTURE2D_DESC::default();
+        ftex.GetDesc(&mut fd);
+        let (mw, mh) = ((self.caps[ci].size.Width.max(1) as u32).min(fd.Width).max(1), (self.caps[ci].size.Height.max(1) as u32).min(fd.Height).max(1));
         let (mx, my) = (x - self.caps[ci].origin.0, y - self.caps[ci].origin.1);
         let s = GetDpiForWindow(self.surfs[i].hwnd).max(96) as f32 / 96.0;
         let o = optics(self.surfs[i].look);
@@ -1258,10 +1402,11 @@ impl Engine {
         let ctx = self.ctx.clone();
         let surf = &mut self.surfs[i];
         let mips = level + 1;
+        // Error context, formatted only when something failed.
         fn at(what: &str) -> impl Fn(Error) -> Error + '_ {
             move |e: Error| Error::new(e.code(), format!("{what}: {}", e.message()))
         }
-        ensure(&dev, &mut surf.src, cw, ch, mips).map_err(at(&format!("src {cw}x{ch} mips {mips}")))?;
+        ensure(&dev, &mut surf.src, cw, ch, mips).map_err(|e| Error::new(e.code(), format!("src {cw}x{ch} mips {mips}: {}", e.message())))?;
         let (lw, lh) = ((cw >> level).max(1), (ch >> level).max(1));
         ensure(&dev, &mut surf.tmp1, lw, lh, 1).map_err(at("tmp1"))?;
         // The blurred result goes back into the copy's own mip `level` (exactly lw x lh, same
@@ -1385,4 +1530,18 @@ impl Engine {
         surf.stale = false;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------- developer tooling (--liquid-bench)
+
+#[cfg(aroot_dev)]
+/// Frames received and renders done since the last call.
+pub fn take_stats() -> (u32, u32) {
+    with(|e| {
+        let r = (e.stats.0, e.stats.1);
+        e.stats.0 = 0;
+        e.stats.1 = 0;
+        r
+    })
+    .unwrap_or((0, 0))
 }

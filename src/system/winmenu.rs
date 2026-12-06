@@ -32,6 +32,8 @@ pub struct Entry {
 const MAX_DEPTH: usize = 4;
 const MAX_ITEMS: usize = 600;
 const INIT_TIMEOUT_MS: u32 = 150;
+/// All the init messages of one menu together.
+const INIT_BUDGET_MS: u64 = 200;
 
 /// The window's menu bar, if it has a real one.
 pub fn menu_of(hwnd: HWND) -> Option<HMENU> {
@@ -194,20 +196,31 @@ pub fn read(hwnd: HWND, init: Option<usize>) -> Vec<(String, Vec<Entry>)> {
 }
 
 /// Let the app prepare a menu before we read it (what Windows sends before it shows a menu).
+/// All of it shares one time budget (this runs on the UI thread), and a message that fails or
+/// times out ends it: a slow app gets its menus read as they are.
 fn init_popup(hwnd: HWND, bar: HMENU, popup: HMENU, pos: u32) {
-    let send = |msg: u32, wp: usize, lp: isize| unsafe {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(INIT_BUDGET_MS);
+    let send = |msg: u32, wp: usize, lp: isize| -> bool {
+        let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+        if left == 0 {
+            return false;
+        }
         let mut r = 0usize;
-        SendMessageTimeoutW(hwnd, msg, WPARAM(wp), LPARAM(lp), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, INIT_TIMEOUT_MS, Some(&mut r));
+        let ok = unsafe { SendMessageTimeoutW(hwnd, msg, WPARAM(wp), LPARAM(lp), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, left.min(INIT_TIMEOUT_MS), Some(&mut r)) };
+        ok.0 != 0
     };
-    send(WM_INITMENU, bar.0 as usize, 0);
-    send(WM_INITMENUPOPUP, popup.0 as usize, pos as isize);
+    if !send(WM_INITMENU, bar.0 as usize, 0) || !send(WM_INITMENUPOPUP, popup.0 as usize, pos as isize) {
+        return;
+    }
     // Direct submenus are shown at the same time as their parent in our menus.
     let n = unsafe { GetMenuItemCount(Some(popup)) };
     let mut sent = 0;
     for p in 0..n.max(0) {
         let sub = unsafe { GetSubMenu(popup, p) };
         if !sub.is_invalid() && sent < 16 {
-            send(WM_INITMENUPOPUP, sub.0 as usize, p as isize);
+            if !send(WM_INITMENUPOPUP, sub.0 as usize, p as isize) {
+                return;
+            }
             sent += 1;
         }
     }

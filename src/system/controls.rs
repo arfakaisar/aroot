@@ -165,7 +165,7 @@ fn nothing() {}
 
 /// The process MTA stays up while no worker runs: COM objects that outlive a worker (WinRT
 /// operations in flight, cached radios) stay usable, and it isn't rebuilt on every restart.
-fn keep_mta() {
+pub(crate) fn keep_mta() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
         // The cookie is never given back: the MTA lives as long as the process (as before).
@@ -289,6 +289,19 @@ impl<F: FnOnce()> Drop for Guard<F> {
             f();
         }
     }
+}
+
+/// Queue `job` on `worker` unless one is already queued (`flag`, for bursts of events). The
+/// flag is cleared when the job starts, so later events queue again; also when it never runs.
+pub(crate) fn coalesced(flag: &'static AtomicBool, worker: &'static Worker, job: impl FnOnce() + Send + 'static) {
+    if flag.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let guard = Guard(Some(move || flag.store(false, Ordering::Release)));
+    worker.run(move || {
+        drop(guard);
+        job();
+    });
 }
 
 /// WLAN + radios.
@@ -903,13 +916,7 @@ pub fn wifi_unwatch() {
 
 /// Re-read the Wi-Fi status (coalesced). Posts `Res::Wifi`.
 pub fn wifi_refresh() {
-    if !WIFI_QUERY.swap(true, Ordering::AcqRel) {
-        let guard = Guard(Some(|| WIFI_QUERY.store(false, Ordering::Release)));
-        NET.run(move || {
-            drop(guard);
-            post(Res::Wifi(with_wlan(|w| w.state()).unwrap_or_default()));
-        });
-    }
+    coalesced(&WIFI_QUERY, &NET, || post(Res::Wifi(with_wlan(|w| w.state()).unwrap_or_default())));
 }
 
 pub(crate) fn xml_escape(s: &str) -> String {
@@ -1135,16 +1142,12 @@ fn release_media() {
 static MEDIA_QUERY: AtomicBool = AtomicBool::new(false);
 
 fn media_refresh() {
-    if !MEDIA_QUERY.swap(true, Ordering::AcqRel) {
-        let guard = Guard(Some(|| MEDIA_QUERY.store(false, Ordering::Release)));
-        MISC.run(move || {
-            drop(guard);
-            // Queued before the panel closed: nothing to show any more.
-            if MEDIA.with(|m| m.borrow().watching) {
-                post(Res::Media(media_query()));
-            }
-        });
-    }
+    coalesced(&MEDIA_QUERY, &MISC, || {
+        // Queued before the panel closed: nothing to show any more.
+        if MEDIA.with(|m| m.borrow().watching) {
+            post(Res::Media(media_query()));
+        }
+    });
 }
 
 fn unsubscribe_session(m: &mut MediaWatch) {

@@ -78,17 +78,18 @@ pub enum Look {
 /// chroma scaled by `sat`; per channel `out = black + (white - black)*Y + sat*(c - Y)`,
 /// Y = Rec.709 luma of the (gamma-encoded) backdrop.
 #[derive(Clone, Copy)]
-struct Remap {
-    black: f32,
-    white: f32,
-    sat: f32,
+pub(crate) struct Remap {
+    pub black: f32,
+    pub white: f32,
+    pub sat: f32,
 }
 
 // Apple (QuartzCore, reverse-engineered): regular light 0.5..1.03 + white 0.4; regular dark
 // 0.2..0.6 + black 0.4; clear 0.075..1.15, sat 1.06, no fill.
 const REG_LIGHT: Remap = Remap { black: 0.5, white: 1.03, sat: 1.0 };
 const REG_DARK: Remap = Remap { black: 0.2, white: 0.6, sat: 1.0 };
-const CLEAR: Remap = Remap { black: 0.075, white: 1.15, sat: 1.06 };
+/// Clear glass (the dock); the lens bakes its band with it too.
+pub(crate) const CLEAR: Remap = Remap { black: 0.075, white: 1.15, sat: 1.06 };
 // The edge band: the same backdrop, brighter and a little more saturated.
 const EDGE_LIGHT: Remap = Remap { black: 0.64, white: 1.12, sat: 1.25 };
 const EDGE_DARK: Remap = Remap { black: 0.30, white: 0.80, sat: 1.25 };
@@ -334,12 +335,12 @@ impl IGeometrySource2DInterop_Impl for Outline_Impl {
     }
     fn TryGetGeometryUsingFactory(&self, factory: Ref<ID2D1Factory>) -> Result<ID2D1Geometry> {
         let f = factory.ok()?;
-        gfx::path_from_points(f, &[self.pts.clone()]).ok_or(Error::from(E_FAIL))?.cast()
+        gfx::path_from_points(f, std::slice::from_ref(&self.pts)).ok_or(Error::from(E_FAIL))?.cast()
     }
 }
 
 fn composition_path(d2d: &ID2D1Factory, pts: Vec<(f32, f32)>) -> Result<CompositionPath> {
-    let geom: ID2D1Geometry = gfx::path_from_points(d2d, &[pts.clone()]).ok_or(Error::from(E_FAIL))?.cast()?;
+    let geom: ID2D1Geometry = gfx::path_from_points(d2d, std::slice::from_ref(&pts)).ok_or(Error::from(E_FAIL))?.cast()?;
     let src: IGeometrySource2D = Outline { geom, pts }.into();
     CompositionPath::Create(&src)
 }
@@ -500,6 +501,10 @@ struct Layer {
     mask_vis: ShapeVisual,
     mask_surf: CompositionVisualSurface,
     mask: CompositionSurfaceBrush,
+    /// The rings (one per `BAND` entry; none without a band) and the DPI scale their strokes
+    /// were set for (kept in step with the window's DPI, see `set_band_scale`).
+    rings: Vec<CompositionSpriteShape>,
+    ring_scale: Cell<f32>,
 }
 
 impl Drop for Layer {
@@ -642,6 +647,7 @@ impl GlassHost {
 
     /// Theme changed (and/or the transparency setting, the glass tint): update the face.
     pub fn set_dark(&mut self, dark: bool) {
+        self.check_liquid();
         let solid = solid();
         if dark == self.dark && solid == self.solid && self.liquid {
             // Only the tint can have changed: render the liquid face again.
@@ -681,8 +687,13 @@ impl GlassHost {
 
     /// Place the glass at screen (x, y, w, h) with corner radius `radius` (pixels).
     pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, topmost: bool) {
+        self.check_liquid();
         let key = (x, y, w, h, (radius * 4.0) as i32);
         if key == self.last {
+            if self.liquid {
+                // Maybe shown again with ShowWindow since (see `shown`).
+                crate::ui::liquid::shown(self.hwnd);
+            }
             return;
         }
         let resized = (w as f32, h as f32, radius) != self.size;
@@ -701,8 +712,28 @@ impl GlassHost {
                 let _ = SetWindowPos(self.hwnd, after, x, y, w.max(1), h.max(1), flags);
             });
         }
+        // On another monitor the window may have another DPI: the edge band keeps its DIP width.
+        if let Some(l) = &self.layer {
+            l.set_band_scale(dpi_scale(self.hwnd));
+        }
         if self.liquid {
             crate::ui::liquid::place(self.hwnd, x, y, w, h, radius);
+        }
+    }
+
+    /// The window was shown again (ShowWindow) without a new place or opacity: Liquid Glass
+    /// restarts the capture it released while the window was hidden.
+    pub fn shown(&self) {
+        if self.liquid {
+            crate::ui::liquid::shown(self.hwnd);
+        }
+    }
+
+    /// Liquid Glass stopped under this host (device lost, unsupported capture) and nobody has
+    /// called `recover` yet: back to the DWM effect graph with its tint, never a bare sprite.
+    fn check_liquid(&mut self) {
+        if self.liquid && !crate::ui::liquid::active() {
+            self.apply_brush();
         }
     }
 
@@ -740,13 +771,15 @@ impl Layer {
             // outside the clip, so a stroke 2d wide reaches d inside), stacked for a soft
             // inner falloff. No strokes = no band (the menu bar).
             let mask_vis = comp.CreateShapeVisual()?;
+            let s = dpi_scale(hwnd);
+            let mut rings = Vec::new();
             if band {
-                let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
                 for (d, a) in BAND {
                     let shape = comp.CreateSpriteShapeWithGeometry(&path)?;
                     shape.SetStrokeBrush(&comp.CreateColorBrushWithColor(Color { A: (a * 255.0).round() as u8, R: 255, G: 255, B: 255 })?)?;
                     shape.SetStrokeThickness(2.0 * d * s)?;
                     mask_vis.Shapes()?.Append(&shape)?;
+                    rings.push(shape);
                 }
             }
             let mask_surf = comp.CreateVisualSurface()?;
@@ -755,7 +788,23 @@ impl Layer {
             mask.SetStretch(CompositionStretch::None)?;
             mask.SetHorizontalAlignmentRatio(0.0)?;
             mask.SetVerticalAlignmentRatio(0.0)?;
-            Ok(Layer { target, sprite, clip, path, round, mask_vis, mask_surf, mask })
+            Ok(Layer { target, sprite, clip, path, round, mask_vis, mask_surf, mask, rings, ring_scale: Cell::new(s) })
         }
     }
+
+    /// The window moved to a monitor with another DPI: the rings keep their width in DIP.
+    fn set_band_scale(&self, s: f32) {
+        if s == self.ring_scale.get() {
+            return;
+        }
+        self.ring_scale.set(s);
+        for (shape, (d, _)) in self.rings.iter().zip(BAND) {
+            let _ = shape.SetStrokeThickness(2.0 * d * s);
+        }
+    }
+}
+
+/// The window's DPI scale (1.0 = 96 DPI).
+fn dpi_scale(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
 }

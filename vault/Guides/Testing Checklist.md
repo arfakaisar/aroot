@@ -213,3 +213,18 @@ URIs over simulated keys.
 - [ ] Menu bar: open File, slide right along the bar: every title and status item (Wi‑Fi, Control Center, clock)
   opens at once, and the capsule glides along. Slide back the same way. A click on the next title switches menus.
 - [ ] Menu bar: another app comes forward: its titles fade in. A menu closes: the capsule fades out.
+
+## Audit pass 2026-12-05 (by hand)
+- [ ] A real game (Valorant/Vanguard or any fullscreen game): nothing of Aroot shows or wakes; changing the game's
+  resolution or the wallpaper mid-game does no work until the game ends; `aroot --focus` during the game does nothing.
+- [ ] Holding Return on "restart" in Spotlight opens the alert but does not confirm it; the same for Force Quit.
+- [ ] Settings: switches move like the Control Center ones; clicking a game chip focuses it, only × removes it;
+  releasing the mouse on another control does nothing; moving Settings to a monitor with another scale.
+- [ ] Unibody bar over a snapped window in front of a maximized one takes the front window's colour.
+- [ ] Genie: a Mica app minimized from its dock icon, a window across two monitors, transparency effects off, a
+  maximized 4K window (2x MSAA edges).
+- [ ] Liquid Glass after a display change and after `--ui-hide` (glass live again, not frozen).
+- [ ] Maximized windows still stop at the menu bar (AppBar space) with the tray host on.
+- [ ] Bluetooth Forget on one of two same-model devices forgets only that one.
+- [ ] Idle CPU 0.000 s / 10 s after using every surface once.
+

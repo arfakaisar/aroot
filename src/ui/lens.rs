@@ -39,7 +39,9 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::ui::backdrop;
 use crate::ui::gfx::rf;
+use crate::ui::motion::smoothstep;
 
 /// Posted to the dock window when a bake finished (call `Lens::collect`).
 pub const WM_APP_LENS: u32 = WM_APP + 34;
@@ -62,10 +64,6 @@ const BLUR_DIP: f32 = 40.0;
 const RIM_BLUR_DIP: f32 = 4.0;
 /// Depths (fractions of the band width) over which the rim blur blends into the matched blur.
 const MIX: (f32, f32) = (0.12, 0.62);
-/// Apple's face recipe for *clear* glass (reverse-engineered, see Liquid Glass Analysis).
-const FACE_LO: f32 = 0.075;
-const FACE_HI: f32 = 1.15;
-const FACE_SAT: f32 = 1.06;
 /// Fade in / out (s).
 const FADE_SECS: f32 = 0.2;
 
@@ -140,11 +138,6 @@ fn grad_round_rect(px: f32, py: f32, hw: f32, hh: f32, r: f32) -> (f32, f32) {
         (0.0, 1.0)
     };
     (gx * px.signum(), gy * py.signum())
-}
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// Band opacity at `depth` px inside the glass edge (antialiased outer edge, soft inner end).
@@ -496,12 +489,13 @@ impl Fields {
     }
 }
 
-/// Apple's face recipe (clear): luma levels into [LO, HI], then saturation, Rec.709 luma.
+/// Apple's face recipe (clear): luma levels into [black, white], then saturation, Rec.709 luma.
 fn face(c: [f32; 3]) -> [f32; 3] {
     // Same as the DWM face matrix (backdrop.rs): black + (white - black)·Y + sat·(c - Y).
+    let f = backdrop::CLEAR;
     let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let l = FACE_LO + (FACE_HI - FACE_LO) * y;
-    c.map(|v| (l + FACE_SAT * (v - y)).clamp(0.0, 1.0))
+    let l = f.black + (f.white - f.black) * y;
+    c.map(|v| (l + f.sat * (v - y)).clamp(0.0, 1.0))
 }
 
 /// Separable box blur, 3 passes per axis, edges clamped.
@@ -1038,6 +1032,7 @@ pub fn live_wallpaper(zone: RECT) -> bool {
 
 // ---------------------------------------------------------------- off-screen check
 
+#[cfg(aroot_dev)]
 /// `aroot --lens-render <dir>`: bake the band from this PC's real wallpaper at scale 1.0,
 /// 1.25 and 1.5 (dock laid out as `Dock::configure` does, 10 icons + Trash) and write PNGs:
 /// `1-wallpaper` (what lies under the dock), `2-band` (the band alone), `3-band-over-blur`

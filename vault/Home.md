@@ -32,7 +32,7 @@ and never conflict with games or anti-cheat.
 ## Quick facts
 | | |
 |---|---|
-| Binary | `aroot.exe` (~1.1 MB) |
+| Binary | `aroot.exe` (~2.9 MB) |
 | Installed at | `%LOCALAPPDATA%\Programs\aroot\aroot.exe` |
 | Settings | `%APPDATA%\aroot\config.ini` · workflow: `%APPDATA%\aroot\workflow.ini` |
 | Log | `%APPDATA%\aroot\aroot.log` (`AROOT_DEBUG=1` for verbose) |

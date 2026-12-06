@@ -1,0 +1,457 @@
+//! Drawing the panels: fonts, the frame (glass, bloom, cross-fade) and every element.
+
+use super::*;
+
+impl Panel {
+    // ------------------------------------------------------------ render
+
+    pub(super) fn ensure_fonts(&mut self, g: &Gfx) {
+        if (self.font_scale - self.s).abs() < 0.001 && !self.fonts.is_empty() {
+            return;
+        }
+        self.font_scale = self.s;
+        self.fonts.clear();
+        self.glyphs.clear();
+        let s = self.s;
+        // HIG macOS type ramp: Title 15 Semibold, Body 13, Body Semibold 13, Callout 12,
+        // Caption 11 Semibold, Caption 11 (Segoe UI Variable in the matching optical size).
+        let specs = [
+            (15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (13.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (12.0, DWRITE_FONT_WEIGHT_NORMAL),
+            (11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+            (11.0, DWRITE_FONT_WEIGHT_NORMAL),
+        ];
+        for (size, weight) in specs {
+            for a in [DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_ALIGNMENT_CENTER] {
+                // Every slot is filled (a fallback family if the variable font is missing), so
+                // the index math in `font()` never points at the wrong style.
+                let f = g.text_format_scaled(size * s, s, weight).or_else(|_| g.text_format(size * s, weight));
+                if let Ok(f) = f {
+                    unsafe {
+                        let _ = f.SetTextAlignment(a);
+                        // Truncate with "…" (HIG), never mid-letter.
+                        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                        let sign = g.dw.CreateEllipsisTrimmingSign(&f).ok();
+                        let _ = f.SetTrimming(&trim, sign.as_ref());
+                    }
+                    self.fonts.push(f);
+                }
+            }
+        }
+    }
+
+    pub(super) fn font(&self, f: Font, a: Align) -> Option<&IDWriteTextFormat> {
+        let base = match f {
+            Font::Title => 0,
+            Font::Body => 1,
+            Font::BodyBold => 2,
+            Font::Small => 3,
+            Font::SmallBold => 4,
+            Font::Tiny => 5,
+        };
+        let k = match a {
+            Align::Left => 0,
+            Align::Right => 1,
+            Align::Center => 2,
+        };
+        self.fonts.get(base * 3 + k)
+    }
+
+    pub(super) fn glyph_font(&mut self, g: &Gfx, size: f32) -> Option<IDWriteTextFormat> {
+        let key = (size * 10.0) as u32;
+        if let Some((_, f)) = self.glyphs.iter().find(|(k, _)| *k == key) {
+            return Some(f.clone());
+        }
+        let f = g.icon_format(size).ok()?;
+        self.glyphs.push((key, f.clone()));
+        Some(f)
+    }
+
+    /// The artwork of the current track as a Direct2D bitmap (made once per track).
+    pub(super) fn ensure_art(&mut self) {
+        let want = self.media.as_ref().and_then(|m| m.art.as_ref()).map(|a| (std::sync::Arc::as_ptr(&a.px) as usize, a.clone()));
+        match want {
+            None => self.art_bmp = None,
+            Some((key, a)) => {
+                if self.art_bmp.as_ref().map(|b| b.0) != Some(key) {
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    let size = D2D_SIZE_U { width: a.size, height: a.size };
+                    self.art_bmp = unsafe { self.surf.rt.CreateBitmap(size, Some(a.px.as_ptr() as *const _), a.size * 4, &props) }.ok().map(|b| (key, b));
+                }
+            }
+        }
+    }
+
+    pub fn render(&mut self, g: &Gfx, pal: &Palette) {
+        if self.kind.is_none() {
+            return;
+        }
+        crate::ui::motion::prof_phase(crate::ui::motion::PH_RENDER, || self.render_inner(g, pal));
+    }
+
+    pub(super) fn render_inner(&mut self, g: &Gfx, pal: &Palette) {
+        let rebuilt = self.fonts.is_empty() || (self.font_scale - self.s).abs() >= 0.001;
+        self.ensure_fonts(g);
+        self.ensure_art();
+        let s = self.s;
+        let m = self.margin;
+        if rebuilt {
+            // (`relayout` makes them; a new scale drops them.)
+            self.ensure_glyphs(g);
+        }
+        self.spin_drawn = self.spin_now().0;
+        if self.brush.is_none() {
+            self.brush = unsafe { self.surf.rt.CreateSolidColorBrush(&pal.text, None) }.ok();
+        }
+        if self.fx_pending() {
+            // A hover, press or state change: the app runs frames for the micro-animation.
+            self.anim_kick = true;
+        }
+        let rt: &ID2D1RenderTarget = &self.surf.rt;
+        let rad = panel_radius(self.kind) * s;
+        let glass = self.glass_now();
+        // Content follows the bloom (scaled around the same origin as the glass).
+        let bloom = match self.bloom_k() {
+            Some((k, ox, oy)) => Matrix3x2::scale_around(k, k, pt(ox, oy)),
+            None => Matrix3x2::identity(),
+        };
+        unsafe {
+            rt.BeginDraw();
+            rt.SetTransform(&Matrix3x2::identity());
+            rt.Clear(Some(&self.shot_bg.unwrap_or(col(0.0, 0.0, 0.0, 0.0))));
+            draw_glass(g, rt, glass, rad, s, pal, pal.menu_glass, true);
+            let Some(brush) = self.brush.clone() else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            // While the view changes, content is clipped to the (moving) glass.
+            let clip = if self.hanim.is_some() || self.xfade.is_some() { g.rounded(glass, rad) } else { None };
+            match &self.xfade {
+                Some((t, prev, dir)) => {
+                    let e = Self::anim_t(*t);
+                    let slide = 18.0 * s;
+                    // Old view out in the first half, new view in from a quarter on: little overlap.
+                    let raw = t.elapsed().as_secs_f32() / VIEW_ANIM_SECS;
+                    let (a_old, a_new) = (1.0 - ease_out(raw * 2.0), ease_out((raw - 0.25) / 0.75));
+                    with_layer(rt, clip.as_ref(), a_old, || {
+                        rt.SetTransform(&(Matrix3x2::translation(m - dir * slide * e, m) * bloom));
+                        self.draw_els(g, rt, &brush, pal, prev, false);
+                    });
+                    with_layer(rt, clip.as_ref(), a_new, || {
+                        rt.SetTransform(&(Matrix3x2::translation(m + dir * slide * (1.0 - e), m) * bloom));
+                        self.draw_els(g, rt, &brush, pal, &self.els, true);
+                    });
+                }
+                None if self.bloom.is_some() && clip.is_none() => {
+                    if self.bloom_bmp.is_none() {
+                        let size = D2D_SIZE_F { width: self.surf.w as f32, height: self.surf.h as f32 };
+                        let bmp = rt.CreateCompatibleRenderTarget(Some(&size), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok().and_then(|brt| {
+                            brt.BeginDraw();
+                            brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+                            brt.SetTransform(&Matrix3x2::translation(m, m));
+                            self.draw_els(g, &brt, &brush, pal, &self.els, true);
+                            brt.EndDraw(None, None).ok()?;
+                            brt.GetBitmap().ok()
+                        });
+                        self.bloom_bmp = bmp;
+                    }
+                    match &self.bloom_bmp {
+                        Some(b) => {
+                            rt.SetTransform(&bloom);
+                            rt.DrawBitmap(b, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        }
+                        None => {
+                            rt.SetTransform(&(Matrix3x2::translation(m, m) * bloom));
+                            self.draw_els(g, rt, &brush, pal, &self.els, true);
+                        }
+                    }
+                }
+                None => with_layer(rt, clip.as_ref(), 1.0, || {
+                    rt.SetTransform(&(Matrix3x2::translation(m, m) * bloom));
+                    self.draw_els(g, rt, &brush, pal, &self.els, true);
+                }),
+            }
+            rt.SetTransform(&Matrix3x2::identity());
+            let _ = rt.EndDraw(None, None);
+        }
+        if !self.offscreen {
+            let (a, _) = self.fade_now();
+            self.surf.present(self.fg, self.sx, self.sy, (a * 255.0) as u8);
+        }
+    }
+
+    /// Draw elements in panel coordinates (the caller sets the transform). `live` = the current
+    /// view (hover, press and the focus ring); a view fading out is drawn without them.
+    pub(super) unsafe fn draw_els(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, els: &[El], live: bool) {
+        let s = self.s;
+        let glyph = |ch: char, r: &D2D_RECT_F, size: f32, c: D2D1_COLOR_F| {
+            let key = (size * 10.0) as u32;
+            if let Some((_, f)) = self.glyphs.iter().find(|(k, _)| *k == key) {
+                brush.SetColor(&c);
+                let mut buf = [0u16; 2];
+                let t = ch.encode_utf16(&mut buf);
+                rt.DrawText(t, f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        };
+        let hot = |id: u32| live && id != 0 && (self.hover == Some(id) || (self.pressed == Some(id) && self.drag.is_none()));
+        // Animated amounts (live view only; a view fading out shows its controls at rest).
+        let fx = |id: u32| if live { self.fx(id).copied() } else { None };
+        let hov = |id: u32| fx(id).map(|f| f.hover.max(f.press).clamp(0.0, 1.0)).unwrap_or(if hot(id) { 1.0 } else { 0.0 });
+        let press = |id: u32| fx(id).map(|f| f.press.clamp(-0.3, 1.0)).unwrap_or(0.0);
+        let mut tf = Matrix3x2::default();
+        rt.GetTransform(&mut tf);
+        // Press feedback: the control shrinks a little around its centre and springs back.
+        let pushed = |r: &D2D_RECT_F, k: f32| {
+            if k.abs() > 0.0005 {
+                rt.SetTransform(&wg::scaled_at(&tf, 1.0 - k, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0));
+            }
+        };
+        for e in els {
+            match e {
+                El::Card(r) => draw_card(rt, *r, 14.0 * s, s, pal),
+                El::Art(r) => {
+                    let rad = 8.0 * s;
+                    match (&self.art_bmp, g.rounded(*r, rad)) {
+                        (Some((_, bmp)), Some(geom)) => with_clip(rt, &geom, || {
+                            rt.DrawBitmap(bmp, Some(r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        }),
+                        _ => {
+                            brush.SetColor(&pal.control);
+                            rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
+                            glyph(G_MUSIC, r, (r.bottom - r.top) * 0.42, pal.text2);
+                        }
+                    }
+                }
+                El::Row { r, id } => {
+                    let a = hov(*id);
+                    if a > 0.003 {
+                        brush.SetColor(&with_a(pal.hover, pal.hover.a * a));
+                        let rad = if panel_radius(self.kind) <= 12.0 { 6.0 } else { 8.0 };
+                        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad * s), brush);
+                    }
+                }
+                El::Text { r, t, f, dim, a, lay } => {
+                    brush.SetColor(if *dim { &pal.text2 } else { &pal.text });
+                    match lay {
+                        Some(l) => rt.DrawTextLayout(pt(r.left, r.top), l, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP),
+                        None => {
+                            if let Some(fmt) = self.font(*f, *a) {
+                                draw_str(rt, t, fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            }
+                        }
+                    }
+                }
+                El::Glyph { r, ch, size, dim } => glyph(*ch, r, *size, if *dim { pal.text2 } else { pal.text }),
+                El::Circle { r, ch, on, flat, wifi, id, pending } => {
+                    let d = r.bottom - r.top;
+                    let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                    let ell = D2D1_ELLIPSE { point: c, radiusX: d / 2.0, radiusY: d / 2.0 };
+                    // On/off cross-fades (the accent fills in); a press dips the button.
+                    let k_on = fx(*id).map(|f| f.on.clamp(0.0, 1.0)).unwrap_or(if *on { 1.0 } else { 0.0 });
+                    pushed(r, 0.08 * press(*id));
+                    if !*flat && k_on < 0.999 {
+                        brush.SetColor(&pal.control);
+                        rt.FillEllipse(&ell, brush);
+                    }
+                    if k_on > 0.001 {
+                        // Pending = the switch was asked for but not confirmed yet: half strength.
+                        let acc = if *pending { with_a(pal.accent, 0.5) } else { pal.accent };
+                        brush.SetColor(&with_a(acc, acc.a * k_on));
+                        rt.FillEllipse(&ell, brush);
+                    }
+                    let a = hov(*id);
+                    if a > 0.003 {
+                        brush.SetColor(&with_a(pal.hover, pal.hover.a * a));
+                        rt.FillEllipse(&ell, brush);
+                    }
+                    let off = if *pending { pal.text2 } else { pal.text };
+                    let fc = mix(off, pal.on_accent, k_on);
+                    match wifi {
+                        Some(bars) => {
+                            brush.SetColor(&fc);
+                            bar::draw_wifi(rt, brush, g, c.X, c.Y - d * 0.06, s * d / (34.0 * s), *bars, fc);
+                        }
+                        None => glyph(*ch, r, d * 0.46, fc),
+                    }
+                    rt.SetTransform(&tf);
+                }
+                El::Switch { r, on, id, pending } => {
+                    // The knob travels on a spring; held, it lifts into a clear glass capsule.
+                    let f = fx(*id);
+                    let st = wg::switch::State {
+                        on: f.map(|f| f.on).unwrap_or(if *on { 1.0 } else { 0.0 }),
+                        press: f.map(|f| f.press.clamp(0.0, 1.0)).unwrap_or(0.0),
+                        pending: *pending,
+                        enabled: true,
+                    };
+                    wg::switch::draw(rt, brush, r, st, pal, s);
+                }
+                El::Slider { r, v, ch, id, dim } => {
+                    let f = fx(*id);
+                    // The shown level glides to a new value (keys, media keys, another app);
+                    // under the pointer it is the pointer.
+                    let st = slider::Module { shown: v.map(|v| f.map(|f| f.val).unwrap_or(v)), press: f.map(|f| f.press).unwrap_or(0.0), dim: *dim };
+                    slider::draw_module(rt, brush, g, r, &st, &|gr, size, c| glyph(*ch, gr, size, c), &tf, pal, s);
+                }
+                El::Seg { r, labels, sel, id } => {
+                    // The selection slides to the new segment.
+                    let at = sel.map(|i| fx(*id).map(|f| f.val).filter(|v| *v >= 0.0).unwrap_or(i as f32));
+                    let fmt = self.font(Font::Small, Align::Center);
+                    let label = |t: &str, lr: &D2D_RECT_F| {
+                        if let Some(fmt) = fmt {
+                            brush.SetColor(&pal.text);
+                            draw_str(rt, t, fmt, lr, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        }
+                    };
+                    wg::segmented::draw_capsule(rt, brush, r, labels, at, &label, pal, s);
+                }
+                El::Sep(l, r, y) => {
+                    brush.SetColor(&pal.separator);
+                    let y = y.round() + 0.5;
+                    rt.DrawLine(pt(*l, y), pt(*r, y), brush, 1.0, None);
+                }
+                El::Day { r, n, today, mark, dim } => {
+                    let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0 - 1.0 * s);
+                    let rad = ((r.right - r.left).min(r.bottom - r.top) / 2.0 - 2.5 * s).max(4.0);
+                    if *today {
+                        brush.SetColor(if pal.hc { &pal.accent } else { &pal.red });
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: rad, radiusY: rad }, brush);
+                    }
+                    let tc = if *today {
+                        pal.on_accent
+                    } else if *dim {
+                        pal.text3
+                    } else {
+                        pal.text
+                    };
+                    let f = if *today { Font::BodyBold } else { Font::Body };
+                    if let Some(fmt) = self.font(f, Align::Center) {
+                        brush.SetColor(&tc);
+                        // The day number without a String.
+                        let (mut buf, mut k, mut x) = ([0u16; 10], 10, *n);
+                        loop {
+                            k -= 1;
+                            buf[k] = b'0' as u16 + (x % 10) as u16;
+                            x /= 10;
+                            if x == 0 || k == 0 {
+                                break;
+                            }
+                        }
+                        let tr = rf(r.left, c.Y - rad, r.right, c.Y + rad);
+                        rt.DrawText(&buf[k..], fmt, &tr, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                    if *mark {
+                        let dr = 2.2 * s;
+                        brush.SetColor(&if *today { pal.on_accent } else { pal.orange });
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(c.X, c.Y + rad - 3.0 * s), radiusX: dr, radiusY: dr }, brush);
+                    }
+                }
+                El::Battery { r, pct, power } => {
+                    let cy = (r.top + r.bottom) / 2.0;
+                    bar::draw_battery(rt, brush, r.left, cy, s, *pct, *power, pal.text, true, pal.green, pal.red);
+                }
+                El::Spinner { r, t0 } => {
+                    let (cx, cy) = wg::center(r);
+                    wg::spinner::draw(rt, brush, g, cx, cy, (r.bottom - r.top) / 2.0, wg::spinner::step_at(t0.elapsed().as_millis()), pal, s);
+                }
+                El::Button { r, t, style: Btn::Field { empty }, .. } => {
+                    // A PIN field: the accent ring shows it takes the keys while it is shown.
+                    let rad = 7.0 * s;
+                    brush.SetColor(&pal.track);
+                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
+                    brush.SetColor(&with_a(pal.accent, 0.85));
+                    rt.DrawRoundedRectangle(&rr(r.left - 1.0 * s, r.top - 1.0 * s, r.right + 1.0 * s, r.bottom + 1.0 * s, rad + 1.0 * s), brush, 2.0 * s, None);
+                    let tr = rf(r.left + 10.0 * s, r.top, r.right - 10.0 * s, r.bottom);
+                    if let Some(fmt) = self.font(Font::Body, Align::Left) {
+                        brush.SetColor(if *empty { &pal.text3 } else { &pal.text });
+                        // A PIN reads better spaced out.
+                        let shown: String = if !*empty { t.chars().map(|c| c.to_string()).collect::<Vec<_>>().join("\u{2009}") } else { t.clone() };
+                        draw_str(rt, &shown, fmt, &tr, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        let x = tr.left + if *empty { 0.0 } else { g.measure(fmt, &shown) + 1.0 * s };
+                        brush.SetColor(&pal.accent);
+                        rt.DrawLine(pt(x, r.top + 6.0 * s), pt(x, r.bottom - 6.0 * s), brush, 1.5 * s, None);
+                    }
+                }
+                El::Button { r, t, style, id } => {
+                    pushed(r, 0.035 * press(*id));
+                    let role = match style {
+                        Btn::Prominent => wg::button::Role::Prominent,
+                        Btn::Destructive => wg::button::Role::Destructive,
+                        Btn::Disabled => wg::button::Role::Disabled,
+                        _ => wg::button::Role::Plain,
+                    };
+                    let tc = wg::button::draw_glass(rt, brush, r, role, hov(*id), pal);
+                    if let Some(fmt) = self.font(Font::Body, Align::Center) {
+                        brush.SetColor(&tc);
+                        draw_str(rt, t, fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                    rt.SetTransform(&tf);
+                }
+                El::Wifi(w) => self.draw_wifi_el(g, rt, brush, pal, w, live),
+            }
+        }
+        // Keyboard focus ring (HIG: full keyboard access, a visible focus).
+        if !live {
+            return;
+        }
+        // (The Wi‑Fi sheet draws its own rings, following each control's corners.)
+        if let Some((r, _)) = self.kbd_focus.filter(|f| !wifi::owns(*f)).and_then(|f| els.iter().filter_map(|e| e.rect_id()).find(|(_, id)| *id == f)) {
+            wg::focus_ring(rt, brush, &r, ((r.bottom - r.top) / 2.0).min(12.0 * s), pal, s);
+        }
+    }
+}
+
+/// Run `f` inside a layer: an optional clip geometry and a group opacity (1.0 and no clip =
+/// no layer at all). The world transform is reset first, so the clip is in surface pixels.
+pub(super) unsafe fn with_layer(rt: &ID2D1RenderTarget, clip: Option<&ID2D1Geometry>, opacity: f32, f: impl FnOnce()) {
+    rt.SetTransform(&Matrix3x2::identity());
+    if clip.is_none() && opacity >= 0.999 {
+        f();
+        return;
+    }
+    if opacity <= 0.001 {
+        return;
+    }
+    let params = D2D1_LAYER_PARAMETERS {
+        contentBounds: rf(-1e6, -1e6, 1e6, 1e6),
+        geometricMask: std::mem::ManuallyDrop::new(clip.cloned()),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: Matrix3x2::identity(),
+        opacity,
+        opacityBrush: std::mem::ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+    };
+    rt.PushLayer(&params, None);
+    f();
+    rt.PopLayer();
+    rt.SetTransform(&Matrix3x2::identity());
+    // The layer parameters hold a reference to the clip: release it.
+    let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+}
+
+pub(super) fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    col(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t)
+}
+
+/// Draw a short string without a heap buffer (labels fit in 64 UTF-16 units).
+pub(super) unsafe fn draw_str(rt: &ID2D1RenderTarget, t: &str, fmt: &IDWriteTextFormat, r: &D2D_RECT_F, brush: &ID2D1SolidColorBrush, opt: D2D1_DRAW_TEXT_OPTIONS) {
+    let mut buf = [0u16; 64];
+    let mut n = 0;
+    for u in t.encode_utf16() {
+        if n == buf.len() {
+            let v: Vec<u16> = t.encode_utf16().collect();
+            rt.DrawText(&v, fmt, r, brush, opt, DWRITE_MEASURING_MODE_NATURAL);
+            return;
+        }
+        buf[n] = u;
+        n += 1;
+    }
+    rt.DrawText(&buf[..n], fmt, r, brush, opt, DWRITE_MEASURING_MODE_NATURAL);
+}

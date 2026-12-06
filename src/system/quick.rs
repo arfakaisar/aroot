@@ -155,7 +155,7 @@ fn constant(w: &str) -> Option<f64> {
         "pi" | "π" => std::f64::consts::PI,
         "tau" | "τ" => std::f64::consts::TAU,
         "e" => std::f64::consts::E,
-        "phi" => 1.618_033_988_749_895,
+        "phi" => std::f64::consts::GOLDEN_RATIO,
         _ => return None,
     })
 }
@@ -213,14 +213,30 @@ fn apply(f: &str, a: &[f64]) -> Option<f64> {
     }
 }
 
+/// Deepest nesting the parser follows (each "(", sign or function adds a level or two): a
+/// pasted wall of "((((" can't overflow the worker's stack.
+const MAX_DEPTH: u32 = 128;
+
 struct Parser {
     t: Vec<Tok>,
     i: usize,
     /// Something was computed (an operator or a function): a bare number is no calculation.
     ops: bool,
+    /// Current recursion depth (`unary` and `primary`, the two places recursion passes).
+    depth: u32,
 }
 
 impl Parser {
+    /// Run one recursive step, unless the nesting is too deep (then no answer).
+    fn nested(&mut self, f: fn(&mut Parser) -> Option<f64>) -> Option<f64> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let v = f(self);
+        self.depth -= 1;
+        v
+    }
     fn peek(&self) -> Option<&Tok> {
         self.t.get(self.i)
     }
@@ -270,6 +286,9 @@ impl Parser {
         Some(v)
     }
     fn unary(&mut self) -> Option<f64> {
+        self.nested(Parser::unary_step)
+    }
+    fn unary_step(&mut self) -> Option<f64> {
         match self.peek() {
             Some(Tok::Op('-')) => {
                 self.i += 1;
@@ -330,6 +349,9 @@ impl Parser {
         Some(v)
     }
     fn primary(&mut self) -> Option<f64> {
+        self.nested(Parser::primary_step)
+    }
+    fn primary_step(&mut self) -> Option<f64> {
         let t = self.peek()?.clone();
         self.i += 1;
         match t {
@@ -426,7 +448,7 @@ pub fn calc(q: &str) -> Option<Calc> {
     if toks.is_empty() {
         return None;
     }
-    let mut p = Parser { t: toks, i: 0, ops: false };
+    let mut p = Parser { t: toks, i: 0, ops: false, depth: 0 };
     let v = p.expr()?;
     if p.i != p.t.len() || !v.is_finite() || !(p.ops || based || base.is_some()) {
         return None;
@@ -803,11 +825,18 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Percent-encode everything but unreserved characters (RFC 3986).
 pub fn url_encode(s: &str) -> String {
+    url_encode_with(s, false)
+}
+
+/// Same, with `plus`: a space becomes "+" (query strings, form style).
+pub fn url_encode_with(s: &str, plus: bool) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b' ' if plus => o.push('+'),
             _ => o.push_str(&format!("%{b:02X}")),
         }
     }
@@ -980,6 +1009,21 @@ mod tests {
         assert_eq!(c("2+"), None);
         assert_eq!(c("1/0"), None);
         assert_eq!(c("e"), None);
+    }
+
+    #[test]
+    fn calculator_depth_and_overflow() {
+        // Deep nesting gives no answer instead of overflowing the stack.
+        assert_eq!(c(&format!("{}1+1", "(".repeat(30_000))), None);
+        assert_eq!(c(&format!("{}1+1", "-".repeat(30_000))), None);
+        assert_eq!(c(&format!("{}2", "sqrt ".repeat(30_000))), None);
+        assert_eq!(c(&format!("{}1+1{}", "(".repeat(40), ")".repeat(40))), Some(2.0));
+        assert_eq!(c(&format!("{}2", "--".repeat(20))), None); // a signed number is no calculation
+        assert_eq!(c(&format!("1+{}2", "--".repeat(20))), Some(3.0));
+        // Results that overflow f64 give no answer.
+        assert_eq!(c("10^400"), None);
+        assert_eq!(c("1e308*10"), None);
+        assert_eq!(c("fact(200)"), None);
     }
 
     #[test]

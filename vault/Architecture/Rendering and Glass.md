@@ -58,7 +58,7 @@ Capsules and off-screen renders (simulated face) are drawn directly.
 - `Curve::new(duration, bounce)` = SwiftUI springs (`smooth`, `snappy`); `motion::step` keeps velocity across
   retargets.
 - Panels bloom open from their status item and fade out on close.
-- Control Center controls have spring micro-animations (`panel.rs` `Fx`: hover, press, on, value). Held knobs turn
+- Control Center controls have spring micro-animations (`widgets/fx.rs` `Fx`: hover, press, on, value; shared with Settings). Held knobs turn
   into Liquid Glass.
 
 ## Dock specifics (`ui/dock.rs`)
@@ -70,4 +70,4 @@ Capsules and off-screen renders (simulated face) are drawn directly.
 
 ## Palette
 Dark/light palettes in `Palette::new(dark, tint)`; tokens: `text`, `text2`, `separator`, `glass`, `menu_glass`,
-`sheen`, `rim_top`, `rim_bottom`, `edge`, `shadow`, `accent`, `dot`, `card`, `hover`, `control`, `track`, `fill`, `on_fill`.
+`rim_top`, `rim_bottom`, `edge`, `shadow`, `accent`, `dot`, `card`, `hover`, `control`, `track`, `fill`, `on_fill`.

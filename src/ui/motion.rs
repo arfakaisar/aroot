@@ -211,6 +211,33 @@ impl Default for Clock {
     }
 }
 
+// ---------------------------------------------------------------- easing
+
+/// 0 at `a`, 1 at `b`, Hermite in between (a plain step when `a` and `b` meet).
+pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    if (b - a).abs() < 1e-6 {
+        return if x < a { 0.0 } else { 1.0 };
+    }
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Cubic ease-in-out on 0..1.
+pub fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Cubic ease-out on 0..1.
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 // ---------------------------------------------------------------- profiler
 
 /// Profiler phases (time summed per run): what a frame spends its work on.
