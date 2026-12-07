@@ -130,8 +130,13 @@ pub fn hide_taskbar() {
             abd.lParam = LPARAM((state | ABS_AUTOHIDE) as isize);
             SHAppBarMessage(ABM_SETSTATE, &mut abd);
         }
+        // The primary taskbar first: hiding it makes Explorer show the secondary ones again
+        // (measured with two monitors), so they go after it.
+        let _ = ShowWindow(tray, SW_HIDE);
         for t in tray_windows() {
-            let _ = ShowWindow(t, SW_HIDE);
+            if t != tray {
+                let _ = ShowWindow(t, SW_HIDE);
+            }
         }
     }
 }
@@ -343,6 +348,31 @@ pub fn wallpaper_path() -> Option<String> {
     } else {
         Some(s)
     }
+}
+
+/// Refresh rates (Hz) of the primary monitor and of the fastest active monitor. With mixed
+/// rates the compositor clock follows the fastest one, not the primary (where the dock and the
+/// menu bar are).
+pub fn monitor_rates() -> (u32, u32) {
+    unsafe extern "system" fn add(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<(bool, u32)>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
+                v.push((mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0, dm.dmDisplayFrequency));
+            }
+        }
+        TRUE
+    }
+    let primary = refresh_rate();
+    let mut v: Vec<(bool, u32)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+    }
+    let fastest = v.iter().map(|m| m.1).max().unwrap_or(primary).max(primary);
+    (primary, fastest)
 }
 
 /// Refresh rate of the primary monitor (Hz).

@@ -41,6 +41,16 @@ reference recording `references/dockrefpc.mp4` (MyDockFinder on this PC, 46 s, 1
   slightly, a close button per window, middle-click closes, sliding to another running app switches the card
   instantly. Clicking a minimized window restores it with the reverse genie.
 - Dock menu (right-click the dock background): Genie Effect, Window Previews, Smart Hide / Always Show / Auto-Hide.
+- **Other displays** (macOS: the Dock follows the pointer to a display's bottom edge): every monitor but the primary
+  has an invisible trigger strip, the middle 40 % of its bottom edge (`app/dock_visit.rs`). Resting there for
+  `reveal_delay_ms` (or clicking) brings the Dock up on that monitor at its scale, with its menus and previews. It
+  stays while the pointer is on it, then slides away and goes back to the primary, where its mode applies again.
+  The strips are windows (alpha 1/255), so no polling; they hide in game mode. A display change or a game ends a
+  visit.
+- **Fullscreen apps** (a browser in F11, a video player; [[ADR-017 Dock over fullscreen apps]]): the menu bar hides,
+  the Dock is hidden in every mode without the pill, and resting on the bottom edge brings it up over the app, as on
+  macOS. Games (listed, D3D exclusive, any other window covering its monitor) still hide everything.
+- **Spotlight** opens on the display in use: the one the Dock visits, otherwise the pointer's.
 
 ## Efficiency
 - **No polling.** Window moves come from `EVENT_OBJECT_LOCATIONCHANGE`, hooked **only for the foreground

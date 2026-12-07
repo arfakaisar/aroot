@@ -65,7 +65,11 @@ URIs over simulated keys.
 - [ ] Genie zoom fallback: restore a window that was minimized before Aroot started
 - [ ] Genie of a maximized 2560-wide window: frame time (expected ~10 ms at the start)
 - [ ] Preview: slide between running apps, middle-click close, click a minimized window
-- [ ] Fullscreen video (F11 / YouTube) still triggers game mode, not the pill
+- [ ] Fullscreen app (Edge/Chrome F11, YouTube full screen, VLC): menu bar gone, no pill; rest on the bottom edge →
+      the Dock slides up over it, leaves again when the pointer goes; Dock menu and Ctrl+Space work over it; Esc out
+      of full screen → bar back (debug log `game-eval ... game=false full_app=true`)
+- [ ] A fullscreen game not in the list (Unity/Unreal borderless): still game mode, nothing shows at the bottom edge
+- [ ] Spotlight opens on the display in use: the laptop while the Dock visits it, the pointer's display otherwise
 - [ ] Genie for Win11 Notepad: an automated `SC_MINIMIZE` on it produced no `EVENT_SYSTEM_MINIMIZESTART` in Aroot's
       log (a WinForms window did). Check by hand with the title-bar button on Notepad, Opera, Explorer.
 - [ ] Genie robustness pass (2026-11-30), by hand:
@@ -80,7 +84,7 @@ URIs over simulated keys.
   - [ ] Restore via Alt+Tab / taskbar while the minimize genie plays: the genie disappears at once.
   - [ ] 5K/6K (or 2× scaled 4K) maximized window: minimize + restore show the genie (no blink, no zoom fallback).
   - [ ] Restore genie, then start a game (or listed game exe) right away: the window does **not** pop in front.
-  - [ ] Fullscreen video started while a genie runs still enters game mode (≤ 0.3 s after the genie).
+  - [ ] Fullscreen game started while a genie runs still enters game mode (≤ 0.3 s after the genie).
   - [ ] GPU memory: Task Manager "Dedicated GPU memory" of Aroot drops back after the animation, and the device
         goes 8 s after the last genie, also when a minimize got no genie (window not in the dock).
   - [ ] Windows Terminal with `opacity` set only in the default profile, and with `unfocusedAppearance.opacity`:
@@ -113,6 +117,19 @@ URIs over simulated keys.
   - [ ] Now Playing shows the current track (Spotify / browser); play/pause icon follows.
   - [ ] Leave Notifications open > 2 min, close, reopen: still placed at the top.
   - [ ] Change resolution / scale / refresh rate: dock, bar, open panel re-layout; animations use the new rate.
+  - [ ] Two monitors, the slower one primary (75 Hz + 165 Hz): `AROOT_PROF=1` dock runs at the primary's rate,
+        gap max ≈ one refresh. Unplug: laptop primary, back to the compositor clock (165).
+  - [ ] Plug a monitor in / switch the primary: Explorer's taskbars stay hidden; dock and bar move to the primary.
+  - [ ] Settings dragged to a monitor of another scale: no `liquid glass: off/on` in the log, menus stay open.
+  - [ ] A maximized frameless app (Discord, Obsidian) on the second monitor: no game mode.
+  - [ ] Pointer to the middle of the second monitor's bottom edge: the Dock comes up there at that monitor's scale;
+        hover magnifies, right-click menu and previews open on that monitor; leaving it, the Dock slides away and is
+        back on the primary. Unplug the monitor during a visit: the Dock is home.
+  - [ ] Leave the laptop screen alone 5 min (pointer and front window on the monitor): it turns black, the Dock
+        and bar stay (no game mode). Pointer onto it or Alt+Tab to a window there: on at once. A video playing in a
+        window on the laptop keeps it on; a desktop-only laptop goes black even then.
+  - [ ] Ethernet cable in / out: the bar icon turns into ‹•••› / Wi‑Fi arcs within a second; the Wi‑Fi panel shows
+        the Ethernet row while wired. Tailscale/VPN as the best route keeps the Wi‑Fi icon.
   - [ ] Edit `menubar=false` + "Reload Aroot": Aroot restarts without the menu bar (and back).
   - [ ] Turn transparency effects off: glass switches to the solid fallback at once.
   - [ ] Trash icon switches between empty and full.

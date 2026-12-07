@@ -14,6 +14,29 @@ pub(super) fn panel_kind(seg: Seg) -> Option<PanelKind> {
 }
 
 impl App {
+    /// Read again which link reaches the internet (network events only): the menu bar icon
+    /// turns into the Ethernet glyph on a cable, and the Wi-Fi panel lists the wired link.
+    pub(super) fn update_link(&mut self) {
+        use crate::system::netlink::{self, Kind};
+        let link = netlink::current();
+        if link == self.link {
+            return;
+        }
+        let kind = link.as_ref().map(|l| l.kind).unwrap_or_default();
+        self.panel.wired = link.as_ref().filter(|l| l.kind == Kind::Wired).map(|l| (l.name.clone(), l.speed.clone()));
+        self.link = link;
+        if let Some(b) = &mut self.bar {
+            b.link = kind;
+        }
+        self.render_bar();
+        if self.panel.open {
+            self.panel.refresh(&self.gfx, &self.pal);
+            if self.panel.take_anim() {
+                self.start_anim();
+            }
+        }
+    }
+
     pub(super) fn bar_mouse(&mut self, msg: u32, x: f32) {
         let Some(bar) = &mut self.bar else { return };
         let seg = bar.seg_at(x);

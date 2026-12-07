@@ -51,11 +51,13 @@ use crate::system::sysinfo::{self, ProcCache};
 use crate::util::log;
 
 mod bar_glue;
+mod blank;
 mod commands;
 #[cfg(aroot_dev)]
 mod dev;
 mod dispatch;
 mod dock_glue;
+mod dock_visit;
 mod drop;
 mod flyouts;
 mod game_mode;
@@ -76,7 +78,7 @@ use commands::global_command;
 use drop::{DockDrop, OpenWith};
 use flyouts::visible_flyout_candidates;
 use game_mode::covers_monitor;
-use hooks::{loc_event, moving, net_cb, win_event, CTRL_HWND, FILL_PENDING, GAME, LOC_PENDING, MIN_EVENT_TICK, MOVING, RESCAN_PENDING};
+use hooks::{loc_event, moving, net_cb, netif_cb, win_event, CTRL_HWND, FILL_PENDING, GAME, LOC_PENDING, MIN_EVENT_TICK, MOVING, RESCAN_PENDING};
 #[cfg(aroot_dev)]
 use menus::{app_menu, window_menu};
 
@@ -100,12 +102,18 @@ const ROLE_STRIP_FG: isize = 17;
 const ROLE_SUBMENU_FG: isize = 14;
 /// The menu bar's travel copy and its hidden owner (see `Bar::travel_hwnd`).
 const ROLE_BAR_TRAVEL: isize = 18;
+/// Invisible trigger strip on another monitor's bottom edge (`dock_visit.rs`).
+const ROLE_DOCK_EDGE: isize = 19;
+/// Black cover of a second screen that is off while unused (`blank.rs`).
+const ROLE_SCREEN_OFF: isize = 20;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_FOREGROUND: u32 = WM_APP + 1;
 const WM_APP_RESCAN: u32 = WM_APP + 2;
 const WM_APP_APPBAR: u32 = WM_APP + 3;
 const WM_APP_NET: u32 = WM_APP + 4;
+/// A network interface changed (NotifyIpInterfaceChange): the link to the internet is read again.
+const WM_APP_NETIF: u32 = WM_APP + 15;
 const WM_APP_FLYOUT: u32 = WM_APP + 5;
 /// The foreground window moved/resized (coalesced: at most one in the queue).
 const WM_APP_LOCATION: u32 = WM_APP + 6;
@@ -165,6 +173,10 @@ const TIMER_VDSWITCH: usize = 26;
 const TIMER_LOCATION: usize = 27;
 /// config.ini is written once a burst of changes (a slider, a drag of pins) has settled.
 const TIMER_SAVE: usize = 28;
+/// The pointer rests on another monitor's trigger strip: the Dock comes over.
+const TIMER_VISIT: usize = 29;
+/// Network interfaces settled after a change: read the internet link again.
+const TIMER_NETIF: usize = 30;
 const SAVE_DELAY_MS: u32 = 500;
 
 /// Keyboard access (HIG Ctrl+F2 / Ctrl+F3): Ctrl+Alt+F2 = menu bar, Ctrl+Alt+F3 = Dock.
@@ -296,7 +308,8 @@ thread_local! {
     static ANIM: Cell<bool> = const { Cell::new(false) };
     /// Pace frames to DWM compositions (vsync) instead of the timer (genie running).
     static VSYNC: Cell<bool> = const { Cell::new(false) };
-    /// Animation frame period: refresh rate of the primary monitor, capped by `max_fps`.
+    /// Animation frame period: refresh rate of the primary monitor, capped by `max_fps`
+    /// (the timer's pace when no compositor clock or vblank ticks).
     static PERIOD: Cell<Duration> = const { Cell::new(Duration::from_micros(8333)) };
     /// Compositor ticks per animation frame (1 = every refresh; 2 when `max_fps` is below the
     /// refresh rate: an even 1-in-2, never an uneven mix of 1 and 2).
@@ -366,6 +379,7 @@ struct SysHooks {
     hooks: Vec<HWINEVENTHOOK>,
     power_notify: Vec<HPOWERNOTIFY>,
     net_handle: HANDLE,
+    netif_handle: HANDLE,
     /// LOCATIONCHANGE hook for the foreground process: (hook, pid).
     loc_hook: Option<(HWINEVENTHOOK, u32)>,
 }
@@ -414,6 +428,19 @@ pub struct App {
     procs: ProcCache,
     game_mode: bool,
     abn_fullscreen: bool,
+    /// An app (not a game) is fullscreen on the dock's monitor: the menu bar is away and the
+    /// Dock comes up over it from the bottom edge (macOS full screen). See `game_mode.rs`.
+    full_app: Option<isize>,
+    /// The link to the internet (menu bar network icon, Ethernet row in the Wi‑Fi panel).
+    link: Option<crate::system::netlink::Link>,
+    /// The Dock visits another monitor (its rect and scale) instead of the primary.
+    dock_away: Option<(RECT, f32)>,
+    /// Trigger strips on the other monitors' bottom edges.
+    edges: Vec<dock_visit::Edge>,
+    /// The trigger strip the pointer rests on (TIMER_VISIT pending).
+    visit_wait: Option<usize>,
+    /// Monitors other than the primary: last use and the cover while off (`screen_off_min`).
+    screens: Vec<blank::Screen>,
     /// Work deferred while game mode lasts.
     pend: Pending,
     /// config.ini has changes not written yet (TIMER_SAVE).
@@ -660,6 +687,12 @@ impl App {
             procs: ProcCache::default(),
             game_mode: false,
             abn_fullscreen: false,
+            full_app: None,
+            link: None,
+            dock_away: None,
+            edges: Vec::new(),
+            visit_wait: None,
+            screens: Vec::new(),
             pend: Pending::default(),
             cfg_dirty: false,
             pending_setting: None,
@@ -672,6 +705,7 @@ impl App {
                 hooks: Vec::new(),
                 power_notify: Vec::new(),
                 net_handle: HANDLE::default(),
+                netif_handle: HANDLE::default(),
                 loc_hook: None,
             },
             cleaned_up: false,
@@ -701,6 +735,8 @@ impl App {
         }
         app.register_appbars();
         app.sync_tray_host();
+        // Registering the AppBars can make Explorer show its taskbars again (two monitors).
+        app.one_shot(TIMER_RESCAN_LATE, 1500);
         app.dock.lens.set_enabled(app.lens_wanted());
         app.sync_folders();
         app.layout_all();
@@ -738,6 +774,10 @@ impl App {
             let mut h = HANDLE::default();
             let _ = NotifyNetworkConnectivityHintChange(Some(net_cb), None, true, &mut h);
             app.sys.net_handle = h;
+            let mut h = HANDLE::default();
+            let _ = NotifyIpInterfaceChange(windows::Win32::Networking::WinSock::AF_UNSPEC, Some(netif_cb), None, false, &mut h);
+            app.sys.netif_handle = h;
+            app.update_link();
         }
 
         app.arm_clock();
@@ -809,8 +849,10 @@ impl App {
             for h in self.sys.power_notify.drain(..) {
                 let _ = UnregisterPowerSettingNotification(h);
             }
-            if !self.sys.net_handle.is_invalid() {
-                let _ = CancelMibChangeNotify2(self.sys.net_handle);
+            for h in [self.sys.net_handle, self.sys.netif_handle] {
+                if !h.is_invalid() {
+                    let _ = CancelMibChangeNotify2(h);
+                }
             }
             let _ = DeregisterShellHookWindow(self.dock.fg);
             if let Some((h, _)) = self.sys.loc_hook.take() {
@@ -838,7 +880,9 @@ impl App {
 /// Re-read the display refresh rate (it changes with the power plan, a new primary
 /// monitor or a mode switch) and apply the `max_fps` cap.
 fn set_frame_period(max_fps: u32) {
-    let hz = shell::refresh_rate().max(30);
+    let (primary, fastest) = shell::monitor_rates();
+    crate::ui::motion::set_display_rates(primary, fastest);
+    let hz = primary.max(30);
     let div = if max_fps == 0 { 1 } else { hz.div_ceil(max_fps.max(30)).max(1) };
     DIVISOR.with(|d| d.set(div));
     PERIOD.with(|p| p.set(Duration::from_secs_f64(div as f64 / hz as f64)));
@@ -1004,17 +1048,19 @@ pub fn run() {
                         crate::ui::motion::prof_idle();
                         continue;
                     }
-                    // Genie: wait for the next display frame, so every frame lands on its own vsync.
-                    if VSYNC.with(|v| v.get()) && with_app(|a| a.genie.pace()).unwrap_or(false) {
+                    // Genie: wait for the next display frame, so every frame lands on its own vsync
+                    // (paced on the primary's vblank below when another monitor is faster).
+                    if VSYNC.with(|v| v.get()) && !crate::ui::motion::vblank_pacing() && with_app(|a| a.genie.pace()).unwrap_or(false) {
                         next = Instant::now();
                         continue;
                     }
                     // Everything else: on the compositor clock too (even steps on any refresh
-                    // rate). Messages that come in meanwhile wait at most one refresh.
+                    // rate), or on the primary display's vblank when a faster monitor drives the
+                    // clock. Messages that come in meanwhile wait at most one refresh.
                     let div = DIVISOR.with(|d| d.get());
                     let mut ticked = true;
                     for _ in 0..div {
-                        if !crate::ui::motion::wait_vsync(40) {
+                        if !crate::ui::motion::wait_frame(40) {
                             ticked = false;
                             break;
                         }

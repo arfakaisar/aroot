@@ -72,6 +72,8 @@ pub struct Bar {
     /// (percent, power state): see `draw_battery`.
     pub battery: Option<(u8, Power)>,
     pub net_level: i32,
+    /// What reaches the internet: Ethernet draws the wired glyph instead of the Wi‑Fi arcs.
+    pub link: crate::system::netlink::Kind,
     pub show_percent: bool,
     pub glass: bool,
     /// Workflow items shown left of the status icons (src/features).
@@ -164,6 +166,7 @@ impl Bar {
             titles: DEFAULT_TITLES.iter().map(|t| t.to_string()).collect(),
             battery: None,
             net_level: 0,
+            link: Default::default(),
             show_percent: true,
             glass: false,
             extras: Vec::new(),
@@ -705,7 +708,11 @@ impl Bar {
             for (sh, c) in pair(&tone_for(wifi_x, search_x)) {
                 brush.SetColor(&c);
                 let online = self.net_level == 0 || self.net_level == 3 || self.net_level == 4;
-                draw_wifi(rt, &brush, g, wifi_x + hpad + 9.0 * s, cy + sh, s, if self.net_level == 1 { 0 } else if online { 3 } else { 1 }, c);
+                if self.link == crate::system::netlink::Kind::Wired {
+                    draw_ethernet(rt, &brush, g, wifi_x + hpad + 9.0 * s, cy + sh, s, online, c);
+                } else {
+                    draw_wifi(rt, &brush, g, wifi_x + hpad + 9.0 * s, cy + sh, s, if self.net_level == 1 { 0 } else if online { 3 } else { 1 }, c);
+                }
             }
 
             if let Some((p, power)) = self.battery {
@@ -872,6 +879,27 @@ pub unsafe fn draw_wifi(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g:
         brush.SetColor(if (k as u8) < bars { &c } else { &dim });
         arc(g, rt, brush, cx, base, r * s, 2.0 * s);
     }
+}
+
+/// The wired-network glyph of the macOS menu bar (Ethernet: ‹•••›), centred on (cx, cy).
+/// Without internet the dots fade like unlit Wi‑Fi arcs.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_ethernet(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32, online: bool, c: D2D1_COLOR_F) {
+    let (w, h) = (3.6 * s, 4.6 * s);
+    let sw = 1.9 * s;
+    for side in [-1.0f32, 1.0] {
+        let tip = cx + side * 9.2 * s;
+        let back = tip - side * w;
+        rt.DrawLine(pt(back, cy - h), pt(tip, cy), brush, sw, &g.round);
+        rt.DrawLine(pt(tip, cy), pt(back, cy + h), brush, sw, &g.round);
+    }
+    let dim = with_a(c, c.a * 0.30);
+    brush.SetColor(if online { &c } else { &dim });
+    let r = 1.25 * s;
+    for k in [-1.0f32, 0.0, 1.0] {
+        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx + k * 3.3 * s, cy), radiusX: r, radiusY: r }, brush);
+    }
+    brush.SetColor(&c);
 }
 
 unsafe fn draw_search(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, x: f32, cy: f32, s: f32) {

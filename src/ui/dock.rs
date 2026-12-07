@@ -286,6 +286,9 @@ pub struct Dock {
     hide_start: Option<Instant>,
     /// Pointer is resting on the bottom-edge trigger while the dock is hidden.
     pub hot: bool,
+    /// An app is fullscreen on this monitor: hidden, the dock shows no pill (it would sit on
+    /// the video); only the bottom-edge strip calls it, as on macOS.
+    pub no_pill: bool,
     /// Keyboard focus (Ctrl+Alt+F3): the item with the focus ring. An index for the app, but it
     /// follows its item (by key) when the list changes (`keep_kbd`): an app quitting never
     /// moves it onto another app.
@@ -354,6 +357,7 @@ impl Dock {
             hide_to: 0.0,
             hide_start: None,
             hot: false,
+            no_pill: false,
             kbd: None,
             drop_hl: None,
             drop_gap: None,
@@ -429,6 +433,13 @@ impl Dock {
         true
     }
 
+    /// Hidden at once, without the slide (the Dock moves to another monitor).
+    pub fn hide_now(&mut self) {
+        self.set_hidden(true);
+        self.hide_from = 1.0;
+        self.hide_start = None;
+    }
+
     pub fn wants_hidden(&self) -> bool {
         self.hide_to > 0.5
     }
@@ -477,7 +488,7 @@ impl Dock {
     /// Is the overlay point on the hidden-dock trigger (strip or pill)?
     pub fn in_hot_zone(&self, x: f32, y: f32) -> bool {
         let inside = |r: D2D_RECT_F| x >= r.left && x <= r.right && y >= r.top - 1.0 && y <= r.bottom + 1.0;
-        inside(self.hot_zone()) || inside(self.pill_hit_rect())
+        inside(self.hot_zone()) || (!self.no_pill && inside(self.pill_hit_rect()))
     }
 
     /// Screen rect of the dock at rest (unmagnified, fully shown).
@@ -1576,10 +1587,12 @@ impl Dock {
                 // bottom-edge strip and the pill with a small margin around it.
                 brush.SetColor(&col(0.0, 0.0, 0.0, 1.0 / 255.0));
                 rt.FillRectangle(&self.hot_zone(), &brush);
-                rt.FillRectangle(&self.pill_hit_rect(), &brush);
+                if !self.no_pill {
+                    rt.FillRectangle(&self.pill_hit_rect(), &brush);
+                }
             }
             // Home-indicator pill: grows in from the center as the dock leaves.
-            let pv = smoothstep(0.45, 1.0, hv);
+            let pv = if self.no_pill { 0.0 } else { smoothstep(0.45, 1.0, hv) };
             if pv > 0.01 {
                 let p = self.pill_rect();
                 let cx = (p.left + p.right) / 2.0;

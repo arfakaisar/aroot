@@ -177,7 +177,7 @@ impl App {
         let overlaps = |r: RECT| r.left < place.frame.right && r.right > place.frame.left && r.top < place.frame.bottom && r.bottom > place.frame.top;
         let mut dock = self.dock.rest_bounds();
         // Magnified icons and the label above the hovered one.
-        dock.top -= (self.dock.geo.base * (self.dock.geo.mag - 1.0)).max(0.0) as i32 + (48.0 * self.scale) as i32;
+        dock.top -= (self.dock.geo.base * (self.dock.geo.mag - 1.0)).max(0.0) as i32 + (48.0 * self.dock_space().1) as i32;
         let mut ours = vec![dock];
         unsafe {
             let mut popups = vec![self.menu.root.fg, self.menu.sub.fg, self.panel.fg, self.preview.fg, self.preview.bg];

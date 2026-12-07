@@ -1,8 +1,8 @@
 //! Spotlight: aroot's own search window (menu bar magnifier, Help > Search…, a global hotkey,
 //! default Ctrl+Space).
 //!
-//! One glass shape centred on the menu bar's monitor, its top at ~22% of the screen height:
-//! a big search field, and below it (inside the same glass, which grows on a spring) the
+//! One glass shape centred on the display in use (the Dock's while it visits one), its top at
+//! ~22% of the screen height: a big search field, and below it (inside the same glass, which grows on a spring) the
 //! results grouped under small headers. Look and motion follow macOS Tahoe Spotlight:
 //!  - Ctrl+1…4 filter to Applications / Files / Actions / Clipboard (a chip in the field).
 //!  - Ctrl+K (or → at the end of the text, or a right-click) shows the selected result's
@@ -260,7 +260,7 @@ enum FrameEnd {
 
 // ---------------------------------------------------------------- public entry points
 
-/// Open Spotlight on the menu bar's monitor (`mon`, scale `s`) with the open `windows` (from the
+/// Open Spotlight on the display in use (`mon`, scale `s`) with the open `windows` (from the
 /// dock). Must run on the UI thread.
 pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, windows: Vec<WinEntry>) {
     let exists = ST.with(|c| c.try_borrow().map(|g| g.is_some()).unwrap_or(true));

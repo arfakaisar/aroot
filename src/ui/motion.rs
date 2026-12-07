@@ -10,6 +10,8 @@
 //! again. Nothing runs at rest, so idle costs stay 0.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::core::*;
@@ -69,6 +71,134 @@ pub fn wait_vsync(timeout_ms: u32) -> bool {
     }
 }
 
+// ---------------------------------------------------------------- primary display vblank
+
+// With monitors at different refresh rates the compositor clock follows the fastest one
+// (measured: 165 Hz laptop + 75 Hz primary monitor = a 165 Hz clock). The dock and the menu
+// bar live on the primary: there the clock gave 2.2 frames per refresh (uneven steps, twice
+// the work). Then frames wait for the primary display's own vblank (a DXGI output: no device,
+// no GPU work) on a helper thread, so the UI thread can time out (a display that is off may
+// never signal) and pumps messages meanwhile. The helper exits 2 s after the frames stop and
+// holds nothing at rest or in game mode.
+
+static VB_ON: AtomicBool = AtomicBool::new(false);
+static VB_FAIL: AtomicBool = AtomicBool::new(false);
+static VB_GEN: AtomicU32 = AtomicU32::new(0);
+static VB_HZ: AtomicU32 = AtomicU32::new(60);
+static VB_THREAD: AtomicBool = AtomicBool::new(false);
+/// (tick: auto-reset, set on each vblank; run: manual-reset, set while frames run).
+static VB_EVENTS: OnceLock<(isize, isize)> = OnceLock::new();
+
+fn vb_events() -> Option<(HANDLE, HANDLE)> {
+    let &(t, r) = VB_EVENTS.get_or_init(|| unsafe {
+        match (CreateEventW(None, false, false, PCWSTR::null()), CreateEventW(None, true, false, PCWSTR::null())) {
+            (Ok(t), Ok(r)) => (t.0 as isize, r.0 as isize),
+            _ => (0, 0),
+        }
+    });
+    (t != 0).then_some((HANDLE(t as *mut _), HANDLE(r as *mut _)))
+}
+
+/// After a display change: pace on the primary's vblank when another monitor is faster
+/// (`primary_hz` < `fastest_hz`), else on the compositor clock.
+pub fn set_display_rates(primary_hz: u32, fastest_hz: u32) {
+    VB_HZ.store(primary_hz.max(20), Ordering::Relaxed);
+    VB_ON.store(fastest_hz > primary_hz + 2, Ordering::Relaxed);
+    VB_FAIL.store(false, Ordering::Relaxed);
+    VB_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Frames follow the primary display's vblank (not the compositor clock).
+pub fn vblank_pacing() -> bool {
+    VB_ON.load(Ordering::Relaxed) && !VB_FAIL.load(Ordering::Relaxed)
+}
+
+/// Wait for the next frame of the primary display. false = nothing ticked in `timeout_ms`:
+/// the caller paces with its timer.
+pub fn wait_frame(timeout_ms: u32) -> bool {
+    if vblank_pacing() {
+        if let Some((tick, run)) = vb_events() {
+            unsafe {
+                // The next vblank after this frame's work, not one that passed meanwhile.
+                let _ = ResetEvent(tick);
+                let _ = SetEvent(run);
+            }
+            if !VB_THREAD.swap(true, Ordering::AcqRel) && std::thread::Builder::new().name("aroot-vblank".into()).spawn(vb_worker).is_err() {
+                VB_THREAD.store(false, Ordering::Release);
+            }
+            if unsafe { WaitForSingleObject(tick, timeout_ms) } == WAIT_OBJECT_0 {
+                return true;
+            }
+            // No vblank (display off, output gone): the compositor clock until the next display change.
+            crate::util::log("frame pacing: no vblank from the primary display, using the compositor clock");
+            VB_FAIL.store(true, Ordering::Relaxed);
+        }
+    }
+    wait_vsync(timeout_ms)
+}
+
+/// The DXGI output that shows the primary monitor.
+fn primary_output() -> Option<windows::Win32::Graphics::Dxgi::IDXGIOutput> {
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let f = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            let mut j = 0;
+            while let Ok(o) = a.EnumOutputs(j) {
+                if o.GetDesc().is_ok_and(|d| d.AttachedToDesktop.as_bool() && d.Monitor == mon) {
+                    return Some(o);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+fn vb_worker() {
+    let Some((tick, run)) = vb_events() else {
+        VB_THREAD.store(false, Ordering::Release);
+        return;
+    };
+    let mut out: Option<(u32, windows::Win32::Graphics::Dxgi::IDXGIOutput)> = None;
+    let mut fast = 0;
+    loop {
+        unsafe {
+            // Frames stopped: exit after 2 s (the output goes with the thread).
+            if WaitForSingleObject(run, 2000) != WAIT_OBJECT_0 {
+                VB_THREAD.store(false, Ordering::Release);
+                // Frames started again right then and saw this thread still running: stay.
+                if WaitForSingleObject(run, 0) == WAIT_OBJECT_0 && !VB_THREAD.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                return;
+            }
+            let gen = VB_GEN.load(Ordering::Relaxed);
+            if out.as_ref().map(|o| o.0) != Some(gen) {
+                out = primary_output().map(|o| (gen, o));
+            }
+            let t = Instant::now();
+            let ok = out.as_ref().is_some_and(|o| o.1.WaitForVBlank().is_ok());
+            // A wait that returns at once again and again (some drivers while the display is
+            // off) would spin: give up like a failed one.
+            let half = Duration::from_secs_f64(0.4 / VB_HZ.load(Ordering::Relaxed) as f64);
+            fast = if t.elapsed() < half { fast + 1 } else { 0 };
+            if !ok || fast > 3 {
+                VB_FAIL.store(true, Ordering::Relaxed);
+                out = None;
+                fast = 0;
+                let _ = ResetEvent(run);
+                continue;
+            }
+            let _ = SetEvent(tick);
+        }
+    }
+}
+
 /// HighQoS for this (UI) thread while frames run; `false` hands it back to the process
 /// setting (EcoQoS when `eco_mode` is on).
 ///
@@ -77,6 +207,14 @@ pub fn wait_vsync(timeout_ms: u32) -> bool {
 pub fn high_qos(on: bool) {
     if HIGH.with(|h| h.replace(on)) == on {
         return;
+    }
+    if !on {
+        // Frames stopped: the vblank helper parks (and exits soon after).
+        if let Some(&(_, r)) = VB_EVENTS.get().filter(|e| e.1 != 0) {
+            unsafe {
+                let _ = ResetEvent(HANDLE(r as *mut _));
+            }
+        }
     }
     if let Some(f) = boost_fn() {
         unsafe {

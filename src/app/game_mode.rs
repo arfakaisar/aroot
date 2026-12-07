@@ -3,14 +3,14 @@
 
 use super::*;
 
-pub(super) fn covers_monitor(h: HWND) -> bool {
+/// A window that covers its whole monitor (a borderless or exclusive game, a fullscreen video).
+/// `home` = the dock's monitor. Maximized windows don't count when they have a caption, nor on
+/// another monitor: Aroot reserves no space there, so its work area is the whole monitor and a
+/// maximized frameless app (Electron) fills it exactly.
+pub(super) fn covers_monitor(h: HWND, home: &RECT) -> bool {
     unsafe {
         let mut r = RECT::default();
         if GetWindowRect(h, &mut r).is_err() {
-            return false;
-        }
-        let style = WINDOW_STYLE(GetWindowLongPtrW(h, GWL_STYLE) as u32);
-        if IsZoomed(h).as_bool() && style.contains(WS_CAPTION) {
             return false;
         }
         let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
@@ -19,7 +19,51 @@ pub(super) fn covers_monitor(h: HWND) -> bool {
             return false;
         }
         let m = mi.rcMonitor;
+        if IsZoomed(h).as_bool() && (WINDOW_STYLE(GetWindowLongPtrW(h, GWL_STYLE) as u32).contains(WS_CAPTION) || m != *home) {
+            return false;
+        }
         r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
+/// A desktop app's window, by class: browsers, Electron/Chromium apps, Store apps, video
+/// players. Fullscreen, these are no game: the Dock stays reachable from the bottom edge
+/// (macOS full screen). Anything else covering its monitor is taken for a game, and a listed
+/// game or a D3D exclusive / presentation mode always is one.
+fn is_app_window(h: HWND) -> bool {
+    let c = sysinfo::class_name(h);
+    c.starts_with("Chrome_WidgetWin_")
+        || (c.starts_with("Qt") && c.ends_with("QWindowIcon"))
+        || matches!(
+            c.as_str(),
+            "MozillaWindowClass"
+                | "ApplicationFrameWindow"
+                | "WinUIDesktopWin32WindowClass"
+                | "CASCADIA_HOSTING_WINDOW_CLASS"
+                | "mpv"
+                | "MediaPlayerClassicW"
+                | "PotPlayer64"
+                | "PotPlayer"
+                | "SunAwtFrame"
+        )
+}
+
+/// The window's monitor is the dock's (`home`).
+fn on_monitor(h: HWND, home: &RECT) -> bool {
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && mi.rcMonitor == *home
+    }
+}
+
+/// The window is maximized on a monitor other than the dock's (`home`).
+fn maximized_elsewhere(h: HWND, home: &RECT) -> bool {
+    unsafe {
+        if !IsZoomed(h).as_bool() {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && mi.rcMonitor != *home
     }
 }
 
@@ -34,6 +78,8 @@ impl App {
 
     pub(super) fn evaluate_game_mode(&mut self) {
         let mut game = self.abn_fullscreen;
+        // A fullscreen app on the dock's monitor (not a game), see `is_app_window`.
+        let mut full = None;
         unsafe {
             let fg = GetForegroundWindow();
             if !fg.is_invalid() && !self.is_own(fg) && !sysinfo::is_shell_window(fg) {
@@ -49,14 +95,34 @@ impl App {
                         l
                     }
                 };
-                if listed {
-                    game = true;
+                // The shell reports a maximized frameless app on another monitor as fullscreen
+                // (no work-area cut there): in front, it is no game unless listed.
+                if self.abn_fullscreen && maximized_elsewhere(fg, &self.mon) {
+                    game = false;
                 }
-                if covers_monitor(fg) {
+                if covers_monitor(fg, &self.mon) {
+                    if listed || !is_app_window(fg) {
+                        game = true;
+                    } else {
+                        game = false;
+                        if on_monitor(fg, &self.mon) {
+                            full = Some(fg.0 as isize);
+                        }
+                    }
+                }
+                if listed {
                     game = true;
                 }
             } else if !fg.is_invalid() && sysinfo::is_shell_window(fg) {
                 game = false;
+            } else if !fg.is_invalid() && self.is_own(fg) {
+                // Our Dock, a menu or Spotlight over the fullscreen app: it is still there.
+                if let Some(h) = self.full_app.map(|h| HWND(h as *mut _)) {
+                    if IsWindow(Some(h)).as_bool() && !IsIconic(h).as_bool() && covers_monitor(h, &self.mon) {
+                        game = false;
+                        full = self.full_app;
+                    }
+                }
             }
             if let Ok(q) = SHQueryUserNotificationState() {
                 if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
@@ -64,19 +130,79 @@ impl App {
                 }
             }
         }
+        if game {
+            full = None;
+        }
         if crate::util::debug() {
             let fg = unsafe { GetForegroundWindow() };
             log(&format!(
-                "game-eval fg={:?} class={} own={} abn={} covers={} -> {}",
+                "game-eval fg={:?} class={} own={} abn={} covers={} -> game={} full_app={}",
                 fg.0,
                 sysinfo::class_name(fg),
                 self.is_own(fg),
                 self.abn_fullscreen,
-                covers_monitor(fg),
-                game
+                covers_monitor(fg, &self.mon),
+                game,
+                full.is_some()
             ));
         }
-        self.set_game_mode(game);
+        if game {
+            // Quietly: game mode hides everything anyway.
+            self.full_app = None;
+            self.dock.no_pill = false;
+            self.set_game_mode(true);
+        } else if self.game_mode {
+            // Leaving game mode shows what `full_app` allows (show_all, dock visibility).
+            self.full_app = full;
+            self.dock.no_pill = full.is_some();
+            self.set_game_mode(false);
+            if full.is_some() {
+                self.raise_dock();
+            }
+        } else {
+            self.set_full_app(full);
+        }
+    }
+
+    /// An app went fullscreen on the dock's monitor (or came out of it). In full screen the
+    /// menu bar is away and the Dock is hidden without its pill; resting on the bottom edge
+    /// brings it up over the app, and it slides away again once the pointer leaves.
+    fn set_full_app(&mut self, full: Option<isize>) {
+        let was = self.full_app.is_some();
+        self.full_app = full;
+        if was == full.is_some() {
+            return;
+        }
+        self.dock.no_pill = full.is_some();
+        self.revealed = false;
+        self.kill(TIMER_CONCEAL);
+        self.kill(TIMER_REVEAL);
+        if full.is_some() {
+            if matches!(self.menu_ctx, Some(MenuCtx::Bar(_))) {
+                self.close_menu(false);
+            }
+            self.close_preview();
+            self.show_bar(false);
+            self.raise_dock();
+        } else {
+            self.show_bar(true);
+            self.cover = self.compute_cover();
+            self.bar_fill(true);
+            self.render_bar();
+        }
+        self.update_dock_visibility();
+        self.render_dock();
+        self.start_anim();
+    }
+
+    /// The Dock's windows to the top of the topmost band (some players make their fullscreen
+    /// window topmost too).
+    pub(super) fn raise_dock(&self) {
+        unsafe {
+            for h in [self.dock.bg, self.dock.fg] {
+                let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
     }
 
     pub(super) fn set_game_mode(&mut self, on: bool) {
@@ -134,6 +260,8 @@ impl App {
             self.kill(TIMER_FLYOUT);
             ANIM.with(|a| a.set(false));
             self.dock.on_leave();
+            // A visiting Dock is back on the primary when the game is gone.
+            self.dock_home();
             self.show_all(false);
             self.register_hotkeys(false);
         } else {

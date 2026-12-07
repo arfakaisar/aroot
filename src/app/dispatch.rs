@@ -22,7 +22,7 @@ impl App {
             return;
         }
         match id {
-            HOTKEY_MENUBAR if self.bar.is_some() => {
+            HOTKEY_MENUBAR if self.bar.is_some() && self.full_app.is_none() => {
                 self.update_app_name();
                 self.open_bar_menu(Seg::Logo);
                 self.menu.on_key(&self.gfx, &self.pal, VK_HOME);
@@ -34,6 +34,7 @@ impl App {
     }
 
     pub(super) fn on_foreground(&mut self) {
+        self.screens_foreground();
         let fg = unsafe { GetForegroundWindow() };
         // A drag whose window lost the front without a MOVESIZEEND (it died, a hung app).
         let m = MOVING.load(Ordering::Relaxed);
@@ -182,6 +183,11 @@ impl App {
                     self.one_shot(id, 120);
                     return;
                 }
+                // Explorer shows its taskbars again on its own after AppBar changes (our start, a
+                // display change): hide them once things settled.
+                if self.cfg.hide_taskbar && shell::taskbar_visible() {
+                    shell::hide_taskbar();
+                }
                 self.rescan();
                 // Newly listed windows (just opened apps): get the capture view ready for them.
                 if self.cfg.genie {
@@ -197,6 +203,7 @@ impl App {
             TIMER_CLOCK => {
                 self.arm_clock();
                 self.wf.minute_tick();
+                self.screens_tick();
                 // The clock dot follows the date even when nothing was re-read.
                 self.extras_dirty = true;
                 self.render_bar();
@@ -255,6 +262,11 @@ impl App {
                         self.close_panel(false);
                     }
                 }
+            }
+            TIMER_VISIT => self.on_visit_timer(),
+            TIMER_NETIF => {
+                self.kill(id);
+                self.update_link();
             }
             TIMER_REVEAL => {
                 self.kill(id);
@@ -326,7 +338,7 @@ impl App {
             ABN_FULLSCREENAPP if lp != 0 && self.genie.active() => {
                 self.abn_fullscreen = true;
                 let fg = unsafe { GetForegroundWindow() };
-                if !fg.is_invalid() && !self.is_own(fg) && covers_monitor(fg) {
+                if !fg.is_invalid() && !self.is_own(fg) && covers_monitor(fg, &self.mon) {
                     self.evaluate_game_mode();
                 } else {
                     self.genie.defer_fullscreen();
@@ -346,6 +358,12 @@ impl App {
     /// Resolution, DPI, refresh rate or monitor set changed (also after resume / DWM restart).
     pub(super) fn on_display_change(&mut self) {
         set_frame_period(self.cfg.max_fps);
+        // A monitor plugged in or a new primary: Explorer shows its taskbars again (until the
+        // next focus change otherwise), now and once more after our AppBars moved.
+        if self.cfg.hide_taskbar && shell::taskbar_visible() {
+            shell::hide_taskbar();
+        }
+        self.one_shot(TIMER_RESCAN_LATE, 1500);
         // A new display / adapter state: the GPU genie gets another chance.
         self.genie.reset_gpu_failures();
         // Menus and previews are anchored to the old geometry: close them.
@@ -415,6 +433,14 @@ impl App {
             if role == ROLE_DOCK_FG {
                 self.on_taskbar_created();
             }
+            return Some(LRESULT(0));
+        }
+        if role == ROLE_SCREEN_OFF && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            self.cover_mouse(hwnd);
+            return Some(LRESULT(0));
+        }
+        if role == ROLE_DOCK_EDGE && matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN) {
+            self.edge_mouse(hwnd, msg);
             return Some(LRESULT(0));
         }
         match msg {
@@ -596,7 +622,9 @@ impl App {
                         self.render_bar();
                     }
                 }
+                self.update_link();
             }
+            WM_APP_NETIF => self.one_shot(TIMER_NETIF, 400),
             _ => return None,
         }
         Some(LRESULT(0))
@@ -711,6 +739,12 @@ impl App {
                     // SAFETY: WM_DPICHANGED's lParam points to the suggested window rect.
                     let at = unsafe { *(lp.0 as *const RECT) };
                     self.settings_dpi_changed((wp.0 & 0xFFFF) as u32, at);
+                }
+                // A window of ours that moved to a monitor of another scale (Settings, a genie
+                // overlay over another monitor's window, the Dock visiting the laptop) changes
+                // nothing else: lay out again only when the primary's scale changed.
+                if msg == WM_DPICHANGED && (primary_monitor().1 - self.scale).abs() < 0.01 {
+                    return Some(LRESULT(0));
                 }
                 // Exclusive-fullscreen games switch the resolution: lay out once they are gone.
                 if self.game_mode {

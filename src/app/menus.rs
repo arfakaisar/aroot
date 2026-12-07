@@ -537,7 +537,9 @@ impl App {
     /// Show a menu for the user (never a `--menu-test` dry run).
     pub(super) fn show_menu(&mut self, items: Vec<MenuItem>, anchor: (i32, i32), up: bool, center: bool) {
         self.test_dry = false;
-        self.menu.show(&self.gfx, &self.pal, items, anchor, up, center, self.mon, self.scale);
+        // On the anchor's monitor at its scale (Dock menus while the Dock visits another one).
+        let (mon, s) = if self.dock_away.is_some() { self.space_at(anchor) } else { (self.mon, self.scale) };
+        self.menu.show(&self.gfx, &self.pal, items, anchor, up, center, mon, s);
         self.start_anim();
     }
 
@@ -572,7 +574,7 @@ impl App {
     }
 
     pub(super) fn dock_menu_spec(&mut self, x: f32, y: f32) -> (Vec<MenuItem>, (i32, i32), MenuCtx) {
-        let gap = (10.0 * self.scale) as i32;
+        let gap = (10.0 * self.dock_space().1) as i32;
         match self.dock.item_at(x, y) {
             Some(i) => {
                 let stack = match &self.dock.items[i].launch {

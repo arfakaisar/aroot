@@ -8,7 +8,7 @@ tags: [architecture, ui]
 | Kind | Width (DIP) | Contents |
 |---|---|---|
 | Battery | 292 | %, power source, time remaining, power mode segmented control, Show Percentage, Battery Settings… |
-| Wi-Fi | 300 | Wi-Fi switch, Connected Network, Other Networks (click = connect by profile), Wi-Fi Settings…, Windows Network List… |
+| Wi-Fi | 300 | Wi-Fi switch, Ethernet (when a cable carries the internet: name, "Connected · speed"), Connected Network, Other Networks (click = connect by profile), Wi-Fi Settings…, Windows Network List… |
 | Control | 324 | Wi-Fi / Bluetooth / Share card, Dark Mode, Screenshot, Project, Display + Sound sliders, Now Playing, Windows Quick Settings…, System Settings… |
 
 ## Elements

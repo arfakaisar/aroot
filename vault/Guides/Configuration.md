@@ -29,6 +29,7 @@ on *Aroot Settings…*).
 | `genie` | true | genie minimize/restore ([[ADR-006 Genie via DWM thumbnail strips]]) |
 | `window_previews` | true | live window previews when hovering a running app |
 | `liquid_glass` | true | Liquid Glass: the glass refracts and lightly blurs a live copy of what is behind it ([[ADR-012 Live refraction via screen capture]]). Off = the DWM glass. While on, Aroot's glass is invisible to other apps' screen captures; use `aroot --screenshot` |
+| `screen_off_min` | 5 | minutes a screen other than the primary may go unused (no pointer, no front window there) before it turns black; on OLED that is off. The pointer or a window there brings it back. Not while an app keeps the display on (video) and has a window there. 0 = never |
 | `liquid_fps` | 30 | most frames per second the liquid glass follows moving content behind it (15–60). With no change under the glass it drops to 4/s by itself |
 | `dock_lens` | true | liquid edge: the dock's rim refracts the wallpaper (a band baked once per wallpaper / dock size / scale on the CPU, [[Liquid Glass Analysis]] item 7). Shown only while nothing but the wallpaper is under the dock: it fades out when a window overlaps the dock, while it slides, with a live wallpaper (Wallpaper Engine, Lively), a solid-colour background, Reduce Transparency, battery saver, a contrast theme or a game. Costs nothing at idle |
 | `max_fps` | 0 | animation frame cap; 0 = the display refresh rate. Others (30–360) become an even divisor of the refresh rate. 120 (the old default) reads as 0 |

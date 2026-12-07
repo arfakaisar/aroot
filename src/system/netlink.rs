@@ -1,0 +1,93 @@
+//! Which link carries the traffic to the internet: wired (Ethernet), Wi-Fi or something else
+//! (VPN tunnel, mobile broadband). From the routing table only (`GetBestRoute2`): no packet is
+//! sent. Read on network events (connectivity hint, interface changes), never polled.
+
+use windows::Win32::NetworkManagement::IpHelper::*;
+use windows::Win32::NetworkManagement::Ndis::*;
+use windows::Win32::Networking::WinSock::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Other,
+    Wired,
+    Wireless,
+}
+
+/// The interface of the best route to the internet.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Link {
+    pub kind: Kind,
+    /// The adapter's name in Windows ("Ethernet").
+    pub name: String,
+    /// "1 Gbps", "100 Mbps".
+    pub speed: String,
+}
+
+/// IF_TYPE_IEEE80211 and IF_TYPE_ETHERNET_CSMACD (ipifcons.h).
+const IF_TYPE_WIFI: u32 = 71;
+const IF_TYPE_ETHERNET: u32 = 6;
+
+/// The interface the route to a public address uses (IPv4 first, then IPv6).
+fn best_interface() -> Option<u32> {
+    unsafe {
+        let mut v4 = SOCKADDR_INET::default();
+        v4.Ipv4.sin_family = AF_INET;
+        v4.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+        let mut v6 = SOCKADDR_INET::default();
+        v6.Ipv6.sin6_family = AF_INET6;
+        v6.Ipv6.sin6_addr.u.Byte = [0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11];
+        for dest in [v4, v6] {
+            let mut route = MIB_IPFORWARD_ROW2::default();
+            let mut src = SOCKADDR_INET::default();
+            if GetBestRoute2(None, 0, None, &dest, 0, &mut route, &mut src).is_ok() {
+                return Some(route.InterfaceIndex);
+            }
+        }
+        None
+    }
+}
+
+fn speed_text(bps: u64) -> String {
+    match bps {
+        0 | u64::MAX => String::new(),
+        b if b >= 1_000_000_000 && b % 1_000_000_000 == 0 => format!("{} Gbps", b / 1_000_000_000),
+        b if b >= 1_000_000_000 => format!("{:.1} Gbps", b as f64 / 1e9),
+        b => format!("{} Mbps", b / 1_000_000),
+    }
+}
+
+/// The link to the internet now, or None without a route (offline).
+pub fn current() -> Option<Link> {
+    let idx = best_interface()?;
+    unsafe {
+        let mut row = MIB_IF_ROW2 { InterfaceIndex: idx, ..Default::default() };
+        if GetIfEntry2(&mut row).is_err() {
+            return None;
+        }
+        let medium = row.PhysicalMediumType;
+        let kind = if row.Type == IF_TYPE_WIFI || medium == NdisPhysicalMediumNative802_11 || medium == NdisPhysicalMediumWirelessLan {
+            Kind::Wireless
+        } else if row.Type == IF_TYPE_ETHERNET && medium == NdisPhysicalMedium802_3 && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
+            // A real adapter (HardwareInterface), not a virtual switch or a VPN miniport.
+            Kind::Wired
+        } else {
+            Kind::Other
+        };
+        let n = row.Alias.iter().position(|&c| c == 0).unwrap_or(row.Alias.len());
+        Some(Link { kind, name: String::from_utf16_lossy(&row.Alias[..n]), speed: speed_text(row.ReceiveLinkSpeed) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speeds() {
+        assert_eq!(speed_text(1_000_000_000), "1 Gbps");
+        assert_eq!(speed_text(2_500_000_000), "2.5 Gbps");
+        assert_eq!(speed_text(100_000_000), "100 Mbps");
+        assert_eq!(speed_text(0), "");
+    }
+}

@@ -9,6 +9,14 @@ impl App {
         if menu_on_dock || self.preview.open {
             return false;
         }
+        // Visiting another monitor: up while called there (like auto-hide).
+        if self.dock_away.is_some() {
+            return !self.revealed;
+        }
+        // An app in full screen: away until called from the bottom edge, in every mode.
+        if self.full_app.is_some() {
+            return !self.revealed;
+        }
         match self.cfg.dock_mode {
             DockMode::Always => false,
             DockMode::Smart => self.cover && !self.revealed,
@@ -46,6 +54,10 @@ impl App {
         self.kill(TIMER_LOCATION);
         self.last_location = Some(Instant::now());
         if !self.game_mode {
+            // The fullscreen app came out of full screen without a shell report.
+            if self.full_app.is_some() {
+                self.evaluate_game_mode();
+            }
             self.evaluate_cover();
             self.lens_check(false);
             self.bar_fill(false);
@@ -96,7 +108,7 @@ impl App {
                 return false;
             }
             let mut z = self.dock.rest_bounds();
-            z.bottom = self.mon.bottom;
+            z.bottom = self.dock_space().0.bottom;
             fr.left < z.right && fr.right > z.left && fr.top < z.bottom && fr.bottom > z.top
         }
     }
@@ -173,8 +185,9 @@ impl App {
             return true;
         }
         let b = self.dock.rest_bounds();
-        let lift = (self.dock.geo.base * (self.dock.geo.mag - 1.0)).max(0.0) as i32 + (8.0 * self.scale) as i32;
-        p.x >= b.left - (24.0 * self.scale) as i32 && p.x <= b.right + (24.0 * self.scale) as i32 && p.y >= b.top - lift && p.y <= self.mon.bottom
+        let (mon, s) = self.dock_space();
+        let lift = (self.dock.geo.base * (self.dock.geo.mag - 1.0)).max(0.0) as i32 + (8.0 * s) as i32;
+        p.x >= b.left - (24.0 * s) as i32 && p.x <= b.right + (24.0 * s) as i32 && p.y >= b.top - lift && p.y <= mon.bottom
     }
 
     /// While revealed over a window: keep checking (2x/s) until the pointer has left.

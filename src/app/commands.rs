@@ -77,7 +77,21 @@ impl App {
             })
             .filter(|w| !w.title.trim().is_empty())
             .collect();
-        crate::ui::spotlight::open(&self.pal, self._backdrop.as_ref(), self.mon, self.scale, windows);
+        let (mon, s) = self.spotlight_space();
+        crate::ui::spotlight::open(&self.pal, self._backdrop.as_ref(), mon, s, windows);
+    }
+
+    /// Where Spotlight opens: on the display the Dock is on while it visits one, otherwise on
+    /// the display in use (the pointer's, as macOS opens it on the active display).
+    fn spotlight_space(&self) -> (RECT, f32) {
+        if self.dock_away.is_some() {
+            return self.dock_space();
+        }
+        let mut p = POINT::default();
+        if unsafe { GetCursorPos(&mut p) }.is_err() {
+            return (self.mon, self.scale);
+        }
+        self.space_at((p.x, p.y))
     }
 
     /// The dock's running apps (Force Quit's list; the dialog filters out games and Windows).

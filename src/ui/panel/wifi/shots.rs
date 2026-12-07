@@ -49,6 +49,7 @@ pub fn render_wifi_shots(dir: &std::path::Path) -> String {
         };
         let legion = net("LAPTOP-HOTSPOT 8128", 7);
         shot("list", PanelKind::Wifi, CcView::Main, &|_, _, _| {});
+        shot("ethernet", PanelKind::Wifi, CcView::Main, &|p, _, _| p.wired = Some(("Ethernet".into(), "1 Gbps".into())));
         shot("password-empty", PanelKind::Wifi, CcView::Main, &|p, g, pal| open(p, g, pal, &legion));
         shot("password-typed", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
             open(p, g, pal, &legion);

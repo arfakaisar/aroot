@@ -64,6 +64,8 @@ pub struct Config {
     pub liquid_glass: bool,
     /// Most frames per second the liquid glass follows moving content behind it (15-60).
     pub liquid_fps: u32,
+    /// Minutes a screen other than the primary may go unused before it turns black (0 = never).
+    pub screen_off_min: u32,
     /// 0.0 = ultra clear, 1.0 = fully tinted (like the macOS Liquid Glass slider).
     pub glass_tint: f32,
     pub theme: Theme,
@@ -205,6 +207,7 @@ impl Default for Config {
             dock_lens: true,
             liquid_glass: true,
             liquid_fps: 30,
+            screen_off_min: 5,
             glass_tint: 0.25,
             theme: Theme::Auto,
             accent: Accent::Auto,
@@ -357,6 +360,7 @@ impl Config {
                 "dock_lens" => c.dock_lens = parse_bool(v).unwrap_or(c.dock_lens),
                 "liquid_glass" => c.liquid_glass = parse_bool(v).unwrap_or(c.liquid_glass),
                 "liquid_fps" => c.liquid_fps = v.trim().parse::<u32>().map(|x| x.clamp(15, 60)).unwrap_or(c.liquid_fps),
+                "screen_off_min" => c.screen_off_min = v.trim().parse::<u32>().map(|x| x.min(240)).unwrap_or(c.screen_off_min),
                 "glass_tint" => c.glass_tint = f(c.glass_tint, 0.0, 1.0),
                 "eco_mode" => c.eco_mode = parse_bool(v).unwrap_or(c.eco_mode),
                 "battery_percent" => c.battery_percent = parse_bool(v).unwrap_or(c.battery_percent),
@@ -542,6 +546,8 @@ impl Config {
         s.push_str(&format!("liquid_glass={}\r\n", b(self.liquid_glass)));
         s.push_str("# Most frames per second the liquid glass follows moving content behind it (15-60)\r\n");
         s.push_str(&format!("liquid_fps={}\r\n\r\n", self.liquid_fps));
+        s.push_str("# Minutes a second screen (not the primary) may go unused before it turns black; 0 = never\r\n");
+        s.push_str(&format!("screen_off_min={}\r\n\r\n", self.screen_off_min));
         s.push_str("# Animation FPS cap (only while something moves; idle = 0 FPS). 0 = the display's refresh rate\r\n");
         s.push_str(&format!("max_fps={}\r\n", self.max_fps));
         s.push_str("# EcoQoS: Windows runs Aroot on E-cores in power-saving mode, leaving P-cores free for games\r\n");

@@ -37,6 +37,8 @@ impl App {
         // No allocation: this runs several times per window event.
         v.contains(&h)
             || self.bar.as_ref().is_some_and(|b| h == b.bg || h == b.fg || h == b.travel_hwnd)
+            || self.edges.iter().any(|e| e.hwnd == h)
+            || self.is_cover(h)
             || crate::ui::spotlight::owns(h)
             || crate::ui::dialog::owns(h)
     }
@@ -70,9 +72,17 @@ impl App {
     /// Monitor, scale, dock and bar geometry, AppBar positions (no unibody pass).
     pub(super) fn layout(&mut self) {
         let (mon, scale) = primary_monitor();
+        let moved = mon != self.mon || scale != self.scale;
         self.mon = mon;
         self.scale = scale;
-        self.dock.configure(&self.gfx, mon, scale, self.cfg.icon_size, self.cfg.magnification);
+        // A visit ends when the monitors change; otherwise the Dock stays where it is.
+        if (moved || self.dock_away.is_some_and(|(m, _)| !super::dock_visit::monitor_exists(m))) && self.dock_away.take().is_some() {
+            self.dock.hide_now();
+        }
+        let (dmon, dscale) = self.dock_space();
+        self.dock.configure(&self.gfx, dmon, dscale, self.cfg.icon_size, self.cfg.magnification);
+        self.rebuild_edges();
+        self.rebuild_screens();
         if let Some(b) = &mut self.bar {
             b.glass = self.cfg.menubar_glass;
             b.configure(&self.gfx, mon, scale, self.cfg.menubar_height, &self.cfg.logo_image);
@@ -113,9 +123,12 @@ impl App {
         if show && self.ui_hidden {
             return;
         }
+        self.show_edges(show);
         for h in self.shell_windows() {
-            // The dock's glass stays hidden while the dock itself is (smart / auto-hide).
-            let off = !show || (h == self.dock.bg && !self.dock_bg_visible);
+            // The dock's glass stays hidden while the dock itself is (smart / auto-hide), the
+            // menu bar while an app is fullscreen.
+            let bar = self.bar.as_ref().is_some_and(|b| h == b.bg || h == b.fg || h == b.travel_hwnd);
+            let off = !show || (h == self.dock.bg && !self.dock_bg_visible) || (bar && self.full_app.is_some());
             unsafe {
                 let _ = ShowWindow(h, if off { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
@@ -125,13 +138,30 @@ impl App {
                 unsafe {
                     let _ = ShowWindow(b.bg, SW_HIDE);
                 }
-            } else if show {
+            } else if show && self.full_app.is_none() {
                 b.host.shown();
             }
         }
         // Glass shown again without a move or fade: Liquid Glass restarts the capture it let go.
         if show && self.dock_bg_visible {
             self.dock.host.shown();
+        }
+    }
+
+    /// Only the menu bar's windows (an app going in or out of full screen).
+    pub(super) fn show_bar(&self, show: bool) {
+        if self.game_mode || (show && self.ui_hidden) {
+            return;
+        }
+        let Some(b) = &self.bar else { return };
+        unsafe {
+            for h in [b.fg, b.travel_hwnd] {
+                let _ = ShowWindow(h, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            let _ = ShowWindow(b.bg, if show && b.glass { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        if show && b.glass {
+            b.host.shown();
         }
     }
 
@@ -212,6 +242,10 @@ impl App {
             unsafe {
                 let _ = ShowWindow(self.dock.bg, SW_HIDE);
             }
+        }
+        // A visiting Dock that slid away goes back to the primary.
+        if self.dock_away.is_some() && !self.revealed && self.dock.fully_hidden() {
+            self.dock_home();
         }
         let mut genie = self.genie.active();
         if genie {

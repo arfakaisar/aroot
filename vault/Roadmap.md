@@ -30,7 +30,7 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
 - Control Center: Bluetooth device list in place, Now Playing artwork, height animation; Wi-Fi/Battery/Calendar
   loading and error states with Retry; TaskDialog confirmations instead of MessageBox (area 4).
 - Windows text-size scaling (area 5). Not wanted: Narrator / UI Automation (Arfa, 2026-12-01).
-- Jump Lists in dock menus; multi-monitor dock/bar; virtual desktops; genie fixes (Mica windows, transparency
+- Jump Lists in dock menus; multi-monitor menu bar (the Dock visits other displays since 2026-12-07, see [[Smart Dock]]); virtual desktops; genie fixes (Mica windows, transparency
   off, two monitors) (area 6). Not wanted: a Downloads stack.
 
 ## Still to verify by hand

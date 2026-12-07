@@ -257,7 +257,7 @@ impl Spot {
             self.pending_icons.clear();
         }
         let _ = self.view.set_scale(s);
-        // Centred on the menu bar's monitor, the field's top ~22% down.
+        // Centred on the display in use, the field's top ~22% down.
         let mh = mon.bottom - mon.top;
         self.gx = mon.left + ((mon.right - mon.left) as f32 - self.view.w).round() as i32 / 2;
         self.gy = mon.top + (mh as f32 * TOP_SHARE).round() as i32;

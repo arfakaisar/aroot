@@ -7,6 +7,7 @@ pub mod devices; // Control Center: Bluetooth devices, audio outputs, hotspot, F
 pub mod display; // Control Center: Night Shift, display mode (Win+P), HDR, wireless displays
 pub mod quick; // Spotlight's instant answers: calculator, units, developer helpers
 pub mod search; // Spotlight sources: apps, System Settings, the Windows Search index, calculator
+pub mod netlink; // which link reaches the internet: Ethernet, Wi-Fi or other (menu bar icon)
 pub mod json; // small JSON reader (other apps' settings files, messages)
 pub mod flyout;// moves Windows flyouts (Quick Settings, Notifications, Search) to the top
 pub mod shell; // taskbar, autostart, power, EcoQoS

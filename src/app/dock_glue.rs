@@ -58,8 +58,9 @@ impl App {
         let (cx, _) = self.dock.item_anchor(i);
         // Just above the magnified icon (it grows ~mag-1 of its size while hovered).
         let lift = (self.dock.geo.base * (self.dock.geo.mag - 1.0) * 0.6).max(0.0);
-        let bottom = self.dock.top_screen() - (lift + 8.0 * self.scale) as i32;
-        if self.preview.show(&self.gfx, &self.pal, &key, &wins, cx, bottom, self.mon, self.scale) {
+        let (mon, s) = self.dock_space();
+        let bottom = self.dock.top_screen() - (lift + 8.0 * s) as i32;
+        if self.preview.show(&self.gfx, &self.pal, &key, &wins, cx, bottom, mon, s) {
             self.dock.preview_open = true;
             self.render_dock();
             self.start_anim();
@@ -218,7 +219,8 @@ impl App {
     }
 
     pub(super) fn relayout_dock(&mut self) {
-        self.dock.configure(&self.gfx, self.mon, self.scale, self.cfg.icon_size, self.cfg.magnification);
+        let (mon, s) = self.dock_space();
+        self.dock.configure(&self.gfx, mon, s, self.cfg.icon_size, self.cfg.magnification);
     }
 
     /// Full keyboard access to the Dock (Ctrl+Alt+F3): ←/→ move the focus ring, Return opens,
@@ -304,7 +306,7 @@ impl App {
     pub(super) fn stack_menu(&mut self, i: usize, dir: &str) {
         use crate::ui::menu::MenuIcon;
         let entries = shell::stack_entries(dir, 14);
-        let px = (16.0 * self.scale).round() as i32;
+        let px = (16.0 * self.dock_space().1).round() as i32;
         // Icons of files listed before come from the cache (no shell call); it is bounded.
         if self.stack.icons.len() > 256 {
             self.stack.icons.clear();
@@ -334,7 +336,7 @@ impl App {
         items.push(MenuItem::new(format!("Open “{name}” in File Explorer"), CMD_STACK_FOLDER));
         self.stack.dir = dir.to_string();
         self.stack.paths = entries.into_iter().map(|(_, p)| p).collect();
-        let gap = (10.0 * self.scale) as i32;
+        let gap = (10.0 * self.dock_space().1) as i32;
         let (ax, ay) = self.dock.item_anchor(i);
         self.menu_ctx = Some(MenuCtx::Item(self.dock.items[i].key.clone()));
         self.show_menu(items, (ax, ay - gap), true, true);

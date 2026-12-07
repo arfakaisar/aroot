@@ -162,6 +162,7 @@ const DRAG_STEP_MS: u64 = 16;
 
 // Glyph Segoe Fluent Icons / MDL2.
 const G_WIFI: char = '\u{E701}';
+const G_ETHERNET: char = '\u{E839}';
 const G_BT: char = '\u{E702}';
 const G_HOTSPOT: char = '\u{E704}';
 const G_MOON: char = '\u{E708}';
@@ -399,6 +400,8 @@ pub struct Panel {
     surf: Surface,
     pub kind: Option<PanelKind>,
     pub open: bool,
+    /// The wired link to the internet (name, speed): a row above the Wi-Fi list.
+    pub wired: Option<(String, String)>,
     els: Vec<El>,
     w: f32,
     h: f32,
@@ -583,6 +586,7 @@ impl Panel {
             cal_offset: 0,
             mode: None,
             wifi: WifiState::default(),
+            wired: None,
             wifi_loaded: false,
             wifi_pending: None,
             wifi_settle: None,

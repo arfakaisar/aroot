@@ -148,6 +148,11 @@ pub(super) unsafe extern "system" fn loc_event(_h: HWINEVENTHOOK, _event: u32, h
     }
 }
 
+/// Interface changes come in bursts (a cable plugged in: up, address, route): one read after.
+pub(super) unsafe extern "system" fn netif_cb(_ctx: *const core::ffi::c_void, _row: *const MIB_IPINTERFACE_ROW, _kind: MIB_NOTIFICATION_TYPE) {
+    let _ = PostMessageW(Some(ctrl_hwnd()), WM_APP_NETIF, WPARAM(0), LPARAM(0));
+}
+
 pub(super) unsafe extern "system" fn net_cb(_ctx: *const core::ffi::c_void, hint: NL_NETWORK_CONNECTIVITY_HINT) {
     let _ = PostMessageW(Some(ctrl_hwnd()), WM_APP_NET, WPARAM(hint.ConnectivityLevel.0 as usize), LPARAM(0));
 }

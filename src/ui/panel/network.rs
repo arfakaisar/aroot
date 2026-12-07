@@ -16,6 +16,20 @@ impl Panel {
             self.els.push(El::Switch { r: rf(wr - 38.0 * s, cy - sh / 2.0, wr, cy + sh / 2.0), on: self.wifi.radio_on, id: A_WIFI, pending });
         }
         y += 34.0 * s;
+        // On a cable: the wired link first (Windows shows it in the same place).
+        if let Some((name, speed)) = self.wired.clone() {
+            self.text(rf(p, y, wr, y + 16.0 * s), "Ethernet", Font::SmallBold, true, Align::Left);
+            y += 19.0 * s;
+            let (h, d) = (34.0 * s, 26.0 * s);
+            self.els.push(El::Circle { r: rf(p, y + (h - d) / 2.0, p + d, y + (h + d) / 2.0), ch: G_ETHERNET, on: true, flat: false, wifi: None, id: 0, pending: false });
+            let tx = p + d + 10.0 * s;
+            self.text(rf(tx, y + 2.0 * s, wr, y + h / 2.0 + 3.0 * s), name, Font::BodyBold, false, Align::Left);
+            let sub = if speed.is_empty() { "Connected".to_string() } else { format!("Connected · {speed}") };
+            self.text(rf(tx, y + h / 2.0 + 1.0 * s, wr, y + h - 2.0 * s), sub, Font::Tiny, true, Align::Left);
+            y += h + 4.0 * s;
+            self.els.push(El::Sep(p, wr, y));
+            y += 8.0 * s;
+        }
         // A password / Join Other Network sheet takes the list's place (macOS).
         if self.wfx.sheet.is_some() {
             return (w, self.sheet_layout(y, w));
