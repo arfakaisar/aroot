@@ -6,7 +6,8 @@ date: 2026-12-01
 
 **Rule (Arfa, 2026-12-01): Aroot follows Apple's Human Interface Guidelines as closely as Windows allows, and every
 detail is polished.** The full HIG (173 pages, crawled 2026-12-01 from developer.apple.com) was read and turned into
-four working notes. Each one gives the rules in our words, the Windows adaptations, and a gap audit with file:line:
+four working notes (a fifth, on widgets, came with the desktop widgets). Each one gives the rules in our words, the
+Windows adaptations, and a gap audit with file:line:
 
 | Note | Covers |
 |---|---|
@@ -14,6 +15,7 @@ four working notes. Each one gives the rules in our words, the Windows adaptatio
 | [[HIG Menu Bar and Menus]] | Menu bar order, every standard menu, dock menus, menu bar extras (tray), writing, shortcuts, exact menu specs |
 | [[HIG Panels and Controls]] | Popovers/panels, switches, sliders, segments, loading/empty/error states, Settings window spec, Control Center spec |
 | [[HIG Motion, Input and Accessibility]] | Design principles, motion + Reduce Motion, keyboard access, focus, UI Automation, drag and drop, attention, privacy, games |
+| [[HIG Widgets]] | Desktop widgets: sizes, grid, margins, full colour vs. dimmed, menus, the built-in small widgets, what differs on Windows |
 
 ## Precedence
 1. [[Game and Anti-cheat Safety]]: always wins. No HIG rule may add injection, hooks, idle work, or GPU rendering in
@@ -57,6 +59,7 @@ four working notes. Each one gives the rules in our words, the Windows adaptatio
 | Control Center | macOS grid: Wi‑Fi / Bluetooth / Mobile Hotspot, Focus, Dark Mode, Screen Mirroring, Display, Sound, Now Playing; label or right-click opens a detail view (device lists). Output switch via `IPolicyConfig`, BT audio connect via KS one-shot | Arfa needs to pick devices in place; Nearby Sharing has no reliable toggle; the hotspot API is public. Energy Mode was tried and dropped (Arfa: the Battery panel already has the power modes) |
 | Settings window | Windows caption (close only), opaque window background in the theme, toolbar panes | No traffic lights (would feel broken on Windows); software D2D, no Mica (needs DWM-composited GPU content) |
 | Recent Items | Windows' Recent folder, URI activations (`ms-…`) filtered out | Those entries are protocol launches, not documents |
+| Desktop widgets | Small widgets (Clock, Calendar, Month, Batteries) as our own windows at the bottom of the window order, on a cell grid from the top right; no second hand; "Edit Widgets…" opens Settings > Widgets; desktop icons stay where they are ([[HIG Widgets]]) | Nothing may be put into Explorer's desktop (safety), nothing may tick every second (0% idle); a grid survives scale and resolution changes |
 | Dangerous actions | Aroot's own alert with a verb button (Shut Down / Cancel) and a 60 s countdown, never OK/Cancel; task dialog only as fallback | HIG alerts; Arfa: no Windows UI from the menu bar |
 | System windows | About This PC and Force Quit Applications are Aroot windows (`ui/dialog.rs`); "More Info…" opens Windows Settings like macOS opens System Settings | [[ADR-010 Force Quit]] |
 | Liquid Glass refraction | Not adopted (static lens edge + rim only) | Needs GPU sampling and continuous redraw |

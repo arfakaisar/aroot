@@ -1,0 +1,137 @@
+//! Desktop widgets (`ui/desk`): what the app hands them (settings, monitors, dates, events)
+//! and what they ask of it (their menu, saving a moved widget, opening a panel).
+
+use super::*;
+use crate::config::{DeskItem, DeskKind};
+use crate::ui::desk;
+
+/// A widget's menu (data = its index in `DeskKind::ALL`).
+pub(super) const CMD_DESK_REMOVE: u32 = 240;
+/// Settings > Widgets.
+pub(super) const CMD_DESK_EDIT: u32 = 241;
+
+impl App {
+    /// Where widgets can be: the primary monitor first (under the menu bar and above the Dock's
+    /// place, also while the Dock visits another monitor: the grid stays as it is), then the
+    /// others whole.
+    fn desk_mons(&self) -> Vec<desk::Mon> {
+        let mut area = self.mon;
+        if let Some(b) = &self.bar {
+            area.top = (b.y + b.h).max(area.top);
+        }
+        area.bottom -= (self.dock.geo.reserve() as f32 * self.scale / self.dock_space().1.max(0.5)) as i32;
+        let mut v = vec![desk::Mon { area, s: self.scale }];
+        v.extend(super::dock_visit::other_monitors(self.mon).into_iter().map(|(area, s)| desk::Mon { area, s }));
+        v
+    }
+
+    /// The widgets as the settings and the monitors are now (startup, a display change,
+    /// Reload, a widget added or removed).
+    pub(super) fn desk_sync(&mut self) {
+        let items: &[DeskItem] = if self.cfg.widgets { &self.cfg.widget_items } else { &[] };
+        let events = if items.iter().any(|w| w.kind == DeskKind::Calendar) { self.wf.calendar_events() } else { Vec::new() };
+        desk::sync(desk::Spec {
+            items,
+            pal: &self.pal,
+            bd: self._backdrop.as_ref(),
+            mons: self.desk_mons(),
+            events,
+            visible: !self.game_mode && !self.ui_hidden,
+        });
+    }
+
+    /// The clock's minute tick (and the end of game mode): time, date, upcoming dates.
+    pub(super) fn desk_minute(&mut self) {
+        let events = desk::has(DeskKind::Calendar).then(|| self.wf.calendar_events());
+        desk::minute(events);
+    }
+
+    /// A widget's message (`desk::WM_APP_DESK`).
+    pub(super) fn desk_message(&mut self, what: usize, lp: isize) {
+        match (what, desk::kind_at(lp)) {
+            (desk::DESK_MOVED, _) => {
+                // The cells the widgets are in now; the list keeps its order.
+                for c in desk::cells() {
+                    if let Some(w) = self.cfg.widget_items.iter_mut().find(|w| w.kind == c.kind) {
+                        *w = c;
+                    }
+                }
+                self.save_cfg();
+            }
+            (desk::DESK_MENU, Some(kind)) => self.desk_menu(kind),
+            // macOS opens the widget's app: here the panel that shows more of the same.
+            (desk::DESK_OPEN, Some(DeskKind::Calendar | DeskKind::Month)) => self.open_panel(Seg::Clock),
+            (desk::DESK_OPEN, Some(DeskKind::Batteries)) => self.open_panel(Seg::Battery),
+            (desk::DESK_OPEN, Some(DeskKind::Clock)) => defer(|| {
+                shell::shell_open("ms-clock:", None);
+            }),
+            _ => {}
+        }
+    }
+
+    /// A widget's menu, at the pointer (macOS: the sizes, Remove Widget, Edit Widgets…).
+    fn desk_menu(&mut self, kind: DeskKind) {
+        if self.game_mode {
+            return;
+        }
+        let k = DeskKind::ALL.iter().position(|x| *x == kind).unwrap_or(0) as isize;
+        let items = vec![
+            MenuItem::header(kind.title()),
+            // The one size there is, ticked like macOS ticks the current one.
+            MenuItem::new("Small", 0).checked(true).enabled(false),
+            MenuItem::sep(),
+            MenuItem::new("Remove Widget", CMD_DESK_REMOVE).data(k),
+            MenuItem::sep(),
+            MenuItem::new("Edit Widgets…", CMD_DESK_EDIT),
+        ];
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        self.close_panel(false);
+        self.close_strip();
+        self.menu_ctx = Some(MenuCtx::DockBg);
+        // On the widget's monitor at its scale.
+        self.test_dry = false;
+        let (mon, s) = self.space_at((p.x, p.y));
+        self.menu.show(&self.gfx, &self.pal, items, (p.x, p.y), false, false, mon, s);
+        self.start_anim();
+    }
+
+    /// A pick in a widget's menu. true = it was one of ours.
+    pub(super) fn desk_command(&mut self, cmd: u32, data: isize) -> bool {
+        match cmd {
+            CMD_DESK_REMOVE => {
+                if let Some(kind) = desk::kind_at(data) {
+                    self.cfg.widget_items.retain(|w| w.kind != kind);
+                    self.save_cfg();
+                    self.desk_sync();
+                    self.refresh_settings(false);
+                }
+            }
+            CMD_DESK_EDIT => self.open_settings(crate::ui::settings::Pane::Widgets),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Settings > Widgets: all of them on or off.
+    pub(super) fn desk_toggle_all(&mut self) {
+        self.cfg.widgets = !self.cfg.widgets;
+        self.save_cfg();
+        self.desk_sync();
+    }
+
+    /// Settings > Widgets: one widget on (in the first free cell of the primary monitor) or off.
+    pub(super) fn desk_toggle(&mut self, k: u8) {
+        let Some(kind) = desk::kind_at(k as isize) else { return };
+        if self.cfg.widget_items.iter().any(|w| w.kind == kind) {
+            self.cfg.widget_items.retain(|w| w.kind != kind);
+        } else {
+            let (col, row) = desk::free_cell(&self.cfg.widget_items, &self.desk_mons());
+            self.cfg.widget_items.push(DeskItem { kind, mon: 0, col, row });
+        }
+        self.save_cfg();
+        self.desk_sync();
+    }
+}

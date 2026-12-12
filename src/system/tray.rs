@@ -170,7 +170,7 @@ pub fn start(ctrl: HWND, icon_px: i32) {
     // A check posted to a host that closed before reading it.
     REASSERT_POSTED.store(false, Ordering::Release);
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
-    std::thread::spawn(move || unsafe {
+    let spawned = std::thread::Builder::new().name("aroot-tray".into()).spawn(move || unsafe {
         let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED.store(msg, Ordering::Relaxed);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -216,6 +216,11 @@ pub fn start(ctrl: HWND, icon_px: i32) {
         let _ = TRAY_HWND.compare_exchange(h.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
         let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hinst.into()));
     });
+    // `thread::spawn` would panic here (and a panic ends the shell): Explorer keeps the icons.
+    if spawned.is_err() {
+        log("tray host: cannot start its thread");
+        return;
+    }
     if rx.recv().unwrap_or(false) {
         log("tray host: running");
     }

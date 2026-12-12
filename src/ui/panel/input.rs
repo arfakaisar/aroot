@@ -86,7 +86,8 @@ impl Panel {
             }
             VK_SPACE | VK_RETURN => {
                 let (r, id) = *ids.iter().find(|(_, id)| Some(*id) == self.kbd_focus)?;
-                if self.slider(id).is_some() {
+                // Power Mode: a click at the centre would always pick "Automatic"; ←/→ choose.
+                if self.slider(id).is_some() || id == A_MODE {
                     return None;
                 }
                 let (x, y) = ((r.left + r.right) / 2.0 + self.margin, (r.top + r.bottom) / 2.0 + self.margin);
@@ -536,6 +537,13 @@ impl Panel {
             }
             n if n >= A_NET => {
                 let ssid = self.pressed_net.take()?;
+                // Already joining it (a double click, a held Return): a second request would
+                // only start the attempt over.
+                if self.connecting.as_ref().is_some_and(|c| c.0 == ssid && (c.1.elapsed().as_millis() as u32) < CONNECT_TIMEOUT_MS) {
+                    // (The row's pressed look goes.)
+                    self.render(g, pal);
+                    return None;
+                }
                 let net = self.wifi.nets.iter().find(|x| x.ssid == ssid).cloned()?;
                 // New secured networks: our password / enterprise sheet.
                 if let Some(r) = self.wifi_join_net(g, pal, &net) {

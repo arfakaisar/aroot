@@ -1,6 +1,7 @@
 //! Which link carries the traffic to the internet: wired (Ethernet), Wi-Fi or something else
 //! (VPN tunnel, mobile broadband). From the routing table only (`GetBestRoute2`): no packet is
-//! sent. Read on network events (connectivity hint, interface changes), never polled.
+//! sent. Read on network events (connectivity hint, interface, route and address changes) and
+//! after a resume, never polled.
 
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::*;
@@ -22,6 +23,43 @@ pub struct Link {
     pub name: String,
     /// "1 Gbps", "100 Mbps".
     pub speed: String,
+}
+
+/// `NL_NETWORK_CONNECTIVITY_LEVEL_HINT`: what Windows last found out about the internet.
+pub const LEVEL_UNKNOWN: i32 = 0;
+pub const LEVEL_NONE: i32 = 1;
+pub const LEVEL_LOCAL: i32 = 2;
+pub const LEVEL_INTERNET: i32 = 3;
+pub const LEVEL_CONSTRAINED: i32 = 4;
+
+/// The connectivity hint as it is now. The change callback alone is not enough: it can stay
+/// silent when the last link goes away (a pulled cable with Wi-Fi off, a resume somewhere else),
+/// which left the menu bar on "connected" until the next network came up.
+pub fn hint() -> i32 {
+    unsafe {
+        let mut h = NL_NETWORK_CONNECTIVITY_HINT::default();
+        if GetNetworkConnectivityHint(&mut h).is_ok() {
+            h.ConnectivityLevel.0
+        } else {
+            LEVEL_UNKNOWN
+        }
+    }
+}
+
+/// The level the menu bar shows: the routing table decides whether there is a link at all (it
+/// changes the moment a cable is pulled or Wi-Fi drops), the hint only how far a link reaches.
+pub fn level(link: bool, hint: i32) -> i32 {
+    match (link, hint) {
+        (false, _) => LEVEL_NONE,
+        // A route over a connected adapter while the hint still says "none": the hint is late.
+        (true, LEVEL_NONE) => LEVEL_LOCAL,
+        (true, h) => h,
+    }
+}
+
+/// The internet is reachable at this level (unknown counts: no hint yet, a route exists).
+pub fn online(level: i32) -> bool {
+    matches!(level, LEVEL_UNKNOWN | LEVEL_INTERNET | LEVEL_CONSTRAINED)
 }
 
 /// IF_TYPE_IEEE80211 and IF_TYPE_ETHERNET_CSMACD (ipifcons.h).
@@ -65,6 +103,11 @@ pub fn current() -> Option<Link> {
         if GetIfEntry2(&mut row).is_err() {
             return None;
         }
+        // A route can outlive its link for a moment (static addresses keep theirs): an adapter
+        // that is down or has no carrier reaches nothing.
+        if row.OperStatus != IfOperStatusUp || row.MediaConnectState == MediaConnectStateDisconnected {
+            return None;
+        }
         let medium = row.PhysicalMediumType;
         let kind = if row.Type == IF_TYPE_WIFI || medium == NdisPhysicalMediumNative802_11 || medium == NdisPhysicalMediumWirelessLan {
             Kind::Wireless
@@ -89,5 +132,19 @@ mod tests {
         assert_eq!(speed_text(2_500_000_000), "2.5 Gbps");
         assert_eq!(speed_text(100_000_000), "100 Mbps");
         assert_eq!(speed_text(0), "");
+    }
+
+    #[test]
+    fn levels() {
+        // No link: offline, whatever the (stale) hint says.
+        assert_eq!(level(false, LEVEL_INTERNET), LEVEL_NONE);
+        assert_eq!(level(false, LEVEL_UNKNOWN), LEVEL_NONE);
+        assert!(!online(level(false, LEVEL_INTERNET)));
+        // A link: the hint decides; a late "none" reads as local only.
+        assert_eq!(level(true, LEVEL_INTERNET), LEVEL_INTERNET);
+        assert_eq!(level(true, LEVEL_NONE), LEVEL_LOCAL);
+        assert!(online(level(true, LEVEL_UNKNOWN)));
+        assert!(online(level(true, LEVEL_CONSTRAINED)));
+        assert!(!online(level(true, LEVEL_LOCAL)));
     }
 }

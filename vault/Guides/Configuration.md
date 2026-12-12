@@ -30,6 +30,8 @@ on *Aroot Settings…*).
 | `window_previews` | true | live window previews when hovering a running app |
 | `liquid_glass` | true | Liquid Glass: the glass refracts and lightly blurs a live copy of what is behind it ([[ADR-012 Live refraction via screen capture]]). Off = the DWM glass. While on, Aroot's glass is invisible to other apps' screen captures; use `aroot --screenshot` |
 | `screen_off_min` | 5 | minutes a screen other than the primary may go unused (no pointer, no front window there) before it turns black; on OLED that is off. The pointer or a window there brings it back. Not while an app keeps the display on (video) and has a window there. 0 = never |
+| `widgets` | true | desktop widgets (small, like macOS: [[HIG Widgets]]): on the desktop under every window, full colour while the desktop is in front, dimmed behind apps; hidden in game mode |
+| `widget` | `clock,0,0,0` · `calendar,0,0,1` · `batteries,0,0,2` | one line per widget: kind (`clock`, `calendar`, `month`, `batteries`), monitor (0 = primary), column from the right edge, row from the top. Dragging a widget rewrites its line; Settings > Widgets adds and removes. A single empty `widget=` means none |
 | `liquid_fps` | 30 | most frames per second the liquid glass follows moving content behind it (15–60). With no change under the glass it drops to 4/s by itself |
 | `dock_lens` | true | liquid edge: the dock's rim refracts the wallpaper (a band baked once per wallpaper / dock size / scale on the CPU, [[Liquid Glass Analysis]] item 7). Shown only while nothing but the wallpaper is under the dock: it fades out when a window overlaps the dock, while it slides, with a live wallpaper (Wallpaper Engine, Lively), a solid-colour background, Reduce Transparency, battery saver, a contrast theme or a game. Costs nothing at idle |
 | `max_fps` | 0 | animation frame cap; 0 = the display refresh rate. Others (30–360) become an even divisor of the refresh rate. 120 (the old default) reads as 0 |
@@ -48,12 +50,13 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
 - `aroot --menu logo|app|file|edit|view|window|help|menu<N>|dock|item<N>|extra0|extra1|tray [row] [--alt]` opens a
   menu (row = the root row whose submenu opens). file/edit/view = the front app's first three menus,
   window/help = the last two, `menu<N>` = any. Add `--shot` to render it to `%APPDATA%\aroot\shots\` (root.png,
-  sub.png, layout.txt) **without showing anything** on screen; `--menu settings<0-3> --shot` renders a Settings
+  sub.png, layout.txt) **without showing anything** on screen; `--menu settings<0-4> --shot` (4 = Widgets) renders a Settings
   pane to `settings.png`.
 - Stand-alone renders (no running instance needed, nothing shown, config not touched):
   `--cc-render [dir]` (Control Center main + detail views, sample and real data),
   `--spotlight-render <dir> [query…]` (Spotlight, real search), `--menus-render <dir> <exe|desktop|mirror-sample> [dark]`
-  (bar titles + every app menu of a profile).
+  (bar titles + every app menu of a profile),
+  `--desk-render [dir]` (desktop widgets: full colour, dimmed, other states, light + dark, and Settings > Widgets).
 - `--lens-render [dir]` bakes the dock's liquid edge from this PC's wallpaper at scale 1.0 / 1.25 / 1.5 (+ the
   real scale) and writes PNGs per scale (`1-wallpaper`, `2-band`, `3-band-over-blur`, `4-glass`, `5-nolens`,
   `6-calib`) plus `lens-report.txt` (wallpaper, mapping, bake times).

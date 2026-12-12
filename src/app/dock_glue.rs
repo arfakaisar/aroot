@@ -226,7 +226,8 @@ impl App {
     /// Full keyboard access to the Dock (Ctrl+Alt+F3): ←/→ move the focus ring, Return opens,
     /// ↑ or the Menu key shows the item's menu, Esc leaves.
     pub(super) fn dock_keyboard(&mut self, on: bool) {
-        if on == self.dock.kbd.is_some() {
+        // (An empty Dock has nothing to focus: it stays a window that never takes the focus.)
+        if on == self.dock.kbd.is_some() || (on && self.dock.items.is_empty()) {
             return;
         }
         unsafe {
@@ -235,9 +236,6 @@ impl App {
             SetWindowLongPtrW(self.dock.fg, GWL_EXSTYLE, ex as isize);
         }
         if on {
-            if self.dock.items.is_empty() {
-                return;
-            }
             self.dock.kbd = Some(0);
             if self.dock.wants_hidden() {
                 self.revealed = true;
@@ -284,7 +282,7 @@ impl App {
                 self.dock_menu(x, y);
                 self.menu.on_key(&self.gfx, &self.pal, VK_HOME);
                 // Esc in that menu comes back here (see `menu_event`).
-                self.dock_kbd_menu = Some(cur);
+                self.dock_kbd_menu = self.menu.is_open().then_some(cur);
                 return;
             }
             VK_ESCAPE => {

@@ -284,6 +284,18 @@ fn dev_command(args: &[String]) -> bool {
         ui::dialog::render_png(&dir);
         return true;
     }
+    if let Some(i) = args.iter().position(|a| a == "--desk-render") {
+        // Check the desktop widgets by eye without showing anything: `--desk-render <dir>` writes
+        // PNGs (every widget in full colour, dimmed and halfway; other states; light + dark)
+        // and desk-render.txt. No window, no instance touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::desk::render_png(&dir);
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--glass-peek" || a == "--liquid-peek") {
         // Hidden test flag: `--glass-peek <dir> [scale]` shows sample glass for ~0.4 s near the
         // bottom-left corner (only after 5 s without input; no focus, no input) and saves a
@@ -354,7 +366,7 @@ fn menu_code(name: Option<&str>) -> usize {
         Some("extra1") => 9,
         Some("tray") => 10,
         Some("strip") => 11,
-        Some(x) if x.starts_with("settings") => 20 + num(&x[8..]).min(3),
+        Some(x) if x.starts_with("settings") => 20 + num(&x[8..]).min(4),
         Some(x) if x.starts_with("menu") => 40 + num(&x[4..]).min(19),
         Some(x) if x.starts_with("item") => 100 + num(&x[4..]),
         _ => 99,

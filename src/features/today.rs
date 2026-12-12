@@ -94,9 +94,16 @@ impl Today {
         }
         let mtime = std::fs::metadata(&s.today_file).and_then(|m| m.modified()).ok();
         if s.today_file != self.file || mtime != self.mtime {
-            self.file = s.today_file.clone();
-            self.mtime = mtime;
-            self.rows = std::fs::read_to_string(&s.today_file).map(|t| parse_file(&t)).unwrap_or_default();
+            match std::fs::read_to_string(&s.today_file) {
+                // In use right now (an editor or a sync tool is writing it): the dates stay, and
+                // the next look reads it again.
+                Err(e) if s.today_file == self.file && mtime.is_some() && e.kind() != std::io::ErrorKind::InvalidData => {}
+                r => {
+                    self.file = s.today_file.clone();
+                    self.mtime = mtime;
+                    self.rows = r.map(|t| parse_file(&t)).unwrap_or_default();
+                }
+            }
         }
         let day = today_number();
         let mut items: Vec<CalEvent> = self

@@ -572,7 +572,9 @@ pub fn bt_connect(id: String, connect: bool) {
         let ok = match (e, enumerator()) {
             (Some(e), Some(en)) => {
                 // All endpoints of the device (a headset has an A2DP and a hands-free filter).
-                let same = BT_LIST.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| x.container.is_some() && x.container == e.container).cloned().collect::<Vec<_>>();
+                // `same_device`, not a bare container compare: devices without a container id
+                // all carry the zero GUID, and one's request must not reach the others' filters.
+                let same = BT_LIST.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| same_device(x, &e)).cloned().collect::<Vec<_>>();
                 let mut any = false;
                 for f in bt_filters(&en) {
                     if filter_matches(&e, &f) || same.iter().any(|x| filter_matches(x, &f)) {
@@ -966,5 +968,8 @@ mod tests {
         // Nothing known but the name: kept apart.
         let l = vec![ep("a", "Unknown device", false, "", None), ep("b", "Unknown device", false, "", Some(0))];
         assert_eq!(devices_from(&l, &[]).len(), 2);
+        // The zero container id is "none", not one shared device.
+        let (a, b) = (ep("a", "Speaker", false, "aa:bb:cc:dd:ee:01", Some(0)), ep("b", "Headset", false, "aa:bb:cc:dd:ee:02", Some(0)));
+        assert!(!same_device(&a, &b));
     }
 }

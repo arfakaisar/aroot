@@ -67,6 +67,43 @@ fn maximized_elsewhere(h: HWND, home: &RECT) -> bool {
     }
 }
 
+/// Some window fills a whole monitor (any monitor, any app): what the shell's fullscreen report
+/// is about. Ours, the shell's own, hidden / cloaked / minimized ones and click-through
+/// overlays (performance counters, screen dimmers) don't count.
+fn any_window_covers_a_monitor(own: &dyn Fn(HWND) -> bool) -> bool {
+    struct Ctx<'a> {
+        own: &'a dyn Fn(HWND) -> bool,
+        found: bool,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let c = &mut *(lp.0 as *mut Ctx);
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return true.into();
+        }
+        let mut r = RECT::default();
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetWindowRect(h, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return true.into();
+        }
+        let m = mi.rcMonitor;
+        // (The rectangle first: it rules out nearly every window without another call.)
+        if r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom {
+            return true.into();
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
+        if ex.contains(WS_EX_TRANSPARENT) || (c.own)(h) || sysinfo::is_shell_window(h) || sysinfo::is_cloaked(h) {
+            return true.into();
+        }
+        c.found = true;
+        false.into()
+    }
+    let mut c = Ctx { own, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut c as *mut _ as isize));
+    }
+    c.found
+}
+
 impl App {
     /// The genie is over (however it ended): re-check game mode for a fullscreen report it
     /// deferred, a little later, so a report caused by the overlay itself has been withdrawn.
@@ -78,6 +115,9 @@ impl App {
 
     pub(super) fn evaluate_game_mode(&mut self) {
         let mut game = self.abn_fullscreen;
+        // Something other than the shell's report says "game" (or "no game") about the window in
+        // front: the report itself then needs no second look.
+        let mut judged = false;
         // A fullscreen app on the dock's monitor (not a game), see `is_app_window`.
         let mut full = None;
         unsafe {
@@ -101,6 +141,7 @@ impl App {
                     game = false;
                 }
                 if covers_monitor(fg, &self.mon) {
+                    judged = true;
                     if listed || !is_app_window(fg) {
                         game = true;
                     } else {
@@ -112,6 +153,7 @@ impl App {
                 }
                 if listed {
                     game = true;
+                    judged = true;
                 }
             } else if !fg.is_invalid() && sysinfo::is_shell_window(fg) {
                 game = false;
@@ -123,6 +165,13 @@ impl App {
                         full = self.full_app;
                     }
                 }
+            }
+            // The report alone, with a window in front that fills nothing: the shell sometimes
+            // never takes it back (its "left full screen" half is lost), and everything stayed
+            // hidden behind an ordinary window. It counts only while some window still fills a
+            // monitor (ADR-018); the flag is kept, so a game coming back to the front is seen.
+            if game && !judged && !any_window_covers_a_monitor(&|h| self.is_own(h)) {
+                game = false;
             }
             if let Ok(q) = SHQueryUserNotificationState() {
                 if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
@@ -342,6 +391,7 @@ impl App {
             // Status items may have expired and dates moved on while the bar was away.
             self.arm_clock();
             self.wf.minute_tick();
+            self.desk_minute();
             self.extras_dirty = true;
             // No intro slide here: after every fullscreen video or game it read as a glitch.
             // The dock is simply back, as on macOS when leaving full screen.

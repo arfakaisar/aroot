@@ -14,12 +14,21 @@ pub(super) fn panel_kind(seg: Seg) -> Option<PanelKind> {
 }
 
 impl App {
-    /// Read again which link reaches the internet (network events only): the menu bar icon
-    /// turns into the Ethernet glyph on a cable, and the Wi-Fi panel lists the wired link.
+    /// Read again which link reaches the internet and how far (network events and resume only):
+    /// the menu bar icon turns into the Ethernet glyph on a cable and goes offline the moment
+    /// the last link is gone, and the Wi-Fi panel lists the wired link.
     pub(super) fn update_link(&mut self) {
         use crate::system::netlink::{self, Kind};
         let link = netlink::current();
+        let level = netlink::level(link.is_some(), netlink::hint());
+        let level_changed = self.bar.as_ref().is_some_and(|b| b.net_level != level);
+        if let Some(b) = &mut self.bar {
+            b.net_level = level;
+        }
         if link == self.link {
+            if level_changed {
+                self.render_bar();
+            }
             return;
         }
         let kind = link.as_ref().map(|l| l.kind).unwrap_or_default();
@@ -186,6 +195,10 @@ impl App {
         }
         self.panel_seg = Some(seg);
         self.panel.show(&self.gfx, &self.pal, kind, right, top, self.mon, self.scale);
+        // (A Wi‑Fi attempt that came along from the previous panel keeps its timeout.)
+        if let Some(ms) = self.panel.want_refresh.take() {
+            self.one_shot(TIMER_PANEL_REFRESH, ms);
+        }
         self.render_bar();
         self.start_anim();
         // Slow data comes from worker threads (results via WM_APP_PANEL_ASYNC); the audio

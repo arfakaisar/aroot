@@ -707,7 +707,7 @@ impl Bar {
             }
             for (sh, c) in pair(&tone_for(wifi_x, search_x)) {
                 brush.SetColor(&c);
-                let online = self.net_level == 0 || self.net_level == 3 || self.net_level == 4;
+                let online = crate::system::netlink::online(self.net_level);
                 if self.link == crate::system::netlink::Kind::Wired {
                     draw_ethernet(rt, &brush, g, wifi_x + hpad + 9.0 * s, cy + sh, s, online, c);
                 } else {

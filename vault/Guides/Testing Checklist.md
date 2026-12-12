@@ -130,6 +130,9 @@ URIs over simulated keys.
         window on the laptop keeps it on; a desktop-only laptop goes black even then.
   - [ ] Ethernet cable in / out: the bar icon turns into ‹•••› / Wi‑Fi arcs within a second; the Wi‑Fi panel shows
         the Ethernet row while wired. Tailscale/VPN as the best route keeps the Wi‑Fi icon.
+  - [ ] Cable out with Wi‑Fi off (no link left): the icon goes offline (dim arcs) within a second, not only once
+        another network connects. Same after closing the lid on a cable and opening it elsewhere (2026-12-12).
+  - [ ] Wi‑Fi switched off / out of range while on Wi‑Fi: offline within a second; back on reconnect.
   - [ ] Edit `menubar=false` + "Reload Aroot": Aroot restarts without the menu bar (and back).
   - [ ] Turn transparency effects off: glass switches to the solid fallback at once.
   - [ ] Trash icon switches between empty and full.
@@ -245,3 +248,21 @@ URIs over simulated keys.
 - [ ] Bluetooth Forget on one of two same-model devices forgets only that one.
 - [ ] Idle CPU 0.000 s / 10 s after using every surface once.
 
+## Pass of 2026-12-12 (built and tested, not yet seen on screen)
+- [ ] Desktop widgets ([[HIG Widgets]]): Clock, Calendar and Batteries in a column top right under the menu bar, on a
+  light and a dark wallpaper; full colour with the desktop in front, one colour and dimmed behind an app (350 ms).
+- [ ] Widgets stay under every window, never take the focus, are not in Alt+Tab; Win+D keeps them visible and an app
+  coming back puts them under it again.
+- [ ] Drag a widget: it snaps to a cell, swaps with the one already there, and is there again after a restart;
+  right-click: Remove Widget, Edit Widgets… (Settings > Widgets); a click opens the Calendar / Battery panel.
+- [ ] Widgets: gone in a game and during `--ui-hide`; right place after a monitor is plugged in or out and after a
+  scale change; the clock moves on the minute; idle CPU still 0.000 s / 10 s with them on.
+- [ ] Game mode no longer sticks behind an ordinary window ([[ADR-018 Fullscreen report needs a window]]); a
+  real game on the second screen with a chat window in front still hides everything.
+- [ ] Menus longer than the screen: first and last row whole at either end; the wheel moves the highlight with the
+  rows; a wide submenu on a narrow screen stays on it.
+- [ ] Dock keyboard (Ctrl+Alt+F3, ↑ for the menu, pick an item): the focus ring goes and Ctrl+Alt+F3 works again.
+- [ ] Tray strip: a click on an icon of an app that updates its tooltip every second (a meter) arrives.
+- [ ] Control Center: held Space on Dark Mode switches once; Space on Power Mode does nothing (←/→ choose); the
+  Wi‑Fi list scans after the radio is switched on there; a second click on a joining network doesn't restart it.
+- [ ] Transparency effects off: menus and panels keep their whole shadow.

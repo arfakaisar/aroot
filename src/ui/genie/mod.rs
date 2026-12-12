@@ -664,7 +664,8 @@ impl Genie {
         let hwnd = self.gpu_hwnd.0 as isize;
         // Read here: the Liquid Glass engine lives on this (the UI) thread.
         let shared = SendDevice(crate::ui::liquid::device());
-        self.gpu_pending = Some(std::thread::spawn(move || {
+        // No thread to be had (`thread::spawn` would panic): no renderer, so the CPU warp.
+        let job = std::thread::Builder::new().name("aroot-genie-gpu".into()).spawn(move || {
             let t = Instant::now();
             let hwnd = HWND(hwnd as *mut _);
             let r = match shared.into_inner() {
@@ -675,7 +676,8 @@ impl Genie {
                 None => crate::ui::genie_gpu::Gpu::new(hwnd),
             };
             (r.map(SendGpu).map_err(|e| format!("{e:?}")), t.elapsed().as_secs_f32() * 1000.0)
-        }));
+        });
+        self.gpu_pending = job.ok();
     }
 
     /// Create the GPU renderer on first use and load this animation into it.

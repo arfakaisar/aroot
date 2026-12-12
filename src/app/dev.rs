@@ -329,9 +329,9 @@ impl App {
 "));
             return;
         }
-        if shot && (20..=23).contains(&wp) {
+        if shot && (20..=24).contains(&wp) {
             use crate::ui::settings::{Pane, Settings};
-            let pane = [Pane::General, Pane::Dock, Pane::MenuBar, Pane::Games][wp - 20];
+            let pane = [Pane::General, Pane::Dock, Pane::MenuBar, Pane::Games, Pane::Widgets][wp - 20];
             if self.settings.is_none() {
                 if let Ok(mut st) = Settings::open(&self.gfx, pane, self.mon, self.scale, self.pal.dark) {
                     let extra = crate::ui::settings::Extra { autostart: shell::autostart_enabled() };

@@ -23,6 +23,7 @@
 //! it), the dock rests, transparency is on and no game runs. It fades over 200 ms, then asks
 //! for no more frames: 0 CPU idle.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -766,6 +767,10 @@ pub struct Lens {
     spec: Option<Spec>,
     gen: u64,
     slot: Slot,
+    /// A bake thread is at work (it clears this as it ends).
+    busy: Arc<AtomicBool>,
+    /// Asked again meanwhile: the next bake starts when that one is collected.
+    again: bool,
     cur: Option<Cur>,
     alpha: f32,
 }
@@ -781,6 +786,8 @@ impl Lens {
             spec: None,
             gen: 0,
             slot: Arc::new(Mutex::new(None)),
+            busy: Arc::new(AtomicBool::new(false)),
+            again: false,
             cur: None,
             alpha: 0.0,
         }
@@ -806,6 +813,7 @@ impl Lens {
         } else {
             // Free everything (the field and bitmaps are ~1-2 MB).
             self.gen += 1;
+            self.again = false;
             self.cur = None;
             self.alpha = 0.0;
         }
@@ -840,8 +848,16 @@ impl Lens {
             return;
         }
         self.gen += 1;
-        let (gen, slot, target) = (self.gen, self.slot.clone(), self.notify.0 as isize);
-        let _ = std::thread::Builder::new().name("aroot-lens".into()).spawn(move || {
+        // One bake at a time: dragging the icon size asks once per step, and every bake decodes
+        // the wallpaper on its own thread. The running one is out of date now (its result is
+        // dropped by `gen`); `collect` starts the newest request when it ends.
+        if self.busy.swap(true, Ordering::AcqRel) {
+            self.again = true;
+            return;
+        }
+        self.again = false;
+        let (gen, slot, target, busy) = (self.gen, self.slot.clone(), self.notify.0 as isize, self.busy.clone());
+        let spawned = std::thread::Builder::new().name("aroot-lens".into()).spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
@@ -853,14 +869,22 @@ impl Lens {
                     *s = Some((gen, r));
                 }
             }
+            busy.store(false, Ordering::Release);
             unsafe {
                 let _ = PostMessageW(Some(HWND(target as *mut _)), WM_APP_LENS, WPARAM(0), LPARAM(0));
             }
         });
+        if spawned.is_err() {
+            self.busy.store(false, Ordering::Release);
+        }
     }
 
     /// Take a finished bake. true = something changed (render the dock and run the animation).
     pub fn collect(&mut self) -> bool {
+        // Asked again while that bake ran (see `request`): the newest one starts now.
+        if self.again && !self.busy.load(Ordering::Acquire) {
+            self.request();
+        }
         let Some((gen, r)) = self.slot.lock().ok().and_then(|mut s| s.take()) else { return false };
         if gen != self.gen || !self.enabled {
             return false;

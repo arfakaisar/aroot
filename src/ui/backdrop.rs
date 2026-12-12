@@ -479,6 +479,8 @@ pub struct GlassHost {
     solid: bool,
     /// The face is rendered by `liquid` (refracted live backdrop) instead of DWM's effect graph.
     liquid: bool,
+    /// Never `liquid` (see `new_static`).
+    no_liquid: bool,
 }
 
 impl Drop for GlassHost {
@@ -519,6 +521,18 @@ pub const EX_STYLE: WINDOW_EX_STYLE = WS_EX_NOREDIRECTIONBITMAP;
 
 impl GlassHost {
     pub fn new(bd: Option<&Backdrop>, hwnd: HWND, dark: bool) -> GlassHost {
+        Self::make(bd, hwnd, dark, false)
+    }
+
+    /// Glass that never takes the live refraction: always DWM's effect graph. For glass under
+    /// other windows (desktop widgets): the screen capture shows whatever covers it, not what
+    /// is behind it, and it would work for every change in a window lying over it. DWM blurs
+    /// what really is behind and leaves a covered window alone.
+    pub fn new_static(bd: Option<&Backdrop>, hwnd: HWND, dark: bool) -> GlassHost {
+        Self::make(bd, hwnd, dark, true)
+    }
+
+    fn make(bd: Option<&Backdrop>, hwnd: HWND, dark: bool, no_liquid: bool) -> GlassHost {
         let mut g = GlassHost {
             hwnd,
             layer: None,
@@ -532,6 +546,7 @@ impl GlassHost {
             dark,
             solid: solid(),
             liquid: false,
+            no_liquid,
         };
         g.build();
         g
@@ -576,7 +591,7 @@ impl GlassHost {
         self.effect = None;
         let (Some(l), Some(c)) = (&self.layer, &self.comp) else { return };
         // Liquid Glass (live refraction) when it runs; DWM's effect graph otherwise.
-        if !self.solid && self.look != Look::Plain && crate::ui::liquid::active() {
+        if !self.solid && !self.no_liquid && self.look != Look::Plain && crate::ui::liquid::active() {
             let (x, y, w, h, r4) = self.last;
             let rect = (r4 >= 0).then_some((x, y, w, h, r4 as f32 / 4.0));
             if crate::ui::liquid::attach(self.hwnd, &l.sprite, self.look, self.dark, rect, self.opacity.get()) {

@@ -207,6 +207,8 @@ pub(crate) fn shader_blob(pre: Option<&'static [u8]>, cell: &'static OnceLock<Ve
 }
 
 /// A precompiled blob looks like DXBC (`build-shaders.py` output, not an empty or foreign file).
+/// (Only the release build's assertions ask.)
+#[cfg_attr(debug_assertions, allow(dead_code))]
 pub(crate) const fn is_dxbc(b: &[u8]) -> bool {
     b.len() > 32 && b[0] == b'D' && b[1] == b'X' && b[2] == b'B' && b[3] == b'C'
 }
@@ -367,9 +369,14 @@ impl Cap {
     /// session's first frame.
     fn release(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext) {
         self.stop();
-        if let Some((Some(f), tex)) = self.frame.take() {
-            self.frame = unsafe { still(dev, ctx, &tex) }.ok().map(|t| (None, t));
-            let _ = f.Close();
+        // Only a live frame is swapped for a still. A capture released again before its new
+        // session's first frame already holds the still: it stays (taking it here dropped it, so
+        // the glass came back blank and `revisit` no longer saw a released capture to restart).
+        if self.live() {
+            if let Some((Some(f), tex)) = self.frame.take() {
+                self.frame = unsafe { still(dev, ctx, &tex) }.ok().map(|t| (None, t));
+                let _ = f.Close();
+            }
         }
         if let Some(p) = self.pool.take() {
             let _ = p.Close();
@@ -1523,7 +1530,12 @@ impl Engine {
         if let Some(rtv) = rtv {
             cb.dst = [off.x as f32, off.y as f32, w as f32, h as f32];
             cb.blur[3] = level as f32;
-            upload(&cb)?;
+            if let Err(e) = upload(&cb) {
+                // Never leave the surface open: a graphics device draws one surface at a time,
+                // so every later BeginDraw (of any glass) would fail.
+                let _ = interop.EndDraw();
+                return Err(e);
+            }
             pass(&rtv, &src.srv, &self.ps_glass, D3D11_VIEWPORT { TopLeftX: off.x as f32, TopLeftY: off.y as f32, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 });
         }
         interop.EndDraw().map_err(at("end draw"))?;

@@ -1033,6 +1033,13 @@ fn radio_on(r: &Radio) -> bool {
     r.State().ok() == Some(RadioState::On)
 }
 
+/// Drop the cached radios after a call on one failed: the adapter behind it may be gone, or
+/// back as a new device (USB dongle re-plugged, driver restarted after sleep), and the old
+/// object never follows it. The next `find_radio` asks Windows again.
+fn forget_radios() {
+    RADIOS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Switch a radio in the background -> `Res::RadioSet` (+ `Res::Radio` with the real state).
 pub fn radio_set(wifi: bool, on: bool) {
     NET.run(move || {
@@ -1050,7 +1057,10 @@ pub fn radio_set(wifi: bool, on: bool) {
                     match wait!(r.SetStateAsync(st), 8000) {
                         Some(s) if s == RadioAccessStatus::Allowed => RadioResult::Ok,
                         Some(s) if s == RadioAccessStatus::DeniedByUser || s == RadioAccessStatus::DeniedBySystem => RadioResult::Denied,
-                        _ => RadioResult::Failed,
+                        _ => {
+                            forget_radios();
+                            RadioResult::Failed
+                        }
                     }
                 }
                 Some(_) => RadioResult::Denied,
@@ -1071,15 +1081,24 @@ pub fn bluetooth_watch(on: bool) {
         if !on {
             return;
         }
-        let r = match find_radio(RadioKind::Bluetooth) {
-            Some(Some(r)) => r,
+        let find = || match find_radio(RadioKind::Bluetooth) {
+            Some(Some(r)) => Some(r),
             Some(None) => {
                 post(Res::Radio { wifi: false, state: None });
-                return;
+                None
             }
             // Timed out: keep showing the previous state (a click on an unknown state retries).
-            None => return,
+            None => None,
         };
+        let Some(mut r) = find() else { return };
+        if r.State().is_err() {
+            // The cached radio is dead (its adapter left): watch the one Windows lists now.
+            forget_radios();
+            match find() {
+                Some(fresh) => r = fresh,
+                None => return,
+            }
+        }
         let h = TypedEventHandler::<Radio, IInspectable>::new(|sender, _| {
             if let Ok(r) = sender.ok() {
                 post(Res::Radio { wifi: false, state: Some(radio_on(r)) });
@@ -1189,8 +1208,18 @@ fn media_query() -> Option<MediaInfo> {
                 media_refresh();
                 Ok(())
             }));
-            if let (Ok(a), Ok(b)) = (a, b) {
-                m.session = Some((session.clone(), aumid.clone(), a, b));
+            match (a, b) {
+                (Ok(a), Ok(b)) => m.session = Some((session.clone(), aumid.clone(), a, b)),
+                // Half a subscription would never be removed (and every query would add
+                // another): take it back.
+                (a, b) => {
+                    if let Ok(a) = a {
+                        let _ = session.RemoveMediaPropertiesChanged(a);
+                    }
+                    if let Ok(b) = b {
+                        let _ = session.RemovePlaybackInfoChanged(b);
+                    }
+                }
             }
         }
         let playing = session.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).ok() == Some(PlaybackStatus::Playing);

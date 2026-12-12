@@ -58,6 +58,8 @@ impl App {
         if self.game_mode {
             return;
         }
+        // Desktop widgets: full colour while the desktop is in front, dimmed under an app.
+        crate::ui::desk::foreground();
         if was_game {
             // Leaving game mode just did the full pass (tray, liquid edge, fill, app name).
             self.check_flyout();
@@ -206,6 +208,7 @@ impl App {
                 self.screens_tick();
                 // The clock dot follows the date even when nothing was re-read.
                 self.extras_dirty = true;
+                self.desk_minute();
                 self.render_bar();
             }
             TIMER_GAME1 | TIMER_GAME2 => {
@@ -266,6 +269,8 @@ impl App {
             TIMER_VISIT => self.on_visit_timer(),
             TIMER_NETIF => {
                 self.kill(id);
+                // Cleared first: a change during the read asks for another one.
+                hooks::NETIF_PENDING.store(false, Ordering::Relaxed);
                 self.update_link();
             }
             TIMER_REVEAL => {
@@ -466,11 +471,7 @@ impl App {
                 if self.refresh_tray() {
                     self.render_bar();
                 }
-                if self.strip.open {
-                    let icons = self.strip_icons();
-                    let (right, top) = self.strip_place();
-                    self.strip.show(&self.gfx, &self.pal, icons, right, top, self.mon, self.scale, true);
-                }
+                self.refresh_strip();
             }
             // IPC events: always taken from the queue (status text is kept); what they ask for
             // passes the game-mode gate in `apply_wf`.
@@ -505,6 +506,7 @@ impl App {
                     }
                 }
             }
+            crate::ui::desk::WM_APP_DESK => self.desk_message(wp.0, lp.0),
             // The menu never got the focus: outside click / focus change seen by its watcher.
             crate::ui::menu::WM_APP_MENU_WATCH => self.close_menu(false),
             crate::ui::traystrip::WM_APP_STRIP_WATCH => self.close_strip(),
@@ -574,6 +576,8 @@ impl App {
                 self.bar_fill(false);
                 // The genie's capture view was left alone during the drag: place it now.
                 self.evaluate_cover();
+                // The window may have been dragged off a widget it covered.
+                crate::ui::desk::refresh();
                 self.one_shot(TIMER_MOVE_END, 250);
             }
             WM_APP_VDSWITCH => {
@@ -615,15 +619,7 @@ impl App {
                 }
             }
             WM_APP_APPBAR => self.on_appbar(wp.0 as u32, lp.0),
-            WM_APP_NET => {
-                if let Some(b) = &mut self.bar {
-                    if b.net_level != wp.0 as i32 {
-                        b.net_level = wp.0 as i32;
-                        self.render_bar();
-                    }
-                }
-                self.update_link();
-            }
+            WM_APP_NET => self.update_link(),
             WM_APP_NETIF => self.one_shot(TIMER_NETIF, 400),
             _ => return None,
         }
@@ -650,6 +646,8 @@ impl App {
                 log("command ignored: game mode");
             }
             WM_APP_RESCAN => self.pend.rescan = true,
+            // Widgets are hidden: no menu, nothing to open (a drag ended with the hiding).
+            crate::ui::desk::WM_APP_DESK => {}
             WM_APP_MOVESIZE => {}
             // Leaving game mode checks the fill anyway.
             WM_APP_BARCHECK => FILL_PENDING.store(false, Ordering::Relaxed),
@@ -685,9 +683,22 @@ impl App {
                     if let Some(b) = &mut self.bar {
                         b.update_battery();
                     }
+                    // The network may be another one, or gone (the lid closed at home, opened
+                    // elsewhere): what was missed asleep is read now and once the adapters are up.
+                    self.update_link();
+                    self.one_shot(TIMER_NETIF, 3000);
                     self.render_bar();
-                } else if bar_msg && self.bar.as_mut().map(|b| b.update_battery()).unwrap_or(false) {
-                    self.render_bar();
+                } else if bar_msg {
+                    if self.bar.as_mut().map(|b| b.update_battery()).unwrap_or(false) {
+                        self.render_bar();
+                    }
+                    // A free safety net for a lost network event: a power event (charger, a
+                    // battery percent) reads the link too. Two table lookups, no packet.
+                    self.update_link();
+                }
+                // The Batteries widget: once per notification, like the bar.
+                if bar_msg || (self.bar.is_none() && role == ROLE_DOCK_FG) {
+                    crate::ui::desk::power();
                 }
                 // The open Battery panel follows power changes live (its power-setting
                 // notifications and the status broadcast arrive at the panel window).
@@ -827,6 +838,9 @@ impl App {
                     } else {
                         self.close_panel(true);
                     }
+                } else if lp.0 & (1 << 30) != 0 && matches!(VIRTUAL_KEY(wp.0 as u16), VK_SPACE | VK_RETURN) {
+                    // A held Space/Return presses once (auto-repeat would flip a switch thirty
+                    // times a second); arrows and Tab repeat.
                 } else {
                     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                     let ext = self.panel.on_key(&self.gfx, &self.pal, wp.0 as u16, shift);

@@ -674,9 +674,11 @@ impl Dock {
             return;
         }
         let s = self.geo.s;
-        let tw = g.measure(&self.label_fmt, name);
-        let (bw, bh) = ((tw + 24.0 * s).ceil(), self.geo.label_h);
         let pad = (14.0 * s).ceil();
+        // A very long name (a pinned document) ends in "…" instead of running off the overlay.
+        let shown = fit_text(g, &self.label_fmt, name, self.geo.ov_w as f32 - 24.0 * s - pad * 2.0);
+        let tw = g.measure(&self.label_fmt, &shown);
+        let (bw, bh) = ((tw + 24.0 * s).ceil(), self.geo.label_h);
         unsafe {
             let Ok(brt) = self.surf.rt.CreateCompatibleRenderTarget(
                 Some(&D2D_SIZE_F { width: bw + pad * 2.0, height: bh + pad * 2.0 }),
@@ -693,7 +695,7 @@ impl Dock {
             // (A throw-away target: not through the chrome cache, see `ensure_bg`.)
             draw_glass_uncached(Glass::Solo, g, &brt, r, bh * 0.42, s, pal, pal.menu_glass, true);
             if let Ok(brush) = brt.CreateSolidColorBrush(&pal.text, None) {
-                let text: Vec<u16> = name.encode_utf16().collect();
+                let text: Vec<u16> = shown.encode_utf16().collect();
                 brt.DrawText(&text, &self.label_fmt, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
             if brt.EndDraw(None, None).is_ok() {

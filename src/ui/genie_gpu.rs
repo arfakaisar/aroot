@@ -600,8 +600,11 @@ impl Gpu {
     pub fn draw(&mut self, verts: &[Vertex], opacity: f32) -> Result<()> {
         unsafe {
             if verts.len() > self.vcap {
-                self.vcap = verts.len().next_power_of_two();
-                self.vbuf = Self::vertex_buffer(&self.device, self.vcap)?;
+                // The buffer first: a failed create must not leave `vcap` above the old buffer's
+                // size (the copy below trusts it).
+                let cap = verts.len().next_power_of_two();
+                self.vbuf = Self::vertex_buffer(&self.device, cap)?;
+                self.vcap = cap;
             }
             let f = self.frame.as_ref().ok_or_else(|| Error::from(E_FAIL))?;
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();

@@ -20,12 +20,12 @@ and never conflict with games or anti-cheat.
 - **Principles**
   - [[Game and Anti-cheat Safety]] (always wins)
 - **Design** (Apple HIG): [[Design Guidelines]] → [[HIG Visual System]] · [[HIG Menu Bar and Menus]] ·
-  [[HIG Panels and Controls]] · [[HIG Motion, Input and Accessibility]] · [[Liquid Glass Analysis]]
+  [[HIG Panels and Controls]] · [[HIG Motion, Input and Accessibility]] · [[HIG Widgets]] · [[Liquid Glass Analysis]]
 - **Guides**
   - [[Build and Install]]
   - [[Configuration]]
   - [[Testing Checklist]]
-- **Decisions**: [[ADR-001 Composition blur]] · [[ADR-002 PrintWindow flyout measurement]] · [[ADR-003 Software Direct2D]] · [[ADR-004 Install outside the repo]] · [[ADR-005 Rebrand to aroot]] · [[ADR-006 Genie via DWM thumbnail strips]] · [[ADR-007 Workflow features and IPC]] · [[ADR-008 Follow Apple HIG]] · [[ADR-009 Tray host]] (proposed) · [[ADR-010 Force Quit]] · [[ADR-011 DWM effect graph for glass]] · [[ADR-012 Live refraction via screen capture]] · [[ADR-013 Smooth motion]] · [[ADR-014 Brand name Aroot]] · [[ADR-015 Unibody menu bar]] · [[ADR-016 Pace to the primary display]] · [[ADR-017 Dock over fullscreen apps]]
+- **Decisions**: [[ADR-001 Composition blur]] · [[ADR-002 PrintWindow flyout measurement]] · [[ADR-003 Software Direct2D]] · [[ADR-004 Install outside the repo]] · [[ADR-005 Rebrand to aroot]] · [[ADR-006 Genie via DWM thumbnail strips]] · [[ADR-007 Workflow features and IPC]] · [[ADR-008 Follow Apple HIG]] · [[ADR-009 Tray host]] (proposed) · [[ADR-010 Force Quit]] · [[ADR-011 DWM effect graph for glass]] · [[ADR-012 Live refraction via screen capture]] · [[ADR-013 Smooth motion]] · [[ADR-014 Brand name Aroot]] · [[ADR-015 Unibody menu bar]] · [[ADR-016 Pace to the primary display]] · [[ADR-017 Dock over fullscreen apps]] · [[ADR-018 Fullscreen report needs a window]]
 - **Planning**: [[Roadmap]]
 - **Local only** (not published): `Dev Log/`, `Audits/`, `Inbox/`
 

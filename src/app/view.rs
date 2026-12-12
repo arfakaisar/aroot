@@ -39,6 +39,7 @@ impl App {
             || self.bar.as_ref().is_some_and(|b| h == b.bg || h == b.fg || h == b.travel_hwnd)
             || self.edges.iter().any(|e| e.hwnd == h)
             || self.is_cover(h)
+            || crate::ui::desk::owns(h)
             || crate::ui::spotlight::owns(h)
             || crate::ui::dialog::owns(h)
     }
@@ -91,6 +92,8 @@ impl App {
             b.host.place(x, y, w, h, 0.0, true);
         }
         self.set_appbar_positions();
+        // Desktop widgets: on the monitors as they are now, under the bar.
+        self.desk_sync();
     }
 
     pub(super) fn update_wallpaper_tone(&mut self) {
@@ -123,6 +126,7 @@ impl App {
         if show && self.ui_hidden {
             return;
         }
+        crate::ui::desk::show(show);
         self.show_edges(show);
         for h in self.shell_windows() {
             // The dock's glass stays hidden while the dock itself is (smart / auto-hide), the
@@ -315,6 +319,7 @@ impl App {
         self.preview.host.recover(bd);
         crate::ui::spotlight::recover(bd);
         crate::ui::dialog::recover(bd);
+        crate::ui::desk::recover(bd);
         self.genie.recover_glass(bd);
         let on = self.lens_wanted();
         self.dock.lens.set_enabled(on)
@@ -367,6 +372,7 @@ impl App {
         self.genie.set_glass_dark(dark);
         crate::ui::spotlight::set_palette(&self.pal);
         crate::ui::dialog::set_palette(&self.pal);
+        crate::ui::desk::set_palette(&self.pal);
         let on = self.lens_wanted();
         self.dock.lens.set_enabled(on)
     }

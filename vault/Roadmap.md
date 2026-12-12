@@ -24,7 +24,16 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
    folder opens as a stack; a hidden dock comes up while an app asks for attention. (Arfa doesn't want a
    Downloads item: config v7 removes the one v6 added.)
 
+## Built 2026-12-12 (waiting for Arfa's look, see [[Testing Checklist]])
+- **Desktop widgets**, small (1:1) size: Clock, Calendar, Batteries, Month ([[HIG Widgets]]); Settings > Widgets.
+- **Network status in real time**: offline the moment the last link is gone (cable pulled, Wi‑Fi dropped, resume
+  elsewhere), see [[Event Model]].
+- Game mode no longer sticks on a fullscreen report the shell never takes back
+  ([[ADR-018 Fullscreen report needs a window]]); a bug pass over menus, Dock keyboard, tray strip, panels, glass.
+
 ## Still open (next)
+- Widgets: medium / large sizes, a gallery, Bluetooth device batteries, Now Playing; Wi‑Fi signal strength in the
+  menu bar icon (needs the WLAN signal notification, which fires often: weigh against rule 6).
 - Vanguard/Valorant session with the tray host on ([[ADR-009 Tray host]]).
 - Camera/mic privacy indicator and input-language indicator in the menu bar (area 3).
 - Control Center: Bluetooth device list in place, Now Playing artwork, height animation; Wi-Fi/Battery/Calendar

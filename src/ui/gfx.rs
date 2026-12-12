@@ -790,7 +790,10 @@ unsafe fn chrome_cached(kind: Glass, g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_
     if radius >= 0.5 && radius * SQUIRCLE_K >= w.min(h) / 2.0 {
         return false;
     }
-    let room = if shadow && !pal.hc && pal.opaque.is_none() {
+    // The same test as in `draw_glass_direct`: an opaque surface (transparency off, battery
+    // saver) still has its shadow. Without room for it the bake cut the shadow off a few
+    // pixels outside the edge.
+    let room = if shadow && !pal.hc {
         match kind {
             Glass::Clear => 18.0 * s,
             Glass::Solo => 14.0 * s,
@@ -1280,3 +1283,69 @@ pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 pub use crate::ui::motion::ease_out;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pixels `draw` leaves in a fresh, cleared `w` x `h` surface (premultiplied BGRA).
+    /// None: no software Direct2D here (nothing to compare).
+    fn render(g: &Gfx, w: i32, h: i32, draw: impl FnOnce(&ID2D1RenderTarget)) -> Option<Vec<u32>> {
+        let surf = Surface::new(g, w, h).ok()?;
+        unsafe {
+            surf.rt.BeginDraw();
+            surf.rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            draw(&surf.rt);
+            surf.rt.EndDraw(None, None).ok()?;
+            let mut ds = DIBSECTION::default();
+            if GetObjectW(surf.bmp.into(), std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _)) == 0 || ds.dsBm.bmBits.is_null() {
+                return None;
+            }
+            // SAFETY: the DIB holds w*h 32-bit pixels while `surf` is alive.
+            Some(std::slice::from_raw_parts(ds.dsBm.bmBits as *const u32, (w * h) as usize).to_vec())
+        }
+    }
+
+    /// (biggest channel difference, pixels that differ by more than 1) between two renders.
+    fn diff(a: &[u32], b: &[u32]) -> (u32, usize) {
+        let (mut worst, mut n) = (0, 0);
+        for (p, q) in a.iter().zip(b) {
+            let d = [0, 8, 16, 24].map(|sh| ((p >> sh) & 0xff).abs_diff((q >> sh) & 0xff)).into_iter().max().unwrap_or(0);
+            worst = worst.max(d);
+            n += (d > 1) as usize;
+        }
+        (worst, n)
+    }
+
+    /// The baked 9-slice must show what drawing the glass directly shows, for every palette:
+    /// with transparency off the bake once left no room for the shadow and cut it off.
+    #[test]
+    fn chrome_cache_matches_direct_drawing() {
+        let Ok(g) = Gfx::new() else { return };
+        let (w, h) = (420, 320);
+        let rect = rf(60.0, 50.0, 360.0, 250.0);
+        let light = Palette::base(false, 0.25);
+        let dark = Palette::base(true, 0.25);
+        let solid = Palette { opaque: Some(col(0.93, 0.93, 0.95, 1.0)), ..light };
+        let solid_dark = Palette { opaque: Some(col(0.15, 0.15, 0.16, 1.0)), ..dark };
+        for (name, pal) in [("light", light), ("dark", dark), ("solid", solid), ("solid dark", solid_dark)] {
+            for kind in [Glass::Regular, Glass::Clear, Glass::Solo] {
+                for s in [1.0f32, 1.25, 1.5, 2.0] {
+                    let draw = |cached: bool| {
+                        CHROME_OFF.with(|c| c.set(!cached));
+                        let px = render(&g, w, h, |rt| unsafe { draw_glass_as(kind, &g, rt, rect, 12.0 * s, s, &pal, pal.menu_glass, true) });
+                        CHROME_OFF.with(|c| c.set(false));
+                        px
+                    };
+                    let (Some(a), Some(b)) = (draw(true), draw(false)) else { return };
+                    assert!(a.iter().any(|p| *p != 0), "{name} {kind:?} at {s}: nothing drawn");
+                    // One antialiasing sub-sample of the 0.75 px contour may fall differently in
+                    // the bake (its edge sits exactly on a sample row at scale 1): a few corner
+                    // pixels by an eighth of its coverage. Anything more is a real difference.
+                    let (worst, n) = diff(&a, &b);
+                    assert!(worst <= 12 && n <= 64, "{name} {kind:?} at {s}: differs by {worst} in {n} pixels");
+                }
+            }
+        }
+    }
+}

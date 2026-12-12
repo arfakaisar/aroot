@@ -148,11 +148,36 @@ pub(super) unsafe extern "system" fn loc_event(_h: HWINEVENTHOOK, _event: u32, h
     }
 }
 
-/// Interface changes come in bursts (a cable plugged in: up, address, route): one read after.
-pub(super) unsafe extern "system" fn netif_cb(_ctx: *const core::ffi::c_void, _row: *const MIB_IPINTERFACE_ROW, _kind: MIB_NOTIFICATION_TYPE) {
-    let _ = PostMessageW(Some(ctrl_hwnd()), WM_APP_NETIF, WPARAM(0), LPARAM(0));
+/// A WM_APP_NETIF is already queued or its settle timer runs (cleared when the link is read).
+pub(super) static NETIF_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Network changes come in bursts (a cable plugged in: up, address, route): one read after.
+fn netif_changed() {
+    if !NETIF_PENDING.swap(true, Ordering::Relaxed) && unsafe { PostMessageW(Some(ctrl_hwnd()), WM_APP_NETIF, WPARAM(0), LPARAM(0)) }.is_err() {
+        NETIF_PENDING.store(false, Ordering::Relaxed);
+    }
 }
 
-pub(super) unsafe extern "system" fn net_cb(_ctx: *const core::ffi::c_void, hint: NL_NETWORK_CONNECTIVITY_HINT) {
-    let _ = PostMessageW(Some(ctrl_hwnd()), WM_APP_NET, WPARAM(hint.ConnectivityLevel.0 as usize), LPARAM(0));
+pub(super) unsafe extern "system" fn netif_cb(_ctx: *const core::ffi::c_void, _row: *const MIB_IPINTERFACE_ROW, _kind: MIB_NOTIFICATION_TYPE) {
+    netif_changed();
+}
+
+/// A route came or went (the default route leaves with a pulled cable or a dropped Wi-Fi link).
+/// Parameter changes are skipped: router advertisements refresh lifetimes all day long.
+pub(super) unsafe extern "system" fn route_cb(_ctx: *const core::ffi::c_void, _row: *const MIB_IPFORWARD_ROW2, kind: MIB_NOTIFICATION_TYPE) {
+    if kind == MibAddInstance || kind == MibDeleteInstance {
+        netif_changed();
+    }
+}
+
+/// An address came or went (DHCP lease on a new network, addresses dropped with the link).
+pub(super) unsafe extern "system" fn addr_cb(_ctx: *const core::ffi::c_void, _row: *const MIB_UNICASTIPADDRESS_ROW, kind: MIB_NOTIFICATION_TYPE) {
+    if kind == MibAddInstance || kind == MibDeleteInstance {
+        netif_changed();
+    }
+}
+
+/// The level itself is read on the UI thread (`update_link`), together with the route.
+pub(super) unsafe extern "system" fn net_cb(_ctx: *const core::ffi::c_void, _hint: NL_NETWORK_CONNECTIVITY_HINT) {
+    let _ = PostMessageW(Some(ctrl_hwnd()), WM_APP_NET, WPARAM(0), LPARAM(0));
 }

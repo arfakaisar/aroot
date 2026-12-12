@@ -218,6 +218,8 @@ impl App {
                 }
                 self.render_bar();
             }
+            Act::Widgets => self.desk_toggle_all(),
+            Act::Widget(k) => self.desk_toggle(k),
             Act::RemoveGame(i) => {
                 if i < self.cfg.games.len() {
                     self.cfg.games.remove(i);

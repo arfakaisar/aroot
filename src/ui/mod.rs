@@ -5,6 +5,7 @@ pub mod appmenus; // the front app's menus: mirrored Win32 menu bar, app profile
 pub mod barfill; // unibody menu bar: takes the colour of maximized / snapped windows
 pub mod backdrop; // Windows.UI.Composition blur behind the glass
 pub mod bar; // top menu bar
+pub mod desk; // desktop widgets (small): Clock, Calendar, Month, Batteries
 pub mod dialog; // Apple-menu dialogs: Shut Down/Restart/Log Out alert, About This PC, Force Quit
 pub mod dock; // bottom dock (incl. smart hide)
 pub mod genie; // genie minimize/restore (snapshot + mesh warp)

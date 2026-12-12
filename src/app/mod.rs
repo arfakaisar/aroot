@@ -53,6 +53,7 @@ use crate::util::log;
 mod bar_glue;
 mod blank;
 mod commands;
+mod desk_glue;
 #[cfg(aroot_dev)]
 mod dev;
 mod dispatch;
@@ -78,7 +79,7 @@ use commands::global_command;
 use drop::{DockDrop, OpenWith};
 use flyouts::visible_flyout_candidates;
 use game_mode::covers_monitor;
-use hooks::{loc_event, moving, net_cb, netif_cb, win_event, CTRL_HWND, FILL_PENDING, GAME, LOC_PENDING, MIN_EVENT_TICK, MOVING, RESCAN_PENDING};
+use hooks::{addr_cb, loc_event, moving, net_cb, netif_cb, route_cb, win_event, CTRL_HWND, FILL_PENDING, GAME, LOC_PENDING, MIN_EVENT_TICK, MOVING, RESCAN_PENDING};
 #[cfg(aroot_dev)]
 use menus::{app_menu, window_menu};
 
@@ -112,7 +113,7 @@ const WM_APP_FOREGROUND: u32 = WM_APP + 1;
 const WM_APP_RESCAN: u32 = WM_APP + 2;
 const WM_APP_APPBAR: u32 = WM_APP + 3;
 const WM_APP_NET: u32 = WM_APP + 4;
-/// A network interface changed (NotifyIpInterfaceChange): the link to the internet is read again.
+/// An interface, route or address changed: the link to the internet is read again.
 const WM_APP_NETIF: u32 = WM_APP + 15;
 const WM_APP_FLYOUT: u32 = WM_APP + 5;
 /// The foreground window moved/resized (coalesced: at most one in the queue).
@@ -379,7 +380,8 @@ struct SysHooks {
     hooks: Vec<HWINEVENTHOOK>,
     power_notify: Vec<HPOWERNOTIFY>,
     net_handle: HANDLE,
-    netif_handle: HANDLE,
+    /// Interface, route and address change notifications (`CancelMibChangeNotify2`).
+    netif_handles: Vec<HANDLE>,
     /// LOCATIONCHANGE hook for the foreground process: (hook, pid).
     loc_hook: Option<(HWINEVENTHOOK, u32)>,
 }
@@ -395,6 +397,8 @@ pub struct App {
     menu: Menu,
     /// The tray overflow strip under the menu bar.
     strip: crate::ui::traystrip::TrayStrip,
+    /// What the open strip draws (see `refresh_strip`).
+    strip_sig: tray_glue::StripSig,
     /// Last click on a tray icon in the menu bar (a second one soon after = double click).
     bar_tray_click: Option<(u64, Instant)>,
     /// Recent Items shown by the last logo menu (menu data indexes into it).
@@ -666,6 +670,7 @@ impl App {
             bar,
             menu,
             strip,
+            strip_sig: Default::default(),
             bar_tray_click: None,
             recent: Vec::new(),
             settings: None,
@@ -705,7 +710,7 @@ impl App {
                 hooks: Vec::new(),
                 power_notify: Vec::new(),
                 net_handle: HANDLE::default(),
-                netif_handle: HANDLE::default(),
+                netif_handles: Vec::new(),
                 loc_hook: None,
             },
             cleaned_up: false,
@@ -774,9 +779,15 @@ impl App {
             let mut h = HANDLE::default();
             let _ = NotifyNetworkConnectivityHintChange(Some(net_cb), None, true, &mut h);
             app.sys.net_handle = h;
-            let mut h = HANDLE::default();
-            let _ = NotifyIpInterfaceChange(windows::Win32::Networking::WinSock::AF_UNSPEC, Some(netif_cb), None, false, &mut h);
-            app.sys.netif_handle = h;
+            // The link itself: an interface going up or down, the default route and the
+            // addresses coming and going. The hint above follows late or, with nothing left to
+            // connect to, not at all.
+            let af = windows::Win32::Networking::WinSock::AF_UNSPEC;
+            let mut hs = [HANDLE::default(); 3];
+            let _ = NotifyIpInterfaceChange(af, Some(netif_cb), None, false, &mut hs[0]);
+            let _ = NotifyRouteChange2(af, Some(route_cb), std::ptr::null(), false, &mut hs[1]);
+            let _ = NotifyUnicastIpAddressChange(af, Some(addr_cb), None, false, &mut hs[2]);
+            app.sys.netif_handles = hs.into_iter().filter(|h| !h.is_invalid()).collect();
             app.update_link();
         }
 
@@ -849,7 +860,7 @@ impl App {
             for h in self.sys.power_notify.drain(..) {
                 let _ = UnregisterPowerSettingNotification(h);
             }
-            for h in [self.sys.net_handle, self.sys.netif_handle] {
+            for h in std::iter::once(self.sys.net_handle).chain(self.sys.netif_handles.drain(..)) {
                 if !h.is_invalid() {
                     let _ = CancelMibChangeNotify2(h);
                 }

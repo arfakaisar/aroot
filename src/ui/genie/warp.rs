@@ -214,10 +214,12 @@ unsafe impl Send for JobPtr {}
 impl Workers {
     fn new(n: usize) -> Workers {
         let shared = std::sync::Arc::new(WorkShared { state: Default::default(), go: Default::default(), done: Default::default() });
+        // `Builder::spawn`, not `thread::spawn` (which panics when no thread can be made, and a
+        // panic ends the shell): with fewer helpers, or none, the caller runs more of the jobs.
         let threads = (0..n)
-            .map(|_| {
+            .filter_map(|_| {
                 let sh = shared.clone();
-                std::thread::spawn(move || loop {
+                let worker = move || loop {
                     let (job, i) = {
                         let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
@@ -235,7 +237,8 @@ impl Workers {
                     let _done = Finished(&sh);
                     // SAFETY: `run` keeps the closure alive until `left` reaches 0.
                     unsafe { (*job.0)(i) };
-                })
+                };
+                std::thread::Builder::new().name("aroot-genie-warp".into()).spawn(worker).ok()
             })
             .collect();
         Workers { shared, threads }

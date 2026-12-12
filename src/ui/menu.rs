@@ -689,8 +689,12 @@ impl Popup {
             let glyphs = g.icon_format_shared((12.0 * s).round()).ok();
             let chev = g.icon_format_shared((9.0 * s).round()).ok();
             let pad = 5.0 * s;
-            let ah = if self.arrows() { self.arrow_h() } else { 0.0 };
-            rt.PushAxisAlignedClip(&rf(mx, my + ah, mx + self.mw, my + self.mh - ah), D2D1_ANTIALIAS_MODE_ALIASED);
+            // A scroll arrow takes its strip only while there is more that way (like `arrow_at`):
+            // at either end the first / last row shows whole instead of under a dead arrow.
+            let ah = self.arrow_h();
+            let (can_up, can_down) = (self.arrows() && self.scroll > 0.0, self.arrows() && self.scroll < self.max_scroll());
+            let (clip_t, clip_b) = (if can_up { ah } else { 0.0 }, if can_down { ah } else { 0.0 });
+            rt.PushAxisAlignedClip(&rf(mx, my + clip_t, mx + self.mw, my + self.mh - clip_b), D2D1_ANTIALIAS_MODE_ALIASED);
             let key_x = mx + self.mw - if self.items.iter().any(|i| i.has_sub()) { 26.0 } else { 16.0 } * s;
             for (i, base) in self.items.iter().enumerate() {
                 let (a, b) = self.rows[i];
@@ -800,11 +804,13 @@ impl Popup {
             }
             rt.PopAxisAlignedClip();
             // Scroll arrows (only when the list is longer than the screen).
-            if self.arrows() {
+            if can_up || can_down {
                 if let Some(f) = &chev {
+                    brush.SetColor(&pal.text2);
                     for (up, glyph) in [(true, "\u{E70E}"), (false, "\u{E70D}")] {
-                        let can = if up { self.scroll > 0.0 } else { self.scroll < self.max_scroll() };
-                        brush.SetColor(&if can { pal.text2 } else { pal.text3 });
+                        if !(if up { can_up } else { can_down }) {
+                            continue;
+                        }
                         let (t, b) = if up { (my, my + ah) } else { (my + self.mh - ah, my + self.mh) };
                         let v: Vec<u16> = glyph.encode_utf16().collect();
                         rt.DrawText(&v, f, &rf(mx, t, mx + self.mw, b), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -1095,6 +1101,8 @@ impl Menu {
         if x + mw > self.mon.right as f32 - 4.0 * s {
             x = r.left as f32 - mw + overlap;
         }
+        // Neither side has room (a wide submenu on a narrow screen): stay on the screen.
+        let x = clampf(x, self.mon.left as f32 + 4.0 * s, self.mon.right as f32 - mw - 4.0 * s);
         let top = clampf(rt as f32 - 5.0 * s, self.mon.top as f32 + 4.0 * s, self.mon.bottom as f32 - mh - 4.0 * s);
         self.sub.alt = self.root.alt;
         self.sub.place_and_show(g, pal, x, top, false, false);
@@ -1273,16 +1281,23 @@ impl Menu {
     }
 
     pub fn on_wheel(&mut self, g: &Gfx, pal: &Palette, delta: i16) {
+        if self.blink.is_some() {
+            return;
+        }
         let p = self.cursor();
         let step = -(delta as f32 / 120.0) * 3.0 * 24.0 * self.root.s;
+        // The rows moved under a pointer that didn't: the highlight follows (a click picks the
+        // row under the pointer, not the one that was lit).
         if self.sub.contains(p) {
             if self.sub.scroll_by(step) {
+                self.sub.hover = self.sub.hit(p);
                 self.sub.render(g, pal);
             }
         } else if self.root.contains(p) && self.root.scroll_by(step) {
             if self.sub.open {
                 self.close_sub();
             }
+            self.root.hover = self.root.hit(p);
             self.root.render(g, pal);
         }
     }
@@ -1318,6 +1333,11 @@ impl Menu {
                 let p = self.cursor();
                 let pop = if w == Which::Root { &mut self.root } else { &mut self.sub };
                 if pop.arrow_at(p) != dir {
+                    // At the end of the list the arrow's strip is a row again: light it.
+                    if pop.contains(p) && pop.hover != pop.hit(p) {
+                        pop.hover = pop.hit(p);
+                        pop.render(g, pal);
+                    }
                     self.scrolling = None;
                     unsafe {
                         let _ = KillTimer(Some(self.root.fg), TIMER_SCROLL);
@@ -1441,7 +1461,7 @@ impl Menu {
 
     /// Type-to-select (rule 36): jump to the next row starting with the typed letters.
     pub fn on_char(&mut self, g: &Gfx, pal: &Palette, ch: char) {
-        if !self.root.open {
+        if !self.root.open || self.blink.is_some() {
             return;
         }
         if self.search_active() {

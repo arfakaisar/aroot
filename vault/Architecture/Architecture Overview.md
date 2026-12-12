@@ -13,7 +13,7 @@ Single process, single UI thread, no async runtime. Everything is owned by one `
 | `src/app/` | `App` state (`mod.rs`: window procedure, message loop + animation pacing), `dispatch.rs` (WM_APP / system / per-window input), `game_mode.rs` (entering, leaving, the `Pending` replay), `hooks.rs` (WinEvent callbacks), `smart_dock.rs`, `unibody.rs`, `genie_glue.rs`, `menus.rs`, `commands.rs`, `dock_glue.rs`, `bar_glue.rs`, `tray_glue.rs`, `settings_glue.rs`, `drop.rs`, `flyouts.rs`, `view.rs`, `dev.rs` (developer tooling, `cfg(aroot_dev)`) |
 | `src/config.rs` | `config.ini` load/save, one-time migration from `%APPDATA%\DockBar` |
 | `src/util.rs` | logging, UTF-16 helpers |
-| `src/ui/` | everything visible — see [[Rendering and Glass]] and [[Status Panels]]. Big surfaces are folders: `panel/`, `spotlight/`, `dialog/` (all process-ending code in `dialog/force_quit.rs`), `appmenus/`, `genie/` |
+| `src/ui/` | everything visible — see [[Rendering and Glass]] and [[Status Panels]]. Big surfaces are folders: `panel/`, `spotlight/`, `dialog/` (all process-ending code in `dialog/force_quit.rs`), `appmenus/`, `genie/`, `desk/` (desktop widgets, [[HIG Widgets]]; app side in `app/desk_glue.rs`) |
 | `src/ui/widgets/` | shared controls drawn the same everywhere (HIG consistency): switch, slider, segmented, buttons, focus ring, spinner, text field, fades, outside-click watch, micro-animation springs |
 | `src/system/json.rs` | the one JSON reader (Windows Terminal settings, workflow events) |
 | `src/system/` | Windows integration — see [[System Controls]] and [[Flyout Repositioning]] |
@@ -40,7 +40,7 @@ When the cell is already borrowed, our own `WM_APP+` messages are re-posted, and
 
 ## Builds
 `build.rs` sets two cfgs. `aroot_local`: machine-local extensions are compiled in when present. `aroot_dev`:
-developer tooling (off-screen renders `--cc-render`/`--wifi-render`/`--spotlight-render`/`--dialog-render`/
+developer tooling (off-screen renders `--cc-render`/`--wifi-render`/`--spotlight-render`/`--dialog-render`/`--desk-render`/
 `--menus-render`/`--lens-render`, `--menu … --shot`, `--menu-test`, `--tray-*`, benches, glass peeks) in every
 build except the published one (`AROOT_PUBLIC_BUILD=1`). CI (`.github/workflows/ci.yml`) builds, tests and runs
 clippy with `-D warnings` on the published configuration; a `v*` tag runs `release.yml`.

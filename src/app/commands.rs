@@ -131,7 +131,11 @@ impl App {
         if self.game_mode {
             if !acts.is_empty() {
                 self.extras_dirty = true;
-                log("workflow actions ignored: game mode");
+                // (Not for a mere redraw: status updates keep coming while a game runs, and
+                // each line is a disk write.)
+                if acts.iter().any(|a| !matches!(a, Action::Redraw)) {
+                    log("workflow actions ignored: game mode");
+                }
             }
             return;
         }
@@ -188,6 +192,9 @@ impl App {
         if let Some(keys) = key_combo(cmd) {
             self.pending_keys = keys;
             self.one_shot(TIMER_KEYS, 70);
+            return;
+        }
+        if self.desk_command(cmd, data) {
             return;
         }
         let item = match ctx {

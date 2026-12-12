@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// What the overflow strip draws: its place, and each icon's id, picture and pin.
+pub(super) type StripSig = (i32, i32, Vec<(u64, usize, bool)>);
+
+fn strip_sig(icons: &[crate::ui::traystrip::StripIcon], right: i32, top: i32) -> StripSig {
+    (right, top, icons.iter().map(|ic| (ic.id, std::sync::Arc::as_ptr(&ic.px) as usize, ic.pinned)).collect())
+}
+
 impl App {
     /// Tray hosting is on while the Windows taskbar is hidden and the menu bar exists.
     pub(super) fn sync_tray_host(&mut self) {
@@ -70,6 +77,27 @@ impl App {
         }
     }
 
+    /// Show the overflow strip with the icons of now (already open: in place).
+    fn show_strip(&mut self) {
+        let icons = self.strip_icons();
+        let (right, top) = self.strip_place();
+        self.strip_sig = strip_sig(&icons, right, top);
+        self.strip.show(&self.gfx, &self.pal, icons, right, top, self.mon, self.scale, true);
+    }
+
+    /// The icon list changed: the open strip follows, but only when what it draws did. Showing
+    /// it again starts its hover and press over, so a tooltip-only update (a meter app, once a
+    /// second) would drop the click it lands in.
+    pub(super) fn refresh_strip(&mut self) {
+        if !self.strip.open {
+            return;
+        }
+        let (right, top) = self.strip_place();
+        if strip_sig(&self.strip_icons(), right, top) != self.strip_sig {
+            self.show_strip();
+        }
+    }
+
     pub(super) fn toggle_strip(&mut self) {
         if self.strip.open {
             self.close_strip();
@@ -77,9 +105,7 @@ impl App {
         }
         self.close_menu(false);
         self.close_panel(false);
-        let icons = self.strip_icons();
-        let (right, top) = self.strip_place();
-        self.strip.show(&self.gfx, &self.pal, icons, right, top, self.mon, self.scale, true);
+        self.show_strip();
         if let Some(b) = &mut self.bar {
             b.active = Some(Seg::TrayMore);
         }
@@ -117,9 +143,7 @@ impl App {
             }
             StripEv::TogglePin(id) => {
                 self.toggle_tray_pin(id);
-                let icons = self.strip_icons();
-                let (right, top) = self.strip_place();
-                self.strip.show(&self.gfx, &self.pal, icons, right, top, self.mon, self.scale, true);
+                self.show_strip();
             }
             StripEv::More(at) => {
                 self.close_strip();

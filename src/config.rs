@@ -38,6 +38,68 @@ pub enum Tri {
     Off,
 }
 
+/// A desktop widget (`ui/desk`), small size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeskKind {
+    Clock,
+    /// Day, date and the next date from the workflow's dates note ("Up Next").
+    Calendar,
+    /// The month grid.
+    Month,
+    Batteries,
+}
+
+impl DeskKind {
+    pub const ALL: [DeskKind; 4] = [DeskKind::Clock, DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries];
+
+    /// The name in config.ini.
+    pub fn key(self) -> &'static str {
+        match self {
+            DeskKind::Clock => "clock",
+            DeskKind::Calendar => "calendar",
+            DeskKind::Month => "month",
+            DeskKind::Batteries => "batteries",
+        }
+    }
+
+    /// The name people see (menus, Settings).
+    pub fn title(self) -> &'static str {
+        match self {
+            DeskKind::Clock => "Clock",
+            DeskKind::Calendar => "Calendar",
+            DeskKind::Month => "Month",
+            DeskKind::Batteries => "Batteries",
+        }
+    }
+}
+
+/// One widget on the desktop: its kind and its grid cell. `mon` 0 = the primary monitor;
+/// columns count from the right edge, rows from the top (under the menu bar), like macOS
+/// fills the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeskItem {
+    pub kind: DeskKind,
+    pub mon: u8,
+    pub col: u16,
+    pub row: u16,
+}
+
+impl DeskItem {
+    /// "clock,0,0,1": kind, monitor, column, row (missing numbers = 0).
+    fn parse(v: &str) -> Option<DeskItem> {
+        let mut parts = v.split(',').map(str::trim);
+        let name = parts.next()?.to_ascii_lowercase();
+        let kind = DeskKind::ALL.into_iter().find(|k| k.key() == name)?;
+        let mut n = || parts.next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0).min(63);
+        Some(DeskItem { kind, mon: n() as u8, col: n(), row: n() })
+    }
+}
+
+/// Clock, Calendar and Batteries in a column at the top right of the primary monitor.
+pub fn default_widgets() -> Vec<DeskItem> {
+    [DeskKind::Clock, DeskKind::Calendar, DeskKind::Batteries].into_iter().enumerate().map(|(i, kind)| DeskItem { kind, mon: 0, col: 0, row: i as u16 }).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub icon_size: f32,
@@ -66,6 +128,9 @@ pub struct Config {
     pub liquid_fps: u32,
     /// Minutes a screen other than the primary may go unused before it turns black (0 = never).
     pub screen_off_min: u32,
+    /// Widgets on the desktop (macOS desktop widgets, small size), and which ones where.
+    pub widgets: bool,
+    pub widget_items: Vec<DeskItem>,
     /// 0.0 = ultra clear, 1.0 = fully tinted (like the macOS Liquid Glass slider).
     pub glass_tint: f32,
     pub theme: Theme,
@@ -208,6 +273,8 @@ impl Default for Config {
             liquid_glass: true,
             liquid_fps: 30,
             screen_off_min: 5,
+            widgets: true,
+            widget_items: default_widgets(),
             glass_tint: 0.25,
             theme: Theme::Auto,
             accent: Accent::Auto,
@@ -325,6 +392,8 @@ impl Config {
         let mut c = Config::default();
         let mut games = Vec::new();
         let mut saw_game = false;
+        let mut widget_items = Vec::new();
+        let mut saw_widget = false;
         let mut version = 1;
         for line in text.lines() {
             // Stray BOMs / mis-decoded BOM bytes in front of a line (files edited by several tools).
@@ -362,6 +431,14 @@ impl Config {
                 "liquid_fps" => c.liquid_fps = v.trim().parse::<u32>().map(|x| x.clamp(15, 60)).unwrap_or(c.liquid_fps),
                 "screen_off_min" => c.screen_off_min = v.trim().parse::<u32>().map(|x| x.min(240)).unwrap_or(c.screen_off_min),
                 "glass_tint" => c.glass_tint = f(c.glass_tint, 0.0, 1.0),
+                "widgets" => c.widgets = parse_bool(v).unwrap_or(c.widgets),
+                "widget" => {
+                    saw_widget = true;
+                    // One of each kind (the first line wins).
+                    if let Some(w) = DeskItem::parse(v).filter(|w| !widget_items.iter().any(|x: &DeskItem| x.kind == w.kind)) {
+                        widget_items.push(w);
+                    }
+                }
                 "eco_mode" => c.eco_mode = parse_bool(v).unwrap_or(c.eco_mode),
                 "battery_percent" => c.battery_percent = parse_bool(v).unwrap_or(c.battery_percent),
                 // 0 = the display refresh rate. 120 was the old default (judder on 144/165 Hz panels):
@@ -419,6 +496,10 @@ impl Config {
         }
         if saw_game {
             c.games = games;
+        }
+        // No widget= line at all (a file from before the widgets): the default set.
+        if saw_widget {
+            c.widget_items = widget_items;
         }
         if version < 4 {
             // Upgrade: add games that joined DEFAULT_GAMES since (user additions are kept).
@@ -548,6 +629,18 @@ impl Config {
         s.push_str(&format!("liquid_fps={}\r\n\r\n", self.liquid_fps));
         s.push_str("# Minutes a second screen (not the primary) may go unused before it turns black; 0 = never\r\n");
         s.push_str(&format!("screen_off_min={}\r\n\r\n", self.screen_off_min));
+        s.push_str("# Desktop widgets (small, like macOS): on the desktop, under every window.\r\n");
+        s.push_str("# widget = clock | calendar | month | batteries, then monitor (0 = primary), column from the\r\n");
+        s.push_str("# right edge, row from the top. Drag a widget to move it; Settings > Widgets adds and removes.\r\n");
+        s.push_str(&format!("widgets={}\r\n", b(self.widgets)));
+        for w in &self.widget_items {
+            s.push_str(&format!("widget={},{},{},{}\r\n", w.kind.key(), w.mon, w.col, w.row));
+        }
+        if self.widget_items.is_empty() {
+            // An empty list stays empty (without any widget= line the defaults would come back).
+            s.push_str("widget=\r\n");
+        }
+        s.push_str("\r\n");
         s.push_str("# Animation FPS cap (only while something moves; idle = 0 FPS). 0 = the display's refresh rate\r\n");
         s.push_str(&format!("max_fps={}\r\n", self.max_fps));
         s.push_str("# EcoQoS: Windows runs Aroot on E-cores in power-saving mode, leaving P-cores free for games\r\n");
@@ -647,6 +740,21 @@ mod tests {
         assert!(!migrated);
         // And it stays empty (no empty name, no defaults) over a second round.
         assert_eq!(Config::parse(&back.render()).0.games, Vec::<String>::new());
+    }
+
+    #[test]
+    fn widgets_round_trip_and_defaults() {
+        // A file from before the widgets: on, with the default column.
+        let (c, _) = Config::parse(&format!("version={CONFIG_VERSION}\r\nicon_size=50\r\n"));
+        assert!(c.widgets);
+        assert_eq!(c.widget_items, default_widgets());
+        // Removed widgets stay removed; a moved one keeps its cell; a kind counts once.
+        let c = Config { widget_items: Vec::new(), ..Config::default() };
+        assert!(Config::parse(&c.render()).0.widget_items.is_empty());
+        let (c, _) = Config::parse("widgets=off\r\nwidget=month, 1, 2, 3\r\nwidget=month,0,0,0\r\nwidget=nonsense\r\nwidget=clock\r\n");
+        assert!(!c.widgets);
+        assert_eq!(c.widget_items, vec![DeskItem { kind: DeskKind::Month, mon: 1, col: 2, row: 3 }, DeskItem { kind: DeskKind::Clock, mon: 0, col: 0, row: 0 }]);
+        assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
     }
 
     #[test]

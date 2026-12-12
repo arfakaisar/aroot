@@ -28,13 +28,15 @@ pub enum Pane {
     General,
     Dock,
     MenuBar,
+    Widgets,
     Games,
 }
 
-const PANES: [(Pane, &str, &str); 4] = [
+const PANES: [(Pane, &str, &str); 5] = [
     (Pane::General, "General", "\u{E713}"),
     (Pane::Dock, "Dock", "\u{E8A9}"),
     (Pane::MenuBar, "Menu Bar", "\u{E700}"),
+    (Pane::Widgets, "Widgets", "\u{ECA5}"),
     (Pane::Games, "Games", "\u{E7FC}"),
 ];
 
@@ -62,6 +64,10 @@ pub enum Act {
     BarGlass,
     BarMatch,
     BatteryPct,
+    /// Desktop widgets: all of them on or off.
+    Widgets,
+    /// One widget on or off (its index in `DeskKind::ALL`).
+    Widget(u8),
     RemoveGame(usize),
     AddGame,
     EditConfig,
@@ -376,6 +382,24 @@ impl Settings {
                 b.row(Row { label: "Show battery percentage".into(), note: String::new() }, Kind::Switch(cfg.battery_percent, true), Act::BatteryPct, 0.0);
                 b.end();
                 b.footnote("Tray icons: choose which show in the menu bar from the ⌄ menu next to them.");
+            }
+            Pane::Widgets => {
+                b.group(None);
+                b.row(Row { label: "Show widgets on the desktop".into(), note: "Full colour on the desktop, dimmed behind apps".into() }, Kind::Switch(cfg.widgets, true), Act::Widgets, 0.0);
+                b.end();
+                b.group(Some("Widgets"));
+                for (k, kind) in crate::config::DeskKind::ALL.iter().enumerate() {
+                    let note = match kind {
+                        crate::config::DeskKind::Clock => "The time on an analog face",
+                        crate::config::DeskKind::Calendar => "Today and the next dates",
+                        crate::config::DeskKind::Month => "This month at a glance",
+                        crate::config::DeskKind::Batteries => "This PC's battery level",
+                    };
+                    let on = cfg.widget_items.iter().any(|w| w.kind == *kind);
+                    b.row(Row { label: kind.title().into(), note: note.into() }, Kind::Switch(on, cfg.widgets), Act::Widget(k as u8), 0.0);
+                }
+                b.end();
+                b.footnote("Widgets come in the small size. Drag one to move it: it lands on a grid. Right-click one to remove it.");
             }
             Pane::Games => {
                 // Efficiency mode and the frame-rate cap stay config.ini keys (eco_mode, max_fps).

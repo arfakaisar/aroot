@@ -675,7 +675,12 @@ impl App {
 
     pub(super) fn close_menu(&mut self, restore_focus: bool) {
         self.test_dry = false;
-        self.dock_kbd_menu = None;
+        // A menu opened from the Dock's keyboard focus that ends any other way than Esc (a pick,
+        // a click elsewhere) ends that focus too: the Dock lost the activation to the menu while
+        // it was opening, so no `WM_ACTIVATE` will (Esc: see `menu_event`).
+        if self.dock_kbd_menu.take().is_some() {
+            self.dock_keyboard(false);
+        }
         if !self.menu.is_open() {
             return;
         }

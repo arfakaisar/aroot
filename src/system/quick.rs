@@ -914,6 +914,10 @@ pub fn parse_date(s: &str, offset_min: i64) -> Option<i64> {
     let h: i64 = tp.first()?.parse().ok()?;
     let mi: i64 = tp.get(1).map(|x| x.parse().ok()).unwrap_or(Some(0))?;
     let sec: i64 = tp.get(2).map(|x| x.parse().ok()).unwrap_or(Some(0))?;
+    // A clock time, not any three numbers ("99:99"; a huge one overflows the sum below).
+    if !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&sec) {
+        return None;
+    }
     Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec - offset_min * 60)
 }
 
@@ -1108,6 +1112,8 @@ mod tests {
         assert_eq!(date_text(1_700_000_000, 420), "2023-11-15 05:13:20");
         assert_eq!(parse_date("2023-11-14 22:13:20", 0), Some(1_700_000_000));
         assert_eq!(parse_date("2023-11-15 05:13:20", 420), Some(1_700_000_000));
+        assert_eq!(parse_date("2023-11-14 99:99", 0), None);
+        assert_eq!(parse_date("2023-11-14 9000000000000000000", 0), None);
         let r = dev("unix 1700000000", 0, 0, [0; 16]);
         assert_eq!(r[1].shown, "2023-11-14 22:13:20 UTC");
         assert_eq!(dev("md5 abc", 0, 0, [0; 16])[0].copy, "900150983cd24fb0d6963f7d28e17f72");

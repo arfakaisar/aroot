@@ -679,6 +679,11 @@ impl Panel {
         self.mon = mon;
         self.s = s;
         if self.open && self.kind == Some(kind) {
+            // Re-anchored after a display change: a monitor may have come or gone, and the
+            // Control Center shows the display mode (Screen Mirroring, HDR).
+            if kind == PanelKind::Control && !self.offscreen {
+                display::displays_read(self.origin());
+            }
             self.relayout(g, pal);
             return;
         }
@@ -709,6 +714,11 @@ impl Panel {
         self.dark = pal.dark;
         self.refresh_fast(kind);
         self.start_watching(kind);
+        // A Wi‑Fi attempt that came along keeps its timeout (the previous panel's refresh timer
+        // is gone): without it a lost result would leave "Connecting…" until the panel closes.
+        if let Some((_, t)) = &self.connecting {
+            self.want_refresh = Some(CONNECT_TIMEOUT_MS.saturating_sub(t.elapsed().as_millis() as u32).max(200));
+        }
         // Replacing another menu or panel of the bar (sliding along it): a quick fade, the same
         // for every item. Appearing from nothing: fade and bloom.
         let switching = std::mem::take(&mut self.switching) || self.open;
@@ -1046,8 +1056,10 @@ impl Panel {
             self.want_refresh = Some(self.want_refresh.map_or(left, |w| w.min(left)));
         }
         match k {
-            // Scan again (e.g. after the radio was switched on).
+            // Scan again (e.g. after the radio was switched on): also in the Control Center's
+            // Wi‑Fi list, which would say "No networks found" until Windows scans by itself.
             PanelKind::Wifi => controls::wifi_watch(true),
+            PanelKind::Control if self.view == CcView::Wifi => controls::wifi_watch(true),
             PanelKind::Control => controls::wifi_refresh(),
             PanelKind::Battery | PanelKind::Calendar => {}
         }

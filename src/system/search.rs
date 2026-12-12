@@ -1578,7 +1578,15 @@ impl Worker {
                             Ok(Msg::Refresh) => self.start_refresh(),
                             Ok(Msg::Windows(w)) => wins = w,
                             Ok(Msg::ClipPick(id)) => pick(&clip, &id),
-                            Ok(Msg::CatalogReady) => {}
+                            // The app list arrived while waiting: this query runs again with it
+                            // (as the main loop does), not on to the index with the old list.
+                            Ok(Msg::CatalogReady) => {
+                                if self.latest.load(Ordering::SeqCst) == gen {
+                                    pending = Some(Msg::Query(gen, q.clone(), filter));
+                                    newer = true;
+                                    break;
+                                }
+                            }
                             // Spotlight closed while typing: handled by the main loop (one place
                             // forgets the query, the windows and the index).
                             Ok(m @ Msg::Idle) => {
@@ -1678,7 +1686,7 @@ impl Worker {
         let catalog = Arc::clone(&self.catalog);
         let flag = Arc::clone(&self.refreshing);
         let me = self.me.clone();
-        let _ = super::spawn_com("aroot-spotlight-apps", true, move || {
+        let spawned = super::spawn_com("aroot-spotlight-apps", true, move || {
             let c = build_catalog();
             if crate::util::debug() {
                 log(&format!("spotlight: {} apps, {} projects in {:.0} ms", c.apps.len(), c.projects.len(), c.ms));
@@ -1689,6 +1697,11 @@ impl Worker {
             flag.store(false, Ordering::SeqCst);
             let _ = me.send(Msg::CatalogReady);
         });
+        if spawned.is_err() {
+            // No thread, so nobody clears the flag: without this the list was never built again.
+            self.refreshing.store(false, Ordering::SeqCst);
+            self.refreshed = None;
+        }
     }
 }
 
@@ -1761,7 +1774,7 @@ mod tests {
         assert!(match_score("spotify", "spotfy").is_some());
         assert!(match_score("visual studio code", "vscd").is_some());
         // Typo tolerance needs 4+ letters, and doesn't match unrelated words.
-        assert_eq!(match_score("paint", "pant"), Some(330 - 0));
+        assert_eq!(match_score("paint", "pant"), Some(330));
         assert_eq!(match_score("calculator", "zzzz"), None);
         assert_eq!(match_score("notepad", "xte"), None);
     }
