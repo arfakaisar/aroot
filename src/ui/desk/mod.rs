@@ -10,8 +10,9 @@
 //! own content changed, on events the app already has: the clock's minute tick, the power
 //! notifications, a foreground change. Covered by the front window, it is not drawn at all
 //! until that changes. The only timer runs for the frames of a fade or of a dropped widget
-//! sliding into its cell. Hidden in game mode with everything else. Nothing is done to
-//! Explorer: the widgets are our own top-level windows, never children of the desktop.
+//! sliding into its cell. The wallpaper's colour (Tinted, dimmed) is decoded once per wallpaper
+//! change on a short-lived thread (`tint`). Hidden in game mode with everything else. Nothing is
+//! done to Explorer: the widgets are our own top-level windows, never children of the desktop.
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -28,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
-use crate::config::{DeskItem, DeskKind};
+use crate::config::{DeskItem, DeskKind, DeskSize, WidgetStyle};
 use crate::features::CalEvent;
 use crate::system::{shell, sysinfo};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
@@ -37,6 +38,8 @@ use crate::ui::gfx::*;
 use crate::util::log;
 
 mod draw; // what each widget shows
+mod look; // plate, colours and glass per style and tone
+mod tint; // the wallpaper's colour under a widget
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--desk-render)
 
@@ -65,10 +68,21 @@ const RADIUS: f32 = 28.0;
 const MARGIN: f32 = 30.0;
 const TIMER_ANIM: usize = 1;
 const FRAME_MS: u32 = 15;
-/// Full colour <-> dimmed.
-const TONE_MS: f32 = 350.0;
-/// A dropped widget sliding into its cell.
-const SLIDE_MS: f32 = 220.0;
+/// Full colour <-> dimmed (macOS 27 switches within a few frames; a short fade reads calmer).
+const TONE_MS: f32 = 150.0;
+/// A dropped widget settling into its cell (ease-out, no overshoot).
+const SLIDE_MS: f32 = 200.0;
+/// A dragged widget's glass goes see-through (its plate as much: `look::DRAG_PLATE`).
+const DRAG_OPACITY: f32 = 0.75;
+/// The target cell's outline while dragging: white stroke, and a faint dark one outside it so it
+/// shows on light wallpapers too (DIP, alpha).
+const OUTLINE_W: f32 = 1.5;
+const OUTLINE_A: f32 = 0.6;
+const OUTLINE_DARK_A: f32 = 0.22;
+/// Room around the outline in its window.
+const OUTLINE_PAD: f32 = 4.0;
+/// The wallpaper's colour before it is known.
+const WALL_UNKNOWN: tint::Rgb = [0.45, 0.47, 0.50];
 
 /// A monitor the widgets can be on: the area their grid fills (on the primary: under the menu
 /// bar, above the Dock) and its scale.
@@ -81,6 +95,7 @@ pub struct Mon {
 /// What the app hands over: the widgets to show (none = widgets off) and where they may be.
 pub struct Spec<'a> {
     pub items: &'a [DeskItem],
+    pub style: WidgetStyle,
     pub pal: &'a Palette,
     pub bd: Option<&'a Backdrop>,
     /// The primary monitor first.
@@ -126,6 +141,7 @@ struct Drag {
 
 struct Widget {
     kind: DeskKind,
+    size: DeskSize,
     /// The cell config.ini holds, and the one it is in now (on a monitor and in a grid that
     /// exist; two widgets never share one).
     want: DeskItem,
@@ -143,12 +159,29 @@ struct Widget {
     drag: Option<Drag>,
     /// Sliding to its cell: since when, from where.
     slide: Option<(Instant, (i32, i32))>,
+    /// The wallpaper's colour under its cell.
+    wall: tint::Rgb,
+    /// The glass its window shows (None = not set yet).
+    glass: Option<look::Glass>,
+}
+
+/// The empty rounded outline that marks where a dragged widget will land.
+struct Outline {
+    hwnd: HWND,
+    surf: Surface,
+    /// The cell and scale it shows; None = hidden.
+    at: Option<(Cell, u32)>,
 }
 
 struct Desk {
     gfx: Gfx,
     pal: Palette,
+    /// The dark palette (Dark style in Light mode).
+    dark_pal: Palette,
+    style: WidgetStyle,
     mons: Vec<Mon>,
+    /// Each monitor's whole rect (the wallpaper covers it).
+    full: Vec<RECT>,
     items: Vec<Widget>,
     data: Data,
     visible: bool,
@@ -161,6 +194,20 @@ struct Desk {
     raised: bool,
     /// The window the frame timer runs on.
     timer: Option<HWND>,
+    /// The wallpaper, small (None until the first decode is in), and the key last asked for.
+    wall: Option<tint::Wall>,
+    wall_key: String,
+    outline: Option<Outline>,
+}
+
+/// The dark palette next to `pal` (the Dark style's colours in Light mode).
+fn dark_of(pal: &Palette) -> Palette {
+    if pal.dark || pal.hc {
+        return *pal;
+    }
+    let mut d = Palette::new(true, 0.25, crate::config::Accent::Auto);
+    d.accent = pal.accent;
+    d
 }
 
 thread_local! {
@@ -197,6 +244,17 @@ fn origin(m: &Mon, col: i32, row: i32) -> (i32, i32) {
     (m.area.right - gap - sz - col * (sz + gap), m.area.top + gap + row * (sz + gap))
 }
 
+/// Top-left of a widget `span` cells wide whose right-hand cell is (col, row).
+fn place(m: &Mon, col: i32, row: i32, span: i32) -> (i32, i32) {
+    origin(m, col + span - 1, row)
+}
+
+/// Width of a widget `span` cells wide, pixels.
+fn width(s: f32, span: i32) -> i32 {
+    let (sz, gap) = unit(s);
+    span * sz + (span - 1) * gap
+}
+
 /// The cell whose middle is nearest to (cx, cy).
 fn nearest(m: &Mon, cx: i32, cy: i32) -> (i32, i32) {
     let (sz, gap) = unit(m.s);
@@ -207,35 +265,54 @@ fn nearest(m: &Mon, cx: i32, cy: i32) -> (i32, i32) {
     (col.clamp(0, cols - 1), row.clamp(0, rows - 1))
 }
 
-/// The first free cell of monitor `m`: down the right-hand column, then the next one.
-fn free(m: usize, taken: &[Cell], mons: &[Mon]) -> Option<Cell> {
+/// Where a widget is: its right-hand cell and how many cells it spans.
+type Spot = (Cell, i32);
+
+/// Two widgets would share a cell.
+fn overlaps(a: Spot, b: Spot) -> bool {
+    let ((am, ac, ar), aw) = a;
+    let ((bm, bc, br), bw) = b;
+    am == bm && ar == br && ac < bc + bw && bc < ac + aw
+}
+
+/// (col, row) moved into the grid of `m` for a widget `span` cells wide.
+fn clamp_to(m: &Mon, col: i32, row: i32, span: i32) -> (i32, i32) {
+    let (cols, rows) = grid(m);
+    (col.min(cols - span).max(0), row.clamp(0, rows - 1))
+}
+
+/// The first free place of monitor `m` for a widget `span` cells wide: down the right-hand
+/// column, then the next one.
+fn free(m: usize, span: i32, taken: &[Spot], mons: &[Mon]) -> Option<Cell> {
     let (cols, rows) = grid(&mons[m]);
-    (0..cols).flat_map(|c| (0..rows).map(move |r| (m, c, r))).find(|c| !taken.contains(c))
+    (0..=(cols - span).max(0)).flat_map(|c| (0..rows).map(move |r| (m, c, r))).find(|c| !taken.iter().any(|t| overlaps((*c, span), *t)))
 }
 
 /// Where each widget goes: its cell from config.ini, moved onto a monitor that exists and
-/// into its grid; a taken cell gives way to the next free one. config.ini keeps what it says
-/// (a monitor that comes back gets its widgets back).
+/// into its grid; a taken cell gives way to the next free place. config.ini keeps what it
+/// says (a monitor that comes back gets its widgets back).
 fn resolve(wants: &[DeskItem], mons: &[Mon]) -> Vec<Cell> {
-    let mut out: Vec<Cell> = Vec::with_capacity(wants.len());
+    let mut out: Vec<Spot> = Vec::with_capacity(wants.len());
     for w in wants {
+        let span = w.size.span();
         let m = if (w.mon as usize) < mons.len() { w.mon as usize } else { 0 };
-        let (cols, rows) = grid(&mons[m]);
-        let mut c = (m, (w.col as i32).min(cols - 1), (w.row as i32).min(rows - 1));
-        if out.contains(&c) {
-            c = free(m, &out, mons).unwrap_or(c);
+        let (col, row) = clamp_to(&mons[m], w.col as i32, w.row as i32, span);
+        let mut c = (m, col, row);
+        if out.iter().any(|t| overlaps((c, span), *t)) {
+            c = free(m, span, &out, mons).unwrap_or(c);
         }
-        out.push(c);
+        out.push((c, span));
     }
-    out
+    out.into_iter().map(|(c, _)| c).collect()
 }
 
-/// Where a widget added now would go on the primary monitor: (column, row).
+/// Where a small widget added now would go on the primary monitor: (column, row).
 pub fn free_cell(items: &[DeskItem], mons: &[Mon]) -> (u16, u16) {
     if mons.is_empty() {
         return (0, 0);
     }
-    free(0, &resolve(items, mons), mons).map(|(_, c, r)| (c as u16, r as u16)).unwrap_or((0, 0))
+    let taken: Vec<Spot> = resolve(items, mons).into_iter().zip(items.iter().map(|w| w.size.span())).collect();
+    free(0, 1, &taken, mons).map(|(_, c, r)| (c as u16, r as u16)).unwrap_or((0, 0))
 }
 
 // ---------------------------------------------------------------- data
@@ -263,19 +340,26 @@ fn read_battery() -> Option<(u8, Power)> {
     Some((st.BatteryLifePercent, power))
 }
 
-/// The desktop is the front window (None: nothing or a window of ours is, which says nothing).
+/// The desktop is the front window (None: nothing or another window of ours is, which says
+/// nothing). Aroot's own desktop (shell mode) counts as the desktop.
 fn desktop_front() -> Option<bool> {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.is_invalid() || sysinfo::window_pid(fg) == GetCurrentProcessId() {
+        if fg.is_invalid() {
             return None;
         }
-        Some(is_desktop(fg))
+        if is_desktop(fg) {
+            return Some(true);
+        }
+        if sysinfo::window_pid(fg) == GetCurrentProcessId() {
+            return None;
+        }
+        Some(false)
     }
 }
 
 fn is_desktop(h: HWND) -> bool {
-    matches!(sysinfo::class_name(h).as_str(), "Progman" | "WorkerW")
+    sysinfo::is_desktop_class(&sysinfo::class_name(h))
 }
 
 /// What a widget's picture depends on: it is drawn again only when this changes.
@@ -347,7 +431,24 @@ unsafe fn create(gfx: &Gfx, pal: &Palette, bd: Option<&Backdrop>, want: DeskItem
     shell::exclude_from_peek(bg);
     shell::exclude_from_peek(fg);
     let host = GlassHost::new_static(bd, bg, pal.dark);
-    Ok(Widget { kind: want.kind, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, slide: None })
+    Ok(Widget { kind: want.kind, size: want.size, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, slide: None, wall: WALL_UNKNOWN, glass: None })
+}
+
+/// The outline's window: layered, click-through, never activated, not topmost.
+unsafe fn create_outline(gfx: &Gfx) -> Result<Outline> {
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let hwnd = CreateWindowExW(ex, CLASS, w!("aroot widget outline"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
+    match Surface::new(gfx, 1, 1) {
+        Ok(surf) => {
+            shell::exclude_from_peek(hwnd);
+            Ok(Outline { hwnd, surf, at: None })
+        }
+        Err(e) => {
+            let _ = DestroyWindow(hwnd);
+            Err(e)
+        }
+    }
 }
 
 impl Widget {
@@ -363,7 +464,36 @@ impl Widget {
     /// The body on screen.
     fn body(&self) -> RECT {
         let sz = unit(self.s).0;
-        RECT { left: self.x, top: self.y, right: self.x + sz, bottom: self.y + sz }
+        RECT { left: self.x, top: self.y, right: self.x + width(self.s, self.span()), bottom: self.y + sz }
+    }
+
+    fn span(&self) -> i32 {
+        self.size.span()
+    }
+
+    fn spot(&self) -> Spot {
+        (self.at, self.span())
+    }
+
+    /// Being dragged (past the click slop).
+    fn dragged(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.moved)
+    }
+}
+
+/// Draw the empty rounded outline of a widget's body `body` (in `rt`).
+unsafe fn draw_outline(g: &Gfx, rt: &ID2D1RenderTarget, body: D2D_RECT_F, s: f32) {
+    let Ok(brush) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, OUTLINE_DARK_A), None) else { return };
+    let grow = |d: f32| rf(body.left - d, body.top - d, body.right + d, body.bottom + d);
+    // The dark stroke just outside, the white one just inside the widget's edge.
+    let dark_w = 1.0 * s;
+    if let Some(sh) = g.glass_shape(grow(dark_w / 2.0), RADIUS * s + dark_w / 2.0) {
+        rt.DrawGeometry(&sh, &brush, dark_w, None);
+    }
+    let w = OUTLINE_W * s;
+    if let Some(sh) = g.glass_shape(grow(-w / 2.0), RADIUS * s - w / 2.0) {
+        brush.SetColor(&col(1.0, 1.0, 1.0, OUTLINE_A));
+        rt.DrawGeometry(&sh, &brush, w, None);
     }
 }
 
@@ -373,7 +503,10 @@ impl Desk {
         Ok(Desk {
             gfx: crate::ui::dialog::shared_gfx()?,
             pal: *pal,
+            dark_pal: dark_of(pal),
+            style: WidgetStyle::Default,
             mons: Vec::new(),
+            full: Vec::new(),
             items: Vec::new(),
             data: Data::default(),
             visible: false,
@@ -382,6 +515,9 @@ impl Desk {
             fade: None,
             raised: false,
             timer: None,
+            wall: None,
+            wall_key: String::new(),
+            outline: None,
         })
     }
 
@@ -401,7 +537,7 @@ impl Desk {
 
     fn target(&self, i: usize) -> (i32, i32) {
         let (m, col, row) = self.items[i].at;
-        origin(&self.mons[m], col, row)
+        place(&self.mons[m], col, row, self.items[i].span())
     }
 
     /// The widget takes its monitor's scale (fonts and size; drawn again).
@@ -421,7 +557,7 @@ impl Desk {
         let w = &mut self.items[i];
         (w.x, w.y) = (x, y);
         let (sz, m) = (unit(w.s).0, (MARGIN * w.s).ceil() as i32);
-        w.host.place(x, y, sz, sz, RADIUS * w.s, false);
+        w.host.place(x, y, width(w.s, w.span()), sz, RADIUS * w.s, false);
         unsafe {
             let _ = SetWindowPos(w.fg, None, x - m, y - m, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -445,9 +581,13 @@ impl Desk {
 
     /// Draw widget `i` if its picture changed and it can be seen.
     fn draw(&mut self, i: usize, cover: Option<RECT>) {
-        let Desk { gfx, pal, data, items, tone, .. } = self;
+        let glass = self.glass_now();
+        let Desk { gfx, pal, dark_pal, style, data, items, tone, .. } = self;
         let w = &mut items[i];
-        let look = pal.look_key() ^ ((tone.to_bits() as u64) << 32) ^ w.s.to_bits() as u64;
+        let drag = w.dragged();
+        // The wallpaper's colour only matters to the looks that take it.
+        let wall = if matches!(style, WidgetStyle::Clear | WidgetStyle::Tinted) || *tone > 0.0 { w.wall } else { WALL_UNKNOWN };
+        let look = pal.look_key() ^ ((tone.to_bits() as u64) << 32) ^ w.s.to_bits() as u64 ^ look::key(*style, wall, glass, drag).rotate_left(13) ^ (w.span() as u64) << 61;
         let key = sig(w.kind, data, look);
         if w.sig == Some(key) {
             return;
@@ -456,19 +596,22 @@ impl Desk {
         if w.sig.is_some() && cover.is_some_and(|c| c.left <= b.left && c.top <= b.top && c.right >= b.right && c.bottom >= b.bottom) {
             return;
         }
-        let (s, sz) = (w.s, unit(w.s).0 as f32);
+        let (s, sz, wd) = (w.s, unit(w.s).0 as f32, width(w.s, w.span()) as f32);
         let m = (MARGIN * s).ceil();
-        let side = (sz + 2.0 * m) as i32;
-        if w.surf.resize(side, side).is_err() {
+        if w.surf.resize((wd + 2.0 * m) as i32, (sz + 2.0 * m) as i32).is_err() {
             return;
         }
         let rt: ID2D1RenderTarget = (*w.surf.rt).clone();
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            let body = rf(m, m, m + sz, m + sz);
-            draw_glass_as(Glass::Regular, gfx, &rt, body, RADIUS * s, s, pal, pal.menu_glass, true);
-            draw::widget(gfx, &rt, &w.fonts, pal, s, w.kind, data, *tone, body);
+            let body = rf(m, m, m + wd, m + sz);
+            let lk = look::look(pal, dark_pal, *style, *tone, wall, glass, drag);
+            // The chrome (rim, contour, shadow) of the glass the window shows.
+            let gp = if glass.dark && !pal.dark { &*dark_pal } else { &*pal };
+            let (kind, tint) = if glass.clear { (Glass::Clear, gp.glass) } else { (Glass::Regular, gp.menu_glass) };
+            draw_glass_as(kind, gfx, &rt, body, RADIUS * s, s, gp, tint, true);
+            draw::widget(gfx, &rt, &w.fonts, pal, s, w.kind, w.size, data, &lk, body);
             let _ = rt.EndDraw(None, None);
         }
         w.surf.present(w.fg, w.x - m as i32, w.y - m as i32, 255);
@@ -515,6 +658,8 @@ impl Desk {
             if t >= 1.0 {
                 self.tone = to;
                 self.fade = None;
+                // Arrived at the dimmed look: its glass.
+                self.sync_glass();
             } else {
                 more = true;
             }
@@ -551,6 +696,64 @@ impl Desk {
         } else {
             self.fade = Some((self.tone, Instant::now()));
             self.animate();
+        }
+        // Leaving the dimmed look (or jumping to it): the glass of where it goes.
+        self.sync_glass();
+    }
+
+    /// The glass the widgets' windows should show now: the dimmed look's once a fade has
+    /// arrived there, the style's otherwise (switched while the strong plate covers it).
+    fn glass_now(&self) -> look::Glass {
+        look::glass(&self.pal, self.style, self.tone >= 1.0 && self.fade.is_none())
+    }
+
+    /// Give every widget's window the glass `glass_now` asks for (only where it changed).
+    fn sync_glass(&mut self) {
+        let g = self.glass_now();
+        for w in self.items.iter_mut() {
+            if w.glass != Some(g) {
+                w.host.set_look(g.look());
+                w.host.set_dark(g.dark);
+                w.glass = Some(g);
+                w.sig = None;
+            }
+        }
+    }
+
+    /// The wallpaper's colour under widget `i`'s cell.
+    fn retint(&mut self, i: usize) {
+        let (m, _, _) = self.items[i].at;
+        let (x, y) = self.target(i);
+        let (sz, wd) = (unit(self.mons[m].s).0, width(self.mons[m].s, self.items[i].span()));
+        let full = self.full.get(m).copied().unwrap_or(self.mons[m].area);
+        let r = RECT { left: x, top: y, right: x + wd, bottom: y + sz };
+        self.items[i].wall = self.wall.as_ref().map(|wl| wl.under(full, r)).unwrap_or(WALL_UNKNOWN);
+    }
+
+    /// A finished wallpaper decode: every widget takes its colour (and is drawn if it changed).
+    fn take_wall(&mut self) {
+        let Some((key, wall)) = tint::take() else { return };
+        if key != self.wall_key {
+            return;
+        }
+        self.wall = Some(wall);
+        for i in 0..self.items.len() {
+            self.retint(i);
+        }
+        self.refresh();
+    }
+
+    /// Decode the wallpaper if it is not the one decoded last (never while hidden).
+    fn want_wall(&mut self) {
+        self.take_wall();
+        let Some(w) = self.items.first() else { return };
+        if !self.visible {
+            return;
+        }
+        let req = tint::Request::current();
+        if req.key != self.wall_key {
+            self.wall_key = req.key.clone();
+            tint::spawn(req, w.fg);
         }
     }
 
@@ -614,6 +817,8 @@ impl Desk {
                     // The content window is owned by the glass: it stays right above it.
                     let _ = SetWindowPos(w.host.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
                 }
+                // Shell mode: Aroot's desktop goes back under them.
+                crate::ui::desktop::sink();
             }
         }
         self.raised = raise;
@@ -631,6 +836,8 @@ impl Desk {
                 self.front = f;
             }
             self.tone = if self.front { 0.0 } else { 1.0 };
+            self.fade = None;
+            self.sync_glass();
             for i in 0..self.items.len() {
                 // Whatever was missed while hidden: drawn before it shows, covered or not.
                 self.items[i].sig = None;
@@ -638,6 +845,7 @@ impl Desk {
             }
             // New windows go under the others; a relayout during Show Desktop leaves them up.
             self.layer(self.raised);
+            self.want_wall();
             for w in &self.items {
                 unsafe {
                     let _ = ShowWindow(w.host.hwnd, SW_SHOWNOACTIVATE);
@@ -651,12 +859,18 @@ impl Desk {
             self.tone = if self.front { 0.0 } else { 1.0 };
             for i in 0..self.items.len() {
                 let w = &mut self.items[i];
+                let dragged = w.dragged();
                 let moving = w.slide.take().is_some() | w.drag.take().is_some();
+                if dragged {
+                    w.host.set_opacity(1.0);
+                    w.sig = None;
+                }
                 if moving {
                     let (x, y) = self.target(i);
                     self.move_to(i, x, y);
                 }
             }
+            self.hide_outline();
             for w in &self.items {
                 unsafe {
                     let _ = ShowWindow(w.fg, SW_HIDE);
@@ -672,7 +886,10 @@ impl Desk {
     /// The widgets config.ini lists, on the monitors there are.
     fn apply(&mut self, spec: Spec) {
         self.pal = *spec.pal;
+        self.dark_pal = dark_of(spec.pal);
+        self.style = spec.style;
         self.mons = spec.mons;
+        self.full = self.mons.iter().map(|m| tint::monitor_rect(m.area)).collect();
         self.data.events = spec.events;
         self.data.now = now();
         self.data.battery = read_battery();
@@ -687,7 +904,10 @@ impl Desk {
         }
         for it in spec.items {
             match self.items.iter_mut().find(|w| w.kind == it.kind) {
-                Some(w) => w.want = *it,
+                Some(w) => {
+                    w.want = *it;
+                    w.size = it.size;
+                }
                 None => match unsafe { create(&self.gfx, &self.pal, spec.bd, *it) } {
                     Ok(w) => self.items.push(w),
                     Err(e) => log(&format!("widget {}: cannot create the window: {e}", it.kind.key())),
@@ -698,19 +918,24 @@ impl Desk {
         self.items.sort_by_key(|w| spec.items.iter().position(|it| it.kind == w.kind));
         let wants: Vec<DeskItem> = self.items.iter().map(|w| w.want).collect();
         let cells = resolve(&wants, &self.mons);
-        let dark = self.pal.dark;
         for (i, at) in cells.into_iter().enumerate() {
             let w = &mut self.items[i];
             w.at = at;
-            w.host.set_dark(dark);
+            if w.dragged() {
+                w.host.set_opacity(1.0);
+            }
             w.slide = None;
             w.drag = None;
-            // The look may be new (Reload, a setting): drawn again.
+            // The look may be new (Reload, a setting, the style): drawn again.
             w.sig = None;
+            w.glass = None;
             self.fit(i);
+            self.retint(i);
             let (x, y) = self.target(i);
             self.move_to(i, x, y);
         }
+        self.hide_outline();
+        self.sync_glass();
         if spec.visible {
             // As if hidden (new windows are): `show` draws, orders and shows every one.
             self.visible = false;
@@ -740,12 +965,105 @@ impl Desk {
         let w = &mut self.items[i];
         let Some(d) = &mut w.drag else { return };
         let (dx, dy) = (p.x - d.px, p.y - d.py);
+        let mut start = false;
         if !d.moved && dx.abs().max(dy.abs()) as f32 > 4.0 * w.s {
             d.moved = true;
+            start = true;
         }
-        if d.moved {
-            let (x, y) = (d.ox + dx, d.oy + dy);
-            self.move_to(i, x, y);
+        if !d.moved {
+            return;
+        }
+        let (x, y) = (d.ox + dx, d.oy + dy);
+        self.move_to(i, x, y);
+        if start {
+            self.lift(i);
+        }
+        // The outline goes to the cell it would land in (drawn again only when that changes).
+        let cell = self.cell_under(i);
+        self.show_outline(i, cell);
+    }
+
+    /// A drag began: the widget turns see-through and goes above the other widgets.
+    fn lift(&mut self, i: usize) {
+        self.items[i].host.set_opacity(DRAG_OPACITY);
+        self.draw(i, None);
+        if !self.raised {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            for (j, w) in self.items.iter().enumerate() {
+                if j != i {
+                    unsafe {
+                        let _ = SetWindowPos(w.host.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
+                    }
+                }
+            }
+            crate::ui::desktop::sink();
+        }
+    }
+
+    /// The place widget `i` would land in: the nearest one of the monitor under its middle
+    /// (for a medium widget, its right-hand cell nearest to its right half).
+    fn cell_under(&self, i: usize) -> Cell {
+        let w = &self.items[i];
+        let b = w.body();
+        let (cx, cy) = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+        let dist = |m: &Mon| {
+            let dx = (m.area.left - cx).max(cx - m.area.right).max(0) as i64;
+            let dy = (m.area.top - cy).max(cy - m.area.bottom).max(0) as i64;
+            dx * dx + dy * dy
+        };
+        let m = (0..self.mons.len()).min_by_key(|&k| dist(&self.mons[k])).unwrap_or(0);
+        let half = unit(self.mons[m].s).0 / 2;
+        let (col, row) = nearest(&self.mons[m], b.right - half, cy);
+        let (col, row) = clamp_to(&self.mons[m], col, row, w.span());
+        (m, col, row)
+    }
+
+    /// The outline at `cell`, right under the dragged widget `i` (made the first time).
+    fn show_outline(&mut self, i: usize, cell: Cell) {
+        let mon = self.mons[cell.0];
+        let key = (cell, mon.s.to_bits() ^ (self.items[i].span() as u32) << 30);
+        if self.outline.as_ref().is_some_and(|o| o.at == Some(key)) {
+            return;
+        }
+        if self.outline.is_none() {
+            match unsafe { create_outline(&self.gfx) } {
+                Ok(o) => self.outline = Some(o),
+                Err(e) => {
+                    log(&format!("widgets: cannot create the outline: {e}"));
+                    return;
+                }
+            }
+        }
+        let (below, span) = (self.items[i].host.hwnd, self.items[i].span());
+        let Desk { gfx, outline, .. } = self;
+        let Some(o) = outline.as_mut() else { return };
+        let (sz, s, wd) = (unit(mon.s).0, mon.s, width(mon.s, span));
+        let pad = (OUTLINE_PAD * s).ceil() as i32;
+        if o.surf.resize(wd + 2 * pad, sz + 2 * pad).is_err() {
+            return;
+        }
+        let rt: ID2D1RenderTarget = (*o.surf.rt).clone();
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            draw_outline(gfx, &rt, rf(pad as f32, pad as f32, (pad + wd) as f32, (pad + sz) as f32), s);
+            let _ = rt.EndDraw(None, None);
+        }
+        let (x, y) = place(&mon, cell.1, cell.2, span);
+        o.surf.present(o.hwnd, x - pad, y - pad, 255);
+        unsafe {
+            let _ = SetWindowPos(o.hwnd, Some(below), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        o.at = Some(key);
+    }
+
+    fn hide_outline(&mut self) {
+        if let Some(o) = self.outline.as_mut() {
+            if o.at.take().is_some() {
+                unsafe {
+                    let _ = ShowWindow(o.hwnd, SW_HIDE);
+                }
+            }
         }
     }
 
@@ -764,31 +1082,38 @@ impl Desk {
         }
     }
 
-    /// Widget `i` was let go: into the nearest cell of the monitor it is over. A widget
-    /// already there takes the cell this one came from.
+    /// Widget `i` was let go: into the nearest place of the monitor it is over. A widget
+    /// already there takes the place this one came from if it fits there (same size), else the
+    /// first free place.
     fn drop_at(&mut self, i: usize) {
-        let b = self.items[i].body();
-        let (cx, cy) = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
-        let dist = |m: &Mon| {
-            let dx = (m.area.left - cx).max(cx - m.area.right).max(0) as i64;
-            let dy = (m.area.top - cy).max(cy - m.area.bottom).max(0) as i64;
-            dx * dx + dy * dy
-        };
-        let m = (0..self.mons.len()).min_by_key(|&k| dist(&self.mons[k])).unwrap_or(0);
-        let (col, row) = nearest(&self.mons[m], cx, cy);
-        let (old, new) = (self.items[i].at, (m, col, row));
-        let other = (0..self.items.len()).find(|&j| j != i && self.items[j].at == new);
+        // Solid again at once (macOS: within two frames), the outline goes.
+        self.items[i].host.set_opacity(1.0);
+        self.hide_outline();
+        let (old, new) = (self.items[i].at, self.cell_under(i));
         self.items[i].at = new;
-        if let Some(j) = other {
-            self.items[j].at = old;
+        let mut moved = vec![i];
+        let hit: Vec<usize> = (0..self.items.len()).filter(|&j| j != i && overlaps(self.items[j].spot(), self.items[i].spot())).collect();
+        for j in hit {
+            let span = self.items[j].span();
+            let taken: Vec<Spot> = (0..self.items.len()).filter(|&k| k != j).map(|k| self.items[k].spot()).collect();
+            let m = &self.mons[old.0];
+            let (col, row) = clamp_to(m, old.1, old.2, span);
+            let back = (old.0, col, row);
+            let to = if !taken.iter().any(|t| overlaps((back, span), *t)) { Some(back) } else { free(old.0, span, &taken, &self.mons).or_else(|| free(self.items[j].at.0, span, &taken, &self.mons)) };
+            if let Some(c) = to {
+                self.items[j].at = c;
+                moved.push(j);
+            }
         }
         let still = crate::ui::appearance::reduce_motion();
-        for k in [Some(i), other].into_iter().flatten() {
+        for k in moved {
             let w = &mut self.items[k];
-            w.want = DeskItem { kind: w.kind, mon: w.at.0 as u8, col: w.at.1 as u16, row: w.at.2 as u16 };
+            w.want = DeskItem { kind: w.kind, mon: w.at.0 as u8, col: w.at.1 as u16, row: w.at.2 as u16, size: w.size };
             let from = (w.x, w.y);
-            // Another monitor may have another scale: redrawn at it, where it is.
+            // Another monitor may have another scale: redrawn at it, where it is (and in the
+            // wallpaper's colour of its new cell).
             self.fit(k);
+            self.retint(k);
             self.draw(k, None);
             let to = self.target(k);
             if still || from == to {
@@ -830,6 +1155,11 @@ pub fn close() {
         d.stop_timer();
         for w in d.items.drain(..) {
             w.destroy();
+        }
+        if let Some(o) = d.outline.take() {
+            unsafe {
+                let _ = DestroyWindow(o.hwnd);
+            }
         }
     }
 }
@@ -898,14 +1228,23 @@ pub fn refresh() {
     with(|d| d.refresh());
 }
 
+/// The wallpaper (or how it is fitted, or the desktop colour) may have changed: decoded again
+/// if it did (the Tinted style and the dimmed look take its colour).
+pub fn wallpaper() {
+    with(|d| d.want_wall());
+}
+
 /// Theme, accent, transparency or contrast changed.
 pub fn set_palette(pal: &Palette) {
     with(|d| {
         d.pal = *pal;
+        d.dark_pal = dark_of(pal);
         for w in d.items.iter_mut() {
-            w.host.set_dark(pal.dark);
+            // The glass tint may have changed too: every window is given its glass again.
+            w.glass = None;
             w.sig = None;
         }
+        d.sync_glass();
         if d.visible {
             for i in 0..d.items.len() {
                 d.draw(i, None);
@@ -923,6 +1262,11 @@ pub fn recover(bd: Option<&Backdrop>) {
             d.move_to(i, x, y);
         }
     });
+}
+
+/// Every widget's body on screen (the shell-mode desktop keeps its icons out of them).
+pub fn rects() -> Vec<RECT> {
+    with(|d| d.items.iter().map(|w| w.body()).collect()).unwrap_or_default()
 }
 
 /// Every widget's cell, for config.ini (after a drag).
@@ -948,6 +1292,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLOSE => return LRESULT(0),
         WM_TIMER if wp.0 == TIMER_ANIM => {
             with(|d| d.tick());
+            return LRESULT(0);
+        }
+        tint::WM_APP_WALL => {
+            with(|d| d.take_wall());
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -1036,7 +1384,7 @@ mod tests {
     #[test]
     fn widgets_never_share_a_cell_and_stay_on_a_monitor() {
         let mons = [mon(1920, 1080, 1.0), mon(1280, 720, 1.0)];
-        let it = |kind, m, col, row| DeskItem { kind, mon: m, col, row };
+        let it = |kind, m, col, row| DeskItem { kind, mon: m, col, row, size: DeskSize::Small };
         let wants = [
             it(DeskKind::Clock, 0, 0, 0),
             it(DeskKind::Calendar, 0, 0, 0), // taken: the next free cell
@@ -1052,6 +1400,35 @@ mod tests {
         // A new widget goes under the last one of the first column.
         assert_eq!(free_cell(&wants[..2], &mons), (0, 2));
         assert_eq!(free_cell(&[], &mons), (0, 0));
+    }
+
+    #[test]
+    fn medium_widgets_take_two_cells() {
+        let mons = [mon(1920, 1080, 1.0)];
+        let m = &mons[0];
+        let it = |kind, col, row, size| DeskItem { kind, mon: 0, col, row, size };
+        // Its cell is the right-hand one; it reaches one column further left.
+        assert_eq!(place(m, 0, 0, 2), origin(m, 1, 0));
+        assert_eq!(width(1.0, 2), 344);
+        assert_eq!(width(2.0, 2), 688);
+        let wants = [
+            it(DeskKind::Batteries, 0, 0, DeskSize::Medium),
+            // Wants a cell the medium one covers: the next free place.
+            it(DeskKind::Clock, 1, 0, DeskSize::Small),
+            // A medium one at the left edge is moved in so both its cells fit.
+            it(DeskKind::Calendar, 40, 1, DeskSize::Medium),
+        ];
+        let cells = resolve(&wants, &mons);
+        assert_eq!(cells[0], (0, 0, 0));
+        assert_eq!(cells[1], (0, 0, 1));
+        let (cols, _) = grid(m);
+        assert_eq!(cells[2], (0, cols - 2, 1));
+        // A medium widget looking for room skips a column with no room next to it.
+        let taken = [((0, 1, 0), 1)];
+        assert_eq!(free(0, 2, &taken, &mons), Some((0, 0, 1)));
+        // A small widget added goes under the medium one.
+        assert_eq!(free_cell(&wants[..1], &mons), (0, 1));
+        assert!(overlaps(((0, 0, 0), 2), ((0, 1, 0), 1)) && !overlaps(((0, 0, 0), 2), ((0, 2, 0), 1)) && !overlaps(((0, 0, 0), 2), ((0, 1, 1), 1)));
     }
 
     #[test]

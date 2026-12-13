@@ -354,6 +354,47 @@ const SLOW_QUIET: Duration = Duration::from_millis(1500);
 /// 4 frames per second while nothing under the glass changes (100 ns units).
 const SLOW: i64 = 2_500_000;
 
+/// Whether the session should run at the slow rate after a frame: `any` (a glass rendered)
+/// goes back to full rate at once; else slow once `SLOW_AFTER` misses and `quiet` (since the
+/// last hit) reach `SLOW_QUIET`, and slow stays slow until a hit.
+fn slow_next(any: bool, slow: bool, misses: u32, quiet: Duration) -> bool {
+    !any && (slow || (misses >= SLOW_AFTER && quiet >= SLOW_QUIET))
+}
+
+/// Changed rectangles that cover (nearly) the whole `w` x `h` monitor (DWM reports the full
+/// monitor every frame while e.g. Windows Terminal animates a spinner): they say nothing about
+/// what is under the glass, so the glass compares a fingerprint instead (`Engine::print`).
+/// Overlaps count twice: a false "wide" only costs a fingerprint, never a missed change.
+fn wide(dirty: &[RECT], w: i32, h: i32) -> bool {
+    let area: i64 = dirty
+        .iter()
+        .map(|d| {
+            let (x0, y0, x1, y1) = (d.left.max(0), d.top.max(0), d.right.min(w), d.bottom.min(h));
+            (x1 - x0).max(0) as i64 * (y1 - y0).max(0) as i64
+        })
+        .sum();
+    w > 0 && h > 0 && area * 10 >= w as i64 * h as i64 * 9
+}
+
+/// Most texels read back per fingerprint (4 bytes each).
+const PRINT_TEXELS: u32 = 2048;
+
+/// The mip level a glass's fingerprint reads from a `w` x `h` copy: the finest of 2..=6 (each
+/// texel the average of a 4..64 px square) with at most `PRINT_TEXELS` texels, and never past
+/// the last level of the texture.
+fn print_level(w: u32, h: u32) -> u32 {
+    let last = 31 - w.max(h).max(1).leading_zeros();
+    (2..=6u32).find(|k| (w >> k) * (h >> k) <= PRINT_TEXELS).unwrap_or(6).min(last)
+}
+
+/// FNV-1a 64 over bytes (continues `h`).
+fn fnv_bytes(mut h: u64, b: &[u8]) -> u64 {
+    for &x in b {
+        h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
 impl Cap {
     /// End the session only (rate switch, test freeze): the held frame stays usable.
     fn stop(&mut self) {
@@ -457,6 +498,9 @@ struct Surf {
     /// Size of the region copied last time: it only grows (until it is far too big), so glass
     /// that resizes every frame (dock magnification, a panel opening) keeps its textures.
     region: (u32, u32),
+    /// Fingerprint (`Engine::print`) of what the last render sampled, when that render came
+    /// from a full-monitor dirty frame; any other render clears it.
+    print: Option<u64>,
 }
 
 impl Surf {
@@ -496,8 +540,22 @@ struct Engine {
     /// `record` is on: our windows stay visible to capture (new ones too) and the glass keeps
     /// the frame it had.
     recording: bool,
-    /// Diagnostics: frames, renders, last report time, a sample of dirty rects.
-    stats: (u32, u32, Option<std::time::Instant>, String),
+    /// Diagnostics (`AROOT_DEBUG=1` "liquid stats" line).
+    stats: Stats,
+    /// CPU-readable texture for fingerprints (grows only; a few KB).
+    probe: Option<(ID3D11Texture2D, u32, u32)>,
+}
+
+/// Capture frames, renders, full-monitor dirty frames and renders skipped there because the
+/// fingerprint was unchanged, since the last report (`at`); a sample of dirty rects.
+#[derive(Default)]
+struct Stats {
+    frames: u32,
+    renders: u32,
+    wide: u32,
+    same: u32,
+    at: Option<Instant>,
+    dirty: String,
 }
 
 thread_local! {
@@ -890,7 +948,8 @@ impl Engine {
             failed: false,
             hold: false,
             recording: false,
-            stats: (0, 0, None, String::new()),
+            stats: Stats::default(),
+            probe: None,
         })
     }
 
@@ -949,6 +1008,7 @@ impl Engine {
                     owned: Vec::new(),
                     view: None,
                     region: (0, 0),
+                    print: None,
                 });
                 self.exclude(hwnd);
                 self.surfs.len() - 1
@@ -1245,17 +1305,22 @@ impl Engine {
             })
             .collect();
         if crate::util::debug() {
-            self.stats.3 = format!("{:?} own {:?}", dirty.iter().take(3).map(|d| (d.left, d.top, d.right, d.bottom)).collect::<Vec<_>>(), own.iter().map(|d| (d.left, d.top, d.right, d.bottom)).collect::<Vec<_>>());
+            self.stats.dirty = format!("{:?} own {:?}", dirty.iter().take(3).map(|d| (d.left, d.top, d.right, d.bottom)).collect::<Vec<_>>(), own.iter().map(|d| (d.left, d.top, d.right, d.bottom)).collect::<Vec<_>>());
         }
         dirty.retain(|d| !own.iter().any(|o| d.left >= o.left && d.top >= o.top && d.right <= o.right && d.bottom <= o.bottom));
-        self.stats.0 += 1;
+        // No rectangles, or (nearly) the whole monitor: the glass compares fingerprints.
+        let size = self.caps[ci].size;
+        let wide = full || wide(&dirty, size.Width, size.Height);
+        self.stats.frames += 1;
+        self.stats.wide += wide as u32;
         let now = std::time::Instant::now();
-        match self.stats.2 {
+        match self.stats.at {
             Some(t) if now.duration_since(t).as_secs() >= 5 && crate::util::debug() => {
-                crate::util::log(&format!("liquid stats: {} frames, {} renders in 5 s; last dirty {}", self.stats.0, self.stats.1, self.stats.3));
-                self.stats = (0, 0, Some(now), String::new());
+                let s = &self.stats;
+                crate::util::log(&format!("liquid stats: {} frames ({} full-screen dirty), {} renders, {} unchanged skipped in 5 s; last dirty {}", s.frames, s.wide, s.renders, s.same, s.dirty));
+                self.stats = Stats { at: Some(now), ..Stats::default() };
             }
-            None => self.stats.2 = Some(now),
+            None => self.stats.at = Some(now),
             _ => {}
         }
         // The first live frame (none held, or only the still of a released capture).
@@ -1282,7 +1347,8 @@ impl Engine {
             if s.mon != Some(mon) || s.opacity <= 0.0 {
                 continue;
             }
-            let hit = s.stale || first || full || s.surface.is_none() || dirty.iter().any(|d| d.left < s.need.right && d.right > s.need.left && d.top < s.need.bottom && d.bottom > s.need.top);
+            let must = s.stale || first || s.surface.is_none();
+            let hit = must || wide || dirty.iter().any(|d| d.left < s.need.right && d.right > s.need.left && d.top < s.need.bottom && d.bottom > s.need.top);
             // A hidden window (menus, the panel and the preview hide at a small opacity) needs no
             // render and must not hold the capture at full rate: only marked, and rendered before
             // it is seen again.
@@ -1293,9 +1359,20 @@ impl Engine {
                 continue;
             }
             visible = true;
-            if hit {
-                any = true;
-                self.render(i);
+            if !hit {
+                continue;
+            }
+            // Wide dirty: render only when the pixels this glass samples changed. A skip counts
+            // as a miss below, so the slow rate still comes.
+            let print = if wide && !self.freeze { unsafe { self.print(ci, i) } } else { None };
+            if !must && print.is_some() && print == self.surfs[i].print {
+                self.stats.same += 1;
+                continue;
+            }
+            any = true;
+            self.render(i);
+            if self.surfs[i].fails == 0 {
+                self.surfs[i].print = print;
             }
         }
         if !visible && !self.freeze {
@@ -1317,7 +1394,7 @@ impl Engine {
             c.misses = c.misses.saturating_add(1);
         }
         // Once slow, slow until a change reaches glass (a new session resets `last_hit`).
-        let slow = !any && (c.slow || (c.misses >= SLOW_AFTER && now.duration_since(c.last_hit) >= SLOW_QUIET));
+        let slow = slow_next(any, c.slow, c.misses, now.duration_since(c.last_hit));
         if slow != c.slow && !self.freeze && c.session.is_some() {
             // A new session at the other rate (its first frame is a full one).
             c.slow = slow;
@@ -1332,7 +1409,9 @@ impl Engine {
         if self.failed || self.surfs[i].opacity <= 0.0 || self.surfs[i].fails >= FAIL_MAX {
             return;
         }
-        self.stats.1 += 1;
+        self.stats.renders += 1;
+        // Whatever this render samples, the stored fingerprint no longer describes it.
+        self.surfs[i].print = None;
         match crate::ui::motion::prof_phase(crate::ui::motion::PH_LIQUID, || unsafe { self.render_inner(i) }) {
             Ok(()) => {
                 let s = &mut self.surfs[i];
@@ -1361,6 +1440,69 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Fingerprint of the pixels glass `i` samples in the held frame of capture `ci`: its `need`
+    /// area (kept inside the frame) copied into its own `src`, mipmapped, and mip `print_level`
+    /// (at most `PRINT_TEXELS` texels, each the average of a 4..64 px square) read back and
+    /// hashed with that area. A partial last row/column of squares is left out. `None` when it
+    /// can't be taken (no `src` yet, area off screen, readback failed): the caller renders.
+    /// The read waits for the GPU's copy (a few KB); only used for full-monitor dirty frames.
+    unsafe fn print(&mut self, ci: usize, i: usize) -> Option<u64> {
+        let (_, ftex) = self.caps[ci].frame.clone()?;
+        let mut fd = D3D11_TEXTURE2D_DESC::default();
+        ftex.GetDesc(&mut fd);
+        let size = self.caps[ci].size;
+        let (mw, mh) = ((size.Width.max(1) as u32).min(fd.Width) as i32, (size.Height.max(1) as u32).min(fd.Height) as i32);
+        let n = self.surfs[i].need;
+        let (x0, y0, x1, y1) = (n.left.max(0), n.top.max(0), n.right.min(mw), n.bottom.min(mh));
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let src = self.surfs[i].src.as_ref()?;
+        let k = print_level(src.w, src.h);
+        let (pw, ph) = (bw >> k, bh >> k);
+        if src.mips <= k || bw > src.w || bh > src.h || pw == 0 || ph == 0 {
+            return None;
+        }
+        if !matches!(self.probe, Some((_, w, h)) if w >= pw && h >= ph) {
+            let (w, h) = self.probe.as_ref().map_or((pw, ph), |p| (p.1.max(pw), p.2.max(ph)));
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: FORMAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            self.device.CreateTexture2D(&desc, None, Some(&mut t)).ok()?;
+            self.probe = Some((t?, w, h));
+        }
+        let probe = &self.probe.as_ref()?.0;
+        let ctx = &self.ctx;
+        let bx = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 };
+        ctx.CopySubresourceRegion(&src.tex, 0, 0, 0, 0, &ftex, 0, Some(&bx));
+        ctx.GenerateMips(&src.srv);
+        let pb = D3D11_BOX { left: 0, top: 0, front: 0, right: pw, bottom: ph, back: 1 };
+        ctx.CopySubresourceRegion(probe, 0, 0, 0, 0, &src.tex, k, Some(&pb));
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(probe, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
+        let mut h = 0xcbf2_9ce4_8422_2325;
+        for v in [x0, y0, x1, y1] {
+            h = fnv_bytes(h, &v.to_le_bytes());
+        }
+        for y in 0..ph as usize {
+            let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), pw as usize * 4);
+            h = fnv_bytes(h, row);
+        }
+        ctx.Unmap(probe, 0);
+        Some(h)
     }
 
     unsafe fn render_inner(&mut self, i: usize) -> Result<()> {
@@ -1408,7 +1550,8 @@ impl Engine {
         let dev = self.device.clone();
         let ctx = self.ctx.clone();
         let surf = &mut self.surfs[i];
-        let mips = level + 1;
+        // Mips down to the fingerprint's level too (`print`; under 0.4% more memory).
+        let mips = level.max(print_level(cw, ch)) + 1;
         // Error context, formatted only when something failed.
         fn at(what: &str) -> impl Fn(Error) -> Error + '_ {
             move |e: Error| Error::new(e.code(), format!("{what}: {}", e.message()))
@@ -1550,10 +1693,70 @@ impl Engine {
 /// Frames received and renders done since the last call.
 pub fn take_stats() -> (u32, u32) {
     with(|e| {
-        let r = (e.stats.0, e.stats.1);
-        e.stats.0 = 0;
-        e.stats.1 = 0;
+        let r = (e.stats.frames, e.stats.renders);
+        e.stats.frames = 0;
+        e.stats.renders = 0;
         r
     })
     .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn wide_dirty() {
+        // The measured case: the whole 2560x1600 monitor every frame.
+        assert!(wide(&[r(0, 0, 2560, 1600)], 2560, 1600));
+        // Two halves, and one rect hanging off screen (clipped).
+        assert!(wide(&[r(0, 0, 2560, 800), r(0, 800, 2560, 1600)], 2560, 1600));
+        assert!(wide(&[r(-100, -100, 3000, 1500)], 2560, 1600));
+        // A spinner, a window, 80% of the screen: precise enough to test per glass.
+        assert!(!wide(&[r(100, 100, 120, 120)], 2560, 1600));
+        assert!(!wide(&[r(0, 0, 1280, 1600)], 2560, 1600));
+        assert!(!wide(&[r(0, 0, 2560, 1280)], 2560, 1600));
+        assert!(!wide(&[], 2560, 1600));
+        assert!(!wide(&[r(0, 0, 10, 10)], 0, 0));
+    }
+
+    #[test]
+    fn print_level_stays_small() {
+        for (w, h) in [(1792, 256), (2560, 128), (2560, 1600), (640, 448), (64, 64), (4096, 2304)] {
+            let k = print_level(w, h);
+            assert!((2..=6).contains(&k), "{w}x{h}: {k}");
+            assert!((w >> k) * (h >> k) <= PRINT_TEXELS || k == 6, "{w}x{h}: {k}");
+            // The finest level that fits.
+            assert!(k == 2 || (w >> (k - 1)) * (h >> (k - 1)) > PRINT_TEXELS, "{w}x{h}: {k}");
+        }
+        // A dock-size copy reads 16 px squares (about 1 800 texels, 7 KB).
+        assert_eq!(print_level(1792, 256), 4);
+        // Never past the texture's last mip level.
+        assert_eq!(print_level(3, 2), 1);
+        assert_eq!(print_level(1, 1), 0);
+    }
+
+    #[test]
+    fn slow_rate() {
+        let q = SLOW_QUIET;
+        // Busy elsewhere (or unchanged under wide dirty): slow after enough misses and quiet.
+        assert!(!slow_next(false, false, SLOW_AFTER - 1, q));
+        assert!(!slow_next(false, false, SLOW_AFTER, q - Duration::from_millis(1)));
+        assert!(slow_next(false, false, SLOW_AFTER, q));
+        // Stays slow until a render; a render goes back to full rate at once.
+        assert!(slow_next(false, true, 0, Duration::ZERO));
+        assert!(!slow_next(true, true, 100, q * 10));
+    }
+
+    #[test]
+    fn fnv_bytes_differs() {
+        let h = 0xcbf2_9ce4_8422_2325;
+        assert_eq!(fnv_bytes(h, &[]), h);
+        assert_ne!(fnv_bytes(h, &[1, 2, 3, 4]), fnv_bytes(h, &[1, 2, 3, 5]));
+        assert_eq!(fnv_bytes(fnv_bytes(h, &[1, 2]), &[3]), fnv_bytes(h, &[1, 2, 3]));
+    }
 }

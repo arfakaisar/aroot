@@ -1,5 +1,5 @@
-//! Outside-click watcher for a popup that never got the focus (a menu opened without it, the
-//! tray strip): no WA_INACTIVE will ever close it. There is no hook-free event for "a click in
+//! Outside-click watcher for a popup that never got the focus (a menu opened without it): no
+//! WA_INACTIVE will ever close it. There is no hook-free event for "a click in
 //! another window that is already in front", so a one-window timer polls while the popup is
 //! open: every `FAST` ms while the user is active, every `SLOW` ms once nothing was typed or
 //! moved for `IDLE` ms (a click needs the pointer to get there first, which brings it back to

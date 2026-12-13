@@ -44,11 +44,14 @@ on and the menu bar exists).
   `SMTO_ABORTIFHUNG`); `WM_COPYDATA` type 1 (icons) is also parsed, everything else only forwarded.
 - Icons are copied to pixels on arrival; exe names come from a Toolhelp snapshot (no process handle).
 - Shown in the menu bar: icons the user pinned, or that Windows shows on its taskbar (`IsPromoted` in
-  `HKCU\Control Panel\NotifyIconSettings`), unless the user took them out. The rest are in the ⌄ overflow
-  **strip** (`src/ui/traystrip.rs`): click = the app's click, a second click within the double-click time = its
-  double click (most tray apps open on that), right click = its own menu, Ctrl+click = pin; "…" opens the
-  *Show in Menu Bar* checklist. Icons with no callback message (only ever seen modified) are left out: a click
-  could never reach them.
+  `HKCU\Control Panel\NotifyIconSettings`), unless the user took them out. The rest (and shown icons that don't
+  fit) wait behind a « / » **chevron in the bar** (macOS 27, `src/ui/bar.rs`, replaces the old ⌄ strip under the
+  bar): « lays them out in the bar left of it, » folds them back into it (≈250 ms ease-out, they converge on the
+  chevron and fade in the second half; app menus give way while they are out). Click = the app's click, a second
+  click within the double-click time = its double click (most tray apps open on that), right click = its own
+  menu, Ctrl+click = pin; right click on the chevron opens the *Show in Menu Bar* checklist. They fold away when
+  another app comes to the front (not for the menu a right click opened) or after a double click. Icons with no
+  callback message (only ever seen modified) are left out: a click could never reach them.
 - Explorer restart: our window takes the first place back and re-broadcasts `TaskbarCreated` 2 s later (loop guard:
   our own broadcast is ignored for 4 s, by the app too).
 - Aroot's own `FindWindow("Shell_TrayWnd")` calls skip our window by PID (`shell.rs`).

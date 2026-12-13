@@ -389,7 +389,7 @@ impl Preview {
 /// on Win11 (or the window rect's): one screen pixel is one source pixel then; only a
 /// DPI-scaled app has a smaller source (scale by size / frame). Scaling by size / window rect
 /// stretched the copy ~2%, and clamping to the size cut the far edge.
-fn visible_source(h: HWND, sz: SIZE) -> RECT {
+pub(crate) fn visible_source(h: HWND, sz: SIZE) -> RECT {
     let full = RECT { left: 0, top: 0, right: sz.cx, bottom: sz.cy };
     unsafe {
         let (l, t, r, b) = if IsIconic(h).as_bool() {

@@ -200,6 +200,7 @@ impl Panel {
             radio_on: true,
             nets: vec![net("Home 5G", 92, true, true), net("LAPTOP-HOTSPOT 8128", 70, true, false), net("Warung Kopi Free WiFi", 45, false, false), net("IndiHome-7F21", 30, true, false)],
             scanning: false,
+            denied: false,
         };
         self.wifi_loaded = true;
         self.bt = Some(true);

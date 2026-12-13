@@ -260,7 +260,7 @@ impl Dlg {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn draw_card(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: &Card, ox: f32, oy: f32, verb: &str, icon: CardIcon, hits: &mut Vec<(Hit, D2D_RECT_F)>, ids: (u8, u8)) {
+    pub(super) unsafe fn draw_card(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: &Card, ox: f32, oy: f32, (cancel, verb): (&str, &str), icon: CardIcon, hits: &mut Vec<(Hit, D2D_RECT_F)>, ids: (u8, u8)) {
         let off = |r: D2D_RECT_F| rf(r.left + ox, r.top + oy, r.right + ox, r.bottom + oy);
         match icon {
             CardIcon::Glyph(g) => self.system_icon(rt, brush, off(c.icon), g),
@@ -275,7 +275,7 @@ impl Dlg {
             brush.SetColor(&self.pal.text);
             rt.DrawTextLayout(pt(ox + pad, (oy + y).round()), &t.layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         }
-        self.button(rt, brush, Hit::Btn(ids.0), off(c.b0), "Cancel", Look::Normal, hits);
+        self.button(rt, brush, Hit::Btn(ids.0), off(c.b0), cancel, Look::Normal, hits);
         self.button(rt, brush, Hit::Btn(ids.1), off(c.b1), verb, Look::Default, hits);
     }
 

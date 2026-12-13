@@ -43,12 +43,21 @@ pub(super) fn moving() -> bool {
 pub(super) static MIN_EVENT_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _hwnd: HWND, id_object: i32, _child: i32, _thread: u32, _time: u32) {
+    super::msgstats::event(match event {
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE => 0,
+        EVENT_SYSTEM_FOREGROUND => 2,
+        _ => 3,
+    });
     let ctrl = ctrl_hwnd();
     // Game mode: only what can end it (foreground, minimize) is posted; window list changes
     // are noted for one rescan afterwards. No flyouts, fill checks or desktop-switch reveals.
     let game = GAME.load(Ordering::Relaxed);
     if event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE {
         if game {
+            // The game window that keeps game mode on (own fullscreen detection) went away.
+            if event == EVENT_OBJECT_HIDE && crate::system::fullscreen::is_watched(_hwnd) {
+                let _ = PostMessageW(Some(ctrl), WM_APP_FULLSCREEN, WPARAM(0), LPARAM(0));
+            }
             return;
         }
         if id_object == OBJID_WINDOW.0 && _child == 0 && !_hwnd.is_invalid() {
@@ -121,6 +130,10 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
         let _ = PostMessageW(Some(ctrl), WM_APP_FOREGROUND, WPARAM(0), LPARAM(0));
     } else if id_object == OBJID_WINDOW.0 && game {
         RESCAN_PENDING.store(true, Ordering::Relaxed);
+        // The watched game window cloaked (another virtual desktop) or back: look again.
+        if crate::system::fullscreen::is_watched(_hwnd) {
+            let _ = PostMessageW(Some(ctrl), WM_APP_FULLSCREEN, WPARAM(0), LPARAM(0));
+        }
     } else if id_object == OBJID_WINDOW.0 {
         let _ = PostMessageW(Some(ctrl), WM_APP_RESCAN, WPARAM(0), LPARAM(0));
         if event == EVENT_OBJECT_UNCLOAKED {
@@ -133,6 +146,7 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
 /// LOCATIONCHANGE of the foreground process (hooked per process, out-of-context).
 /// Top-level windows only; coalesced so a window drag queues at most one message.
 pub(super) unsafe extern "system" fn loc_event(_h: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, child: i32, _thread: u32, _time: u32) {
+    super::msgstats::event(1);
     if id_object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() {
         return;
     }

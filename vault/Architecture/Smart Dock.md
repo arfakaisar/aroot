@@ -51,6 +51,10 @@ reference recording `references/dockrefpc.mp4` (MyDockFinder on this PC, 46 s, 1
   the Dock is hidden in every mode without the pill, and resting on the bottom edge brings it up over the app, as on
   macOS. Games (listed, D3D exclusive, any other window covering its monitor) still hide everything.
 - **Spotlight** opens on the display in use: the one the Dock visits, otherwise the pointer's.
+- **Mission Control** (`mission_hotkey`, default Ctrl+↑; Window › Mission Control; `aroot --mission`): the windows
+  of the display in use spread out as live DWM thumbnails over a dimmed, blurred wallpaper, with the Dock on top.
+  Same window list and game filter as the Dock, same thumbnail path as the previews
+  ([[ADR-019 Mission Control overlay]]).
 
 ## Efficiency
 - **No polling.** Window moves come from `EVENT_OBJECT_LOCATIONCHANGE`, hooked **only for the foreground

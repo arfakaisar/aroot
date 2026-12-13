@@ -21,7 +21,7 @@ use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 use crate::ui::icons::{self, IconLoader, Pixels};
 use crate::ui::lens::{self, Lens};
-use crate::ui::motion::{ease_in_out, smoothstep};
+use crate::ui::motion::{ease_in_out, ease_out, smoothstep};
 
 /// Posted to the dock window when background icon loads finished (call `collect_icons`).
 pub const WM_APP_ICONS: u32 = WM_APP + 30;
@@ -216,7 +216,11 @@ pub struct Geo {
     pub bg_h: f32,
     pub margin: f32,
     pub radius: f32,
+    /// Name label: capsule height (0.40 × the resting icon), its tail (0.07 × the magnified
+    /// icon) and the room from the tail's tip to the icon (0.19 × the resting icon), macOS 27.
     pub label_h: f32,
+    pub label_tail: f32,
+    pub label_gap: f32,
     pub ov_x: i32,
     pub ov_y: i32,
     pub ov_w: i32,
@@ -316,16 +320,10 @@ pub struct Dock {
     pub lens: Lens,
 }
 
-const SHOW_SECS: f32 = 0.34;
+/// Showing: a cubic ease-out with no overshoot, as measured on macOS 27 (≈170–200 ms, three
+/// even steps and a hard stop). Hiding keeps its gentler ease-in-out.
+const SHOW_SECS: f32 = 0.20;
 const HIDE_SECS: f32 = 0.24;
-
-/// Ease-out with a small overshoot: the dock pops up slightly past its rest line and settles.
-fn ease_out_back(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let c1 = 1.15;
-    let c3 = c1 + 1.0;
-    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
-}
 
 /// Everything in the palette that changes how a baked label looks.
 fn pal_key(pal: &Palette) -> u64 {
@@ -399,14 +397,14 @@ impl Dock {
 
     // ------------------------------------------------------------ slide away (smart hide)
 
-    /// Current slide value: 0 = fully shown, 1 = fully hidden (may dip below 0 on the overshoot).
+    /// Current slide value: 0 = fully shown, 1 = fully hidden.
     pub fn hide_value(&self) -> f32 {
         let Some(t0) = self.hide_start else { return self.hide_to };
         let showing = self.hide_to < self.hide_from;
         let dur = if showing { SHOW_SECS } else { HIDE_SECS };
         let t = t0.elapsed().as_secs_f32() / dur;
-        // Reduce Motion: no overshoot, just a plain ease.
-        let e = if showing && !crate::ui::appearance::reduce_motion() { ease_out_back(t) } else { ease_in_out(t) };
+        // Reduce Motion: the plain symmetric ease both ways (no fast start).
+        let e = if showing && !crate::ui::appearance::reduce_motion() { ease_out(t) } else { ease_in_out(t) };
         self.hide_from + (self.hide_to - self.hide_from) * e
     }
 
@@ -568,7 +566,6 @@ impl Dock {
             pad_bottom: (base * 0.10).round(),
             sep_w: (base * 0.28).round(),
             margin: (6.0 * s).round(),
-            label_h: (27.0 * s).round(),
             mon_w,
             ..Default::default()
         };
@@ -580,12 +577,13 @@ impl Dock {
         if base * (geo.mag - 1.0) * 2.6 > room {
             geo.mag = clampf(1.0 + room / (base * 2.6), 1.0, geo.mag);
         }
+        set_label_geo(&mut geo);
         let grow = base * (geo.mag - 1.0) * 3.4;
         // Wide enough for the hidden-dock trigger strip (a quarter of the screen) as well.
         let hot_w = (mon_w * 0.25).max(normal_w + 40.0 * s);
         let ov_w = (normal_w + grow + 200.0 * s).max(hot_w + 4.0).min(mon_w).ceil() as i32;
         let lift = (base * (geo.mag - 1.0)).max(base * 0.55);
-        let ov_h = (geo.margin + geo.bg_h + lift + geo.label_h + 30.0 * s).ceil() as i32;
+        let ov_h = (geo.margin + geo.bg_h + lift + geo.label_h + geo.label_tail + 30.0 * s).ceil() as i32;
         geo.ov_w = ov_w;
         geo.ov_h = ov_h;
         geo.ov_x = mon.left + ((mon_w as i32 - ov_w) / 2);
@@ -667,43 +665,16 @@ impl Dock {
 
     fn ensure_label(&mut self, g: &Gfx, pal: &Palette, name: &str) {
         // The look and the scale (a DPI change resizes the capsule).
-        let pk = pal_key(pal) ^ (self.geo.s.to_bits() as u64).rotate_left(17);
+        let pk = pal_key(pal) ^ (self.geo.s.to_bits() as u64).rotate_left(17) ^ (self.geo.label_tail.to_bits() as u64).rotate_left(41);
         if let Some(i) = self.label_cache.iter().position(|(n, k, ..)| n == name && *k == pk) {
             let e = self.label_cache.remove(i);
             self.label_cache.insert(0, e);
             return;
         }
-        let s = self.geo.s;
-        let pad = (14.0 * s).ceil();
-        // A very long name (a pinned document) ends in "…" instead of running off the overlay.
-        let shown = fit_text(g, &self.label_fmt, name, self.geo.ov_w as f32 - 24.0 * s - pad * 2.0);
-        let tw = g.measure(&self.label_fmt, &shown);
-        let (bw, bh) = ((tw + 24.0 * s).ceil(), self.geo.label_h);
-        unsafe {
-            let Ok(brt) = self.surf.rt.CreateCompatibleRenderTarget(
-                Some(&D2D_SIZE_F { width: bw + pad * 2.0, height: bh + pad * 2.0 }),
-                None,
-                None,
-                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
-            ) else {
-                return;
-            };
-            brt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            brt.BeginDraw();
-            brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            let r = rf(pad, pad, pad + bw, pad + bh);
-            // (A throw-away target: not through the chrome cache, see `ensure_bg`.)
-            draw_glass_uncached(Glass::Solo, g, &brt, r, bh * 0.42, s, pal, pal.menu_glass, true);
-            if let Ok(brush) = brt.CreateSolidColorBrush(&pal.text, None) {
-                let text: Vec<u16> = shown.encode_utf16().collect();
-                brt.DrawText(&text, &self.label_fmt, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            }
-            if brt.EndDraw(None, None).is_ok() {
-                if let Ok(b) = brt.GetBitmap() {
-                    self.label_cache.insert(0, (name.to_string(), pk, b, bw + pad * 2.0, bh + pad * 2.0));
-                    self.label_cache.truncate(8);
-                }
-            }
+        let rt: ID2D1RenderTarget = (*self.surf.rt).clone();
+        if let Some((b, lw, lh)) = bake_label(g, &rt, pal, &self.label_fmt, name, &self.geo) {
+            self.label_cache.insert(0, (name.to_string(), pk, b, lw, lh));
+            self.label_cache.truncate(8);
         }
     }
 
@@ -1744,8 +1715,7 @@ impl Dock {
                         _ => (lefts[i] + size / 2.0, 0.0),
                     };
                     let l = clampf(cx - lw / 2.0, 0.0, geo.ov_w as f32 - lw).round();
-                    let pad = (lh - geo.label_h) / 2.0;
-                    let t = (bb - geo.pad_bottom - size - lift - 10.0 * s - geo.label_h - pad).max(-pad).round();
+                    let t = label_top(&geo, bb - geo.pad_bottom - size - lift, *lh);
                     rt.DrawBitmap(bmp, Some(&rf(l, t, l + lw, t + lh)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
                 }
             }
@@ -1767,6 +1737,172 @@ impl Dock {
             self.host.place(geo.ov_x + bg_left as i32, geo.ov_y + geo.ov_h - 1, total as i32, 1, 0.0, false);
         }
         self.surf.present(self.fg, geo.ov_x, geo.ov_y, 255);
+    }
+}
+
+/// The name label's size from the icon size (see `Geo::label_h`); 20 DIP at least for its
+/// 13 DIP text.
+fn set_label_geo(geo: &mut Geo) {
+    let s = geo.s;
+    geo.label_h = (geo.base * 0.40).max(20.0 * s).round();
+    geo.label_tail = (geo.base * geo.mag * 0.07).max(4.0 * s).round();
+    geo.label_gap = (geo.base * 0.19).round();
+}
+
+/// `--bar-render`: Dock name labels over sample icons (magnified and not) as PNGs, light and
+/// dark, at 2x. No window.
+#[cfg(aroot_dev)]
+pub fn render_label_png(g: &Gfx, dir: &std::path::Path) {
+    let s = 2.0;
+    for dark in [false, true] {
+        let pal = Palette::new(dark, 0.25, crate::config::Accent::Blue);
+        let Ok(fmt) = g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL) else { return };
+        let _ = unsafe { fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) };
+        let (w, h) = (900, 300);
+        let Ok(surf) = Surface::new(g, w, h) else { return };
+        let rt: ID2D1RenderTarget = (*surf.rt).clone();
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&if dark { col(0.16, 0.20, 0.30, 1.0) } else { col(0.62, 0.74, 0.86, 1.0) }));
+            let Ok(brush) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 1.0), None) else { return };
+            // Left: magnification 1.75 (the default), right: off.
+            for (k, (mag, name)) in [(1.75f32, "Safari"), (1.0, "System Settings")].into_iter().enumerate() {
+                let mut geo = Geo { s, base: 48.0 * s, mag, ov_w: w, ..Default::default() };
+                set_label_geo(&mut geo);
+                let size = geo.base * mag;
+                let cx = 220.0 + k as f32 * 460.0;
+                let icon_top = h as f32 - 20.0 - size;
+                brush.SetColor(&col(0.20, 0.55, 0.95, 1.0));
+                rt.FillRoundedRectangle(&rr(cx - size / 2.0, icon_top, cx + size / 2.0, icon_top + size, size * 0.22), &brush);
+                if let Some((b, lw, lh)) = bake_label(g, &rt, &pal, &fmt, name, &geo) {
+                    let l = (cx - lw / 2.0).round();
+                    let t = label_top(&geo, icon_top, lh);
+                    rt.DrawBitmap(&b, Some(&rf(l, t, l + lw, t + lh)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+                }
+            }
+            let _ = rt.EndDraw(None, None);
+        }
+        let _ = surf.save_png(&dir.join(format!("dock-label-{}.png", if dark { "dark" } else { "light" })));
+    }
+}
+
+/// Room around a baked label for its shadow (px).
+fn label_pad(s: f32) -> f32 {
+    (14.0 * s).ceil()
+}
+
+/// Top of a baked label (`bake_label`, `lh` tall) whose tail points at an icon with its top at
+/// `icon_top`; never above the overlay (the capsule's top then rests at its edge).
+pub fn label_top(geo: &Geo, icon_top: f32, lh: f32) -> f32 {
+    let pad = label_pad(geo.s);
+    let bottom = icon_top - geo.label_gap + pad;
+    (bottom - lh).max(-pad).round()
+}
+
+/// The Dock's name label: a glass capsule with a small tail under its middle pointing at the
+/// icon (macOS 27), baked once per name. Returns the bitmap and its size (shadow room
+/// included; the tail's tip is `label_pad` above the bottom).
+pub fn bake_label(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, fmt: &IDWriteTextFormat, name: &str, geo: &Geo) -> Option<(ID2D1Bitmap, f32, f32)> {
+    let s = geo.s;
+    let pad = label_pad(s);
+    // A very long name (a pinned document) ends in "…" instead of running off the overlay.
+    let shown = fit_text(g, fmt, name, geo.ov_w as f32 - 24.0 * s - pad * 2.0);
+    let tw = g.measure(fmt, &shown);
+    let bh = geo.label_h;
+    let bw = (tw + bh * 0.9).max(bh * 1.6).ceil();
+    let tail = geo.label_tail;
+    let (lw, lh) = (bw + pad * 2.0, bh + tail + pad * 2.0);
+    unsafe {
+        let brt = rt.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: lw, height: lh }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+        brt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        brt.BeginDraw();
+        brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+        let r = rf(pad, pad, pad + bw, pad + bh);
+        // One translucent surface: capsule and tail are drawn opaque inside a layer that has the
+        // glass's opacity, so where they meet nothing doubles up and no rim crosses the joint.
+        let face = pal.opaque.unwrap_or(D2D1_COLOR_F { a: 1.0, ..pal.menu_glass });
+        let alpha = if pal.opaque.is_some() { 1.0 } else { pal.menu_glass.a };
+        let cx = (r.left + r.right) / 2.0;
+        let tail_w = tail * 2.6;
+        // The tail: filled from just inside the capsule (`closed`), its two sides alone for the
+        // contour (`sides`).
+        let (top, tip) = (r.bottom - 1.5 * s, r.bottom + tail);
+        let k = (tail_w / 2.0) * 0.22;
+        let slope = tail / (tail_w / 2.0);
+        let tail_geo = |closed: bool| -> Option<ID2D1PathGeometry> {
+            let path = g.d2d.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            if closed {
+                sink.BeginFigure(pt(cx - tail_w / 2.0, top), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(cx - tail_w / 2.0, r.bottom));
+            } else {
+                sink.BeginFigure(pt(cx - tail_w / 2.0, r.bottom), D2D1_FIGURE_BEGIN_HOLLOW);
+            }
+            sink.AddLine(pt(cx - k, tip - k * slope));
+            // A softly rounded tip.
+            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt(cx, tip + 0.3 * s), point2: pt(cx + k, tip - k * slope) });
+            sink.AddLine(pt(cx + tail_w / 2.0, r.bottom));
+            if closed {
+                sink.AddLine(pt(cx + tail_w / 2.0, top));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            } else {
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink.Close().ok()?;
+            Some(path)
+        };
+        let (tail_path, tail_sides) = (tail_geo(true), tail_geo(false));
+        // The capsule's drop shadow, as `Glass::Solo` draws it: outside the capsule and the tail
+        // only (the face is translucent, a shadow under it would darken it).
+        if !pal.hc {
+            let out = g.outside(r, bh / 2.0, 60.0 * s).and_then(|o| {
+                let Some(tp) = &tail_path else { return Some(o) };
+                let path = g.d2d.CreatePathGeometry().ok()?;
+                let sink = path.Open().ok()?;
+                o.CombineWithGeometry(tp, D2D1_COMBINE_MODE_EXCLUDE, None, 0.1, &sink).ok()?;
+                sink.Close().ok()?;
+                path.cast::<ID2D1Geometry>().ok()
+            });
+            if let (Ok(b), Some(out)) = (brt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None), out) {
+                let small = ((140.0 * s - bw.min(bh)) / (100.0 * s)).clamp(0.0, 1.0);
+                with_clip(&brt, &out, || glass_shadow(&brt, &b, r, bh / 2.0, pal.glass_shadow * (1.0 + 0.35 * small), 3.5 * s, 2.0 * s, 14.0 * s));
+            }
+        }
+        let layer = D2D1_LAYER_PARAMETERS {
+            contentBounds: rf(0.0, 0.0, lw, lh),
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows_numerics::Matrix3x2::identity(),
+            opacity: alpha,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        brt.PushLayer(&layer, None);
+        // (A throw-away target: not through the chrome cache, see `ensure_bg`.)
+        draw_glass_uncached(Glass::Solo, g, &brt, r, bh / 2.0, s, pal, face, false);
+        if let (Some(tp), Ok(b)) = (&tail_path, brt.CreateSolidColorBrush(&face, None)) {
+            // Its sides get the glass's edge: the faint dark contour, or the hairline / contrast
+            // border of an opaque surface (half of the stroke shows, outside).
+            let edge = if pal.opaque.is_some() {
+                Some((if pal.hc { pal.text } else { pal.hairline }, if pal.hc { 2.0 * s.max(1.0) } else { 2.0 }))
+            } else {
+                (pal.contour > 0.0).then_some((col(0.0, 0.0, 0.0, pal.contour), 1.5 * s))
+            };
+            if let (Some((c, w)), Some(sides)) = (edge, &tail_sides) {
+                b.SetColor(&c);
+                brt.DrawGeometry(sides, &b, w, &g.round);
+            }
+            b.SetColor(&face);
+            brt.FillGeometry(tp, &b, None);
+        }
+        brt.PopLayer();
+        if let Ok(brush) = brt.CreateSolidColorBrush(&pal.text, None) {
+            let text: Vec<u16> = shown.encode_utf16().collect();
+            brt.DrawText(&text, fmt, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        brt.EndDraw(None, None).ok()?;
+        let b = brt.GetBitmap().ok()?;
+        Some((b, lw, lh))
     }
 }
 

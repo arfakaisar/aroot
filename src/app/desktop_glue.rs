@@ -1,0 +1,134 @@
+//! The desktop (`ui/desktop`, shell mode only): what the app hands it (monitors, the icon area,
+//! the widgets' rects, the setting) and what it asks of the app (its right-click menu, "the
+//! desktop came to the front"). In companion mode it never starts: Explorer's desktop stays.
+
+use super::*;
+use crate::ui::desktop::{self, Action};
+
+/// The desktop's menu (Aroot's own: no shell context-menu extensions are loaded).
+pub(super) const CMD_DT_OPEN: u32 = 260;
+pub(super) const CMD_DT_TRASH: u32 = 261;
+pub(super) const CMD_DT_INFO: u32 = 262;
+pub(super) const CMD_DT_RENAME: u32 = 263;
+pub(super) const CMD_DT_REVEAL: u32 = 264;
+pub(super) const CMD_DT_NEW_FOLDER: u32 = 265;
+pub(super) const CMD_DT_WALLPAPER: u32 = 266;
+pub(super) const CMD_DT_CLEAN_UP: u32 = 267;
+pub(super) const CMD_DT_DESKTOP_INFO: u32 = 268;
+
+/// Is Aroot the Windows shell? Only then does Aroot draw the desktop (ADR-022).
+fn shell_mode() -> bool {
+    crate::shell::is_shell()
+}
+
+/// Tell the shell-mode core which window is the desktop (`SetShellWindow`).
+fn announce_desktop(hwnd: Option<HWND>) {
+    crate::shell::set_desktop_hwnd(hwnd.unwrap_or_default());
+}
+
+impl App {
+    /// Start, update or stop the desktop (startup, display change, a setting, widgets moved).
+    pub(super) fn desktop_sync(&mut self) {
+        if !shell_mode() {
+            if desktop::active() {
+                desktop::close();
+                announce_desktop(None);
+            }
+            return;
+        }
+        let area = self.desk_mons().first().map(|m| m.area).unwrap_or(self.mon);
+        let mut mons = vec![(self.mon, self.scale)];
+        mons.extend(super::dock_visit::other_monitors(self.mon));
+        desktop::sync(desktop::Spec {
+            pal: &self.pal,
+            mons,
+            area,
+            icons: self.cfg.desktop_icons,
+            widgets: crate::ui::desk::rects(),
+            visible: !self.game_mode && !self.ui_hidden,
+        });
+        announce_desktop(desktop::primary_hwnd());
+    }
+
+    /// A message from the desktop (`desktop::WM_APP_DESKTOP`).
+    pub(super) fn desktop_message(&mut self, what: usize, lp: isize) {
+        match what {
+            // Its own windows are not reported by the foreground hook (own process skipped).
+            desktop::DT_FRONT => self.on_foreground(),
+            desktop::DT_MENU => self.desktop_menu(lp != 0),
+            _ => {}
+        }
+    }
+
+    /// The desktop's right-click menu at the pointer: for the selected items, or for the desktop
+    /// (as the Finder's).
+    fn desktop_menu(&mut self, on_items: bool) {
+        if self.game_mode {
+            return;
+        }
+        let items = if on_items {
+            let n = desktop::selection().len();
+            vec![
+                MenuItem::new("Open", CMD_DT_OPEN),
+                MenuItem::sep(),
+                MenuItem::new("Move to Trash", CMD_DT_TRASH),
+                MenuItem::sep(),
+                MenuItem::new("Get Info", CMD_DT_INFO),
+                MenuItem::new("Rename", CMD_DT_RENAME).enabled(n == 1),
+                MenuItem::sep(),
+                MenuItem::new("Show in File Explorer", CMD_DT_REVEAL).enabled(n == 1),
+            ]
+        } else {
+            vec![
+                MenuItem::new("New Folder", CMD_DT_NEW_FOLDER),
+                MenuItem::sep(),
+                MenuItem::new("Get Info", CMD_DT_DESKTOP_INFO),
+                MenuItem::sep(),
+                MenuItem::new("Change Wallpaper…", CMD_DT_WALLPAPER),
+                MenuItem::new("Edit Widgets…", super::desk_glue::CMD_DESK_EDIT),
+                MenuItem::sep(),
+                MenuItem::new("Clean Up", CMD_DT_CLEAN_UP).enabled(self.cfg.desktop_icons),
+            ]
+        };
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        self.close_panel(false);
+        self.menu_ctx = Some(MenuCtx::DockBg);
+        self.test_dry = false;
+        let (mon, s) = self.space_at((p.x, p.y));
+        self.menu.show(&self.gfx, &self.pal, items, (p.x, p.y), false, false, mon, s);
+        self.start_anim();
+    }
+
+    /// A pick in the desktop's menu. true = it was one of ours.
+    pub(super) fn desktop_command(&mut self, cmd: u32) -> bool {
+        let a = match cmd {
+            CMD_DT_OPEN => Action::Open,
+            CMD_DT_TRASH => Action::Trash,
+            CMD_DT_INFO => Action::Info,
+            CMD_DT_RENAME => Action::Rename,
+            CMD_DT_REVEAL => Action::Reveal,
+            CMD_DT_NEW_FOLDER => Action::NewFolder,
+            CMD_DT_CLEAN_UP => Action::CleanUp,
+            CMD_DT_DESKTOP_INFO => Action::DesktopInfo,
+            CMD_DT_WALLPAPER => {
+                // The macOS look settings (Aroot's wallpaper, light and dark).
+                self.open_settings(crate::ui::settings::Pane::Appearance);
+                return true;
+            }
+            _ => return false,
+        };
+        // After the menu has closed (a rename field takes the focus).
+        defer(move || desktop::act(a));
+        true
+    }
+
+    /// Settings: "Show desktop icons".
+    pub(super) fn desktop_toggle_icons(&mut self) {
+        self.cfg.desktop_icons = !self.cfg.desktop_icons;
+        self.save_cfg();
+        self.desktop_sync();
+    }
+}

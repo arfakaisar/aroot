@@ -449,6 +449,13 @@ Customize Menu Bar…                        → config (later: a small settings
   unpin without editing config. Reordering is Alt-drag on the bar (Cmd-drag on macOS).
 - **Monochrome Icons** [✓] (off by default, B11) under Customize.
 - **Game mode**: nothing is drawn and the overflow is closed. Forwarding to Explorer continues (C5).
+- *Built (2026-12-13), macOS 27 style:* no overflow menu; a « / » chevron leftmost of the extras lays the hidden
+  icons out **in the bar** left of it and folds them back into it (critically damped spring, ≈250 ms, no
+  overshoot, fade in the second half; Reduce Motion: they fade in place). App menu titles give way while they are
+  out (spacing, then the app name, then titles); the logo and a shortened app name always stay. Right click on the
+  chevron = *Show in Menu Bar* checklist. The open-menu highlight on light bars is a neutral grey (0.40 at 30 %)
+  that darkens and desaturates what is under it, as macOS 27 does (black 10 % before); dark bars keep white 24 %.
+  The battery glyph is 23.5 × 12 DIP: solid charge, translucent empty track, the bolt cut out of the charge.
 
 ### D8. Aroot's own extras (workflow)
 ```

@@ -1,4 +1,4 @@
-//! Fades of the bar's popups (menus, the tray strip, window previews): one opacity curve, set on
+//! Fades of the bar's popups (menus, window previews): one opacity curve, set on
 //! the blur host and the layered content window together.
 
 use std::time::Instant;
@@ -30,17 +30,6 @@ impl Fade {
                 (1.0 - ease_out(t), t < 1.0)
             }
         }
-    }
-}
-
-/// Opacity of a fade-in that started at `t0` (None = shown) over `secs`, and whether it runs.
-pub fn fade_in(t0: Option<Instant>, secs: f32) -> (f32, bool) {
-    match t0 {
-        Some(t0) => {
-            let t = t0.elapsed().as_secs_f32() / secs;
-            (ease_out(t), t < 1.0)
-        }
-        None => (1.0, false),
     }
 }
 

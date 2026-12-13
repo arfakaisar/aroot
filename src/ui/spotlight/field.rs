@@ -27,6 +27,10 @@ pub(super) fn sync_from_edit() {
         if changed {
             v.text = text;
             v.acts = None;
+            // Typing again leaves the answer card for the results.
+            if v.card.take().is_some() {
+                sp.set_hosts_dark();
+            }
             sp.query();
         }
         sp.restart_caret();
@@ -79,8 +83,15 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             let ctrl = key_down(VK_CONTROL);
             let shift = key_down(VK_SHIFT);
             let in_acts = with(|sp| sp.view.acts.is_some()).unwrap_or(false);
+            // The Applications grid: arrows move in 2D.
+            let grid = !in_acts && with(|sp| sp.view.grid && sp.view.card.is_none()).unwrap_or(false);
             let mut moved = None;
+            let mut grid_move = None;
             match vk {
+                VK_DOWN if grid => grid_move = Some((0, 1)),
+                VK_UP if grid => grid_move = Some((0, -1)),
+                VK_LEFT if grid && !ctrl && !shift => grid_move = Some((-1, 0)),
+                VK_RIGHT if grid && !ctrl && !shift => grid_move = Some((1, 0)),
                 VK_DOWN => moved = Some(1),
                 VK_UP => moved = Some(-1),
                 VK_TAB => {
@@ -94,6 +105,14 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 }
                 VK_NEXT => moved = Some(8),
                 VK_PRIOR => moved = Some(-8),
+                // Shift+Return: ask the extension's asker (when there is one).
+                VK_RETURN if shift && !ctrl && !in_acts && with(|sp| sp.view.ask_label.is_some()).unwrap_or(false) => {
+                    with(|sp| {
+                        let q = sp.view.text.clone();
+                        sp.ask(&q);
+                    });
+                    return LRESULT(0);
+                }
                 VK_RETURN => {
                     let a = if in_acts {
                         None
@@ -108,8 +127,11 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                     return LRESULT(0);
                 }
                 VK_ESCAPE => {
-                    // Back from the actions; then clear the text; then the filter; then close.
-                    if in_acts {
+                    // Back from the answer card or the actions; then clear the text; then the
+                    // filter; then close.
+                    if with(|sp| sp.close_card()).unwrap_or(false) {
+                        // Back at the results.
+                    } else if in_acts {
                         with(|sp| sp.toggle_actions(false));
                     } else if GetWindowTextLengthW(hwnd) > 0 {
                         let _ = SetWindowTextW(hwnd, w!(""));
@@ -161,8 +183,16 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 _ if ctrl && vk == VK_C => {
                     let (_, a, b) = edit_text(hwnd);
                     if a == b {
-                        // Nothing selected in the field: copy the selected result's path / value.
-                        with(|sp| sp.activate(Some(Action::Copy)));
+                        // Nothing selected in the field: copy the answer, or the selected
+                        // result's path / value.
+                        let body = with(|sp| sp.view.card.as_ref().map(|c| c.body.clone())).flatten();
+                        match body {
+                            Some(b) if !b.is_empty() => search::copy_text(&b),
+                            Some(_) => {}
+                            None => {
+                                with(|sp| sp.activate(Some(Action::Copy)));
+                            }
+                        }
                         return LRESULT(0);
                     }
                 }
@@ -191,8 +221,20 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 }
                 _ => {}
             }
+            if let Some((dx, dy)) = grid_move {
+                with(|sp| {
+                    sp.view.move_grid(dx, dy);
+                    sp.ensure_timer();
+                    sp.refresh();
+                });
+                return LRESULT(0);
+            }
             if let Some(d) = moved {
                 with(|sp| {
+                    // The answer card covers the results: nothing to move through.
+                    if sp.view.card.is_some() {
+                        return;
+                    }
                     sp.view.move_sel(d);
                     sp.ensure_timer();
                     sp.refresh();

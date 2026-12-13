@@ -1,6 +1,7 @@
 //! What each widget shows (vault: HIG Widgets). Everything is drawn in the widget's own space:
 //! the body is (0, 0) .. (`SIZE`, `SIZE`) DIP, scaled by `s`.
 
+use super::look::{Ink, Look};
 use super::*;
 
 /// 16 pt content margin (HIG Widgets), 11 pt for a graphic that fills the widget.
@@ -52,53 +53,6 @@ impl Fonts {
     }
 }
 
-fn lerp(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
-    let m = |x: f32, y: f32| x + (y - x) * t;
-    col(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
-}
-
-/// The colours of a widget at `tone` (0 = the desktop is in front: full colour; 1 = an app is
-/// in front: one colour, dimmed, like macOS fades its desktop widgets). Contrast themes have
-/// no colour of their own: always the theme's text colours.
-struct Ink {
-    text: D2D1_COLOR_F,
-    text2: D2D1_COLOR_F,
-    text3: D2D1_COLOR_F,
-    red: D2D1_COLOR_F,
-    green: D2D1_COLOR_F,
-    orange: D2D1_COLOR_F,
-    accent: D2D1_COLOR_F,
-    /// Text on a coloured mark (today's number on its disc).
-    on_mark: D2D1_COLOR_F,
-    track: D2D1_COLOR_F,
-    tone: f32,
-}
-
-impl Ink {
-    fn new(pal: &Palette, tone: f32) -> Ink {
-        let tone = if pal.hc { 1.0 } else { tone.clamp(0.0, 1.0) };
-        // Dimmed: everything a step back (never in a contrast theme).
-        let k = if pal.hc { 1.0 } else { 1.0 - 0.22 * tone };
-        let dim = |c: D2D1_COLOR_F| with_a(c, c.a * k);
-        let to = |c: D2D1_COLOR_F, mono: D2D1_COLOR_F| dim(lerp(c, mono, tone));
-        // The disc under today's number turns into the text colour: its number takes the
-        // colour that reads on it.
-        let knock = if pal.dark { col(0.0, 0.0, 0.0, 0.80) } else { col(1.0, 1.0, 1.0, 0.95) };
-        Ink {
-            text: dim(pal.text),
-            text2: dim(pal.text2),
-            text3: dim(pal.text3),
-            red: to(pal.red, pal.text2),
-            green: to(pal.green, pal.text),
-            orange: to(pal.orange, pal.text),
-            accent: to(pal.accent, pal.text2),
-            on_mark: lerp(pal.on_accent, if pal.hc { pal.on_fill } else { knock }, tone),
-            track: dim(with_a(pal.text, if pal.dark { 0.16 } else { 0.11 })),
-            tone,
-        }
-    }
-}
-
 unsafe fn text(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, fmt: &IDWriteTextFormat, t: &str, r: D2D_RECT_F, c: D2D1_COLOR_F) {
     let v: Vec<u16> = t.encode_utf16().collect();
     brush.SetColor(&c);
@@ -107,29 +61,42 @@ unsafe fn text(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, fmt: &IDWri
 
 /// The plate and the content of one widget over its glass. `rect` = the body in `rt`.
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Palette, s: f32, kind: DeskKind, data: &Data, tone: f32, rect: D2D_RECT_F) {
+pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Palette, s: f32, kind: DeskKind, size: DeskSize, data: &Data, lk: &Look, rect: D2D_RECT_F) {
     let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else { return };
-    // Full colour sits on a nearly solid plate (macOS widgets are opaque while the desktop is
-    // in front); dimmed, only the glass is left and the wallpaper comes through.
-    if pal.opaque.is_none() && tone < 1.0 {
+    // The plate (a full-colour one, the wallpaper's colour, Clear's veil) over the glass.
+    if lk.plate.a > 0.002 {
         if let Some(shape) = g.glass_shape(rect, RADIUS * s) {
-            let plate = if pal.dark { col(0.11, 0.11, 0.12, 0.62) } else { col(1.0, 1.0, 1.0, 0.62) };
-            brush.SetColor(&with_a(plate, plate.a * (1.0 - tone)));
+            brush.SetColor(&lk.plate);
             rt.FillGeometry(&shape, &brush, None);
         }
     }
     let mut old = Matrix3x2::identity();
     rt.GetTransform(&mut old);
-    rt.SetTransform(&(Matrix3x2::translation(rect.left, rect.top) * old));
-    let ink = Ink::new(pal, tone);
-    match kind {
-        DeskKind::Clock => clock(g, rt, &brush, f, pal, &ink, s, data),
-        DeskKind::Calendar => calendar(g, rt, &brush, f, &ink, s, data),
-        DeskKind::Month => month(rt, &brush, f, &ink, s, data),
-        DeskKind::Batteries => batteries(g, rt, &brush, f, &ink, s, data),
+    let content = |ink: &Ink, dx: f32, dy: f32| {
+        rt.SetTransform(&(Matrix3x2::translation(rect.left + dx, rect.top + dy) * old));
+        let medium = size == DeskSize::Medium;
+        match kind {
+            DeskKind::Clock => clock(g, rt, &brush, f, pal, ink, s, data),
+            DeskKind::Calendar if medium => calendar_medium(g, rt, &brush, f, ink, s, data),
+            DeskKind::Calendar => calendar(g, rt, &brush, f, ink, s, data),
+            DeskKind::Month => month(rt, &brush, f, ink, s, data),
+            DeskKind::Batteries if medium => batteries_medium(g, rt, &brush, f, ink, s, data),
+            DeskKind::Batteries => batteries(g, rt, &brush, f, ink, s, data),
+        }
+    };
+    // White content over see-through glass gets a soft shadow (legible over light wallpapers):
+    // the content in black, a few times, slightly down and around.
+    if lk.shadow > 0.01 && !pal.hc {
+        for (dx, dy, a) in SHADOW {
+            content(&Ink::shadow(a * lk.shadow), dx * s, dy * s);
+        }
     }
+    content(&lk.ink, 0.0, 0.0);
     rt.SetTransform(&old);
 }
+
+/// The content's soft shadow: (dx, dy, alpha) of each pass, DIP.
+const SHADOW: [(f32, f32, f32); 5] = [(0.0, 1.0, 0.16), (0.0, 1.8, 0.08), (0.9, 1.2, 0.06), (-0.9, 1.2, 0.06), (0.0, 0.0, 0.10)];
 
 // ---------------------------------------------------------------- Clock
 
@@ -139,15 +106,14 @@ pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Pa
 unsafe fn clock(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, pal: &Palette, ink: &Ink, s: f32, data: &Data) {
     let c = SIZE * s / 2.0;
     let r = (SIZE / 2.0 - PAD_TIGHT) * s;
-    // Day face white, night face black (the appearance decides); dimmed, a faint disc.
+    // Day face white, night face black (the appearance decides); one-colour looks, a faint disc.
     if !pal.hc {
-        let solid = if pal.dark { col(0.0, 0.0, 0.0, 0.78) } else { col(1.0, 1.0, 1.0, 1.0) };
-        let faint = if pal.dark { col(0.0, 0.0, 0.0, 0.22) } else { col(1.0, 1.0, 1.0, 0.30) };
-        brush.SetColor(&lerp(solid, faint, ink.tone));
-        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(c, c), radiusX: r, radiusY: r }, brush);
-        if !pal.dark {
-            // White on the nearly white plate: a hairline keeps the face's edge.
-            brush.SetColor(&col(0.0, 0.0, 0.0, 0.09 * (1.0 - ink.tone)));
+        if ink.face.a > 0.0 {
+            brush.SetColor(&ink.face);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(c, c), radiusX: r, radiusY: r }, brush);
+        }
+        if ink.face_edge.a > 0.0 {
+            brush.SetColor(&ink.face_edge);
             rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(c, c), radiusX: r - 0.5 * s, radiusY: r - 0.5 * s }, brush, s.max(1.0), None);
         }
     } else {
@@ -208,10 +174,15 @@ unsafe fn calendar(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush
     text(rt, brush, &f.caps, WEEKDAYS[(now.weekday % 7) as usize], rf(p, 13.0 * s, w - p, 27.0 * s), ink.red);
     // The digits' left bearing is taken out, so the number lines up with the capitals.
     text(rt, brush, &f.date, &now.day.to_string(), rf(p - 2.0 * s, 24.0 * s, w - p, 66.0 * s), ink.text);
-    let top = 74.0 * s;
-    let events: Vec<&CalEvent> = data.events.iter().filter(|e| e.days >= 0 || e.approx).take(2).collect();
+    events(g, rt, brush, f, ink, s, data, p, w - p, 74.0 * s, 2);
+}
+
+/// The next `n` dates as rows (a coloured bar, the title, when) between x0 and x1 from `top`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn events(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data, x0: f32, x1: f32, top: f32, n: usize) {
+    let events: Vec<&CalEvent> = data.events.iter().filter(|e| e.days >= 0 || e.approx).take(n).collect();
     if events.is_empty() {
-        text(rt, brush, &f.sub, "No upcoming dates", rf(p, top + 2.0 * s, w - p, SIZE * s - p), ink.text2);
+        text(rt, brush, &f.sub, "No upcoming dates", rf(x0, top + 2.0 * s, x1, SIZE * s - PAD * s), ink.text2);
         return;
     }
     let (row, gap) = (31.0 * s, 5.0 * s);
@@ -220,13 +191,28 @@ unsafe fn calendar(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush
         // Within two days: the colour that asks for attention (as the clock's dot in the bar).
         let bar = if !e.approx && e.days <= 2 { ink.orange } else { ink.accent };
         brush.SetColor(&bar);
-        rt.FillRoundedRectangle(&rr(p, y + 1.0 * s, p + 3.0 * s, y + row - 1.0 * s, 1.5 * s), brush);
-        let tx = p + 9.0 * s;
-        let title = fit_text(g, &f.title, &e.what, w - p - tx);
-        text(rt, brush, &f.title, &title, rf(tx, y, w - p, y + 16.0 * s), ink.text);
-        let sub = fit_text(g, &f.sub, &when(e), w - p - tx);
-        text(rt, brush, &f.sub, &sub, rf(tx, y + 16.0 * s, w - p + 20.0 * s, y + row), ink.text2);
+        rt.FillRoundedRectangle(&rr(x0, y + 1.0 * s, x0 + 3.0 * s, y + row - 1.0 * s, 1.5 * s), brush);
+        let tx = x0 + 9.0 * s;
+        let title = fit_text(g, &f.title, &e.what, x1 - tx);
+        text(rt, brush, &f.title, &title, rf(tx, y, x1, y + 16.0 * s), ink.text);
+        let sub = fit_text(g, &f.sub, &when(e), x1 - tx);
+        text(rt, brush, &f.sub, &sub, rf(tx, y + 16.0 * s, x1 + 20.0 * s, y + row), ink.text2);
     }
+}
+
+/// Calendar, medium "Up Next": the weekday, the date and the month on the left, the next three
+/// dates on the right.
+unsafe fn calendar_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+    let p = PAD * s;
+    let w = super::width(1.0, 2) as f32 * s;
+    let left = 128.0 * s;
+    let now = &data.now;
+    text(rt, brush, &f.caps, WEEKDAYS[(now.weekday % 7) as usize], rf(p, 13.0 * s, left, 27.0 * s), ink.red);
+    text(rt, brush, &f.date, &now.day.to_string(), rf(p - 2.0 * s, 24.0 * s, left, 66.0 * s), ink.text);
+    let m = now.month.clamp(1, 12) as usize;
+    let month = format!("{}{} {}", &MONTHS[m - 1][..1], MONTHS[m - 1][1..].to_lowercase(), now.year);
+    text(rt, brush, &f.sub, &month, rf(p, 68.0 * s, left, 84.0 * s), ink.text2);
+    events(g, rt, brush, f, ink, s, data, left + 8.0 * s, w - p, 14.0 * s, 3);
 }
 
 // ---------------------------------------------------------------- Month
@@ -304,53 +290,76 @@ unsafe fn bolt(g: &Gfx, cx: f32, cy: f32, h: f32) -> Option<ID2D1PathGeometry> {
     path_from_points(&g.d2d, &[pts.iter().map(|&(x, y)| (cx + x * k, cy + y * k)).collect()])
 }
 
-/// Batteries: four rings like macOS (2 x 2). The first is this PC: level as a green arc from
-/// 12 o'clock (red at 20 % and below), a bolt in a gap at the top while it charges, the device
-/// in the middle. The others stay empty tracks: Aroot knows no other device's battery.
+/// One battery ring of diameter `d` centred on (cx, cy): the level as a green arc from 12
+/// o'clock (red at 20 % and below), a bolt in a gap at the top while it charges, the device in
+/// the middle; `dev` None = an empty track (`pc` = this PC without a battery: its glyph).
+#[allow(clippy::too_many_arguments)]
+unsafe fn ring(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, cx: f32, cy: f32, d: f32, dev: Option<(u8, Power)>, pc: bool) {
+    let stroke = 5.5 * s;
+    let r = (d - stroke) / 2.0;
+    // While it charges the ring opens at the top for the bolt.
+    let gap = if dev.is_some_and(|(_, pw)| pw != Power::Battery) { 24.0 } else { 0.0 };
+    brush.SetColor(&ink.track);
+    if gap > 0.0 {
+        if let Some(a) = arc(g, cx, cy, r, gap, 360.0 - gap) {
+            rt.DrawGeometry(&a, brush, stroke, &g.round);
+        }
+    } else {
+        rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r }, brush, stroke, None);
+    }
+    if !pc {
+        return;
+    }
+    let Some((pct, power)) = dev else {
+        // A PC without a battery: the device alone.
+        text(rt, brush, &f.glyph, "\u{E7F4}", rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), ink.text3);
+        return;
+    };
+    let level = (pct as f32 / 100.0).clamp(0.0, 1.0);
+    let fill = if pct <= 20 && power != Power::Charging { ink.red } else { ink.green };
+    if level > 0.0 {
+        let end = gap + (360.0 - 2.0 * gap) * level;
+        if let Some(a) = arc(g, cx, cy, r, gap, end.max(gap + 0.5)) {
+            brush.SetColor(&fill);
+            rt.DrawGeometry(&a, brush, stroke, &g.round);
+        }
+    }
+    if gap > 0.0 {
+        // Charging = the level's colour; on the adapter but not charging = the text colour
+        // (never colour alone: the bolt is the sign, HIG).
+        if let Some(b) = bolt(g, cx, cy - r, 13.0 * s) {
+            brush.SetColor(&if power == Power::Charging { fill } else { ink.text });
+            rt.FillGeometry(&b, brush, None);
+        }
+    }
+    text(rt, brush, &f.glyph, "\u{E7F8}", rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), ink.text);
+}
+
+/// Batteries: four rings like macOS (2 x 2). The first is this PC; the others stay empty
+/// tracks: Aroot knows no other device's battery.
 unsafe fn batteries(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
     let (p, w) = (PAD * s, SIZE * s);
-    let stroke = 5.5 * s;
     let d = 57.0 * s;
-    let r = (d - stroke) / 2.0;
     for i in 0..4 {
         let cx = if i % 2 == 0 { p + d / 2.0 } else { w - p - d / 2.0 };
         let cy = if i < 2 { p + d / 2.0 } else { w - p - d / 2.0 };
-        let dev = if i == 0 { data.battery } else { None };
-        // While it charges the ring opens at the top for the bolt.
-        let gap = if dev.is_some_and(|(_, pw)| pw != Power::Battery) { 24.0 } else { 0.0 };
-        brush.SetColor(&ink.track);
-        if gap > 0.0 {
-            if let Some(a) = arc(g, cx, cy, r, gap, 360.0 - gap) {
-                rt.DrawGeometry(&a, brush, stroke, &g.round);
-            }
-        } else {
-            rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r }, brush, stroke, None);
+        ring(g, rt, brush, f, ink, s, cx, cy, d, if i == 0 { data.battery } else { None }, i == 0);
+    }
+}
+
+/// Batteries, medium: the four rings in a row, the level under this PC's.
+unsafe fn batteries_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+    let p = PAD * s;
+    let w = super::width(1.0, 2) as f32 * s;
+    let d = 62.0 * s;
+    let cy = 74.0 * s;
+    let step = (w - 2.0 * p - d) / 3.0;
+    for i in 0..4 {
+        let cx = p + d / 2.0 + step * i as f32;
+        ring(g, rt, brush, f, ink, s, cx, cy, d, if i == 0 { data.battery } else { None }, i == 0);
+        if let (0, Some((pct, _))) = (i, data.battery) {
+            let y = cy + d / 2.0 + 9.0 * s;
+            text(rt, brush, &f.numeral, &format!("{pct}%"), rf(cx - d, y, cx + d, y + 20.0 * s), ink.text);
         }
-        if i > 0 {
-            continue;
-        }
-        let Some((pct, power)) = dev else {
-            // A PC without a battery: the device alone.
-            text(rt, brush, &f.glyph, "\u{E7F4}", rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), ink.text3);
-            continue;
-        };
-        let level = (pct as f32 / 100.0).clamp(0.0, 1.0);
-        let fill = if pct <= 20 && power != Power::Charging { ink.red } else { ink.green };
-        if level > 0.0 {
-            let end = gap + (360.0 - 2.0 * gap) * level;
-            if let Some(a) = arc(g, cx, cy, r, gap, end.max(gap + 0.5)) {
-                brush.SetColor(&fill);
-                rt.DrawGeometry(&a, brush, stroke, &g.round);
-            }
-        }
-        if gap > 0.0 {
-            // Charging = the level's colour; on the adapter but not charging = the text colour
-            // (never colour alone: the bolt is the sign, HIG).
-            if let Some(b) = bolt(g, cx, cy - r, 13.0 * s) {
-                brush.SetColor(&if power == Power::Charging { fill } else { ink.text });
-                rt.FillGeometry(&b, brush, None);
-            }
-        }
-        text(rt, brush, &f.glyph, "\u{E7F8}", rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), ink.text);
     }
 }

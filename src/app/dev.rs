@@ -317,25 +317,14 @@ impl App {
         let shot = (lp >> 17) & 1 == 1;
         let alt = (lp >> 18) & 1 == 1;
         let lp = lp & 0xFFFF;
-        if shot && wp == 11 && !self.strip.open {
-            let icons = self.strip_icons();
-            let (right, top) = self.strip_place();
-            self.strip.show(&self.gfx, &self.pal, icons, right, top, self.mon, self.scale, false);
-            let dir = crate::config::dir().join("shots");
-            let _ = std::fs::create_dir_all(&dir);
-            let (x, y) = self.strip.snapshot(&self.gfx, &self.pal, &dir.join("root.png"));
-            let _ = std::fs::remove_file(dir.join("sub.png"));
-            let _ = std::fs::write(dir.join("layout.txt"), format!("root {x} {y}
-"));
-            return;
-        }
-        if shot && (20..=24).contains(&wp) {
+        if shot && (20..=25).contains(&wp) {
             use crate::ui::settings::{Pane, Settings};
-            let pane = [Pane::General, Pane::Dock, Pane::MenuBar, Pane::Games, Pane::Widgets][wp - 20];
+            let pane = [Pane::General, Pane::Desktop, Pane::MenuBar, Pane::Games, Pane::Widgets, Pane::Appearance][wp - 20];
             if self.settings.is_none() {
-                if let Ok(mut st) = Settings::open(&self.gfx, pane, self.mon, self.scale, self.pal.dark) {
-                    let extra = crate::ui::settings::Extra { autostart: shell::autostart_enabled() };
-                    st.refresh(&self.gfx, &self.cfg, &extra, self.mon, true);
+                if let Ok(mut st) = Settings::open(&self.gfx, pane, self.scale, self.pal.dark) {
+                    st.live.autostart = shell::autostart_enabled();
+                    st.live.input = crate::system::prefs::read();
+                    st.refresh(&self.gfx, &self.cfg, self.mon, true);
                     let dir = crate::config::dir().join("shots");
                     let _ = std::fs::create_dir_all(&dir);
                     st.snapshot(&self.gfx, &self.pal, &dir.join("settings.png"));

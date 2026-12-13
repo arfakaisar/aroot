@@ -63,6 +63,9 @@ text. They are the reference to match, but they are not Apple rules.
     - the signature minimize effect 400–500 ms;
     - nothing that blocks input.
     *(macOS behaviour: the Genie takes roughly 0.5 s, and holding Shift slows it down.)*
+    - Built: the hidden Dock shows in 200 ms with a cubic ease-out and no overshoot (macOS 27 measured
+      170–200 ms), hides in 240 ms ease-in-out; Reduce Motion uses the ease-in-out both ways. The tray overflow
+      folds in ≈250 ms (a critically damped 0.28 s spring).
 
 ### Accessibility
 16. **Keyboard access to everything.** Full Keyboard Access lets people reach and activate windows, menus, controls and
@@ -155,6 +158,9 @@ text. They are the reference to match, but they are not Apple rules.
     - The Downloads stack sits next to it and opens as a fan, grid or list. It bounces when a download finishes.
 49. **Labels and removal.** The name label appears above a hovered icon at once. Dragging an icon off shows "Remove" and
     a poof.
+    - *Built (macOS 27):* a glass capsule 0.40 × the resting icon tall (20 DIP at least) with a small tail under its
+      middle, 0.07 × the magnified icon, whose tip stops 0.19 × the resting icon above the icon (`dock.rs`
+      `set_label_geo`, `bake_label`).
 50. **Dock menu.** It lists the app's windows, Options (Keep in Dock, Open at Login, Show in Finder), Hide/Show and Quit
     (dock-menus: "list all currently or recently open windows").
 

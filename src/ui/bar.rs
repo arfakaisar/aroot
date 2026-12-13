@@ -33,8 +33,10 @@ pub enum Seg {
     Extra(u8),
     /// Tray icon `i` of `Bar::tray` (an app's notification-area icon, ADR-009).
     Tray(u8),
-    /// The overflow chevron: every tray icon that isn't in the menu bar.
+    /// The overflow chevron (« / »): shows the hidden tray icons in the bar, left of it.
     TrayMore,
+    /// Hidden tray icon `i` of the expanded overflow (`Bar::tray_inline`).
+    TrayHidden(u8),
 }
 
 impl Seg {
@@ -81,8 +83,18 @@ pub struct Bar {
     /// Tray icons in the menu bar (right of the extras), and whether the overflow chevron shows.
     pub tray: Vec<BarTray>,
     pub tray_more: bool,
-    /// Tray icons that didn't fit at the last layout (they are listed in the overflow menu).
-    pub tray_dropped: Vec<u64>,
+    /// Tray icons kept out of the menu bar: they wait behind the overflow chevron.
+    pub tray_hidden: Vec<BarTray>,
+    /// The chevron's target: the hidden icons laid out in the bar (true) or folded away.
+    pub tray_open: bool,
+    /// A right click on a hidden icon opened its app's menu: the next app coming to the front is
+    /// that menu, which must not fold the icons away under it.
+    pub tray_keep: bool,
+    /// The fold (0 = in the chevron, 1 = laid out), on a spring: interruptible both ways.
+    tray_t: Spring,
+    /// What the expanded overflow holds at the last layout, nearest the chevron first: icons that
+    /// didn't fit in the bar, then the hidden ones (`Seg::TrayHidden` indexes it).
+    tray_inline: Vec<BarTray>,
     tray_bmps: std::collections::HashMap<u64, (u64, ID2D1Bitmap)>,
     /// Dot before the clock: Some(true) = a vault date within 2 days (orange), Some(false) =
     /// one coming up soon (quiet, text colour). See `features::Workflow::clock_dot`.
@@ -172,7 +184,11 @@ impl Bar {
             extras: Vec::new(),
             tray: Vec::new(),
             tray_more: false,
-            tray_dropped: Vec::new(),
+            tray_hidden: Vec::new(),
+            tray_open: false,
+            tray_keep: false,
+            tray_t: Spring::at(0.0),
+            tray_inline: Vec::new(),
             tray_bmps: std::collections::HashMap::new(),
             clock_dot: None,
             light_text: true,
@@ -202,7 +218,65 @@ impl Bar {
     /// Something in the bar is still moving (the next frame must render it).
     pub fn animating(&self) -> bool {
         let busy = |sp: &Spring| sp.x != sp.target || sp.v != 0.0;
-        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t)
+        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t) || busy(&self.tray_t)
+    }
+
+    /// Lay the hidden tray icons out in the bar (true) or fold them into the chevron (false):
+    /// ≈250 ms ease-out with no overshoot; `instant` = no slide. true = changed.
+    pub fn set_tray_open(&mut self, open: bool, instant: bool) -> bool {
+        let to = if open { 1.0 } else { 0.0 };
+        if self.tray_open == open && (!instant || self.tray_t.x == to) {
+            return false;
+        }
+        self.tray_open = open;
+        self.tray_keep = false;
+        if instant {
+            self.tray_t = Spring::at(to);
+        } else {
+            self.tray_t.set(to);
+        }
+        true
+    }
+
+    /// Is any tray icon behind the chevron (hidden, or didn't fit at the last layout)?
+    pub fn has_hidden_tray(&self) -> bool {
+        !self.tray_inline.is_empty() || !self.tray_hidden.is_empty()
+    }
+
+    /// The tray icon of a segment (in the bar or in the expanded overflow).
+    pub fn tray_id(&self, seg: Seg) -> Option<u64> {
+        match seg {
+            Seg::Tray(i) => self.tray.get(i as usize).map(|t| t.id),
+            Seg::TrayHidden(i) => self.tray_inline.get(i as usize).map(|t| t.id),
+            _ => None,
+        }
+    }
+
+    /// Screen rects of the tray area (icons and chevron) and of each tray icon laid out in the
+    /// bar (shell mode answers `Shell_NotifyIconGetRect` with them).
+    pub fn tray_rects(&self) -> (RECT, Vec<(u64, RECT)>) {
+        let r = |a: f32, b: f32| RECT { left: self.x + a.floor() as i32, top: self.y, right: self.x + b.ceil() as i32, bottom: self.y + self.h };
+        let mut icons = Vec::new();
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for (s, a, b) in &self.segs {
+            if let Some(id) = self.tray_id(*s) {
+                icons.push((id, r(*a, *b)));
+            }
+            if matches!(s, Seg::Tray(_) | Seg::TrayHidden(_) | Seg::TrayMore) {
+                lo = lo.min(*a);
+                hi = hi.max(*b);
+            }
+        }
+        let area = if lo <= hi { r(lo, hi) } else { RECT { left: self.x + self.w - self.h, top: self.y, right: self.x + self.w, bottom: self.y + self.h } };
+        (area, icons)
+    }
+
+    /// Off-screen renders: the overflow at a given point of its fold.
+    #[cfg(aroot_dev)]
+    pub fn set_tray_fold(&mut self, open: bool, t: f32) {
+        self.tray_open = open;
+        self.tray_t = Spring::at(t);
+        self.tray_t.target = if open { 1.0 } else { 0.0 };
     }
 
     /// Desktops start sliding (true): the travel copy shows the bar without the front app's name
@@ -290,6 +364,9 @@ impl Bar {
         moving |= self.hl_x1.step(glide, dt, 0.2 * s);
         moving |= self.hl_a.step(fade, dt, 0.004);
         moving |= self.left_a.step(crate::ui::motion::smooth(0.22), dt, 0.004);
+        // Overflow fold: a critically damped 0.28 s spring is the measured macOS 27 curve
+        // (remaining distance 0.78, 0.61, 0.45 ... every 33 ms, done in ≈250 ms).
+        moving |= self.tray_t.step(crate::ui::motion::smooth(0.28), dt, 0.002);
         // Unibody fill: the same 200 ms MyDockFinder uses, without its clear-frame flash.
         let filling = self.fill_t.step(crate::ui::motion::smooth(0.2), dt, 0.002);
         if !filling && self.fill_clear_after {
@@ -411,7 +488,8 @@ impl Bar {
         let pct = self.battery.map(|(p, _)| format!("{p}%")).unwrap_or_default();
         let pct_w = if self.battery.is_some() && self.show_percent { g.measure(&self.fmt, &pct) + 6.0 * s } else { 0.0 };
         let batt_x = if self.battery.is_some() {
-            let bx = r - (24.0 * s + pct_w + hpad * 2.0);
+            // The glyph (23.5 DIP body + nub) and a little air before the next item.
+            let bx = r - (BATTERY_SLOT * s + pct_w + hpad * 2.0);
             segs.push((Seg::Battery, bx, r));
             bx
         } else {
@@ -424,17 +502,20 @@ impl Bar {
         let tray_w = 16.0 * s + tpad * 2.0;
         let mut tray_pos: Vec<(usize, f32)> = Vec::new();
         let mut tx = batt_x;
-        self.tray_dropped.clear();
+        // Icons that don't fit wait behind the chevron with the hidden ones (nearest it first).
+        let mut inline: Vec<BarTray> = Vec::new();
         for (i, t) in self.tray.iter().enumerate().rev() {
             if tx - tray_w < w * 0.55 {
-                self.tray_dropped.push(t.id);
+                inline.push(t.clone());
                 continue;
             }
             tx -= tray_w;
             segs.push((Seg::Tray(i as u8), tx, tx + tray_w));
             tray_pos.push((i, tx));
         }
-        self.tray_bmps.retain(|id, _| self.tray.iter().any(|t| t.id == *id));
+        inline.extend(self.tray_hidden.iter().cloned());
+        self.tray_inline = inline;
+        self.tray_bmps.retain(|id, _| self.tray.iter().chain(self.tray_hidden.iter()).any(|t| t.id == *id));
 
         // ---- workflow extras (status items, a local extension's item): right to left before the
         // status icons; they give way before ever crowding the app menus.
@@ -450,8 +531,8 @@ impl Bar {
             extra_pos.push((i, x0, dot_w));
             extras_x = x0;
         }
-        // The overflow chevron, leftmost of the extras (always reachable).
-        let more_x = if self.tray_more || !self.tray_dropped.is_empty() {
+        // The overflow chevron (« / »), leftmost of the extras (always reachable).
+        let more_x = if self.tray_more || !self.tray_inline.is_empty() {
             let x0 = extras_x - tray_w;
             segs.push((Seg::TrayMore, x0, extras_x));
             extras_x = x0;
@@ -459,16 +540,41 @@ impl Bar {
         } else {
             None
         };
+        let logo = (h * 0.56).round();
+        let full_app = if self.app_name.is_empty() { 0.0 } else { g.measure(&self.fmt_bold, &self.app_name) };
+
+        // ---- the hidden tray icons, laid out left of the chevron while it is open (macOS 27).
+        // Folding, they travel into the chevron while their spacing shrinks and fade out in the
+        // second half; Reduce Motion: they stay in place and only fade. They never take the
+        // logo and a shortened app name: what doesn't fit stays folded.
+        let fold = self.tray_t.x.clamp(0.0, 1.0);
+        let mut inline_pos: Vec<(usize, f32)> = Vec::new();
+        let fade = if crate::ui::appearance::reduce_motion() { fold } else { crate::ui::motion::smoothstep(0.0, 0.6, fold) };
+        if let Some(mx) = more_x {
+            let floor = 10.0 * s + logo + hpad * 2.0 + full_app.min(70.0 * s) + 10.0 * s + 12.0 * s;
+            let n = self.tray_inline.len().min(((mx - floor) / tray_w).floor().max(0.0) as usize);
+            // The app menus make room at once when opening and get it back once folded.
+            let room = if self.tray_open { 1.0 } else { fold };
+            extras_x -= n as f32 * tray_w * room;
+            let reach = if crate::ui::appearance::reduce_motion() { 1.0 } else { fold };
+            for k in 0..n.min(u8::MAX as usize) {
+                let x0 = mx - (k + 1) as f32 * tray_w * reach;
+                if self.tray_open {
+                    segs.push((Seg::TrayHidden(k as u8), x0, x0 + tray_w));
+                }
+                if fold > 0.002 {
+                    inline_pos.push((k, x0));
+                }
+            }
+        }
 
         // ---- left: never runs into the right group. When space is short the app name is
         // shortened first (with an ellipsis), then menu titles are dropped from the end.
         let limit = extras_x - 12.0 * s;
         let mut x = 10.0 * s;
-        let logo = (h * 0.56).round();
         segs.push((Seg::Logo, x, x + logo + hpad * 2.0));
         let logo_x = x + hpad;
         x += logo + hpad * 2.0;
-        let full_app = if self.app_name.is_empty() { 0.0 } else { g.measure(&self.fmt_bold, &self.app_name) };
         // When space is short the spacing between titles narrows first (HIG), then the app name
         // is shortened, then titles are dropped.
         let raw: Vec<f32> = self.titles.iter().map(|t| g.measure(&self.fmt, t)).collect();
@@ -632,7 +738,9 @@ impl Bar {
                 } else if tone_for(self.hl_x0.x, self.hl_x1.x).light {
                     col(1.0, 1.0, 1.0, 0.24)
                 } else {
-                    col(0.0, 0.0, 0.0, 0.10)
+                    // Light bar: a neutral grey that darkens and desaturates what is under it
+                    // (macOS 27: luma −14 %, saturation down), not a black wash.
+                    col(0.40, 0.40, 0.40, 0.30)
                 };
                 c.a *= ha;
                 brush.SetColor(&c);
@@ -745,12 +853,31 @@ impl Bar {
                 }
             }
             if let Some(mx) = more_x {
-                if let Ok(f) = g.icon_format_shared((10.0 * s).round()) {
-                    let v: Vec<u16> = "\u{E70D}".encode_utf16().collect();
-                    for (sh, c) in pair(&tone_for(mx, mx + tray_w)) {
-                        brush.SetColor(&c);
-                        rt.DrawText(&v, &f, &rf(mx, sh, mx + tray_w, h + sh), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                // The expanded overflow, cut at the chevron's middle: the icons go into it.
+                if !inline_pos.is_empty() {
+                    rt.PushAxisAlignedClip(&rf(0.0, 0.0, mx + tray_w / 2.0, h), D2D1_ANTIALIAS_MODE_ALIASED);
+                    for (k, x0) in &inline_pos {
+                        let t = &self.tray_inline[*k];
+                        let fresh = self.tray_bmps.get(&t.id).map(|(g, _)| *g == t.gen).unwrap_or(false);
+                        if !fresh {
+                            if let Some(b) = icons::to_bitmap(rt, &t.px) {
+                                self.tray_bmps.insert(t.id, (t.gen, b));
+                            }
+                        }
+                        if let Some((_, b)) = self.tray_bmps.get(&t.id) {
+                            let sz = 16.0 * s;
+                            let (l, tp) = ((x0 + tpad).round(), (cy - sz / 2.0).round());
+                            let op = if self.pressed == Some(Seg::TrayHidden(*k as u8)) { 0.6 } else { 1.0 };
+                            rt.DrawBitmap(b, Some(&rf(l, tp, l + sz, tp + sz)), op * fade, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                        }
                     }
+                    rt.PopAxisAlignedClip();
+                }
+                // « = icons are hidden (click: show them), » = shown (click: fold them away).
+                // The glyph flips at once with the click; only the icons move.
+                for (sh, c) in pair(&tone_for(mx, mx + tray_w)) {
+                    brush.SetColor(&c);
+                    draw_chevrons(rt, &brush, g, mx + tray_w / 2.0, cy + sh, s, self.tray_open);
                 }
             }
 
@@ -787,6 +914,112 @@ impl Bar {
     }
 }
 
+/// A sample tray icon for the off-screen renders: a coloured shape, `n` × `n` pixels.
+#[cfg(aroot_dev)]
+fn sample_icon(n: u32, kind: u32, c: (f32, f32, f32)) -> icons::Pixels {
+    let mut data = vec![0u8; (n * n * 4) as usize];
+    let r = n as f32 / 2.0;
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+            let d = (dx * dx + dy * dy).sqrt();
+            let inside = match kind % 4 {
+                0 => r - 1.0 - d,
+                1 => (r * 0.85 - dx.abs()).min(r * 0.85 - dy.abs()),
+                2 => (r - 1.0 - d).min(d - r * 0.45),
+                _ => r * 0.95 - dx.abs() - dy.abs(),
+            };
+            let a = inside.clamp(0.0, 1.0);
+            let i = ((y * n + x) * 4) as usize;
+            data[i] = (c.2 * a * 255.0) as u8;
+            data[i + 1] = (c.1 * a * 255.0) as u8;
+            data[i + 2] = (c.0 * a * 255.0) as u8;
+            data[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    icons::Pixels { w: n, h: n, data, bbox: (0, 0, n, n), full: false }
+}
+
+/// `--bar-render <dir>`: the menu bar with sample tray icons as PNGs (light, warm and dark
+/// backgrounds, at 2x), no window: the overflow folded, laid out, folding (60 / 30 %) and
+/// unfolding (50 %), an open menu's highlight, a crowded bar with the overflow open, the
+/// battery states, and the Dock's name labels.
+#[cfg(aroot_dev)]
+pub fn render_png(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(g) = Gfx::new() else { return };
+    let s = 2.0;
+    let colours = [(0.95, 0.27, 0.23), (0.20, 0.62, 0.95), (0.30, 0.78, 0.35), (0.98, 0.70, 0.10), (0.62, 0.35, 0.90), (0.10, 0.70, 0.70), (0.90, 0.40, 0.70), (0.45, 0.45, 0.50)];
+    let tray = |k: usize| BarTray { id: k as u64 + 1, gen: 1, px: std::sync::Arc::new(sample_icon((16.0 * s) as u32, k as u32, colours[k % colours.len()])) };
+    for (tag, dark, bg) in [("light", false, [0.93, 0.93, 0.95]), ("warm", false, [0.99, 0.79, 0.51]), ("dark", true, [0.12, 0.13, 0.17])] {
+        let pal = Palette::new(dark, 0.25, crate::config::Accent::Blue);
+        for (wide, name) in [(1000.0, "bar"), (640.0, "crowded")] {
+            let host = crate::ui::backdrop::GlassHost::new(None, HWND::default(), dark);
+            let Ok(mut bar) = Bar::new(&g, host, HWND::default()) else { return };
+            bar.configure(&g, RECT { left: 0, top: 0, right: (wide * s) as i32, bottom: (600.0 * s) as i32 }, s, 24.0, "");
+            bar.set_fill(Some(vec![[bg[0], bg[1], bg[2], 1.0]; (wide * s) as usize]), true);
+            bar.light_text = dark;
+            bar.app_name = if name == "crowded" { "Visual Studio Code".into() } else { "Finder".into() };
+            bar.titles = ["File", "Edit", "View", "Go", "Window", "Help"].iter().map(|t| t.to_string()).collect();
+            bar.battery = Some((76, Power::Battery));
+            bar.tray = (0..3).map(tray).collect();
+            bar.tray_hidden = (3..8).map(tray).collect();
+            bar.tray_more = true;
+            let shot = |bar: &mut Bar, file: &str| {
+                bar.render(&g, &pal);
+                // Springs at rest (the highlight capsule fades in over frames in the app).
+                bar.hl_x0 = Spring::at(bar.hl_x0.target);
+                bar.hl_x1 = Spring::at(bar.hl_x1.target);
+                bar.hl_a = Spring::at(bar.hl_a.target);
+                bar.render(&g, &pal);
+                let _ = bar.surf.save_png(&dir.join(format!("{file}-{tag}.png")));
+            };
+            if name == "crowded" {
+                bar.set_tray_fold(false, 0.0);
+                shot(&mut bar, "crowded-folded");
+                bar.set_tray_fold(true, 1.0);
+                shot(&mut bar, "crowded-open");
+                continue;
+            }
+            bar.set_tray_fold(false, 0.0);
+            shot(&mut bar, "bar-folded");
+            bar.set_tray_fold(true, 1.0);
+            shot(&mut bar, "bar-open");
+            bar.set_tray_fold(false, 0.6);
+            shot(&mut bar, "bar-folding60");
+            bar.set_tray_fold(false, 0.3);
+            shot(&mut bar, "bar-folding30");
+            bar.set_tray_fold(true, 0.5);
+            shot(&mut bar, "bar-unfolding50");
+            bar.set_tray_fold(false, 0.0);
+            bar.active = Some(Seg::Menu(1));
+            bar.battery = Some((45, Power::Charging));
+            shot(&mut bar, "bar-menu-charging");
+            bar.active = None;
+        }
+        // The battery glyph large (4x): 100 % plugged, 45 % charging, 76 %, 15 % on battery.
+        let s4 = 4.0;
+        if let Ok(surf) = Surface::new(&g, 640, 80) {
+            let rt: &ID2D1RenderTarget = &surf.rt;
+            let light = dark;
+            let st = Palette::new(light, 0.0, crate::config::Accent::Blue);
+            let fg = if light { col(1.0, 1.0, 1.0, 0.96) } else { col(0.0, 0.0, 0.0, 0.88) };
+            unsafe {
+                rt.BeginDraw();
+                rt.Clear(Some(&col(bg[0], bg[1], bg[2], 1.0)));
+                if let Ok(brush) = rt.CreateSolidColorBrush(&fg, None) {
+                    for (k, (p, pw)) in [(100u8, Power::Plugged), (45, Power::Charging), (76, Power::Battery), (15, Power::Battery)].into_iter().enumerate() {
+                        draw_battery(rt, &brush, 30.0 + k as f32 * 150.0, 40.0, s4, p, pw, fg, true, st.green, st.red);
+                    }
+                }
+                let _ = rt.EndDraw(None, None);
+            }
+            let _ = surf.save_png(&dir.join(format!("battery-{tag}.png")));
+        }
+    }
+    crate::ui::dock::render_label_png(&g, dir);
+}
+
 /// Text and shadow colours for one part of the bar (see `Bar::render`).
 #[derive(Clone, Copy)]
 struct Tone {
@@ -815,51 +1048,95 @@ pub enum Power {
     Charging,
 }
 
-/// Battery glyph. Charging = green fill + bolt; plugged in but not charging = a bolt in the
-/// glyph colour (never colour alone, HIG); `ok`/`low` are the green and red for the background
-/// it sits on.
+/// Width the battery glyph takes in the bar (DIP): the 23.5 DIP body, its nub and a little air.
+const BATTERY_SLOT: f32 = 28.0;
+
+/// Battery glyph (macOS 27): a 23.5 × 12 DIP body, solid where charged and a translucent track
+/// where empty, a nub on the right. On the adapter a bolt is cut out of the charge (and drawn
+/// solid over the empty track, so it always reads); charging also turns the charge green
+/// (never colour alone, HIG). `ok`/`low` are the green and red for the background it sits on;
+/// `fill` = false draws only the silhouette (the text shadow pass).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_battery(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, cy: f32, s: f32, p: u8, power: Power, c: D2D1_COLOR_F, fill: bool, ok: D2D1_COLOR_F, low: D2D1_COLOR_F) {
-    let charging = power == Power::Charging;
-    let (bw, bh) = (21.0 * s, 10.5 * s);
-    let y = cy - bh / 2.0;
-    brush.SetColor(&with_a(c, c.a * 0.45));
-    rt.DrawRoundedRectangle(&rr(x + 0.5, y + 0.5, x + bw - 0.5, y + bh - 0.5, 3.2 * s), brush, (1.1 * s).max(1.0), None);
-    rt.FillRoundedRectangle(&rr(x + bw + 1.0 * s, cy - 2.0 * s, x + bw + 2.6 * s, cy + 2.0 * s, 1.0 * s), brush);
+    let (bw, bh) = (23.5 * s, 12.0 * s);
+    let y = (cy - bh / 2.0).round();
+    let body = rr(x, y, x + bw, y + bh, 3.9 * s);
+    let nub = rr(x + bw + 1.0 * s, cy - 2.3 * s, x + bw + 2.6 * s, cy + 2.3 * s, 0.8 * s);
+    let Ok(f) = g_factory(rt) else { return };
+    // The bolt, centred in the body.
+    let bolt = if power != Power::Battery {
+        let (bx, k) = (x + bw / 2.0, bh * 0.86 / 8.0);
+        let pts = [(0.7, -4.0), (-2.6, 0.7), (-0.25, 0.7), (-0.7, 4.0), (2.6, -0.7), (0.25, -0.7)];
+        f.CreatePathGeometry().ok().and_then(|path| {
+            let sink = path.Open().ok()?;
+            sink.BeginFigure(pt(bx + pts[0].0 * k, cy + pts[0].1 * k), D2D1_FIGURE_BEGIN_FILLED);
+            for &(px, py) in &pts[1..] {
+                sink.AddLine(pt(bx + px * k, cy + py * k));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(path)
+        })
+    } else {
+        None
+    };
+    // The body with the bolt cut out (a hole: the wallpaper shows through).
+    let shape: Option<ID2D1Geometry> = (|| {
+        let rect: ID2D1Geometry = f.CreateRoundedRectangleGeometry(&body).ok()?.cast().ok()?;
+        let Some(b) = &bolt else { return Some(rect) };
+        let out = f.CreatePathGeometry().ok()?;
+        let sink = out.Open().ok()?;
+        rect.CombineWithGeometry(b, D2D1_COMBINE_MODE_EXCLUDE, None, 0.05, &sink).ok()?;
+        sink.Close().ok()?;
+        out.cast().ok()
+    })();
+    let Some(shape) = shape else { return };
     if !fill {
+        // Shadow pass: the silhouette at the shadow's own (faint) alpha.
+        brush.SetColor(&with_a(c, c.a * 0.5));
+        rt.FillGeometry(&shape, brush, None);
+        rt.FillRoundedRectangle(&nub, brush);
         return;
     }
-    let inset = 2.1 * s;
-    let fw = (bw - inset * 2.0) * (p as f32 / 100.0).clamp(0.08, 1.0);
-    let f = if charging {
+    brush.SetColor(&with_a(c, c.a * 0.4));
+    rt.FillRoundedRectangle(&nub, brush);
+    // Empty track, then the charge from the left in the body's own shape.
+    let edge = x + bw * (p as f32 / 100.0).clamp(0.06, 1.0);
+    rt.PushAxisAlignedClip(&rf(edge, y - 1.0, x + bw + 1.0, y + bh + 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt.FillGeometry(&shape, brush, None);
+    rt.PopAxisAlignedClip();
+    let level = if power == Power::Charging {
         ok
     } else if p <= 20 {
         low
     } else {
         c
     };
-    brush.SetColor(&f);
-    rt.FillRoundedRectangle(&rr(x + inset, y + inset, x + inset + fw, y + bh - inset, 1.6 * s), brush);
-    if power != Power::Battery {
-        // Bolt, centred in the body; the outline is knocked out in the fill colour's contrast.
-        let (cx, h) = (x + bw / 2.0, bh * 0.84);
-        let k = h / 8.0;
-        let pts = [(0.6, -4.0), (-2.4, 0.6), (-0.2, 0.6), (-0.8, 4.0), (2.4, -0.8), (0.2, -0.8)];
-        if let Ok(path) = g_factory(rt).and_then(|f| f.CreatePathGeometry()) {
-            if let Ok(sink) = path.Open() {
-                sink.BeginFigure(pt(cx + pts[0].0 * k, cy + pts[0].1 * k), D2D1_FIGURE_BEGIN_FILLED);
-                for &(px, py) in &pts[1..] {
-                    sink.AddLine(pt(cx + px * k, cy + py * k));
-                }
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                let _ = sink.Close();
-                let knock = if c.r > 0.5 { col(0.0, 0.0, 0.0, 0.55) } else { col(1.0, 1.0, 1.0, 0.85) };
-                brush.SetColor(&knock);
-                rt.DrawGeometry(&path, brush, 1.2 * s, None);
-                brush.SetColor(&c);
-                rt.FillGeometry(&path, brush, None);
-            }
+    brush.SetColor(&level);
+    rt.PushAxisAlignedClip(&rf(x - 1.0, y - 1.0, edge, y + bh + 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt.FillGeometry(&shape, brush, None);
+    rt.PopAxisAlignedClip();
+    // Over the empty track a hole would hardly show: there the bolt is solid.
+    if let Some(b) = &bolt {
+        if edge < x + bw {
+            brush.SetColor(&c);
+            rt.PushAxisAlignedClip(&rf(edge, y - 1.0, x + bw + 1.0, y + bh + 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+            rt.FillGeometry(b, brush, None);
+            rt.PopAxisAlignedClip();
         }
+    }
+    brush.SetColor(&c);
+}
+
+/// The overflow chevron, centred on (cx, cy): « (`open` = false: icons hidden) or » (shown).
+unsafe fn draw_chevrons(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32, open: bool) {
+    let (hw, hh, gap) = (2.9 * s, 4.4 * s, 4.2 * s);
+    let dir = if open { 1.0 } else { -1.0 };
+    for k in [-0.5f32, 0.5] {
+        let tip = cx + k * gap + dir * hw / 2.0;
+        let back = tip - dir * hw;
+        rt.DrawLine(pt(back, cy - hh), pt(tip, cy), brush, 1.6 * s, &g.round);
+        rt.DrawLine(pt(tip, cy), pt(back, cy + hh), brush, 1.6 * s, &g.round);
     }
 }
 

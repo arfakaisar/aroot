@@ -211,6 +211,8 @@ impl App {
         if crate::ui::dialog::force_quit_open() {
             crate::ui::dialog::update_force_quit(self.running_apps());
         }
+        // New windows get the Window style (ADR-021) on the same event.
+        self.style_windows();
         if crate::util::debug() {
             for it in &self.dock.items {
                 log(&format!("item {:?} '{}' key={} wins={} leaving={}", it.kind, it.name, it.key, it.windows.len(), it.leaving));

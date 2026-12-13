@@ -24,7 +24,7 @@ impl App {
         }
         let row = bottom + (2.0 * self.scale).round().max(2.0) as i32;
         let mon = RECT { left: bx, right: bx + bw, ..self.mon };
-        let occluders = [self.menu.root.fg, self.menu.root.bg, self.menu.sub.fg, self.menu.sub.bg, self.strip.fg, self.strip.bg, self.panel.fg, self.panel.bg, self.preview.fg, self.preview.bg].map(|h| h.0 as isize);
+        let occluders = [self.menu.root.fg, self.menu.root.bg, self.menu.sub.fg, self.menu.sub.bg, self.panel.fg, self.panel.bg, self.preview.fg, self.preview.bg].map(|h| h.0 as isize);
         let (skip, me) = (self.fill.skip, unsafe { GetCurrentProcessId() });
         let occ = |h: HWND| occluders.contains(&(h.0 as isize)) && unsafe { IsWindowVisible(h).as_bool() };
         let ign = |h: HWND| h.0 as isize == skip || sysinfo::window_pid(h) == me;

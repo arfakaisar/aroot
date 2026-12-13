@@ -1,24 +1,19 @@
-//! Tray icons in the menu bar and the overflow strip under it.
+//! Tray icons in the menu bar, and the hidden ones the overflow chevron lays out in the bar.
 
 use super::*;
 
-/// What the overflow strip draws: its place, and each icon's id, picture and pin.
-pub(super) type StripSig = (i32, i32, Vec<(u64, usize, bool)>);
-
-fn strip_sig(icons: &[crate::ui::traystrip::StripIcon], right: i32, top: i32) -> StripSig {
-    (right, top, icons.iter().map(|ic| (ic.id, std::sync::Arc::as_ptr(&ic.px) as usize, ic.pinned)).collect())
-}
-
 impl App {
-    /// Tray hosting is on while the Windows taskbar is hidden and the menu bar exists.
+    /// Tray hosting is on while the Windows taskbar is hidden and the menu bar exists; in shell
+    /// mode always with the menu bar (there is no other notification area, ADR-022).
     pub(super) fn sync_tray_host(&mut self) {
-        let want = self.cfg.tray_host && self.cfg.hide_taskbar && self.bar.is_some();
+        let want = self.bar.is_some() && (crate::shell::is_shell() || (self.cfg.tray_host && self.cfg.hide_taskbar));
         if want && !crate::system::tray::running() {
             crate::system::tray::start(self.dock.fg, (16.0 * self.scale).round() as i32);
         } else if !want && crate::system::tray::running() {
             crate::system::tray::stop();
             self.refresh_tray();
         }
+        self.sync_balloons();
     }
 
     /// Is this tray icon shown in the menu bar? Pinned by the user, or shown on the Windows
@@ -27,7 +22,7 @@ impl App {
         self.cfg.tray_pins.contains(&ic.pin_key) || (ic.promoted && !self.cfg.tray_hidden.contains(&ic.pin_key))
     }
 
-    /// (in the menu bar, in order; in the overflow menu).
+    /// (in the menu bar, in order; behind the overflow chevron).
     pub(super) fn tray_split(&self) -> (Vec<crate::system::tray::TrayIcon>, Vec<crate::system::tray::TrayIcon>) {
         let all = crate::system::tray::icons();
         let (mut shown, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|ic| self.tray_shown(ic));
@@ -42,118 +37,99 @@ impl App {
         let (shown, rest) = self.tray_split();
         let running = crate::system::tray::running();
         let Some(b) = &mut self.bar else { return false };
-        let drawn = shown.iter().filter(|ic| ic.pixels.is_some()).count();
-        let same = b.tray.len() == drawn && b.tray.iter().zip(shown.iter().filter(|ic| ic.pixels.is_some())).all(|(a, ic)| a.id == ic.id && a.gen == ic.gen);
-        let more = running && (!rest.is_empty() || drawn > 0);
-        if same && more == b.tray_more {
+        let drawn = |v: &[crate::system::tray::TrayIcon]| -> Vec<crate::ui::bar::BarTray> {
+            v.iter().filter_map(|ic| ic.pixels.clone().map(|px| crate::ui::bar::BarTray { id: ic.id, gen: ic.gen, px })).collect()
+        };
+        let (tray, hidden) = (drawn(&shown), drawn(&rest));
+        let same_as = |a: &[crate::ui::bar::BarTray], b: &[crate::ui::bar::BarTray]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.gen == y.gen);
+        let more = running && (!rest.is_empty() || !tray.is_empty());
+        if same_as(&b.tray, &tray) && same_as(&b.tray_hidden, &hidden) && more == b.tray_more {
             return false;
         }
-        b.tray = shown
-            .into_iter()
-            .filter_map(|ic| ic.pixels.clone().map(|px| crate::ui::bar::BarTray { id: ic.id, gen: ic.gen, px }))
-            .collect();
-        b.tray_more = running && (!rest.is_empty() || !b.tray.is_empty());
+        b.tray = tray;
+        b.tray_hidden = hidden;
+        b.tray_more = more;
         true
     }
 
-    /// Icons for the overflow strip: everything not in the menu bar (or that didn't fit).
-    pub(super) fn strip_icons(&self) -> Vec<crate::ui::traystrip::StripIcon> {
-        let (shown, rest) = self.tray_split();
-        let dropped: Vec<u64> = self.bar.as_ref().map(|b| b.tray_dropped.clone()).unwrap_or_default();
-        shown
-            .iter()
-            .filter(|ic| dropped.contains(&ic.id))
-            .chain(rest.iter())
-            .filter_map(|ic| {
-                ic.pixels.clone().map(|px| crate::ui::traystrip::StripIcon { id: ic.id, px, name: ic.name(), pinned: self.tray_shown(ic) })
-            })
-            .collect()
-    }
-
-    pub(super) fn strip_place(&self) -> (i32, i32) {
-        match &self.bar {
-            Some(b) => (b.seg_screen_right(Seg::TrayMore) + (6.0 * self.scale) as i32, b.y + b.h + (4.0 * self.scale) as i32),
-            None => (self.mon.right - 8, self.mon.top + 30),
-        }
-    }
-
-    /// Show the overflow strip with the icons of now (already open: in place).
-    fn show_strip(&mut self) {
-        let icons = self.strip_icons();
-        let (right, top) = self.strip_place();
-        self.strip_sig = strip_sig(&icons, right, top);
-        self.strip.show(&self.gfx, &self.pal, icons, right, top, self.mon, self.scale, true);
-    }
-
-    /// The icon list changed: the open strip follows, but only when what it draws did. Showing
-    /// it again starts its hover and press over, so a tooltip-only update (a meter app, once a
-    /// second) would drop the click it lands in.
-    pub(super) fn refresh_strip(&mut self) {
-        if !self.strip.open {
+    /// The overflow chevron: show the hidden tray icons in the bar, or fold them away again.
+    /// With nothing hidden it offers the choice of icons instead (Show in Menu Bar).
+    pub(super) fn toggle_tray_open(&mut self) {
+        if self.menu.is_open() && matches!(self.menu_ctx, Some(MenuCtx::Bar(Seg::TrayMore))) {
+            self.close_menu(true);
             return;
         }
-        let (right, top) = self.strip_place();
-        if strip_sig(&self.strip_icons(), right, top) != self.strip_sig {
-            self.show_strip();
-        }
-    }
-
-    pub(super) fn toggle_strip(&mut self) {
-        if self.strip.open {
-            self.close_strip();
+        let Some(b) = &mut self.bar else { return };
+        if !b.tray_open && !b.has_hidden_tray() {
+            self.close_panel(false);
+            self.open_bar_menu(Seg::TrayMore);
             return;
         }
-        self.close_menu(false);
-        self.close_panel(false);
-        self.show_strip();
-        if let Some(b) = &mut self.bar {
-            b.active = Some(Seg::TrayMore);
-        }
+        let open = !b.tray_open;
+        b.set_tray_open(open, false);
         self.render_bar();
         self.start_anim();
     }
 
-    pub(super) fn close_strip(&mut self) {
-        if !self.strip.open {
-            return;
-        }
-        self.strip.hide();
-        if let Some(b) = &mut self.bar {
-            if b.active == Some(Seg::TrayMore) {
-                b.active = None;
+    /// Fold the hidden tray icons away (`instant`: no slide, e.g. the bar goes away).
+    pub(super) fn fold_tray(&mut self, instant: bool) {
+        let Some(b) = &mut self.bar else { return };
+        if b.set_tray_open(false, instant) {
+            self.render_bar();
+            if !instant {
+                self.start_anim();
             }
         }
-        self.render_bar();
     }
 
-    pub(super) fn strip_mouse(&mut self, msg: u32, x: f32, y: f32) {
-        use crate::ui::traystrip::StripEv;
-        match self.strip.on_mouse(&self.gfx, &self.pal, msg, x, y) {
-            StripEv::None => {}
-            // A single click stays open (a double click may follow); the strip closes when the
-            // app's window comes to the front.
-            StripEv::Click(id, at) => crate::system::tray::click(id, false, at),
-            StripEv::Double(id, at) => {
-                crate::system::tray::dbl(id, at);
-                self.close_strip();
-            }
-            StripEv::Right(id, at) => {
-                self.close_strip();
-                crate::system::tray::click(id, true, at);
-            }
-            StripEv::TogglePin(id) => {
-                self.toggle_tray_pin(id);
-                self.show_strip();
-            }
-            StripEv::More(at) => {
-                self.close_strip();
-                let items = self.tray_menu_items();
-                self.menu_ctx = Some(MenuCtx::Bar(Seg::TrayMore));
+    /// Another app came to the front (often because of a click on a hidden icon, which opens
+    /// its window): the expanded overflow has done its job, as the old strip under the bar did.
+    /// Not for the menu a right click on one of them just opened.
+    pub(super) fn fold_tray_on_focus(&mut self) {
+        let Some(b) = &mut self.bar else { return };
+        if !b.tray_open {
+            return;
+        }
+        if std::mem::take(&mut b.tray_keep) {
+            return;
+        }
+        self.fold_tray(false);
+    }
+
+    /// A click on a tray icon in the bar (shown, or hidden in the expanded overflow): the app's
+    /// own single, double or right click, exactly as Windows' notification area sends them.
+    /// Ctrl+click puts it in the menu bar or takes it out.
+    pub(super) fn tray_click(&mut self, seg: Seg, right: bool) {
+        let Some(id) = self.bar.as_ref().and_then(|b| b.tray_id(seg)) else { return };
+        let hidden = matches!(seg, Seg::TrayHidden(_));
+        let at = self.tray_anchor(seg);
+        if right {
+            if hidden {
                 if let Some(b) = &mut self.bar {
-                    b.active = Some(Seg::TrayMore);
+                    b.tray_keep = true;
                 }
-                self.show_menu(items, (at.x, at.y + (4.0 * self.scale) as i32), false, false);
-                self.render_bar();
+            }
+            crate::system::tray::click(id, true, at);
+            return;
+        }
+        let dbl = unsafe { GetDoubleClickTime() } as u128;
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        match self.bar_tray_click {
+            _ if ctrl => {
+                self.bar_tray_click = None;
+                self.toggle_tray_pin(id);
+            }
+            Some((last, t)) if last == id && t.elapsed().as_millis() <= dbl => {
+                self.bar_tray_click = None;
+                crate::system::tray::dbl(id, at);
+                // The app opens its window: the overflow folds away.
+                if hidden {
+                    self.fold_tray(false);
+                }
+            }
+            _ => {
+                self.bar_tray_click = Some((id, Instant::now()));
+                crate::system::tray::click(id, false, at);
             }
         }
     }
@@ -177,7 +153,8 @@ impl App {
         self.render_bar();
     }
 
-    /// The strip's "…" menu: which icons show in the menu bar (checkmarks), and Windows' page.
+    /// The chevron's menu (right click): which icons show in the menu bar (checkmarks), and
+    /// Windows' page.
     pub(super) fn tray_menu_items(&self) -> Vec<MenuItem> {
         use crate::ui::menu::MenuIcon;
         let (shown, rest) = self.tray_split();

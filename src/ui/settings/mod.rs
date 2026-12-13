@@ -1,0 +1,1879 @@
+//! System Settings (macOS Tahoe layout, ADR-023): one window for Aroot's own settings and the
+//! Windows settings that have a per-user API.
+//!
+//! - A normal top-level window with the Windows caption (close button only, its colour the
+//!   window's background), a floating sidebar on the left (search field, grouped panes with
+//!   coloured symbol tiles), the pane on the right: a title with a back button, then inset
+//!   cards of rows (label left, control right).
+//! - Search filters the sidebar to the panes whose title, keywords or rows match, opens the
+//!   first one and marks the matching rows.
+//! - Every control applies at once: no OK / Apply / Cancel. Sliders preview live while dragging
+//!   and save on release. Rows marked ↗ open Windows' own page.
+//! - Software Direct2D like every other Aroot surface (no GPU). Created when opened, destroyed
+//!   when closed; the Windows values are read when a pane opens and kept current only while it
+//!   is open (`live.rs`). Never shown while a game is in front.
+
+pub mod catalog;
+pub mod live;
+pub mod model;
+pub mod panes;
+
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub use catalog::Pane;
+pub use live::Live;
+pub use model::Act;
+use model::{Block, Ctl, Row};
+
+use crate::config::{Accent, Config};
+use crate::ui::gfx::*;
+use crate::ui::widgets::fx::{self, Fx};
+use crate::ui::widgets::{self as wg, segmented, slider};
+
+/// Not in the `windows` crate's WindowsAndMessaging (as in app.rs).
+pub use crate::ui::widgets::WM_MOUSELEAVE;
+
+/// A frame of the switch animation: one-shot, re-armed by `paint` while a knob still moves.
+const ANIM_TIMER: usize = 0x5345;
+const FRAME_MS: u32 = 16;
+
+// Geometry (DIP), measured against macOS Tahoe System Settings.
+const WIN_W: f32 = 780.0;
+const WIN_H: f32 = 640.0;
+/// The sidebar column (the floating panel sits inside it with an 8 DIP margin).
+const SIDE_W: f32 = 215.0;
+const SIDE_ROW: f32 = 28.0;
+const SIDE_TOP: f32 = 56.0;
+const SIDE_GAP: f32 = 10.0;
+const TOOLBAR_H: f32 = 52.0;
+const ROW_H: f32 = 36.0;
+const ROW_NOTE_H: f32 = 50.0;
+const CARD_RADIUS: f32 = 10.0;
+const GROUP_GAP: f32 = 20.0;
+const SWITCH_W: f32 = 32.0;
+const SWITCH_H: f32 = 18.0;
+
+/// Accent swatches: diameter and gap (DIP).
+const SWATCH_D: f32 = 18.0;
+const SWATCH_GAP: f32 = 7.0;
+const SWATCHES_W: f32 = SWATCH_D * 9.0 + SWATCH_GAP * 8.0;
+/// The Liquid Glass preview card (DIP): its size and the picture inside it.
+const GLASS_W: f32 = 320.0;
+const GLASS_H: f32 = 214.0;
+const GLASS_PAD: f32 = 8.0;
+const PHOTO_H: f32 = 148.0;
+
+/// A control laid out on the pane.
+#[derive(Clone, Debug, PartialEq)]
+enum K {
+    Switch(bool, bool),
+    Seg(Vec<&'static str>, usize),
+    Slider(f32, bool),
+    Popup(Vec<String>, usize, bool),
+    /// label, enabled, prominent
+    Push(String, bool, bool),
+    Swatches(usize),
+    /// The whole row is the control (chevron, ↗, list choice).
+    Whole,
+    /// The inline password field.
+    Field(&'static str),
+    Chip(String),
+    /// The Liquid Glass preview card (never hit or focused).
+    Preview,
+}
+
+#[derive(Clone, Debug)]
+struct Widget {
+    r: D2D_RECT_F,
+    k: K,
+    act: Act,
+}
+
+/// Text styles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ts {
+    Body,
+    Note,
+    Head,
+    Value,
+    HeroTitle,
+    HeroText,
+    Center,
+}
+
+/// Symbol styles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gs {
+    Row,
+    Dim,
+    Accent,
+}
+
+/// What the app gets back from a mouse or key event.
+pub enum Outcome {
+    None,
+    /// `final` = false while a slider is being dragged (live preview), true on release.
+    Set(Act, bool),
+    /// Another pane was opened: the one that was left (its watchers stop).
+    Pane(Pane),
+    /// The search changed what is shown: lay out again.
+    Relayout,
+    Close,
+    /// A pop-up button: show its choices at `at` (screen); the pick is `act.with_index(k)`.
+    Popup { items: Vec<String>, sel: usize, at: POINT, act: Act },
+}
+
+pub struct Settings {
+    pub hwnd: HWND,
+    surf: Surface,
+    pub pane: Pane,
+    /// Panes to go back to (the back button).
+    history: Vec<Pane>,
+    pub live: Live,
+    s: f32,
+    w: f32,
+    h: f32,
+    scroll: f32,
+    content_h: f32,
+    side_scroll: f32,
+    side_h: f32,
+    widgets: Vec<Widget>,
+    texts: Vec<(D2D_RECT_F, String, Ts)>,
+    glyphs: Vec<(D2D_RECT_F, char, Gs, f32)>,
+    tiles: Vec<(D2D_RECT_F, char, catalog::tint::Rgb)>,
+    cards: Vec<D2D_RECT_F>,
+    seps: Vec<(f32, f32, f32)>,
+    meters: Vec<(D2D_RECT_F, f32)>,
+    spinners: Vec<(f32, f32)>,
+    /// Rows that match the search (marked).
+    marks: Vec<D2D_RECT_F>,
+    /// Row rects of whole-row controls (hover highlight), by widget index.
+    rows: Vec<(usize, D2D_RECT_F)>,
+    /// The sidebar as laid out: (pane, row rect in sidebar coordinates).
+    side: Vec<(Pane, D2D_RECT_F)>,
+    /// Search text, and whether the field has the keyboard.
+    search: String,
+    search_focus: bool,
+    /// Panes the search found (sidebar), when searching.
+    found: Vec<Pane>,
+    /// Scroll to the first marked row at the next layout.
+    reveal_mark: bool,
+    /// Scroll the sidebar so the selected pane shows (opened or moved to from elsewhere).
+    reveal_side: bool,
+    /// The Wi‑Fi network whose password field is open, and the text typed into it.
+    pub pw_for: Option<String>,
+    /// The adapter (LUID) whose manual DNS field is open (it shares the field's text).
+    pub dns_for: Option<u64>,
+    password: String,
+    field_focus: bool,
+    hover: Option<usize>,
+    hover_side: Option<usize>,
+    drag: Option<usize>,
+    drag_x: f32,
+    focus: Option<usize>,
+    press: Option<usize>,
+    held: Option<(u16, bool)>,
+    tracking: bool,
+    laid_pane: Option<Pane>,
+    fmt: IDWriteTextFormat,
+    fmt_note: IDWriteTextFormat,
+    fmt_head: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_hero: IDWriteTextFormat,
+    fmt_hero_text: IDWriteTextFormat,
+    fmt_seg: IDWriteTextFormat,
+    fmt_center: IDWriteTextFormat,
+    fmt_card_title: IDWriteTextFormat,
+    icon_tile: IDWriteTextFormat,
+    icon_row: IDWriteTextFormat,
+    icon_hero: IDWriteTextFormat,
+    icon_small: IDWriteTextFormat,
+    fx: Vec<(Act, Fx)>,
+    clock: crate::ui::motion::Clock,
+}
+
+/// `ANIM_TIMER` fired: repaint (WM_PAINT draws the next frame).
+unsafe extern "system" fn anim_tick(h: HWND, _msg: u32, id: usize, _time: u32) {
+    let _ = KillTimer(Some(h), id);
+    let _ = InvalidateRect(Some(h), None, false);
+}
+
+fn utf16(t: &str) -> Vec<u16> {
+    t.encode_utf16().collect()
+}
+
+/// The swatch `k`'s circle inside the swatch row `r`.
+fn swatch_rect(r: &D2D_RECT_F, k: usize, s: f32) -> D2D_RECT_F {
+    let x = r.left + k as f32 * (SWATCH_D + SWATCH_GAP) * s;
+    rf(x, r.top, x + SWATCH_D * s, r.top + SWATCH_D * s)
+}
+
+/// The swatch under `x` (the nearest one).
+fn swatch_at(r: &D2D_RECT_F, x: f32, s: f32) -> usize {
+    (((x - r.left + SWATCH_GAP * s / 2.0) / ((SWATCH_D + SWATCH_GAP) * s)).floor().max(0.0) as usize).min(8)
+}
+
+/// Window background, card and line colours.
+struct Colors {
+    bg: D2D1_COLOR_F,
+    card: D2D1_COLOR_F,
+    card_edge: D2D1_COLOR_F,
+    line: D2D1_COLOR_F,
+    control: D2D1_COLOR_F,
+    raised: D2D1_COLOR_F,
+    side: D2D1_COLOR_F,
+}
+
+fn colors(pal: &Palette) -> Colors {
+    if pal.hc {
+        let o = pal.opaque.unwrap_or(pal.glass);
+        return Colors { bg: o, card: o, card_edge: pal.text, line: pal.text3, control: pal.control, raised: o, side: o };
+    }
+    if pal.dark {
+        Colors {
+            bg: col(0.118, 0.118, 0.125, 1.0),
+            card: col(1.0, 1.0, 1.0, 0.055),
+            card_edge: col(1.0, 1.0, 1.0, 0.06),
+            line: col(1.0, 1.0, 1.0, 0.08),
+            control: col(1.0, 1.0, 1.0, 0.10),
+            raised: col(0.42, 0.42, 0.44, 1.0),
+            side: col(0.17, 0.17, 0.18, 1.0),
+        }
+    } else {
+        Colors {
+            bg: col(0.925, 0.925, 0.935, 1.0),
+            card: col(1.0, 1.0, 1.0, 1.0),
+            card_edge: col(0.0, 0.0, 0.0, 0.06),
+            line: col(0.0, 0.0, 0.0, 0.08),
+            control: col(0.0, 0.0, 0.0, 0.07),
+            raised: col(1.0, 1.0, 1.0, 1.0),
+            side: col(0.965, 0.965, 0.97, 1.0),
+        }
+    }
+}
+
+impl Settings {
+    /// Create the window (hidden) on `pane`; `refresh` lays it out and places it.
+    pub fn open(g: &Gfx, pane: Pane, s: f32, _dark: bool) -> windows::core::Result<Settings> {
+        let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None)? };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), crate::app::MAIN_CLASS, w!("System Settings"), style, 0, 0, 100, 100, None, None, Some(hinst.into()), None)? };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, crate::app::ROLE_SETTINGS);
+        }
+        let center = |f: &IDWriteTextFormat| unsafe {
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+        let st = Settings {
+            hwnd,
+            surf: Surface::new(g, 1, 1)?,
+            pane,
+            history: Vec::new(),
+            live: Live::default(),
+            s,
+            w: WIN_W * s,
+            h: WIN_H * s,
+            scroll: 0.0,
+            content_h: 0.0,
+            side_scroll: 0.0,
+            side_h: 0.0,
+            widgets: Vec::new(),
+            texts: Vec::new(),
+            glyphs: Vec::new(),
+            tiles: Vec::new(),
+            cards: Vec::new(),
+            seps: Vec::new(),
+            meters: Vec::new(),
+            spinners: Vec::new(),
+            marks: Vec::new(),
+            rows: Vec::new(),
+            side: Vec::new(),
+            search: String::new(),
+            search_focus: false,
+            found: Vec::new(),
+            reveal_mark: false,
+            reveal_side: true,
+            pw_for: None,
+            dns_for: None,
+            password: String::new(),
+            field_focus: false,
+            hover: None,
+            hover_side: None,
+            drag: None,
+            drag_x: 0.0,
+            focus: None,
+            press: None,
+            held: None,
+            tracking: false,
+            laid_pane: None,
+            fmt: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_note: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_head: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            fmt_title: g.text_format(15.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            fmt_hero: g.text_format_scaled(17.0 * s, s, DWRITE_FONT_WEIGHT_BOLD)?,
+            fmt_hero_text: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_seg: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_center: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_card_title: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            icon_tile: g.icon_format((12.0 * s).round())?,
+            icon_row: g.icon_format((15.0 * s).round())?,
+            icon_hero: g.icon_format((32.0 * s).round())?,
+            icon_small: g.icon_format((12.0 * s).round())?,
+            fx: Vec::new(),
+            clock: crate::ui::motion::Clock::new(),
+        };
+        center(&st.fmt_seg);
+        center(&st.fmt_center);
+        center(&st.fmt_hero);
+        center(&st.fmt_hero_text);
+        unsafe {
+            let _ = st.fmt_hero_text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = st.fmt_hero_text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = st.fmt_note.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = st.icon_small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        Ok(st)
+    }
+
+    /// The caption follows the theme: dark mode and the window's own background colour, so the
+    /// caption and the toolbar read as one (Tahoe's unified toolbar).
+    pub fn set_frame(&self, pal: &Palette) {
+        let c = colors(pal).bg;
+        let cr = ((c.r * 255.0).round() as u32) | (((c.g * 255.0).round() as u32) << 8) | (((c.b * 255.0).round() as u32) << 16);
+        unsafe {
+            let d: BOOL = pal.dark.into();
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const _, 4);
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_CAPTION_COLOR, &cr as *const _ as *const _, 4);
+        }
+    }
+
+    /// Go to `p` (sidebar, a row, the app). Returns the pane that was left.
+    pub fn go(&mut self, p: Pane, remember: bool) -> Option<Pane> {
+        if p == self.pane {
+            return None;
+        }
+        let old = self.pane;
+        if remember {
+            self.history.push(old);
+            if self.history.len() > 32 {
+                self.history.remove(0);
+            }
+        }
+        self.pane = p;
+        self.scroll = 0.0;
+        self.reveal_side = true;
+        self.pw_for = None;
+        self.dns_for = None;
+        self.password.clear();
+        self.field_focus = false;
+        Some(old)
+    }
+
+    /// Open the inline field with `text` in it, with the keyboard (manual DNS).
+    pub fn set_field(&mut self, text: String) {
+        self.password = text;
+        self.field_focus = true;
+    }
+
+    /// The text typed into the Wi‑Fi password field (cleared).
+    pub fn take_password(&mut self) -> String {
+        std::mem::take(&mut self.password)
+    }
+
+    /// Lay out the current pane for `cfg`, size the window and repaint.
+    pub fn refresh(&mut self, g: &Gfx, cfg: &Config, mon: RECT, center: bool) {
+        let s = self.s;
+        let mon_h = (mon.bottom - mon.top) as f32;
+        self.h = (WIN_H * s).min(mon_h - 120.0 * s).max(360.0 * s).floor();
+        self.w = (WIN_W * s).floor();
+        self.layout(g, cfg);
+        let _ = self.surf.resize(self.w as i32, self.h as i32);
+        unsafe {
+            let style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
+            let mut r = RECT { left: 0, top: 0, right: self.w as i32, bottom: self.h as i32 };
+            let dpi = (96.0 * s) as u32;
+            let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
+            let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+            if center {
+                let x = mon.left + ((mon.right - mon.left) - ww) / 2;
+                let y = mon.top + ((mon.bottom - mon.top) - wh) / 3;
+                let _ = SetWindowPos(self.hwnd, None, x, y.max(mon.top + 40), ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                let _ = SetWindowPos(self.hwnd, None, 0, 0, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn ctx<'a>(&'a self, cfg: &'a Config) -> panes::Ctx<'a> {
+        panes::Ctx { cfg, live: &self.live, pw_for: self.pw_for.as_deref(), dns_for: self.dns_for }
+    }
+
+    /// The panes the search finds, in sidebar order (sub-pages last).
+    fn search_panes(&self, cfg: &Config) -> Vec<Pane> {
+        let q = self.search.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let ctx = self.ctx(cfg);
+        let order = catalog::SECTIONS.iter().flat_map(|s| s.iter().copied()).chain(catalog::ALL.iter().copied().filter(|p| p.parent().is_some()));
+        order
+            .filter(|p| panes::applies(*p, &self.live))
+            .filter(|p| {
+                let head = format!("{} {}", p.title(), p.keywords()).to_lowercase();
+                if model::matches(&head, q) {
+                    return true;
+                }
+                panes::build(*p, &ctx).blocks.iter().any(|b| match b {
+                    Block::Group { title, rows, .. } => title.as_deref().is_some_and(|t| model::matches(&t.to_lowercase(), q)) || rows.iter().any(|r| model::matches(&r.haystack(), q)),
+                    Block::Hero { title, text, .. } => model::matches(&format!("{title} {text}").to_lowercase(), q),
+                    Block::Glass(_) => model::matches("liquid glass clear tinted transparency", q),
+                    Block::Chips(g) => g.iter().any(|n| model::matches(&n.to_lowercase(), q)),
+                })
+            })
+            .collect()
+    }
+
+    fn layout(&mut self, g: &Gfx, cfg: &Config) {
+        let s = self.s;
+        if self.laid_pane != Some(self.pane) {
+            // Another pane: nothing may act on the old pane's widget indices.
+            self.laid_pane = Some(self.pane);
+            self.end_drag();
+            self.end_press();
+            self.hover = None;
+            self.focus = None;
+        }
+        self.widgets.clear();
+        self.texts.clear();
+        self.glyphs.clear();
+        self.tiles.clear();
+        self.cards.clear();
+        self.seps.clear();
+        self.meters.clear();
+        self.spinners.clear();
+        self.marks.clear();
+        self.rows.clear();
+        self.side.clear();
+        // Sidebar.
+        self.found = self.search_panes(cfg);
+        let mut y = SIDE_TOP * s;
+        let (sl, sr) = (16.0 * s, (SIDE_W - 14.0) * s);
+        if self.search.trim().is_empty() {
+            for (k, sec) in catalog::SECTIONS.iter().enumerate() {
+                if k > 0 {
+                    y += SIDE_GAP * s;
+                }
+                for p in sec.iter().filter(|p| panes::applies(**p, &self.live)) {
+                    self.side.push((*p, rf(sl, y, sr, y + SIDE_ROW * s)));
+                    y += SIDE_ROW * s;
+                }
+            }
+        } else {
+            for p in &self.found {
+                self.side.push((*p, rf(sl, y, sr, y + SIDE_ROW * s)));
+                y += SIDE_ROW * s;
+            }
+        }
+        self.side_h = y + 10.0 * s;
+        // Content.
+        let left = (SIDE_W + 24.0) * s;
+        let right = self.w - 24.0 * s;
+        let page = panes::build(self.pane, &self.ctx(cfg));
+        let mut y = (TOOLBAR_H + 6.0) * s;
+        let q = self.search.trim().to_string();
+        for b in page.blocks {
+            match b {
+                Block::Hero { glyph, tint, title, text } => y = self.lay_hero(g, left, right, y, glyph, tint, &title, &text),
+                Block::Group { title, rows, foot } => y = self.lay_group(g, left, right, y, title.as_deref(), rows, foot.as_deref(), &q),
+                Block::Glass(t) => y = self.lay_glass(left, right, y, t),
+                Block::Chips(games) => y = self.lay_chips(g, left, right, y, &games),
+            }
+        }
+        let bottom = y + 8.0 * s;
+        self.focus = self.focus.filter(|i| *i < self.widgets.len());
+        if self.press.is_some_and(|i| i >= self.widgets.len()) {
+            self.end_press();
+        }
+        self.content_h = bottom.ceil();
+        let max = (self.content_h - self.h).max(0.0);
+        if self.reveal_mark {
+            self.reveal_mark = false;
+            if let Some(m) = self.marks.first() {
+                self.scroll = (m.top - (TOOLBAR_H + 40.0) * s).clamp(0.0, max);
+            }
+        }
+        self.scroll = self.scroll.clamp(0.0, max);
+        let side_max = (self.side_h - self.h).max(0.0);
+        if std::mem::take(&mut self.reveal_side) {
+            let cur = self.pane.parent().unwrap_or(self.pane);
+            if let Some((_, r)) = self.side.iter().find(|(p, _)| *p == cur) {
+                let pad = SIDE_ROW * s;
+                if r.bottom + pad > self.side_scroll + self.h {
+                    self.side_scroll = r.bottom + pad - self.h;
+                } else if r.top - pad < self.side_scroll + SIDE_TOP * s {
+                    self.side_scroll = r.top - pad - SIDE_TOP * s;
+                }
+            }
+        }
+        self.side_scroll = self.side_scroll.clamp(0.0, side_max);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lay_hero(&mut self, g: &Gfx, left: f32, right: f32, y: f32, glyph: char, tint: catalog::tint::Rgb, title: &str, text: &str) -> f32 {
+        let s = self.s;
+        let pad = 16.0 * s;
+        let tile = 54.0 * s;
+        let cx = (left + right) / 2.0;
+        let t0 = y + 18.0 * s;
+        self.tiles.push((rf((cx - tile / 2.0).round(), t0.round(), (cx + tile / 2.0).round(), (t0 + tile).round()), glyph, tint));
+        let ty = t0 + tile + 10.0 * s;
+        self.texts.push((rf(left + pad, ty, right - pad, ty + 24.0 * s), title.to_string(), Ts::HeroTitle));
+        let mut bottom = ty + 26.0 * s;
+        if !text.is_empty() {
+            let avail = (right - left - 2.0 * pad - 40.0 * s).max(10.0);
+            let lines = (g.measure(&self.fmt_hero_text, text) / avail).ceil().clamp(1.0, 4.0);
+            let th = lines * 17.0 * s;
+            self.texts.push((rf(left + pad + 20.0 * s, bottom, right - pad - 20.0 * s, bottom + th + 2.0 * s), text.to_string(), Ts::HeroText));
+            bottom += th + 2.0 * s;
+        }
+        bottom += 16.0 * s;
+        self.cards.push(rf(left, y, right, bottom));
+        bottom + GROUP_GAP * s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lay_group(&mut self, g: &Gfx, left: f32, right: f32, mut y: f32, title: Option<&str>, rows: Vec<Row>, foot: Option<&str>, q: &str) -> f32 {
+        let s = self.s;
+        if let Some(t) = title {
+            self.texts.push((rf(left + 2.0 * s, y, right, y + 18.0 * s), t.to_string(), Ts::Head));
+            y += 24.0 * s;
+        }
+        let top = y;
+        let n = rows.len();
+        for (i, row) in rows.into_iter().enumerate() {
+            let h = if row.note.is_empty() && !matches!(row.ctl, Ctl::Meter(_)) { ROW_H * s } else { ROW_NOTE_H * s };
+            let rr_ = rf(left, y, right, y + h);
+            if !q.is_empty() && model::matches(&row.haystack(), q) {
+                self.marks.push(rr_);
+            }
+            let tx = self.lay_row(g, &row, rr_);
+            y += h;
+            if i + 1 < n {
+                self.seps.push((tx, right - 12.0 * s, y - s.max(1.0) * 0.5));
+            }
+        }
+        self.cards.push(rf(left, top, right, y));
+        if let Some(f) = foot {
+            let avail = (right - left - 8.0 * s).max(10.0);
+            let lines = (g.measure(&self.fmt_note, f) / avail).ceil().clamp(1.0, 4.0);
+            let fh = lines * 14.0 * s;
+            self.texts.push((rf(left + 4.0 * s, y + 6.0 * s, right - 4.0 * s, y + 6.0 * s + fh + 2.0 * s), f.to_string(), Ts::Note));
+            y += fh + 8.0 * s;
+        }
+        y + GROUP_GAP * s
+    }
+
+    /// One row inside `r`: returns where its text starts (the separator's left end).
+    fn lay_row(&mut self, g: &Gfx, row: &Row, r: D2D_RECT_F) -> f32 {
+        let s = self.s;
+        let pad = 12.0 * s;
+        let mut tx = r.left + pad;
+        let cy = (r.top + r.bottom) / 2.0;
+        if let Some((glyph, tint)) = row.tile {
+            let d = 22.0 * s;
+            self.tiles.push((rf(tx.round(), (cy - d / 2.0).round(), (tx + d).round(), (cy + d / 2.0).round()), glyph, tint));
+            tx += d + 10.0 * s;
+        } else if let Some(glyph) = row.glyph {
+            let d = 22.0 * s;
+            self.glyphs.push((rf(tx, cy - d / 2.0, tx + d, cy + d / 2.0), glyph, Gs::Row, 1.0));
+            tx += d + 10.0 * s;
+        }
+        let cr = r.right - pad;
+        // The control: its rect (right-aligned) and its widget.
+        let ctl_h = 24.0 * s;
+        let mut ctl_left = cr;
+        let idx = self.widgets.len();
+        match &row.ctl {
+            Ctl::None => {}
+            Ctl::Switch(on, en) => {
+                let c = rf(cr - SWITCH_W * s, cy - SWITCH_H * s / 2.0, cr, cy + SWITCH_H * s / 2.0);
+                self.widgets.push(Widget { r: c, k: K::Switch(*on, *en), act: row.act });
+                ctl_left = c.left;
+            }
+            Ctl::Seg(labels, sel, w) => {
+                let c = rf(cr - w * s, cy - 11.0 * s, cr, cy + 11.0 * s);
+                self.widgets.push(Widget { r: c, k: K::Seg(labels.clone(), *sel), act: row.act });
+                ctl_left = c.left;
+            }
+            Ctl::Slider(v, en, w, ends) => {
+                let inset = if ends.is_some() { 22.0 * s } else { 0.0 };
+                let c = rf(cr - w * s + inset, cy - 10.0 * s, cr - inset - 4.0 * s, cy + 10.0 * s);
+                if let Some((a, b)) = ends {
+                    self.glyphs.push((rf(cr - w * s, cy - 8.0 * s, cr - w * s + 16.0 * s, cy + 8.0 * s), *a, Gs::Dim, 0.8));
+                    self.glyphs.push((rf(cr - 16.0 * s, cy - 8.0 * s, cr, cy + 8.0 * s), *b, Gs::Dim, 1.0));
+                }
+                self.widgets.push(Widget { r: c, k: K::Slider(*v, *en), act: row.act });
+                ctl_left = cr - w * s;
+            }
+            Ctl::Popup(items, sel, en) => {
+                let label = items.get(*sel).cloned().unwrap_or_default();
+                let w = g.measure(&self.fmt, &label) + 30.0 * s;
+                let c = rf(cr - w, cy - ctl_h / 2.0, cr, cy + ctl_h / 2.0);
+                self.widgets.push(Widget { r: c, k: K::Popup(items.clone(), *sel, *en), act: row.act });
+                ctl_left = c.left;
+            }
+            Ctl::Value(v) | Ctl::Go(v) | Ctl::Link(v) => {
+                let trail = match &row.ctl {
+                    Ctl::Go(_) => Some('\u{E76C}'),
+                    Ctl::Link(_) => Some('\u{E8A7}'),
+                    _ => None,
+                };
+                let mut x = cr;
+                if let Some(t) = trail {
+                    let d = 12.0 * s;
+                    self.glyphs.push((rf(x - d, cy - d / 2.0, x, cy + d / 2.0), t, Gs::Dim, 0.85));
+                    x -= d + 6.0 * s;
+                }
+                if !v.is_empty() {
+                    let max = ((r.right - r.left) * 0.55).max(60.0 * s);
+                    let text = fit_text(g, &self.fmt, v, max);
+                    let w = g.measure(&self.fmt, &text);
+                    self.texts.push((rf(x - w - 1.0 * s, r.top, x + 1.0 * s, r.bottom), text, Ts::Value));
+                    x -= w + 8.0 * s;
+                }
+                ctl_left = x;
+                if row.whole() {
+                    self.widgets.push(Widget { r, k: K::Whole, act: row.act });
+                }
+            }
+            Ctl::Check(on) => {
+                if *on {
+                    let d = 14.0 * s;
+                    self.glyphs.push((rf(cr - d, cy - d / 2.0, cr, cy + d / 2.0), '\u{E73E}', Gs::Accent, 1.0));
+                }
+                ctl_left = cr - 20.0 * s;
+                self.widgets.push(Widget { r, k: K::Whole, act: row.act });
+            }
+            Ctl::Button(label, en) => {
+                let w = g.measure(&self.fmt, label) + 26.0 * s;
+                let c = rf(cr - w, cy - 12.0 * s, cr, cy + 12.0 * s);
+                self.widgets.push(Widget { r: c, k: K::Push(label.clone(), *en, false), act: row.act });
+                ctl_left = c.left;
+            }
+            Ctl::Buttons(items) => {
+                let gap = 8.0 * s;
+                let ws: Vec<f32> = items.iter().map(|(l, ..)| g.measure(&self.fmt, l) + 26.0 * s).collect();
+                let mut x = cr - ws.iter().sum::<f32>() - gap * (items.len().saturating_sub(1)) as f32;
+                ctl_left = x;
+                for ((label, en, prominent, act), w) in items.iter().zip(ws) {
+                    self.widgets.push(Widget { r: rf(x, cy - 12.0 * s, x + w, cy + 12.0 * s), k: K::Push(label.clone(), *en, *prominent), act: *act });
+                    x += w + gap;
+                }
+            }
+            Ctl::Swatches(sel) => {
+                let c = rf(cr - SWATCHES_W * s, cy - SWATCH_D / 2.0 * s, cr, cy + SWATCH_D / 2.0 * s);
+                self.widgets.push(Widget { r: c, k: K::Swatches(*sel), act: row.act });
+                ctl_left = c.left;
+            }
+            Ctl::Meter(v) => {
+                let w = 160.0 * s;
+                self.meters.push((rf(cr - w, cy - 3.0 * s, cr, cy + 3.0 * s), *v));
+                ctl_left = cr - w;
+            }
+            Ctl::Busy(t) => {
+                let mut x = cr;
+                if !t.is_empty() {
+                    let w = g.measure(&self.fmt, t);
+                    self.texts.push((rf(x - w, r.top, x + 1.0 * s, r.bottom), t.clone(), Ts::Value));
+                    x -= w + 10.0 * s;
+                }
+                self.spinners.push((x - 8.0 * s, cy));
+                ctl_left = x - 18.0 * s;
+            }
+            Ctl::Field(ph) => {
+                let c = rf(cr - 240.0 * s, cy - 12.0 * s, cr, cy + 12.0 * s);
+                self.widgets.push(Widget { r: c, k: K::Field(ph), act: row.act });
+                ctl_left = c.left;
+            }
+        }
+        if self.widgets.len() > idx && matches!(self.widgets[idx].k, K::Whole) {
+            self.rows.push((idx, r));
+        }
+        // The padlock: a small lock in front of the control (macOS asks for an administrator).
+        if row.lock && !matches!(row.ctl, Ctl::Busy(_) | Ctl::None) {
+            let d = 12.0 * s;
+            let x = ctl_left - 8.0 * s;
+            self.glyphs.push((rf(x - d, cy - d / 2.0, x, cy + d / 2.0), '\u{E72E}', Gs::Dim, 1.0));
+            ctl_left = x - d;
+        }
+        // Label (+ note), cut to the room left of the control.
+        let lr = (ctl_left - 12.0 * s).max(tx + 20.0 * s);
+        if !row.title.is_empty() {
+            let title = fit_text(g, &self.fmt, &row.title, lr - tx);
+            if row.note.is_empty() {
+                self.texts.push((rf(tx, r.top, lr, r.bottom), title, Ts::Body));
+            } else {
+                self.texts.push((rf(tx, r.top + 7.0 * s, lr, r.top + 26.0 * s), title, Ts::Body));
+                let note = fit_text(g, &self.fmt_note, &row.note, lr - tx);
+                self.texts.push((rf(tx, r.top + 26.0 * s, lr, r.bottom - 4.0 * s), note, Ts::Note));
+            }
+        }
+        tx
+    }
+
+    /// The Liquid Glass preview card, centred in its own card, and the Clear ↔ Tinted slider.
+    fn lay_glass(&mut self, left: f32, right: f32, y: f32, tint: f32) -> f32 {
+        let s = self.s;
+        self.texts.push((rf(left + 2.0 * s, y, right, y + 18.0 * s), "Liquid Glass".into(), Ts::Head));
+        let top = y + 24.0 * s;
+        let cx = (left + right) / 2.0;
+        let (cw, chh) = (GLASS_W * s, GLASS_H * s);
+        let ct = top + 16.0 * s;
+        let card = rf((cx - cw / 2.0).round(), ct.round(), (cx + cw / 2.0).round(), (ct + chh).round());
+        self.widgets.push(Widget { r: card, k: K::Preview, act: Act::None });
+        let sy = card.bottom + 24.0 * s;
+        let inset = 30.0 * s;
+        self.widgets.push(Widget { r: rf(card.left + inset, sy - 10.0 * s, card.right - inset, sy + 10.0 * s), k: K::Slider(tint, true), act: Act::Glass(0.0) });
+        let note = rf(left + 14.0 * s, sy + 14.0 * s, right - 14.0 * s, sy + 30.0 * s);
+        self.texts.push((note, "Clear to Tinted: tinted glass gives text more contrast".into(), Ts::Center));
+        let bottom = sy + 38.0 * s;
+        self.cards.push(rf(left, top, right, bottom));
+        if model::matches("liquid glass clear tinted transparency", &self.search) {
+            self.marks.push(rf(left, top, right, bottom));
+        }
+        bottom + GROUP_GAP * s
+    }
+
+    /// Game names as removable chips, wrapped, then an "Add Running App…" chip.
+    fn lay_chips(&mut self, g: &Gfx, left: f32, right: f32, y: f32, games: &[String]) -> f32 {
+        let s = self.s;
+        self.texts.push((rf(left + 2.0 * s, y, right, y + 18.0 * s), "Games".into(), Ts::Head));
+        let top = y + 24.0 * s;
+        let pad = 12.0 * s;
+        let mut x = left + pad;
+        let mut yy = top + pad;
+        let ch = 26.0 * s;
+        let maxx = right - pad;
+        let mut place = |w: f32| -> D2D_RECT_F {
+            if x + w > maxx {
+                x = left + pad;
+                yy += ch + 8.0 * s;
+            }
+            let r = rf(x, yy, x + w, yy + ch);
+            x += w + 8.0 * s;
+            r
+        };
+        let mut out = Vec::new();
+        for (i, name) in games.iter().enumerate() {
+            let w = g.measure(&self.fmt_seg, name) + 40.0 * s;
+            out.push(Widget { r: place(w.min(maxx - left - pad)), k: K::Chip(name.clone()), act: Act::RemoveGame(i) });
+        }
+        let label = "+ Add Running App…".to_string();
+        let w = g.measure(&self.fmt_seg, &label) + 28.0 * s;
+        out.push(Widget { r: place(w), k: K::Chip(label), act: Act::AddGame });
+        self.widgets.extend(out);
+        let bottom = yy + ch + pad;
+        self.cards.push(rf(left, top, right, bottom));
+        bottom + GROUP_GAP * s
+    }
+
+    /// Advance the switch springs (new switches start at rest). true = a knob still moves.
+    fn step_fx(&mut self) -> bool {
+        let dt = self.clock.dt();
+        let curves = fx::Curves::now();
+        let mut moving = false;
+        let mut next = Vec::with_capacity(self.fx.len());
+        for (i, w) in self.widgets.iter().enumerate() {
+            let K::Switch(on, _) = w.k else { continue };
+            let t = fx::Target { on: on as u8 as f32, press: (self.press == Some(i)) as u8 as f32, ..Default::default() };
+            let mut f = self.fx.iter().find(|(a, _)| a.same(w.act)).map(|(_, f)| *f).unwrap_or_else(|| Fx::rest(&t));
+            moving |= f.step(&t, &curves, dt);
+            next.push((w.act, f));
+        }
+        self.fx = next;
+        moving
+    }
+
+    pub fn paint(&mut self, g: &Gfx, pal: &Palette) {
+        if self.step_fx() {
+            unsafe {
+                SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, Some(anim_tick));
+            }
+        } else {
+            self.clock.reset();
+        }
+        let c = colors(pal);
+        let rt: ID2D1RenderTarget = (*self.surf.rt).clone();
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&c.bg));
+            let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else {
+                let _ = rt.EndDraw(None, None);
+                return;
+            };
+            self.paint_content(g, &rt, &brush, pal, &c);
+            self.paint_toolbar(&rt, &brush, pal, &c);
+            self.paint_sidebar(g, &rt, &brush, pal, &c);
+            let _ = rt.EndDraw(None, None);
+        }
+    }
+
+    unsafe fn text(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D_RECT_F, t: &str, f: &IDWriteTextFormat, c: D2D1_COLOR_F) {
+        brush.SetColor(&c);
+        rt.DrawText(&utf16(t), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+
+    /// A rounded symbol tile: the colour with a soft top-to-bottom gradient, a white symbol.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tile(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D_RECT_F, glyph: char, tint: catalog::tint::Rgb, f: &IDWriteTextFormat, pal: &Palette) {
+        let d = r.right - r.left;
+        let rad = (d * 0.225).max(3.0);
+        let (cr, cg, cb) = tint;
+        let lift = |v: f32| (v + (1.0 - v) * 0.18).min(1.0);
+        let stops = [(0.0, col(lift(cr), lift(cg), lift(cb), 1.0)), (1.0, col(cr * 0.92, cg * 0.92, cb * 0.92, 1.0))];
+        let shape = rr(r.left, r.top, r.right, r.bottom, rad);
+        match linear(rt, pt(r.left, r.top), pt(r.left, r.bottom), &stops) {
+            Some(b) => rt.FillRoundedRectangle(&shape, &b),
+            None => {
+                brush.SetColor(&col(cr, cg, cb, 1.0));
+                rt.FillRoundedRectangle(&shape, brush);
+            }
+        }
+        if pal.dark && cr + cg + cb < 0.8 {
+            brush.SetColor(&col(1.0, 1.0, 1.0, 0.14));
+            rt.DrawRoundedRectangle(&rr(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, rad - 0.5), brush, 1.0, None);
+        }
+        let _ = g;
+        let mut buf = [0u16; 2];
+        brush.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+        rt.DrawText(glyph.encode_utf16(&mut buf), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+    }
+
+    unsafe fn paint_content(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors) {
+        let s = self.s;
+        let top = TOOLBAR_H * s;
+        rt.PushAxisAlignedClip(&rf(SIDE_W * s, top, self.w, self.h), D2D1_ANTIALIAS_MODE_ALIASED);
+        rt.SetTransform(&windows_numerics::Matrix3x2::translation(0.0, -self.scroll));
+        let rad = CARD_RADIUS * s;
+        for r in &self.cards {
+            brush.SetColor(&c.card);
+            rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
+            brush.SetColor(&c.card_edge);
+            rt.DrawRoundedRectangle(&rr(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, rad - 0.5), brush, 1.0, None);
+        }
+        // Search matches: a soft accent wash and ring (macOS highlights the found setting).
+        for m in &self.marks {
+            brush.SetColor(&with_a(pal.accent, 0.10));
+            rt.FillRoundedRectangle(&rr(m.left + 1.0, m.top + 1.0, m.right - 1.0, m.bottom - 1.0, rad - 1.0), brush);
+            brush.SetColor(&with_a(pal.accent, 0.55));
+            rt.DrawRoundedRectangle(&rr(m.left + 1.5 * s, m.top + 1.5 * s, m.right - 1.5 * s, m.bottom - 1.5 * s, rad - 1.5 * s), brush, 1.5 * s, None);
+        }
+        // Whole-row controls: hovered or pressed.
+        for (i, r) in &self.rows {
+            let down = self.press == Some(*i);
+            if self.hover == Some(*i) || down {
+                brush.SetColor(&with_a(pal.text, if down { 0.08 } else { 0.04 }));
+                rt.FillRoundedRectangle(&rr(r.left + 4.0 * s, r.top + 2.0 * s, r.right - 4.0 * s, r.bottom - 2.0 * s, 6.0 * s), brush);
+            }
+        }
+        for (x0, x1, y) in &self.seps {
+            brush.SetColor(&c.line);
+            rt.FillRectangle(&rf(*x0, *y, *x1, *y + s.max(1.0) * 0.5_f32.max(1.0 / s)), brush);
+        }
+        for (r, glyph, tint) in &self.tiles {
+            let f = if r.right - r.left > 40.0 * s { &self.icon_hero } else { &self.icon_small };
+            self.tile(g, rt, brush, r, *glyph, *tint, f, pal);
+        }
+        for (r, glyph, st, a) in &self.glyphs {
+            let colr = match st {
+                Gs::Row => pal.text,
+                Gs::Dim => pal.text3,
+                Gs::Accent => pal.accent,
+            };
+            brush.SetColor(&with_a(colr, colr.a * a));
+            let f = if r.bottom - r.top > 16.0 * s { &self.icon_row } else { &self.icon_small };
+            let mut buf = [0u16; 2];
+            rt.DrawText(glyph.encode_utf16(&mut buf), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        for (r, t, st) in &self.texts {
+            let (f, colr) = match st {
+                Ts::Body => (&self.fmt, pal.text),
+                Ts::Note => (&self.fmt_note, pal.text2),
+                Ts::Head => (&self.fmt_head, pal.text),
+                Ts::Value => (&self.fmt, pal.text2),
+                Ts::HeroTitle => (&self.fmt_hero, pal.text),
+                Ts::HeroText => (&self.fmt_hero_text, pal.text2),
+                Ts::Center => (&self.fmt_center, pal.text2),
+            };
+            self.text(rt, brush, r, t, f, colr);
+        }
+        for (r, v) in &self.meters {
+            let h = r.bottom - r.top;
+            brush.SetColor(&c.control);
+            rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, h / 2.0), brush);
+            let used = r.left + (r.right - r.left) * v.clamp(0.0, 1.0);
+            brush.SetColor(&if *v > 0.9 { pal.red } else { pal.accent });
+            rt.FillRoundedRectangle(&rr(r.left, r.top, used.max(r.left + h), r.bottom, h / 2.0), brush);
+        }
+        for (x, y) in &self.spinners {
+            // A still spinner (nothing ticks while the window waits; the result repaints).
+            crate::ui::widgets::spinner::draw(rt, brush, g, *x, *y, 8.0 * s, 0, pal, s);
+        }
+        for (i, w) in self.widgets.iter().enumerate() {
+            self.paint_widget(g, rt, brush, pal, c, i, w);
+        }
+        if let Some(w) = self.focus.and_then(|i| self.widgets.get(i)) {
+            let r = w.r;
+            let h = r.bottom - r.top;
+            let (r, rad) = match &w.k {
+                K::Switch(..) => (r, wg::switch::radius(&r)),
+                K::Chip(_) | K::Push(..) => (r, h / 2.0),
+                K::Seg(..) => (r, segmented::INSET_RADIUS * s),
+                K::Popup(..) | K::Field(_) => (r, 6.0 * s),
+                K::Whole => (rf(r.left + 3.0 * s, r.top + 2.0 * s, r.right - 3.0 * s, r.bottom - 2.0 * s), 7.0 * s),
+                K::Swatches(sel) => {
+                    let c = swatch_rect(&r, *sel, s);
+                    let gp = 2.5 * s;
+                    (rf(c.left - gp, c.top - gp, c.right + gp, c.bottom + gp), (c.bottom - c.top) / 2.0 + gp)
+                }
+                K::Preview => (r, 14.0 * s),
+                K::Slider(v, _) => {
+                    let k = slider::inline_knob(&r, *v, s);
+                    (k, (k.bottom - k.top) / 2.0)
+                }
+            };
+            wg::focus_ring(rt, brush, &r, rad, pal, s);
+        }
+        rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+        rt.PopAxisAlignedClip();
+        if self.content_h > self.h + 0.5 {
+            // Overlay scroll indicator (macOS style, thin).
+            let track = self.h - top - 8.0 * s;
+            let len = (track * (self.h - top) / (self.content_h - top)).max(30.0 * s);
+            let pos = top + 4.0 * s + (track - len) * (self.scroll / (self.content_h - self.h));
+            brush.SetColor(&with_a(pal.text, 0.22));
+            rt.FillRoundedRectangle(&rr(self.w - 8.0 * s, pos, self.w - 4.0 * s, pos + len, 2.0 * s), brush);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_widget(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors, i: usize, w: &Widget) {
+        let s = self.s;
+        let r = w.r;
+        let hot = self.hover == Some(i) || self.drag == Some(i);
+        let down = self.press == Some(i);
+        match &w.k {
+            K::Switch(on, en) => {
+                let f = self.fx.iter().find(|(a, _)| a.same(w.act)).map(|(_, f)| *f);
+                let st = wg::switch::State { on: f.map(|f| f.on).unwrap_or(*on as u8 as f32), press: f.map(|f| f.press).unwrap_or(0.0), pending: false, enabled: *en };
+                wg::switch::draw(rt, brush, &r, st, pal, s);
+            }
+            K::Seg(labels, sel) => {
+                let label = |l: &str, lr: &D2D_RECT_F| {
+                    brush.SetColor(&pal.text);
+                    rt.DrawText(&utf16(l), &self.fmt_seg, lr, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                };
+                segmented::draw_inset(rt, brush, &r, labels, *sel, (c.control, c.raised, c.line), &label, s);
+            }
+            K::Slider(v, en) => {
+                slider::draw_inline(rt, brush, &r, *v, *en, c.control, pal, s);
+                if matches!(w.act, Act::Glass(_)) {
+                    self.draw_glass_ends(g, rt, brush, &r, pal);
+                }
+            }
+            K::Popup(items, sel, en) => {
+                // macOS Tahoe pop-up: the value and ⌃⌄, a bezel only when hovered or pressed.
+                if (hot || down) && *en {
+                    brush.SetColor(&with_a(c.control, c.control.a * if down { 2.2 } else { 1.4 }));
+                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, 6.0 * s), brush);
+                }
+                let label = items.get(*sel).cloned().unwrap_or_default();
+                let fg = if *en { pal.text } else { pal.text3 };
+                self.text(rt, brush, &rf(r.left + 8.0 * s, r.top, r.right - 18.0 * s, r.bottom), &label, &self.fmt, fg);
+                let cx = r.right - 11.0 * s;
+                let cy = (r.top + r.bottom) / 2.0;
+                brush.SetColor(&if *en { pal.text2 } else { pal.text3 });
+                let k = 2.6 * s;
+                rt.DrawLine(pt(cx - k, cy - 2.0 * s), pt(cx, cy - 2.0 * s - k), brush, 1.3 * s, &g.round);
+                rt.DrawLine(pt(cx, cy - 2.0 * s - k), pt(cx + k, cy - 2.0 * s), brush, 1.3 * s, &g.round);
+                rt.DrawLine(pt(cx - k, cy + 2.0 * s), pt(cx, cy + 2.0 * s + k), brush, 1.3 * s, &g.round);
+                rt.DrawLine(pt(cx, cy + 2.0 * s + k), pt(cx + k, cy + 2.0 * s), brush, 1.3 * s, &g.round);
+            }
+            K::Push(label, en, prominent) => {
+                let fg = wg::button::draw_capsule(rt, brush, &r, *prominent && *en, *en, down, pal, s);
+                if hot && *en && !*prominent {
+                    brush.SetColor(&with_a(pal.text, 0.04));
+                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, (r.bottom - r.top) / 2.0), brush);
+                }
+                self.text(rt, brush, &r, label, &self.fmt_seg, if *en { fg } else { pal.text3 });
+            }
+            K::Swatches(sel) => {
+                for (k, a) in Accent::SWATCHES.iter().enumerate() {
+                    draw_swatch(rt, brush, &swatch_rect(&r, k, s), *a, k == *sel, pal, s);
+                }
+            }
+            K::Preview => self.draw_card(g, rt, brush, r, pal),
+            K::Whole => {}
+            K::Field(ph) => {
+                brush.SetColor(&if pal.dark { col(0.0, 0.0, 0.0, 0.25) } else { col(1.0, 1.0, 1.0, 1.0) });
+                rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, 6.0 * s), brush);
+                brush.SetColor(&if self.field_focus { with_a(pal.accent, 0.8) } else { c.line });
+                let wdt = if self.field_focus { 2.0 * s } else { 1.0 };
+                rt.DrawRoundedRectangle(&rr(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, 6.0 * s), brush, wdt, None);
+                let tr = rf(r.left + 8.0 * s, r.top, r.right - 8.0 * s, r.bottom);
+                // The Wi‑Fi password shows as dots; DNS servers as typed.
+                let shown: String = if self.dns_for.is_some() { self.password.clone() } else { "•".repeat(self.password.chars().count()) };
+                if self.password.is_empty() {
+                    self.text(rt, brush, &tr, ph, &self.fmt, pal.text3);
+                } else {
+                    self.text(rt, brush, &tr, &shown, &self.fmt, pal.text);
+                }
+                if self.field_focus {
+                    let tw = if self.password.is_empty() { 0.0 } else { g.measure(&self.fmt, &shown) };
+                    brush.SetColor(&pal.accent);
+                    let x = (tr.left + tw + 1.0 * s).min(tr.right);
+                    rt.FillRectangle(&rf(x, r.top + 5.0 * s, x + 1.5 * s, r.bottom - 5.0 * s), brush);
+                }
+            }
+            K::Chip(t) => {
+                let h = r.bottom - r.top;
+                let add = w.act == Act::AddGame;
+                brush.SetColor(&if add { with_a(pal.accent, 0.18) } else if hot { with_a(c.control, c.control.a * 1.8) } else { c.control });
+                rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, h / 2.0), brush);
+                let tr = if add { r } else { rf(r.left, r.top, r.right - 16.0 * s, r.bottom) };
+                self.text(rt, brush, &tr, t, &self.fmt_seg, if add { pal.accent } else { pal.text });
+                if !add {
+                    brush.SetColor(&if hot { pal.text } else { pal.text2 });
+                    let (cx, cy, k) = (r.right - 13.0 * s, (r.top + r.bottom) / 2.0, 3.2 * s);
+                    rt.DrawLine(pt(cx - k, cy - k), pt(cx + k, cy + k), brush, 1.3 * s, &g.round);
+                    rt.DrawLine(pt(cx - k, cy + k), pt(cx + k, cy - k), brush, 1.3 * s, &g.round);
+                }
+            }
+        }
+    }
+
+    unsafe fn paint_toolbar(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors) {
+        let s = self.s;
+        let x0 = (SIDE_W + 16.0) * s;
+        // The back button (Tahoe: a glass capsule with ‹), dimmed with nowhere to go back to.
+        let back = self.back_rect();
+        let can = self.can_back();
+        if can && self.hover_side == Some(usize::MAX) {
+            brush.SetColor(&c.control);
+            rt.FillRoundedRectangle(&rr(back.left, back.top, back.right, back.bottom, (back.bottom - back.top) / 2.0), brush);
+        }
+        brush.SetColor(&if can { pal.text } else { pal.text3 });
+        let mut buf = [0u16; 2];
+        rt.DrawText('\u{E76B}'.encode_utf16(&mut buf), &self.icon_small, &back, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let tx = back.right + 10.0 * s;
+        self.text(rt, brush, &rf(tx, 12.0 * s, self.w - 20.0 * s, 40.0 * s), self.pane.title(), &self.fmt_title, pal.text);
+        if self.scroll > 0.5 {
+            brush.SetColor(&c.line);
+            rt.FillRectangle(&rf(x0 - 16.0 * s, TOOLBAR_H * s - 1.0, self.w, TOOLBAR_H * s), brush);
+        }
+    }
+
+    fn back_rect(&self) -> D2D_RECT_F {
+        let s = self.s;
+        let x0 = (SIDE_W + 18.0) * s;
+        rf(x0, 12.0 * s, x0 + 28.0 * s, 40.0 * s)
+    }
+
+    fn can_back(&self) -> bool {
+        !self.history.is_empty() || self.pane.parent().is_some()
+    }
+
+    fn search_rect(&self) -> D2D_RECT_F {
+        let s = self.s;
+        rf(18.0 * s, 18.0 * s, (SIDE_W - 16.0) * s, 46.0 * s)
+    }
+
+    fn side_panel(&self) -> D2D_RECT_F {
+        let s = self.s;
+        rf(8.0 * s, 8.0 * s, (SIDE_W - 6.0) * s, self.h - 8.0 * s)
+    }
+
+    unsafe fn paint_sidebar(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors) {
+        let s = self.s;
+        let p = self.side_panel();
+        let rad = 14.0 * s;
+        // A floating panel (Tahoe's sidebar): a lighter surface, hairline edge, rim light.
+        if !pal.hc {
+            glass_shadow(rt, brush, p, rad, if pal.dark { 0.30 } else { 0.08 }, 5.0 * s, 1.5 * s, 8.0 * s);
+        }
+        brush.SetColor(&c.side);
+        rt.FillRoundedRectangle(&rr(p.left, p.top, p.right, p.bottom, rad), brush);
+        brush.SetColor(&c.card_edge);
+        rt.DrawRoundedRectangle(&rr(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5, rad - 0.5), brush, 1.0, None);
+        if !pal.hc {
+            glass_rim(g, rt, p, rad, s, pal.rim * 0.8, pal.rim * pal.rim_fill * 0.8);
+        }
+        // Search field.
+        let f = self.search_rect();
+        let fh = f.bottom - f.top;
+        brush.SetColor(&c.control);
+        rt.FillRoundedRectangle(&rr(f.left, f.top, f.right, f.bottom, fh / 2.0), brush);
+        if self.search_focus {
+            brush.SetColor(&with_a(pal.accent, 0.8));
+            rt.DrawRoundedRectangle(&rr(f.left, f.top, f.right, f.bottom, fh / 2.0), brush, 2.0 * s, None);
+        }
+        let mut buf = [0u16; 2];
+        brush.SetColor(&pal.text2);
+        let mg = rf(f.left + 6.0 * s, f.top, f.left + 24.0 * s, f.bottom);
+        rt.DrawText('\u{E721}'.encode_utf16(&mut buf), &self.icon_small, &mg, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let tr = rf(f.left + 28.0 * s, f.top, f.right - 24.0 * s, f.bottom);
+        if self.search.is_empty() {
+            self.text(rt, brush, &tr, "Search", &self.fmt, pal.text3);
+        } else {
+            let t = fit_text(g, &self.fmt, &self.search, tr.right - tr.left);
+            self.text(rt, brush, &tr, &t, &self.fmt, pal.text);
+            // Clear button (ⓧ).
+            let cx = f.right - 13.0 * s;
+            let cy = (f.top + f.bottom) / 2.0;
+            brush.SetColor(&pal.text3);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 7.0 * s, radiusY: 7.0 * s }, brush);
+            brush.SetColor(&c.side);
+            let k = 2.6 * s;
+            rt.DrawLine(pt(cx - k, cy - k), pt(cx + k, cy + k), brush, 1.4 * s, &g.round);
+            rt.DrawLine(pt(cx - k, cy + k), pt(cx + k, cy - k), brush, 1.4 * s, &g.round);
+        }
+        if self.search_focus {
+            let tw = if self.search.is_empty() { 0.0 } else { g.measure(&self.fmt, &self.search) };
+            let x = (tr.left + tw + 1.0 * s).min(tr.right);
+            brush.SetColor(&pal.accent);
+            rt.FillRectangle(&rf(x, f.top + 6.0 * s, x + 1.5 * s, f.bottom - 6.0 * s), brush);
+        }
+        // The list (scrolls inside the panel, under the search field).
+        rt.PushAxisAlignedClip(&rf(p.left, (SIDE_TOP - 4.0) * s, p.right, p.bottom - 4.0 * s), D2D1_ANTIALIAS_MODE_ALIASED);
+        rt.SetTransform(&windows_numerics::Matrix3x2::translation(0.0, -self.side_scroll));
+        let cur = self.pane.parent().unwrap_or(self.pane);
+        for (k, (pane, r)) in self.side.iter().enumerate() {
+            let sel = *pane == cur || (*pane == self.pane);
+            if sel {
+                brush.SetColor(&pal.accent);
+                rt.FillRoundedRectangle(&rr(r.left, r.top + 1.0 * s, r.right, r.bottom - 1.0 * s, 8.0 * s), brush);
+            } else if self.hover_side == Some(k) {
+                brush.SetColor(&with_a(pal.text, 0.06));
+                rt.FillRoundedRectangle(&rr(r.left, r.top + 1.0 * s, r.right, r.bottom - 1.0 * s, 8.0 * s), brush);
+            }
+            let cy = (r.top + r.bottom) / 2.0;
+            let d = 20.0 * s;
+            let t = rf((r.left + 6.0 * s).round(), (cy - d / 2.0).round(), (r.left + 6.0 * s + d).round(), (cy + d / 2.0).round());
+            self.tile(g, rt, brush, &t, pane.glyph(), pane.tint(), &self.icon_tile, pal);
+            let lr = rf(t.right + 9.0 * s, r.top, r.right - 6.0 * s, r.bottom);
+            self.text(rt, brush, &lr, pane.title(), &self.fmt, if sel { pal.on_accent } else { pal.text });
+        }
+        if self.side.is_empty() && !self.search.trim().is_empty() {
+            self.text(rt, brush, &rf(p.left, SIDE_TOP * s + 8.0 * s, p.right, SIDE_TOP * s + 30.0 * s), "No Results", &self.fmt_seg, pal.text3);
+        }
+        rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+        // Rows scrolled under the search field fade out instead of ending in a hard cut.
+        if self.side_scroll > 0.5 {
+            let top = (SIDE_TOP - 4.0) * s;
+            let mut clear = c.side;
+            clear.a = 0.0;
+            if let Some(fade) = linear(rt, pt(0.0, top), pt(0.0, top + 14.0 * s), &[(0.0, c.side), (1.0, clear)]) {
+                rt.FillRectangle(&rf(p.left, top, p.right, top + 14.0 * s), &fade);
+            }
+        }
+        rt.PopAxisAlignedClip();
+    }
+
+    /// The Liquid Glass preview card: our picture with glass controls over it, composited with
+    /// the real glass recipe at the current tint (`glasscard`), then the rims, glyphs and title.
+    unsafe fn draw_card(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: D2D_RECT_F, pal: &Palette) {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        let s = self.s;
+        let rad = 14.0 * s;
+        if !pal.hc {
+            glass_shadow(rt, brush, r, rad, if pal.dark { 0.45 } else { 0.16 }, 7.0 * s, 4.0 * s, 18.0 * s);
+        }
+        brush.SetColor(&if pal.hc { pal.opaque.unwrap_or(pal.glass) } else if pal.dark { col(0.20, 0.20, 0.21, 1.0) } else { col(1.0, 1.0, 1.0, 1.0) });
+        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
+        brush.SetColor(&if pal.dark { col(1.0, 1.0, 1.0, 0.08) } else { col(0.0, 0.0, 0.0, 0.08) });
+        rt.DrawRoundedRectangle(&rr(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, rad - 0.5), brush, 1.0, None);
+        let pad = (GLASS_PAD * s).round();
+        let photo = rf(r.left + pad, r.top + pad, r.right - pad, (r.top + pad + PHOTO_H * s).round());
+        let (pw, ph) = ((photo.right - photo.left) as usize, (photo.bottom - photo.top) as usize);
+        if pw < 8 || ph < 8 {
+            return;
+        }
+        let px = crate::ui::glasscard::compose(pw, ph, s, pal.dark, rad - pad);
+        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+        if let Ok(bmp) = rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(px.as_ptr() as *const _), (pw * 4) as u32, &props) {
+            rt.DrawBitmap(&bmp, Some(&photo), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        }
+        let glyphs = ['\u{E72D}', '\u{E712}', '\u{E8C8}', '\u{E721}'];
+        for (k, (b, brad)) in crate::ui::glasscard::buttons(pw as f32, s).iter().enumerate() {
+            let b = rf(photo.left + b.left, photo.top + b.top, photo.left + b.right, photo.top + b.bottom);
+            if pal.contour > 0.0 {
+                if let Some(c) = g.glass_ring(b, *brad, 0.75 * s, 0.0) {
+                    brush.SetColor(&col(0.0, 0.0, 0.0, pal.contour * 0.6));
+                    rt.FillGeometry(&c, brush, None);
+                }
+            }
+            glass_rim(g, rt, b, *brad, s, pal.rim, pal.rim * pal.rim_fill);
+            brush.SetColor(&pal.text);
+            let mut buf = [0u16; 2];
+            let v = glyphs[k].encode_utf16(&mut buf);
+            if k < 3 {
+                rt.DrawText(v, &self.icon_small, &b, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            } else {
+                let h = b.bottom - b.top;
+                rt.DrawText(v, &self.icon_small, &rf(b.left + 4.0 * s, b.top, b.left + h, b.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                self.text(rt, brush, &rf(b.left + h, b.top, b.right - 6.0 * s, b.bottom), "Search", &self.fmt, pal.text2);
+            }
+        }
+        let tx = photo.left + 4.0 * s;
+        let ty = photo.bottom + 9.0 * s;
+        self.text(rt, brush, &rf(tx, ty, photo.right, ty + 18.0 * s), "Evening Waves", &self.fmt_card_title, pal.text);
+        self.text(rt, brush, &rf(tx, ty + 19.0 * s, photo.right, r.bottom - 4.0 * s), "Soft light on the water, drawn by Aroot.", &self.fmt_note, pal.text2);
+    }
+
+    /// The symbols at the glass slider's ends: clear glass (an outline) and tinted glass (filled).
+    unsafe fn draw_glass_ends(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D_RECT_F, pal: &Palette) {
+        let s = self.s;
+        let d = 15.0 * s;
+        let cy = (r.top + r.bottom) / 2.0;
+        let rad = 4.0 * s;
+        let l = rf(r.left - 12.0 * s - d, cy - d / 2.0, r.left - 12.0 * s, cy + d / 2.0);
+        let rt_ = rf(r.right + 12.0 * s, cy - d / 2.0, r.right + 12.0 * s + d, cy + d / 2.0);
+        brush.SetColor(&pal.text2);
+        let i = 0.75 * s;
+        rt.DrawRoundedRectangle(&rr(l.left + i, l.top + i, l.right - i, l.bottom - i, rad), brush, 1.5 * s, None);
+        rt.FillRoundedRectangle(&rr(rt_.left, rt_.top, rt_.right, rt_.bottom, rad), brush);
+        brush.SetColor(&with_a(pal.text2, pal.text2.a * 0.6));
+        rt.DrawLine(pt(l.left + 4.0 * s, l.bottom - 4.5 * s), pt(l.right - 4.5 * s, l.top + 4.0 * s), brush, 1.2 * s, &g.round);
+    }
+
+    /// Mouse wheel: the sidebar or the pane under the pointer scrolls.
+    pub fn on_wheel(&mut self, delta: i16) {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(self.hwnd, &mut p);
+        }
+        let step = delta as f32 / 120.0 * 60.0 * self.s;
+        let (cur, max) = if (p.x as f32) < SIDE_W * self.s { (&mut self.side_scroll, (self.side_h - self.h).max(0.0)) } else { (&mut self.scroll, (self.content_h - self.h).max(0.0)) };
+        let n = (*cur - step).clamp(0.0, max);
+        if (n - *cur).abs() > 0.1 {
+            *cur = n;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    /// Window y -> content y (below the toolbar the content is scrolled); -1 above it.
+    fn cy(&self, y: f32) -> f32 {
+        if y > TOOLBAR_H * self.s {
+            y + self.scroll
+        } else {
+            -1.0
+        }
+    }
+
+    #[cfg(aroot_dev)]
+    /// Draw the pane into a PNG without showing the window.
+    pub fn snapshot(&mut self, g: &Gfx, pal: &Palette, path: &std::path::Path) {
+        self.paint(g, pal);
+        if let Err(e) = self.surf.save_png(path) {
+            crate::util::log(&format!("settings snapshot failed: {e}"));
+        }
+    }
+
+    /// WM_PAINT: copy the rendered surface to the window.
+    pub fn on_paint(&mut self, g: &Gfx, pal: &Palette) {
+        self.paint(g, pal);
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(self.hwnd, &mut ps);
+            self.surf.blit(hdc);
+            let _ = EndPaint(self.hwnd, &ps);
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        if x < SIDE_W * self.s {
+            return None;
+        }
+        let y = self.cy(y);
+        // Controls first, then whole rows (a button inside a row wins).
+        let inside = |w: &Widget, m: f32| x >= w.r.left - m && x <= w.r.right + m && y >= w.r.top - m && y <= w.r.bottom + m;
+        self.widgets
+            .iter()
+            .position(|w| !matches!(w.k, K::Preview | K::Whole) && inside(w, if matches!(w.k, K::Slider(..)) { 10.0 * self.s } else { 2.0 * self.s }))
+            .or_else(|| self.widgets.iter().position(|w| matches!(w.k, K::Whole) && inside(w, 0.0)))
+    }
+
+    fn side_hit(&self, x: f32, y: f32) -> Option<usize> {
+        let p = self.side_panel();
+        if x < p.left || x > p.right || y < (SIDE_TOP - 4.0) * self.s || y > p.bottom {
+            return None;
+        }
+        let y = y + self.side_scroll;
+        self.side.iter().position(|(_, r)| x >= r.left && x <= r.right && y >= r.top && y < r.bottom)
+    }
+
+    fn value_act(&self, i: usize, x: f32) -> Option<Act> {
+        let w = self.widgets.get(i)?;
+        Some(match &w.k {
+            K::Slider(_, false) | K::Switch(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Field(_) => return None,
+            K::Swatches(_) => Act::Accent(swatch_at(&w.r, x, self.s) as u8),
+            K::Slider(..) => w.act.with_value(slider::value_at(&w.r, 0.0, x)),
+            K::Seg(labels, _) => w.act.with_index(segmented::segment_at(&w.r, labels.len(), x) as u8),
+            _ => w.act,
+        })
+    }
+
+    /// End a slider drag: let go of the capture (only our own) and give the value at the last
+    /// pointer position, to apply as a release.
+    fn end_drag(&mut self) -> Option<Act> {
+        let i = self.drag.take()?;
+        unsafe {
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.invalidate();
+        self.value_act(i, self.drag_x)
+    }
+
+    /// Forget the pressed control (and let go of our capture).
+    fn end_press(&mut self) {
+        if self.press.take().is_some() {
+            unsafe {
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
+                }
+            }
+            self.invalidate();
+        }
+    }
+
+    /// A chip's × (remove) area: the right end, where the glyph is drawn.
+    fn on_close_mark(&self, i: usize, x: f32) -> bool {
+        self.widgets.get(i).is_some_and(|w| matches!(w.act, Act::RemoveGame(_)) && x >= w.r.right - 26.0 * self.s)
+    }
+
+    /// WM_CAPTURECHANGED: another window took the mouse mid-drag. The drag ends where it was,
+    /// saved like a release. A pressed control is let go without acting.
+    pub fn capture_lost(&mut self) -> Outcome {
+        if self.press.take().is_some() {
+            self.invalidate();
+        }
+        match self.end_drag() {
+            Some(a) => Outcome::Set(a, true),
+            None => Outcome::None,
+        }
+    }
+
+    /// WM_MOUSELEAVE: the pointer left the window, so nothing is hovered.
+    pub fn mouse_left(&mut self) {
+        self.tracking = false;
+        if self.hover.take().is_some() | self.hover_side.take().is_some() {
+            self.invalidate();
+        }
+    }
+
+    /// Where a pop-up's menu opens: under the control, in screen coordinates.
+    fn screen_below(&self, r: &D2D_RECT_F) -> POINT {
+        let mut p = POINT { x: r.left as i32, y: (r.bottom - self.scroll) as i32 + 2 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut p);
+        }
+        p
+    }
+
+    /// A control was pressed (mouse up over it, or Space / Return): what it does.
+    fn activate(&mut self, i: usize, x: f32) -> Outcome {
+        let Some(w) = self.widgets.get(i).cloned() else { return Outcome::None };
+        match (&w.k, w.act) {
+            (K::Popup(items, sel, true), act) => Outcome::Popup { items: items.clone(), sel: *sel, at: self.screen_below(&w.r), act },
+            (K::Field(_), _) => {
+                self.field_focus = true;
+                self.search_focus = false;
+                self.invalidate();
+                Outcome::None
+            }
+            (_, Act::Go(p)) => self.open_pane(p, true),
+            _ => match self.value_act(i, x) {
+                Some(a) => Outcome::Set(a, true),
+                None => Outcome::None,
+            },
+        }
+    }
+
+    /// Go to `p` and report the pane that was left.
+    fn open_pane(&mut self, p: Pane, remember: bool) -> Outcome {
+        match self.go(p, remember) {
+            Some(old) => Outcome::Pane(old),
+            None => Outcome::None,
+        }
+    }
+
+    fn go_back(&mut self) -> Outcome {
+        let target = self.history.pop().or(self.pane.parent());
+        match target {
+            Some(p) => self.open_pane(p, false),
+            None => Outcome::None,
+        }
+    }
+
+    pub fn on_mouse(&mut self, msg: u32, x: f32, y: f32) -> Outcome {
+        match msg {
+            WM_MOUSELEAVE => {
+                self.mouse_left();
+                Outcome::None
+            }
+            WM_MOUSEMOVE => {
+                if let Some(i) = self.drag {
+                    // The button came up where we did not see it (Alt+Tab, capture lost).
+                    if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+                        return self.capture_lost();
+                    }
+                    self.drag_x = x;
+                    if let Some(a) = self.value_act(i, x) {
+                        return Outcome::Set(a, false);
+                    }
+                    return Outcome::None;
+                }
+                if !self.tracking {
+                    self.tracking = wg::track_leave(self.hwnd);
+                }
+                let h = self.hit(x, y);
+                let b = self.back_rect();
+                let hs = if wg::inside(&b, x, y) { Some(usize::MAX) } else { self.side_hit(x, y) };
+                if h != self.hover || hs != self.hover_side {
+                    self.hover = h;
+                    self.hover_side = hs;
+                    self.invalidate();
+                }
+                Outcome::None
+            }
+            WM_LBUTTONDOWN => {
+                // The focus ring shows only after keyboard use.
+                self.focus = None;
+                self.held = None;
+                self.end_press();
+                let was = (self.search_focus, self.field_focus);
+                self.search_focus = false;
+                self.field_focus = false;
+                let f = self.search_rect();
+                if wg::inside(&f, x, y) {
+                    self.search_focus = true;
+                    if !self.search.is_empty() && x >= f.right - 24.0 * self.s {
+                        self.search.clear();
+                        self.invalidate();
+                        return Outcome::Relayout;
+                    }
+                    self.invalidate();
+                    return Outcome::None;
+                }
+                if wg::inside(&self.back_rect(), x, y) {
+                    self.invalidate();
+                    return self.go_back();
+                }
+                if let Some(k) = self.side_hit(x, y) {
+                    let p = self.side[k].0;
+                    self.invalidate();
+                    return self.open_pane(p, true);
+                }
+                if let Some(i) = self.hit(x, y) {
+                    if self.widgets.get(i).is_some_and(|w| matches!(w.k, K::Slider(_, true))) {
+                        self.drag = Some(i);
+                        self.drag_x = x;
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
+                        if let Some(a) = self.value_act(i, x) {
+                            return Outcome::Set(a, false);
+                        }
+                    } else if self.widgets.get(i).is_some_and(|w| matches!(w.k, K::Field(_))) {
+                        self.field_focus = true;
+                    } else {
+                        // Acts on release over the same control, like a button.
+                        self.press = Some(i);
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
+                    }
+                }
+                if was != (self.search_focus, self.field_focus) || self.press.is_some() {
+                    self.invalidate();
+                }
+                Outcome::None
+            }
+            WM_LBUTTONUP => {
+                if self.drag.is_some() {
+                    self.drag_x = x;
+                    return self.capture_lost();
+                }
+                let press = self.press;
+                self.end_press();
+                let Some(i) = press else { return Outcome::None };
+                if self.hit(x, y) != Some(i) {
+                    return Outcome::None;
+                }
+                if matches!(self.widgets[i].act, Act::RemoveGame(_)) && !self.on_close_mark(i, x) {
+                    // A game chip's body selects it (Delete then removes it); only its × removes.
+                    self.focus = Some(i);
+                    self.invalidate();
+                    return Outcome::None;
+                }
+                self.activate(i, x)
+            }
+            _ => Outcome::None,
+        }
+    }
+
+    /// WM_CHAR: text for the search field or the password field.
+    pub fn on_char(&mut self, ch: u16) -> Outcome {
+        let Some(c) = char::from_u32(ch as u32) else { return Outcome::None };
+        if c.is_control() {
+            return Outcome::None;
+        }
+        if self.field_focus {
+            // DNS servers: addresses and separators only.
+            if self.dns_for.is_some() && !(c.is_ascii_hexdigit() || matches!(c, '.' | ':' | ',' | ' ')) {
+                return Outcome::None;
+            }
+            if self.password.chars().count() < 63 {
+                self.password.push(c);
+            }
+            self.invalidate();
+            return Outcome::None;
+        }
+        if !self.search_focus {
+            // Typing anywhere starts a search (the field takes the keyboard).
+            if c == ' ' {
+                return Outcome::None;
+            }
+            self.search_focus = true;
+        }
+        if self.search.chars().count() < 60 {
+            self.search.push(c);
+        }
+        self.after_search()
+    }
+
+    /// The search changed: open the first pane it finds (the app lays out again).
+    fn after_search(&mut self) -> Outcome {
+        self.reveal_mark = true;
+        self.invalidate();
+        Outcome::Relayout
+    }
+
+    /// After a search relayout: if the open pane isn't among the results, open the first one.
+    pub fn follow_search(&mut self) -> Option<Pane> {
+        if self.search.trim().is_empty() || self.found.is_empty() || self.found.contains(&self.pane) {
+            return None;
+        }
+        let p = self.found[0];
+        self.go(p, false)
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab and ↑ / ↓ (nothing focused) switch panes; Ctrl+F searches; Esc
+    /// clears the search, closes the password field or the window; Ctrl+W closes. Tab /
+    /// Shift+Tab move the focus ring; Space / Return press; ← / → step sliders and segments.
+    pub fn on_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> Outcome {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let vk = VIRTUAL_KEY(vk);
+        if ctrl && vk == VIRTUAL_KEY(b'W' as u16) {
+            return Outcome::Close;
+        }
+        if ctrl && vk == VIRTUAL_KEY(b'F' as u16) {
+            self.search_focus = true;
+            self.field_focus = false;
+            self.invalidate();
+            return Outcome::None;
+        }
+        if self.field_focus {
+            match vk {
+                VK_BACK => {
+                    self.password.pop();
+                    self.invalidate();
+                }
+                VK_RETURN => return Outcome::Set(if self.dns_for.is_some() { Act::DnsApply } else { Act::WifiPassword }, true),
+                VK_ESCAPE => return Outcome::Set(if self.dns_for.is_some() { Act::DnsCancel } else { Act::WifiCancel }, true),
+                _ => {}
+            }
+            return Outcome::None;
+        }
+        if self.search_focus {
+            match vk {
+                VK_BACK => {
+                    if ctrl {
+                        self.search.clear();
+                    } else {
+                        self.search.pop();
+                    }
+                    return self.after_search();
+                }
+                VK_ESCAPE => {
+                    if self.search.is_empty() {
+                        self.search_focus = false;
+                        self.invalidate();
+                        return Outcome::None;
+                    }
+                    self.search.clear();
+                    return self.after_search();
+                }
+                VK_RETURN | VK_DOWN => {
+                    self.search_focus = false;
+                    self.invalidate();
+                    return Outcome::None;
+                }
+                _ if !ctrl && vk != VK_TAB => return Outcome::None,
+                _ => {}
+            }
+        }
+        if vk == VK_ESCAPE {
+            if !self.search.is_empty() {
+                self.search.clear();
+                return self.after_search();
+            }
+            return Outcome::Close;
+        }
+        let list: Vec<Pane> = self.side.iter().map(|(p, _)| *p).collect();
+        let step_pane = |me: &mut Settings, d: i32| -> Outcome {
+            if list.is_empty() {
+                return Outcome::None;
+            }
+            let cur = me.pane.parent().unwrap_or(me.pane);
+            let i = list.iter().position(|p| *p == cur).map(|i| i as i32).unwrap_or(-1);
+            let n = list.len() as i32;
+            let fin = me.end_drag();
+            let out = me.open_pane(list[(i + d).rem_euclid(n) as usize], true);
+            match fin {
+                Some(a) => Outcome::Set(a, true),
+                None => out,
+            }
+        };
+        if ctrl && vk == VK_TAB {
+            return step_pane(self, if shift { -1 } else { 1 });
+        }
+        if ctrl || self.drag.is_some() {
+            return Outcome::None;
+        }
+        if vk == VK_TAB {
+            self.held = None;
+            self.move_focus(shift);
+            return Outcome::None;
+        }
+        if self.focus.is_none() && (vk == VK_UP || vk == VK_DOWN) {
+            return step_pane(self, if vk == VK_UP { -1 } else { 1 });
+        }
+        if vk == VK_BACK && self.focus.is_none() {
+            return self.go_back();
+        }
+        if self.press.is_some() {
+            return Outcome::None;
+        }
+        let Some(i) = self.focus else { return Outcome::None };
+        let Some(w) = self.widgets.get(i).cloned() else { return Outcome::None };
+        let r = w.r;
+        let game = matches!(w.act, Act::RemoveGame(_));
+        match (&w.k, vk) {
+            (K::Switch(..) | K::Push(_, true, _) | K::Chip(_) | K::Whole | K::Popup(_, _, true) | K::Field(_), VK_SPACE | VK_RETURN) if !game => {
+                // The toggle bit flips on every real press, not on auto-repeat.
+                let t = unsafe { GetKeyState(vk.0 as i32) } & 1 != 0;
+                if self.held == Some((vk.0, t)) {
+                    return Outcome::None;
+                }
+                self.held = Some((vk.0, t));
+                self.activate(i, r.left)
+            }
+            (K::Chip(_), VK_DELETE | VK_BACK) if game => {
+                let last = !self.widgets.get(i + 1).is_some_and(|w| matches!(w.act, Act::RemoveGame(_)));
+                if last && i > 0 && self.widgets.get(i - 1).is_some_and(|w| matches!(w.act, Act::RemoveGame(_))) {
+                    self.focus = Some(i - 1);
+                }
+                match self.value_act(i, r.left) {
+                    Some(a) => Outcome::Set(a, true),
+                    None => Outcome::None,
+                }
+            }
+            (K::Slider(v, true), VK_LEFT | VK_RIGHT) => {
+                let Some(nv) = slider::stepped(*v, if vk == VK_LEFT { -1.0 } else { 1.0 }) else { return Outcome::None };
+                match self.value_act(i, slider::knob_x(&r, 0.0, nv)) {
+                    Some(a) => Outcome::Set(a, true),
+                    None => Outcome::None,
+                }
+            }
+            (K::Swatches(sel), VK_LEFT | VK_RIGHT) => {
+                let k = if vk == VK_LEFT { sel.checked_sub(1) } else { Some(sel + 1).filter(|k| *k < Accent::SWATCHES.len()) };
+                let Some(k) = k else { return Outcome::None };
+                let c = swatch_rect(&r, k, self.s);
+                match self.value_act(i, (c.left + c.right) / 2.0) {
+                    Some(a) => Outcome::Set(a, true),
+                    None => Outcome::None,
+                }
+            }
+            (K::Seg(labels, sel), VK_LEFT | VK_RIGHT) => {
+                let n = labels.len();
+                let Some(k) = segmented::step(*sel, n, if vk == VK_LEFT { -1 } else { 1 }) else { return Outcome::None };
+                match self.value_act(i, segmented::segment_center(&r, n, k)) {
+                    Some(a) => Outcome::Set(a, true),
+                    None => Outcome::None,
+                }
+            }
+            _ => Outcome::None,
+        }
+    }
+
+    /// Tab / Shift+Tab: the next (previous) enabled control gets the focus ring, scrolled into view.
+    fn move_focus(&mut self, back: bool) {
+        let usable: Vec<usize> = (0..self.widgets.len()).filter(|&i| !matches!(self.widgets[i].k, K::Switch(_, false) | K::Slider(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview)).collect();
+        if usable.is_empty() {
+            return;
+        }
+        let cur = self.focus.and_then(|f| usable.iter().position(|&i| i == f));
+        let n = usable.len() as i32;
+        let k = match cur {
+            Some(c) => (c as i32 + if back { -1 } else { 1 }).rem_euclid(n),
+            None if back => n - 1,
+            None => 0,
+        };
+        let i = usable[k as usize];
+        self.focus = Some(i);
+        let s = self.s;
+        let r = self.widgets[i].r;
+        let (top, bottom) = (r.top - 10.0 * s, r.bottom + 10.0 * s);
+        let max = (self.content_h - self.h).max(0.0);
+        if top < self.scroll + TOOLBAR_H * s {
+            self.scroll = (top - TOOLBAR_H * s).clamp(0.0, max);
+        } else if bottom > self.scroll + self.h {
+            self.scroll = (bottom - self.h).clamp(0.0, max);
+        }
+        self.invalidate();
+    }
+
+    /// Screen point under the "Add Running App…" chip (for its menu).
+    pub fn add_chip_screen(&self) -> Option<POINT> {
+        let w = self.widgets.iter().find(|w| w.act == Act::AddGame)?;
+        Some(self.screen_below(&w.r))
+    }
+
+    pub fn close(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// One accent swatch: the colour (Multicolour as a spectrum), a faint rim, and a white dot
+/// when selected (macOS).
+unsafe fn draw_swatch(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: &D2D_RECT_F, a: Accent, selected: bool, pal: &Palette, s: f32) {
+    let rad = (c.right - c.left) / 2.0;
+    let (cx, cy) = ((c.left + c.right) / 2.0, (c.top + c.bottom) / 2.0);
+    let shape = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad };
+    match crate::ui::appearance::swatch(a, pal.dark) {
+        Some((r, g, b)) => {
+            brush.SetColor(&col(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0));
+            rt.FillEllipse(&shape, brush);
+        }
+        None => {
+            let stops = [
+                (0.0, col(1.0, 0.23, 0.19, 1.0)),
+                (0.2, col(1.0, 0.62, 0.04, 1.0)),
+                (0.4, col(1.0, 0.84, 0.04, 1.0)),
+                (0.6, col(0.2, 0.8, 0.35, 1.0)),
+                (0.8, col(0.04, 0.52, 1.0, 1.0)),
+                (1.0, col(0.69, 0.32, 0.87, 1.0)),
+            ];
+            match linear(rt, pt(c.left, c.top), pt(c.right, c.bottom), &stops) {
+                Some(b) => rt.FillEllipse(&shape, &b),
+                None => {
+                    brush.SetColor(&pal.accent);
+                    rt.FillEllipse(&shape, brush);
+                }
+            }
+        }
+    }
+    brush.SetColor(&col(0.0, 0.0, 0.0, if pal.dark { 0.25 } else { 0.12 }));
+    rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad - 0.5, radiusY: rad - 0.5 }, brush, 1.0, None);
+    if selected {
+        brush.SetColor(&col(1.0, 1.0, 1.0, 1.0));
+        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 3.4 * s, radiusY: 3.4 * s }, brush);
+    }
+}
+
+/// `aroot --settings-render <pane-id|all> [--dark] [dir]`: a pane (or every pane) of System
+/// Settings as PNGs at scale 2 with sample Windows values, light or dark. The window is made
+/// with the default procedure (no app runs here) and painted, never shown. Pane ids are the
+/// titles in lower case without spaces or symbols ("desktopdock", "wifi", "privacysecurity").
+#[cfg(aroot_dev)]
+pub fn render_png(which: &str, dark: bool, dir: &std::path::Path, search: Option<&str>) -> Vec<String> {
+    unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        DefWindowProcW(h, m, w, l)
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let mut report = Vec::new();
+    let g = match Gfx::new() {
+        Ok(g) => g,
+        Err(e) => return vec![format!("Direct2D failed: {e}")],
+    };
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(plain),
+            hInstance: windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default().into(),
+            lpszClassName: crate::app::MAIN_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+    let s = 2.0;
+    let mon = RECT { left: 0, top: 0, right: 3840, bottom: 2400 };
+    let which = which.to_lowercase();
+    let targets: Vec<Pane> = catalog::ALL.iter().copied().filter(|p| which == "all" || pane_id(*p) == which).collect();
+    if targets.is_empty() {
+        return vec![format!("no pane called {which}; ids: {}", catalog::ALL.iter().map(|p| pane_id(*p)).collect::<Vec<_>>().join(", "))];
+    }
+    let cfg = Config::default();
+    let pal = Palette::new(dark, cfg.glass_tint, cfg.accent);
+    for p in targets {
+        let path = dir.join(format!("settings-{}-{}.png", pane_id(p), if dark { "dark" } else { "light" }));
+        match Settings::open(&g, p, s, dark) {
+            Ok(mut st) => {
+                st.live = Live::sample();
+                if let Some(q) = search {
+                    st.search = q.to_string();
+                    st.reveal_mark = true;
+                }
+                st.refresh(&g, &cfg, mon, true);
+                if st.follow_search().is_some() {
+                    st.reveal_mark = true;
+                    st.refresh(&g, &cfg, mon, true);
+                }
+                st.snapshot(&g, &pal, &path);
+                st.close();
+                report.push(format!("wrote {}", path.display()));
+            }
+            Err(e) => report.push(format!("failed {}: {e}", path.display())),
+        }
+    }
+    report
+}
+
+#[cfg(aroot_dev)]
+/// A pane's id on the command line: its title in lower case, letters and digits only.
+pub fn pane_id(p: Pane) -> String {
+    p.title().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+}

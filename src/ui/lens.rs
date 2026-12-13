@@ -972,7 +972,7 @@ pub fn window_over(h: HWND, zone: RECT) -> bool {
                 return false;
             }
         }
-        if matches!(crate::system::sysinfo::class_name(h).as_str(), "Progman" | "WorkerW") || crate::system::sysinfo::is_cloaked(h) {
+        if crate::system::sysinfo::is_desktop_class(&crate::system::sysinfo::class_name(h)) || crate::system::sysinfo::is_cloaked(h) {
             return false;
         }
         // The visible frame, without the invisible resize borders.

@@ -16,10 +16,12 @@ pub(super) fn render_windows() -> Vec<WinEntry> {
         .collect()
 }
 
-/// `aroot --spotlight-render <dir> [query...]`: draw Spotlight (empty field, each query with
-/// real results, a calculation; light and dark) into PNGs without any window, and the timings
-/// into spotlight-render.txt. A query may start with `apps:`, `files:`, `actions:` or `clip:`
-/// (a filter, like Ctrl+1…4) and end with ` #actions` (the selected result's action list).
+/// `aroot --spotlight-render <dir> [query...]`: draw Spotlight into PNGs without any window
+/// (light and dark), and the timings into spotlight-render.txt. Always drawn: the empty field
+/// (categories), the Applications grid, a question with a sample "Ask" row, and the answer
+/// card waiting (pill) and answered. Then each query with real results (the inline top hit
+/// shows in the field). A query may start with `apps:`, `files:`, `actions:` or `clip:` (a
+/// filter, like Ctrl+1…4) and end with ` #actions` (the selected result's action list).
 pub fn render_png(dir: &std::path::Path, queries: &[String]) {
     let _ = std::fs::create_dir_all(dir);
     // Defaults, not Config::load(): that rewrites the running instance's config.ini.
@@ -65,6 +67,10 @@ pub fn render_png(dir: &std::path::Path, queries: &[String]) {
                                 ("Vault", '\u{E8F1}'),
                                 ("Run", '\u{E768}'),
                                 ("Paste", '\u{E77F}'),
+                                ("Tiles", '\u{ECA5}'),
+                                ("FolderClosed", '\u{E8B7}'),
+                                ("Lightning", '\u{E945}'),
+                                ("Ask", view::ASK_GLYPH),
                             ];
                             for (n, ch) in search::glyphs().into_iter().chain(extra) {
                                 if !font.HasCharacter(ch as u32).map(|b| b.as_bool()).unwrap_or(false) {
@@ -86,8 +92,29 @@ pub fn render_png(dir: &std::path::Path, queries: &[String]) {
         }
         report.push(format!("hotkey ctrl+space: {}", if free { "free" } else { "taken by another app" }));
     }
-    // (file name, field text, filter, show actions)
-    let mut runs: Vec<(String, String, Filter, bool)> = vec![("empty".into(), String::new(), Filter::All, false)];
+    // A sample asker label and answer (the render has no extension).
+    const LABEL: &str = "Helper";
+    const QUESTION: &str = "how do I pin an app to the Dock?";
+    const BODY: &str = "Open the app, then right-click its icon in the Dock and choose Options > Keep in Dock. \
+        To pin an app that is not running, drag it from Spotlight's Applications grid onto the Dock.\n\n\
+        Pinned apps keep their place when you restart.";
+    struct Run {
+        name: String,
+        q: String,
+        filter: Filter,
+        acts: bool,
+        label: bool,
+        /// The answer card: (status, body, done).
+        card: Option<(&'static str, &'static str, bool)>,
+    }
+    let run = |name: &str, q: &str, filter, label, card| Run { name: name.into(), q: q.into(), filter, acts: false, label, card };
+    let mut runs = vec![
+        run("empty", "", Filter::All, false, None),
+        run("apps-grid", "", Filter::Apps, false, None),
+        run("ask", QUESTION, Filter::All, true, None),
+        run("answer-pill", QUESTION, Filter::All, true, Some(("Looking into it", "", false))),
+        run("answer-card", QUESTION, Filter::All, true, Some(("Answered", BODY, true))),
+    ];
     for (i, q) in queries.iter().enumerate() {
         let mut q = q.clone();
         let acts = q.ends_with(" #actions");
@@ -101,16 +128,16 @@ pub fn render_png(dir: &std::path::Path, queries: &[String]) {
                 q = rest.to_string();
             }
         }
-        runs.push((format!("q{:02}", i + 1), q, filter, acts));
+        runs.push(Run { name: format!("q{:02}", i + 1), q, filter, acts, label: false, card: None });
     }
     let mut sections_for = HashMap::new();
-    for (name, q, f, _) in &runs {
-        if q.is_empty() && *f == Filter::All {
+    for r in &runs {
+        if r.q.is_empty() && r.filter == Filter::All {
             continue;
         }
-        let (secs, line) = search::search_now(q, *f, &cat, &wins);
-        report.push(format!("{name}: {line}"));
-        sections_for.insert(name.clone(), secs);
+        let (secs, line) = search::search_now(&r.q, r.filter, &cat, &wins);
+        report.push(format!("{}: {line}", r.name));
+        sections_for.insert(r.name.clone(), secs);
     }
     for dark in [false, true] {
         let pal = Palette::new(dark, cfg.glass_tint, cfg.accent);
@@ -118,30 +145,44 @@ pub fn render_png(dir: &std::path::Path, queries: &[String]) {
             report.push("render: Direct2D unavailable".into());
             break;
         };
-        for (name, q, f, acts) in &runs {
-            v.text = q.clone();
-            v.filter = *f;
+        for r in &runs {
+            v.text = r.q.clone();
+            v.filter = r.filter;
+            v.ask_label = r.label.then(|| LABEL.to_string());
             let n = v.text.encode_utf16().count() as u32;
             v.sel = (n, n);
             v.caret = n;
             v.caret_on = true;
             v.scroll = 0.0;
             v.acts = None;
-            v.set_sections(match sections_for.get(name) {
+            v.card = None;
+            v.set_sections(match sections_for.get(&r.name) {
                 Some(secs) => secs.iter().map(|sec| Section { title: sec.title.clone(), hits: sec.hits.clone() }).collect(),
                 None => Vec::new(),
             });
-            v.selected = v.first_hit();
-            if *acts {
+            v.selected = if v.text.trim().is_empty() && v.filter == Filter::All { None } else { v.default_sel() };
+            if r.acts {
                 if let Some(h) = v.selected.and_then(|i| v.hit(i).cloned()) {
                     let rows = actions(&h);
                     v.acts = Some((h, rows, 0));
                 }
             }
-            let max_list = (MAX_ROWS * ROW_H + 2.0 * HEADER_H) * s;
+            let max_list = if v.grid { 4.6 * CELL_H * s } else { (MAX_ROWS * ROW_H + 2.0 * HEADER_H) * s };
+            if let Some((status, body, done)) = r.card {
+                let mut c = Card::new(1, &r.q);
+                c.status = status.into();
+                c.body = body.into();
+                c.done = done;
+                v.card = Some(c);
+                let to = v.card_target(max_list);
+                if let Some(c) = &mut v.card {
+                    (c.w, c.h) = to;
+                    c.to = to;
+                }
+            }
             v.h = v.target_h(max_list);
             let m = v.margin;
-            let _ = v.surf.resize((v.w + 2.0 * m) as i32, (v.h + 2.0 * m).ceil() as i32);
+            let _ = v.surf.resize((v.w + 2.0 * m) as i32, (v.total_h(v.under_h()) + 2.0 * m).ceil() as i32);
             // Icons, synchronously (the window loads them on worker threads).
             let rt: ID2D1RenderTarget = (*v.surf.rt).clone();
             let px = v.icon_px();
@@ -154,17 +195,18 @@ pub fn render_png(dir: &std::path::Path, queries: &[String]) {
                 })
                 .collect();
             for src in srcs {
-                if let std::collections::hash_map::Entry::Vacant(e) = v.bitmaps.entry(src) {
-                    let b = icons::load(e.key(), px).and_then(|p| icons::to_bitmap(&rt, &p));
+                if let std::collections::hash_map::Entry::Vacant(e) = v.bitmaps.entry(View::icon_key(&src, px)) {
+                    let b = icons::load(&src, px).and_then(|p| icons::to_bitmap(&rt, &p));
                     e.insert(b);
                 }
             }
             v.fit_scroll();
             let theme = if dark { "dark" } else { "light" };
             v.render(1.0, true);
-            let path = dir.join(format!("spotlight-{name}-{theme}.png"));
+            let path = dir.join(format!("spotlight-{}-{theme}.png", r.name));
+            let what = format!("{:?} {:?}{}{}", r.q, r.filter, if r.acts { " + actions" } else { "" }, if r.card.is_some() { " + answer card" } else { "" });
             match v.surf.save_png(&path) {
-                Ok(()) => report.push(format!("wrote {} ({q:?} {f:?}{})", path.display(), if *acts { " + actions" } else { "" })),
+                Ok(()) => report.push(format!("wrote {} ({what})", path.display())),
                 Err(e) => report.push(format!("failed {}: {e}", path.display())),
             }
         }

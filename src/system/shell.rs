@@ -195,6 +195,8 @@ pub fn emergency_restore() {
         let _ = EnumWindows(Some(cb), LPARAM(GetCurrentProcessId() as isize));
     }
     restore_taskbar();
+    // Other apps' windows as they were (ADR-021); if the record is busy, the next start does it.
+    crate::system::winstyle::emergency_revert();
 }
 
 // ---------------------------------------------------------------- appbar (reserved screen space)
@@ -261,6 +263,25 @@ pub fn appbar_remove(hwnd: HWND) {
 // ---------------------------------------------------------------- launching & managing windows
 
 pub fn shell_open(file: &str, params: Option<&str>) -> bool {
+    // `ms-settings:` pages Aroot's System Settings has a pane for open there (ADR-023); shell
+    // mode (ADR-022) also handles Store links and a bare explorer.exe.
+    if let Some(r) = crate::shell::intercept_open(file, params) {
+        return r;
+    }
+    open_raw(file, params)
+}
+
+/// A Windows page as it is, never redirected into Aroot's System Settings: the rows marked ↗
+/// (Windows Settings pages, Windows Security, control panel applets).
+pub fn open_windows_page(uri: &str) -> bool {
+    if crate::shell::is_shell() && uri.trim().to_lowercase().starts_with("ms-settings:") {
+        log(&format!("shell mode: {uri} needs Explorer (the Settings app does not run without it)"));
+        return false;
+    }
+    open_raw(uri, None)
+}
+
+fn open_raw(file: &str, params: Option<&str>) -> bool {
     unsafe {
         // The app we start (or the instance it hands over to) may come to the front.
         let _ = AllowSetForegroundWindow(ASFW_ANY);

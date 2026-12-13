@@ -27,12 +27,14 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1
 - `.github/workflows/ci.yml`: every push to `main` and every pull request builds, tests and runs
   `cargo clippy -- -D warnings` on `windows-latest` (published configuration) and keeps the exe as an artifact.
 - `.github/workflows/release.yml`: pushing a tag `vX.Y.Z` (must match `Cargo.toml`) builds, tests, and attaches
-  `aroot.exe` + `SHA256SUMS.txt` to a **draft** release; write the notes and publish it by hand.
+  `aroot.exe` + `aroot-notify.exe` (the notification helper, [[Notification Takeover]]) + `SHA256SUMS.txt` to a **draft** release; write the notes and publish it by hand.
 
 ## Dev loop
 1. Edit code.
 2. `scripts\install.ps1` — it runs `aroot.exe --quit` on the running copy (which restores the taskbar),
-   replaces the installed exe, and starts the new one.
+   replaces the installed exe (and `aroot-notify.exe` next to it), and starts the new one. If Aroot's package
+   identity was registered before, it points it at the install folder again (`aroot --identity install`).
+   Building needs `windres` (MinGW-w64 binutils, on PATH with WinLibs) for the helper's manifest.
 
 Why the exe is installed outside the repo: [[ADR-004 Install outside the repo]].
 

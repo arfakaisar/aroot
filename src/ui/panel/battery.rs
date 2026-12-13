@@ -20,7 +20,7 @@ impl Panel {
                 self.text(rf(p, y, wr, y + 17.0 * s), src, Font::Small, true, Align::Left);
                 y += 18.0 * s;
                 let status = if ac && pct >= 100 {
-                    "Fully charged".to_string()
+                    "Fully Charged".to_string()
                 } else if ac {
                     if charging { "Charging".to_string() } else { "Plugged in, not charging".to_string() }
                 } else {

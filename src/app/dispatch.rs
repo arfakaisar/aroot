@@ -15,6 +15,10 @@ impl App {
             }
         }
         crate::ui::spotlight::register_hotkey(self.dock.fg, on, &self.cfg.spotlight_hotkey);
+        crate::ui::mission::register_hotkey(self.dock.fg, on, &self.cfg.mission_hotkey);
+        // Shell mode: the Win+ keys (Explorer's in companion mode).
+        self.shell_hotkeys(on);
+        self.switcher_register(on);
     }
 
     pub(super) fn on_hotkey(&mut self, id: i32) {
@@ -29,7 +33,11 @@ impl App {
             }
             HOTKEY_DOCK => self.dock_keyboard(true),
             crate::ui::spotlight::HOTKEY_ID => self.toggle_spotlight(),
-            _ => {}
+            crate::ui::mission::HOTKEY_ID => self.toggle_mission(),
+            id if crate::ui::switcher::is_hotkey(id) => self.switcher_hotkey(id),
+            id => {
+                self.shell_hotkey(id);
+            }
         }
     }
 
@@ -44,10 +52,12 @@ impl App {
         if sysinfo::is_desktop_switcher(fg) {
             self.start_vd_switch(fg);
         }
-        // An app came to the front (often because of a tray click): the strip has done its job.
-        if self.strip.open && !fg.is_invalid() && !self.is_own(fg) {
-            self.close_strip();
+        // An app came to the front (often because of a tray click): the expanded overflow folds.
+        if !fg.is_invalid() && !self.is_own(fg) {
+            self.fold_tray_on_focus();
         }
+        // The app switcher's most-recently-used order.
+        self.switcher_front(fg);
         if self.cfg.hide_taskbar && shell::taskbar_visible() {
             shell::hide_taskbar();
         }
@@ -116,6 +126,10 @@ impl App {
             4 | 0x8004 if self.dock.stop_attention_for(hwnd) => {
                 self.render_dock();
                 self.start_anim();
+            }
+            // HSHELL_FULLSCREENENTER / EXIT: own fullscreen detection looks (both modes).
+            c @ (crate::system::fullscreen::HSHELL_FULLSCREENENTER | crate::system::fullscreen::HSHELL_FULLSCREENEXIT) => {
+                self.on_fullscreen_hint(hwnd, c == crate::system::fullscreen::HSHELL_FULLSCREENENTER)
             }
             _ => {}
         }
@@ -205,6 +219,8 @@ impl App {
             TIMER_CLOCK => {
                 self.arm_clock();
                 self.wf.minute_tick();
+                // A new day: today's dates as notifications (one integer compare otherwise).
+                self.notify_day();
                 self.screens_tick();
                 // The clock dot follows the date even when nothing was re-read.
                 self.extras_dirty = true;
@@ -267,6 +283,7 @@ impl App {
                 }
             }
             TIMER_VISIT => self.on_visit_timer(),
+            id if shell_glue::is_shell_timer(id) => self.shell_timer(id),
             TIMER_NETIF => {
                 self.kill(id);
                 // Cleared first: a change during the read asks for another one.
@@ -374,7 +391,7 @@ impl App {
         // Menus and previews are anchored to the old geometry: close them.
         self.close_menu(false);
         self.menu.hide_now();
-        self.close_strip();
+        self.fold_tray(true);
         self.close_preview();
         self.layout_all();
         // Tray icons are copied at the bar's pixel size: a new scale asks the apps again.
@@ -414,6 +431,8 @@ impl App {
         unsafe {
             let _ = RegisterShellHookWindow(self.dock.fg);
         }
+        // "Take over Windows": the new Explorer read DisabledHotkeys as it started.
+        self.takeover_explorer_restarted();
         if self.game_mode {
             // AppBars and the window list once the game is gone.
             self.pend.taskbar = true;
@@ -471,7 +490,6 @@ impl App {
                 if self.refresh_tray() {
                     self.render_bar();
                 }
-                self.refresh_strip();
             }
             // IPC events: always taken from the queue (status text is kept); what they ask for
             // passes the game-mode gate in `apply_wf`.
@@ -507,9 +525,9 @@ impl App {
                 }
             }
             crate::ui::desk::WM_APP_DESK => self.desk_message(wp.0, lp.0),
+            crate::ui::desktop::WM_APP_DESKTOP => self.desktop_message(wp.0, lp.0),
             // The menu never got the focus: outside click / focus change seen by its watcher.
             crate::ui::menu::WM_APP_MENU_WATCH => self.close_menu(false),
-            crate::ui::traystrip::WM_APP_STRIP_WATCH => self.close_strip(),
             WM_APP_QUIT => self.command(CMD_QUIT, 0, &MenuCtx::DockBg),
             // Lost again within 10 s: no new engine (no restart loop); the hosts only get fresh
             // visuals, so they fall back to the DWM effect graph.
@@ -542,6 +560,7 @@ impl App {
                 1 => self.open_panel(Seg::Wifi),
                 2 => self.open_panel(Seg::Control),
                 3 => self.open_panel(Seg::Clock),
+                4 => self.open_notification_center(),
                 // `--panel close`: whatever hangs under the bar (a status panel or a bar menu).
                 _ => {
                     if matches!(self.menu_ctx, Some(MenuCtx::Bar(_))) {
@@ -556,6 +575,11 @@ impl App {
             #[cfg(aroot_dev)]
             WM_APP_TEST => self.on_test(wp.0, lp.0),
             crate::ui::dialog::WM_APP_DIALOG => self.open_dialog(wp.0),
+            // Mission Control: frames for its animation (0), or `aroot --mission` (open / close).
+            crate::ui::mission::WM_APP_MISSION if wp.0 == 0 => self.start_anim(),
+            crate::ui::mission::WM_APP_MISSION => self.toggle_mission(),
+            // The app switcher asks: activate / quit / hide an app (switcher_glue).
+            crate::ui::switcher::WM_APP_SWITCHER => self.switcher_commands(),
             shell::WM_APP_TRASH => self.dock.refresh_trash(true),
             WM_APP_RESCAN => self.one_shot(TIMER_RESCAN, 150),
             WM_APP_LOCATION => {
@@ -607,7 +631,10 @@ impl App {
                 }
             }
             WM_APP_PANEL_ASYNC => {
-                if let Some(e) = self.panel.on_async(&self.gfx, &self.pal) {
+                // System Settings sees the results first (it only copies what it shows).
+                let results = crate::system::controls::take_results();
+                self.settings_results(&results);
+                if let Some(e) = self.panel.on_async(&self.gfx, &self.pal, results) {
                     self.panel_ext(e);
                 }
                 if let Some(ms) = self.panel.want_refresh.take() {
@@ -619,6 +646,14 @@ impl App {
                 }
             }
             WM_APP_APPBAR => self.on_appbar(wp.0 as u32, lp.0),
+            crate::shell::WM_APP_SHELL => self.shell_message(wp.0, lp.0),
+            crate::ui::settings::live::WM_APP_SETTINGS_DATA => self.settings_slow(),
+            // The watched game window was hidden or cloaked (also in game mode).
+            WM_APP_FULLSCREEN => self.evaluate_game_mode(),
+            // Notifications (`notify_glue`): tray balloons in, banners clicked or moving. Both
+            // also in game mode, where nothing shows (they only go into the list).
+            crate::system::tray::WM_APP_BALLOON => self.on_balloons(),
+            crate::ui::notify::WM_APP_NOTIFY => self.on_notify_message(wp.0, lp.0),
             WM_APP_NET => self.update_link(),
             WM_APP_NETIF => self.one_shot(TIMER_NETIF, 400),
             _ => return None,
@@ -642,12 +677,13 @@ impl App {
             // engine is off there, and leaving it starts and recovers everything anyway.
             WM_APP_LIQUID_LOST => {}
             // Command-line requests (scripts, tests) never show or grab anything over a game.
-            WM_APP_SHOT | WM_APP_PANEL | WM_APP_MENU | WM_APP_TEST | crate::ui::dialog::WM_APP_DIALOG => {
+            WM_APP_SHOT | WM_APP_PANEL | WM_APP_MENU | WM_APP_TEST | crate::ui::dialog::WM_APP_DIALOG | crate::ui::mission::WM_APP_MISSION => {
                 log("command ignored: game mode");
             }
             WM_APP_RESCAN => self.pend.rescan = true,
             // Widgets are hidden: no menu, nothing to open (a drag ended with the hiding).
             crate::ui::desk::WM_APP_DESK => {}
+            crate::ui::desktop::WM_APP_DESKTOP => {}
             WM_APP_MOVESIZE => {}
             // Leaving game mode checks the fill anyway.
             WM_APP_BARCHECK => FILL_PENDING.store(false, Ordering::Relaxed),
@@ -740,6 +776,12 @@ impl App {
                         if s == "ImmersiveColorSet" && (want_dark(&self.cfg) != self.pal.dark || solid_changed) {
                             self.apply_palette();
                         }
+                        if s == "ImmersiveColorSet" {
+                            // macOS look (ADR-020): Aroot's wallpaper follows Windows light/dark.
+                            crate::system::look::follow_theme();
+                            // Window style (ADR-021): title bars and borders follow light/dark.
+                            self.style_windows();
+                        }
                     }
                 }
                 return None;
@@ -763,6 +805,9 @@ impl App {
                 } else {
                     self.one_shot(TIMER_RELAYOUT, 400);
                 }
+                // Monitor rects changed: whether a window fills its monitor may have too (own
+                // fullscreen detection; also how a game that switched the resolution is seen).
+                self.one_shot(TIMER_GAME1, 500);
                 return Some(LRESULT(0));
             }
             WM_ENDSESSION => {
@@ -875,6 +920,12 @@ impl App {
                     self.settings_outcome(out);
                 }
             }
+            WM_CHAR if role == ROLE_SETTINGS => {
+                if let Some(st) = &mut self.settings {
+                    let out = st.on_char(wp.0 as u16);
+                    self.settings_outcome(out);
+                }
+            }
             WM_MOUSEWHEEL if role == ROLE_SETTINGS => {
                 if let Some(st) = &mut self.settings {
                     st.on_wheel(((wp.0 >> 16) & 0xFFFF) as i16);
@@ -899,7 +950,6 @@ impl App {
                 ROLE_BAR_FG => self.bar_mouse(msg, x),
                 ROLE_MENU_FG => self.popup_mouse(Which::Root, msg, x, y),
                 ROLE_SUBMENU_FG => self.popup_mouse(Which::Sub, msg, x, y),
-                ROLE_STRIP_FG => self.strip_mouse(msg, x, y),
                 ROLE_PANEL_FG => self.panel_mouse(msg, x, y),
                 ROLE_PREVIEW_FG => self.preview_mouse(msg, x, y),
                 _ => return None,

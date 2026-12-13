@@ -125,7 +125,7 @@ impl Panel {
             rt.BeginDraw();
             rt.SetTransform(&Matrix3x2::identity());
             rt.Clear(Some(&self.shot_bg.unwrap_or(col(0.0, 0.0, 0.0, 0.0))));
-            draw_glass(g, rt, glass, rad, s, pal, pal.menu_glass, true);
+            draw_glass(g, rt, glass, rad, s, pal, pal.text_glass(false), true);
             let Some(brush) = self.brush.clone() else {
                 let _ = rt.EndDraw(None, None);
                 return;
@@ -232,11 +232,18 @@ impl Panel {
                     let a = hov(*id);
                     if a > 0.003 {
                         brush.SetColor(&with_a(pal.hover, pal.hover.a * a));
-                        let rad = if panel_radius(self.kind) <= 12.0 { 6.0 } else { 8.0 };
+                        // Notification Center rows are whole cards (their corners).
+                        let rad = if self.kind == Some(PanelKind::Notifications) {
+                            14.0
+                        } else if panel_radius(self.kind) <= 12.0 {
+                            6.0
+                        } else {
+                            8.0
+                        };
                         rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad * s), brush);
                     }
                 }
-                El::Text { r, t, f, dim, a, lay } => {
+                El::Text { r, t, f, dim, a, lay, .. } => {
                     brush.SetColor(if *dim { &pal.text2 } else { &pal.text });
                     match lay {
                         Some(l) => rt.DrawTextLayout(pt(r.left, r.top), l, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP),
@@ -394,6 +401,11 @@ impl Panel {
                     rt.SetTransform(&tf);
                 }
                 El::Wifi(w) => self.draw_wifi_el(g, rt, brush, pal, w, live),
+                El::Icon { r, icon } => {
+                    let key = (notifications::icon_glyph_size(r) * 10.0) as u32;
+                    let f = self.glyphs.iter().find(|(k, _)| *k == key).map(|(_, f)| f);
+                    crate::ui::notify::draw_icon(rt, brush, icon, *r, f);
+                }
             }
         }
         // Keyboard focus ring (HIG: full keyboard access, a visible focus).

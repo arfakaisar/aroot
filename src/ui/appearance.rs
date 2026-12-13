@@ -138,6 +138,11 @@ pub fn accent(mode: Accent, dark: bool) -> D2D1_COLOR_F {
     if mode == Accent::Blue {
         return blue;
     }
+    if let Some((r, g, b)) = swatch(mode, dark) {
+        // Selected rows draw white text on the accent: light swatches (yellow, orange, green,
+        // graphite) step darker along their own hue, as Windows' palette does for its accents.
+        return for_white_text(rgb(r, g, b));
+    }
     let mut v = ACCENT.load(Ordering::Relaxed);
     if v == 0 {
         v = read_accent();
@@ -148,6 +153,32 @@ pub fn accent(mode: Accent, dark: bool) -> D2D1_COLOR_F {
         return blue;
     }
     rgb((v >> 16 & 0xFF) as u8, (v >> 8 & 0xFF) as u8, (v & 0xFF) as u8)
+}
+
+/// The colour of an Appearance swatch as it shows in Settings (Apple's system colours, light
+/// and dark variants). None = Multicolour / Windows (follow the Windows accent).
+pub fn swatch(mode: Accent, dark: bool) -> Option<(u8, u8, u8)> {
+    let (l, d) = match mode {
+        Accent::Auto | Accent::System => return None,
+        Accent::Blue => ((0, 122, 255), (10, 132, 255)),
+        Accent::Purple => ((175, 82, 222), (191, 90, 242)),
+        Accent::Pink => ((255, 45, 85), (255, 55, 95)),
+        Accent::Red => ((255, 59, 48), (255, 69, 58)),
+        Accent::Orange => ((255, 149, 0), (255, 159, 10)),
+        Accent::Yellow => ((255, 204, 0), (255, 214, 10)),
+        Accent::Green => ((40, 205, 65), (50, 215, 75)),
+        Accent::Graphite => ((142, 142, 147), (152, 152, 157)),
+    };
+    Some(if dark { d } else { l })
+}
+
+/// `c` made darker (same hue) until white text on it reaches 4.5:1 (luminance <= 0.183).
+fn for_white_text(c: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let mut k = 1.0f32;
+    while k > 0.3 && luminance(c.r * k, c.g * k, c.b * k) > 0.183 {
+        k -= 0.02;
+    }
+    D2D1_COLOR_F { r: c.r * k, g: c.g * k, b: c.b * k, a: 1.0 }
 }
 
 /// A system colour (`COLOR_WINDOW`, `COLOR_HIGHLIGHT`, ...) for contrast themes.

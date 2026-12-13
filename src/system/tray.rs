@@ -33,6 +33,8 @@ use crate::util::{from_wide, log};
 pub const WM_APP_TRAY: u32 = WM_APP + 61;
 const WM_TRAY_REASSERT: u32 = WM_APP + 1;
 const WM_TRAY_RESCALE: u32 = WM_APP + 2;
+/// Shell mode: the menu bar moved; take its rect (`place`).
+const WM_TRAY_PLACE: u32 = WM_APP + 3;
 const TIMER_REBROADCAST: usize = 1;
 
 const NIM_ADD: u32 = 0;
@@ -44,12 +46,28 @@ const NIF_ICON: u32 = 0x2;
 const NIF_TIP: u32 = 0x4;
 const NIF_STATE: u32 = 0x8;
 const NIF_GUID: u32 = 0x20;
+/// A balloon notification (szInfo, szInfoTitle, dwInfoFlags, hBalloonIcon).
+const NIF_INFO: u32 = 0x10;
+/// Discard the balloon if it can't be shown now.
+const NIF_REALTIME: u32 = 0x40;
+/// dwInfoFlags: the balloon carries its own icon (hBalloonIcon, else hIcon).
+const NIIF_USER: u32 = 4;
+const NIIF_ICON_MASK: u32 = 0xF;
+/// Balloon events a tray app hears (in its callback message), as the taskbar sends them.
+pub const NIN_BALLOONTIMEOUT: u32 = WM_USER + 4;
+pub const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
+/// Posted to the app's control window when balloons arrived (`take_balloons`).
+pub const WM_APP_BALLOON: u32 = WM_APP + 151;
+/// Most balloons waiting for the app (a spamming app can't fill memory).
+const MAX_BALLOONS: usize = 16;
 const NIS_HIDDEN: u32 = 0x1;
 const NIN_SELECT: u32 = WM_USER;
 const TRAY_SIGNATURE: u32 = 0x3475_3423;
 /// Most icons kept, in all and per process (one app can't fill memory or the menu bar).
 const MAX_ICONS: usize = 256;
 const MAX_ICONS_PER_PROCESS: usize = 32;
+/// A balloon's own icon is copied at this size (the banner shows it at 32 DIP).
+const BALLOON_ICON_PX: i32 = 64;
 
 #[derive(Clone)]
 pub struct TrayIcon {
@@ -75,6 +93,25 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
+    /// The app's name for a notification banner: the exe name ("discord.exe" -> "Discord"),
+    /// or the tooltip's first line up to " - " when it names the app ("Steam - 2 friends").
+    pub fn app_name(&self) -> String {
+        let stem = self.exe.trim_end_matches(".exe");
+        let pretty = {
+            let mut c = stem.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                None => "Unknown".into(),
+            }
+        };
+        let tip = self.tip.lines().next().unwrap_or("").split(" - ").next().unwrap_or("").trim();
+        if !stem.is_empty() && !tip.is_empty() && tip.chars().count() <= 32 && tip.to_lowercase().contains(&stem.to_lowercase()) {
+            tip.to_string()
+        } else {
+            pretty
+        }
+    }
+
     /// What the menu shows for it: the first line of its tooltip, else the exe name.
     pub fn name(&self) -> String {
         let t = self.tip.lines().next().unwrap_or("").trim().to_string();
@@ -108,6 +145,85 @@ static ICON_PX: AtomicI32 = AtomicI32::new(16);
 /// GetTickCount of our own last TaskbarCreated broadcast.
 static OWN_BROADCAST: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+// ---------------------------------------------------------------- balloon notifications
+
+/// A balloon (`NIF_INFO`) a tray app asked the taskbar to show. Copied the moment it arrives
+/// (the app may destroy its icon right after the call).
+#[derive(Clone)]
+pub struct Balloon {
+    /// The tray icon it belongs to (`TrayIcon::id`): clicks are reported through it.
+    pub icon: u64,
+    /// The app's name (`TrayIcon::app_name`) and exe (lowercase, from the Toolhelp snapshot).
+    pub app: String,
+    pub exe: String,
+    pub title: String,
+    pub text: String,
+    /// The balloon's own icon, else the tray icon's picture.
+    pub pixels: Option<Arc<Pixels>>,
+    /// The app took its balloon back (`NIF_INFO` with empty text).
+    pub withdraw: bool,
+    /// `NIF_REALTIME`: drop it if it can't be shown now (game mode, Focus).
+    pub realtime: bool,
+}
+
+/// Keep balloons for the app (shell mode, or "Show tray notifications as banners"). Off: the
+/// tray thread doesn't even read them (Explorer shows its own toasts).
+static BALLOONS_ON: AtomicBool = AtomicBool::new(false);
+static BALLOONS: Mutex<Vec<Balloon>> = Mutex::new(Vec::new());
+static BALLOON_POSTED: AtomicBool = AtomicBool::new(false);
+
+/// Take balloons (`on`) or leave them to Explorer.
+pub fn set_balloons(on: bool) {
+    BALLOONS_ON.store(on, Ordering::Relaxed);
+    if !on {
+        if let Ok(mut b) = BALLOONS.lock() {
+            b.clear();
+        }
+    }
+}
+
+/// The balloons that came in since the last call (call on `WM_APP_BALLOON`).
+pub fn take_balloons() -> Vec<Balloon> {
+    BALLOON_POSTED.store(false, Ordering::Relaxed);
+    BALLOONS.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+}
+
+fn push_balloon(b: Balloon) {
+    if let Ok(mut q) = BALLOONS.lock() {
+        if q.len() >= MAX_BALLOONS {
+            q.remove(0);
+        }
+        q.push(b);
+    }
+    if !BALLOON_POSTED.swap(true, Ordering::Relaxed) {
+        let ctrl = HWND(CTRL.load(Ordering::Relaxed) as *mut _);
+        if unsafe { PostMessageW(Some(ctrl), WM_APP_BALLOON, WPARAM(0), LPARAM(0)) }.is_err() {
+            BALLOON_POSTED.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Tell the app owning tray icon `icon` what happened to its balloon, the way the taskbar
+/// does: `NIN_BALLOONUSERCLICK` (clicked) or `NIN_BALLOONTIMEOUT` (closed by the user). Only
+/// ever called for an action of the user (like `click`); an icon that is gone hears nothing.
+pub fn balloon_event(icon: u64, ev: u32) {
+    let Some(ic) = SHARED.lock().ok().and_then(|s| s.icons.iter().find(|i| i.id == icon).cloned()) else { return };
+    if ic.callback == 0 {
+        return;
+    }
+    unsafe {
+        if !IsWindow(Some(ic.owner)).as_bool() {
+            return;
+        }
+        if ev == NIN_BALLOONUSERCLICK {
+            // The app usually brings its window up: let it take the foreground.
+            let _ = AllowSetForegroundWindow(ic.pid);
+        }
+        let (wp, lp) = if ic.version >= 4 { (0usize, ((ic.uid as u16 as isize) << 16) | ev as u16 as isize) } else { (ic.uid as usize, ev as isize) };
+        let _ = PostMessageW(Some(ic.owner), ic.callback, WPARAM(wp), LPARAM(lp));
+    }
+}
 
 fn tray_hwnd() -> HWND {
     HWND(TRAY_HWND.load(Ordering::Relaxed) as *mut _)
@@ -273,6 +389,28 @@ pub fn reassert() {
     }
 }
 
+/// Shell mode: the menu bar's rect changed (`crate::shell::tray::set_rects`); the host takes it.
+pub fn place() {
+    let h = tray_hwnd();
+    if !h.is_invalid() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_TRAY_PLACE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Our id of the icon an app names by window + id or by GUID (shell mode's icon-rect answers).
+pub(crate) fn icon_id_for(owner: HWND, uid: u32, guid: Option<GUID>) -> Option<u64> {
+    let s = SHARED.lock().ok()?;
+    s.icons
+        .iter()
+        .find(|i| match (guid, i.guid) {
+            (Some(a), Some(b)) => a == b,
+            _ => i.owner == owner && i.uid == uid,
+        })
+        .map(|i| i.id)
+}
+
 /// Every icon we know, hidden ones included (checks).
 #[cfg(aroot_dev)]
 pub fn all_icons() -> Vec<TrayIcon> {
@@ -407,11 +545,15 @@ unsafe fn broadcast_created() {
     let _ = PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(0), LPARAM(0));
 }
 
-/// Same rectangle as Explorer's taskbar: apps that measure `Shell_TrayWnd` get its answer.
+/// Same rectangle as Explorer's taskbar: apps that measure `Shell_TrayWnd` get its answer. In
+/// shell mode (no Explorer) the menu bar's.
 unsafe fn mirror_explorer_rect(h: HWND) {
     let ex = explorer_tray();
     let mut r = RECT::default();
-    if !ex.is_invalid() && GetWindowRect(ex, &mut r).is_ok() {
+    let own = if ex.is_invalid() && crate::shell::is_shell() { crate::shell::tray::host_rect() } else { None };
+    if let Some(r) = own {
+        let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+    } else if !ex.is_invalid() && GetWindowRect(ex, &mut r).is_ok() {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
     } else {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -508,9 +650,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if cds.dwData == 1 && !cds.lpData.is_null() && cds.cbData > 0 && hwnd == tray_hwnd() {
                 let data = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
                 let ours = on_notify(data);
-                // Explorer keeps the full state too (its answer is not what the app gets).
-                let _ = forward(msg, wp, lp);
+                // Explorer keeps the full state too (its answer is not what the app gets). The one
+                // change: a balloon Aroot shows as a banner reaches Explorer without its NIF_INFO
+                // flag, so it does not pop up twice (the icon itself is passed on as it is).
+                if let Some(copy) = without_balloon(data) {
+                    let c2 = COPYDATASTRUCT { dwData: cds.dwData, cbData: copy.len() as u32, lpData: copy.as_ptr() as *mut _ };
+                    let _ = forward(msg, wp, LPARAM(&c2 as *const _ as isize));
+                } else {
+                    let _ = forward(msg, wp, lp);
+                }
                 return LRESULT(ours as isize);
+            }
+            // Shell mode: nobody else answers icon rectangles and AppBar calls (ADR-022).
+            if crate::shell::is_shell() && matches!(cds.dwData, 0 | 3) && hwnd == tray_hwnd() {
+                let data = if cds.lpData.is_null() { &[][..] } else { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+                let r = if cds.dwData == 3 { crate::shell::tray::icon_rect_answer(data, &icon_id_for) } else { crate::shell::tray::appbar_answer(data) };
+                return LRESULT(r);
             }
             // Aroot's own AppBar calls need their answer block re-shared for Explorer.
             if cds.dwData == 0 {
@@ -546,7 +701,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             broadcast_created();
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_TRAY_PLACE => {
             mirror_explorer_rect(hwnd);
             LRESULT(0)
         }
@@ -606,6 +761,21 @@ fn rd_guid(d: &[u8], off: usize) -> Option<GUID> {
 
 /// A Shell_NotifyIcon call (SHELLTRAYDATA: signature, NIM_*, then NOTIFYICONDATA with 32-bit
 /// handles). Returns what the app's Shell_NotifyIcon returns.
+/// The notify block without its balloon (NIF_INFO cleared) when Aroot takes balloons and this
+/// one carries one; None = forward the block as it is.
+fn without_balloon(d: &[u8]) -> Option<Vec<u8>> {
+    if !BALLOONS_ON.load(Ordering::Relaxed) || rd_u32(d, 0) != Some(TRAY_SIGNATURE) {
+        return None;
+    }
+    let flags = rd_u32(d, 8 + 12)?;
+    if flags & NIF_INFO == 0 {
+        return None;
+    }
+    let mut copy = d.to_vec();
+    copy[20..24].copy_from_slice(&(flags & !NIF_INFO).to_le_bytes());
+    Some(copy)
+}
+
 fn on_notify(d: &[u8]) -> bool {
     if rd_u32(d, 0) != Some(TRAY_SIGNATURE) {
         return false;
@@ -633,6 +803,15 @@ fn on_notify(d: &[u8]) -> bool {
     } else {
         None
     };
+    // A balloon (only read when the app takes them): its own icon is copied now, larger.
+    let balloon = flags & NIF_INFO != 0 && matches!(nim, NIM_ADD | NIM_MODIFY) && BALLOONS_ON.load(Ordering::Relaxed);
+    let balloon_px = if balloon && rd_u32(n, 932).unwrap_or(0) & NIIF_ICON_MASK == NIIF_USER {
+        let own = if rd_u32(n, 0).unwrap_or(0) >= 956 { rd_u32(n, 952).unwrap_or(0) } else { 0 };
+        let h = if own != 0 { own } else { rd_u32(n, 20).unwrap_or(0) };
+        (h != 0).then(|| icon_pixels(HICON(h as i32 as isize as *mut _), BALLOON_ICON_PX)).flatten()
+    } else {
+        None
+    };
     let known = SHARED.lock().is_ok_and(|s| s.icons.iter().any(same));
     // Unknown icon (also a MODIFY for one added before we started): who owns it.
     let owner_info = (!known && matches!(nim, NIM_ADD | NIM_MODIFY)).then(|| {
@@ -646,9 +825,13 @@ fn on_notify(d: &[u8]) -> bool {
     match nim {
         NIM_DELETE => {
             if let Some(p) = pos {
-                s.icons.remove(p);
+                let gone = s.icons.remove(p);
                 drop(s);
                 notify_app();
+                // Its balloon goes with it (the taskbar hides it too); the app is not messaged.
+                if BALLOONS_ON.load(Ordering::Relaxed) {
+                    push_balloon(Balloon { icon: gone.id, app: String::new(), exe: gone.exe, title: String::new(), text: String::new(), pixels: None, withdraw: true, realtime: false });
+                }
             }
             true
         }
@@ -729,9 +912,26 @@ fn on_notify(d: &[u8]) -> bool {
                     changed = true;
                 }
             }
+            let note = balloon.then(|| {
+                let ic = &s.icons[p];
+                Balloon {
+                    icon: ic.id,
+                    app: ic.app_name(),
+                    exe: ic.exe.clone(),
+                    title: rd_wstr(n, 804, 64),
+                    text: rd_wstr(n, 288, 256),
+                    pixels: balloon_px.map(Arc::new).or_else(|| ic.pixels.clone()),
+                    withdraw: false,
+                    realtime: flags & NIF_REALTIME != 0,
+                }
+            });
             drop(s);
             if changed {
                 notify_app();
+            }
+            if let Some(mut b) = note {
+                b.withdraw = b.text.trim().is_empty();
+                push_balloon(b);
             }
             true
         }
@@ -881,5 +1081,28 @@ fn icon_pixels(hicon: HICON, size: i32) -> Option<Pixels> {
             return None;
         }
         Some(Pixels { w: size as u32, h: size as u32, data, bbox: (0, 0, size as u32, size as u32), full: false })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn balloons_reach_explorer_without_nif_info_only_while_aroot_takes_them() {
+        let mut d = vec![0u8; 8 + 956];
+        d[0..4].copy_from_slice(&TRAY_SIGNATURE.to_le_bytes());
+        d[4..8].copy_from_slice(&NIM_MODIFY.to_le_bytes());
+        d[20..24].copy_from_slice(&(NIF_INFO | NIF_ICON | NIF_TIP).to_le_bytes());
+        set_balloons(true);
+        let copy = without_balloon(&d).expect("stripped");
+        assert_eq!(rd_u32(&copy, 20), Some(NIF_ICON | NIF_TIP));
+        assert_eq!(copy.len(), d.len());
+        // No balloon in the block: passed on as it is.
+        let mut plain = d.clone();
+        plain[20..24].copy_from_slice(&NIF_ICON.to_le_bytes());
+        assert!(without_balloon(&plain).is_none());
+        set_balloons(false);
+        assert!(without_balloon(&d).is_none());
     }
 }

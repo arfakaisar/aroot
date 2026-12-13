@@ -681,7 +681,7 @@ impl Popup {
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            draw_glass(g, &rt, rf(mx, my, mx + self.mw, my + self.mh), MENU_RADIUS * s, s, pal, pal.menu_glass, true);
+            draw_glass(g, &rt, rf(mx, my, mx + self.mw, my + self.mh), MENU_RADIUS * s, s, pal, pal.text_glass(false), true);
             let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else {
                 let _ = rt.EndDraw(None, None);
                 return;

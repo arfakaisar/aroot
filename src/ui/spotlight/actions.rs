@@ -18,6 +18,7 @@ pub(super) fn primary_label(h: &Hit) -> (String, char) {
         Act::System(_) => (h.name.clone(), '\u{E768}'),
         Act::Clip(_) => ("Copy Again".into(), '\u{E8C8}'),
         Act::Shell(_) => ("Run in Terminal".into(), '\u{E756}'),
+        Act::Ask(_) => (h.name.clone(), view::ASK_GLYPH),
     }
 }
 
@@ -147,8 +148,8 @@ pub(super) fn perform(h: &Hit, action: Action) {
                     Sys::EmptyTrash => shell::empty_recycle_bin(HWND(CTRL.with(|c| c.get()) as *mut _)),
                 }
             }
-            // Handled on the search worker (it holds the history items).
-            Act::Clip(_) => {}
+            // Handled on the search worker (it holds the history items); asks by `Spot::ask`.
+            Act::Clip(_) | Act::Ask(_) => {}
             Act::Shell(cmd) => {
                 let c = cmd.trim();
                 if c.to_lowercase().starts_with("shell:") {

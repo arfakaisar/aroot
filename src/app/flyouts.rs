@@ -22,7 +22,8 @@ pub(super) fn visible_flyout_candidates() -> Vec<HWND> {
 impl App {
     /// Is a Windows flyout in front? (Quick Settings, Notifications, Search)
     pub(super) fn flyout_place(&mut self, fg: HWND) -> Option<flyout::Place> {
-        if fg.is_invalid() || self.is_own(fg) {
+        // Shell mode: those flyouts belong to Explorer, which doesn't run (ADR-022).
+        if fg.is_invalid() || self.is_own(fg) || crate::shell::is_shell() {
             return None;
         }
         let procs = &mut self.procs;

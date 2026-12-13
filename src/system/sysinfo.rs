@@ -203,11 +203,19 @@ pub fn is_cloaked(hwnd: HWND) -> bool {
     }
 }
 
+/// Aroot's own desktop window (shell mode, `ui/desktop`) and the one-row window under it.
+pub const OWN_DESKTOP_CLASS: &str = "arootDesktop";
+pub const OWN_DESKTOP_EDGE_CLASS: &str = "arootDesktopEdge";
+
+/// A window class that is the desktop: Explorer's (`Progman`, `WorkerW`) or Aroot's own in
+/// shell mode. Every "the desktop is in front" check goes through this.
+pub fn is_desktop_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW") || class == OWN_DESKTOP_CLASS || class == OWN_DESKTOP_EDGE_CLASS
+}
+
 pub fn is_shell_window(hwnd: HWND) -> bool {
-    matches!(
-        class_name(hwnd).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "VirtualDesktopGestureSwitcher" | "VirtualDesktopHotkeySwitcher"
-    )
+    let c = class_name(hwnd);
+    is_desktop_class(&c) || matches!(c.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "VirtualDesktopGestureSwitcher" | "VirtualDesktopHotkeySwitcher")
 }
 
 /// Windows' virtual-desktop switcher (4-finger swipe, Win+Ctrl+arrow): a full-screen window

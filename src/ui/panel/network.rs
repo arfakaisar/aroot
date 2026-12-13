@@ -69,6 +69,10 @@ impl Panel {
                     self.net_rows.push(n.ssid.clone());
                     y = self.net_row(y, w, n, false, id);
                 }
+            } else if nets.is_empty() && self.wifi.denied {
+                self.text(rf(p, y, wr, y + 18.0 * s), "Turn on Location to see networks.", Font::Small, true, Align::Left);
+                y += 20.0 * s;
+                y = self.row(y, w, G_GEAR, "Location Settings…", A_WIFI_LOCATION);
             } else if nets.is_empty() {
                 let msg = if self.wifi.scanning || !self.wifi_loaded { "Searching for networks…" } else { "No networks found" };
                 self.text(rf(p, y, wr, y + 18.0 * s), msg, Font::Small, true, Align::Left);

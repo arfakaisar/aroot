@@ -31,7 +31,7 @@
 //!    the composition objects.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::core::*;
 use windows::Foundation::{IPropertyValue, PropertyValue};
@@ -139,17 +139,47 @@ pub fn face(look: Look, dark: bool) -> FaceFx {
         Look::Dock => (CLEAR, EDGE_CLEAR, 0.55 * t),
         // Even "Ultra Clear" keeps 0.3: white bar text over a bright wallpaper stays >= 4.5:1.
         Look::Bar => (if dark { REG_DARK } else { REG_LIGHT }, if dark { EDGE_DARK } else { EDGE_LIGHT }, 0.3 + 0.3 * t),
-        Look::Large => (if dark { REG_DARK } else { REG_LIGHT }, if dark { EDGE_DARK } else { EDGE_LIGHT }, FILL + FILL_LARGE + tinted(t)),
-        _ => (if dark { REG_DARK } else { REG_LIGHT }, if dark { EDGE_DARK } else { EDGE_LIGHT }, FILL + tinted(t)),
+        Look::Large => (if dark { REG_DARK } else { REG_LIGHT }, if dark { EDGE_DARK } else { EDGE_LIGHT }, surface_fill(t, true)),
+        _ => (if dark { REG_DARK } else { REG_LIGHT }, if dark { EDGE_DARK } else { EDGE_LIGHT }, surface_fill(t, false)),
     };
     let v = if dark { 0.0 } else { 1.0 };
     FaceFx { face: matrix(face), edge: matrix(edge), fill: D2D1_COLOR_F { r: v, g: v, b: v, a } }
 }
 
+/// The fill at the Clear end of the slider for glass that holds text (menus, panels, Spotlight,
+/// widgets, dialogs). The lowest fill at which primary labels keep >= 4.5:1 over every test
+/// backdrop in both themes (worst: dark glass over pure green, 4.6:1; see `tests`).
+const FILL_CLEAR: f32 = 0.35;
+/// The default tint (0.25) leaves regular glass at Apple's fill (`FILL`).
+const TINT_DEFAULT: f32 = 0.25;
+
+/// The fill of glass that holds text at tint `t` (config `glass_tint`): macOS 27 "Liquid Glass"
+/// Clear <-> Tinted applies to every glass, not only the Dock and the bar. Clear (0) = 0.35,
+/// the default (0.25) = Apple's 0.40, Tinted (1) = 0.60; `large` surfaces (Spotlight, alerts)
+/// get `FILL_LARGE` more.
+pub fn surface_fill(t: f32, large: bool) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let base = if t < TINT_DEFAULT { FILL_CLEAR + (FILL - FILL_CLEAR) * t / TINT_DEFAULT } else { FILL + tinted(t) };
+    base + if large { FILL_LARGE } else { 0.0 }
+}
+
+/// The fill of glass that holds text at the current `glass_tint` (shared helper for surfaces
+/// drawn elsewhere: Spotlight, widgets, dialogs). What `face` hands to DWM for `Look::Regular`
+/// (`large`: `Look::Large`).
+pub fn text_fill(large: bool) -> f32 {
+    surface_fill(tint(), large)
+}
+
+/// How much the current `glass_tint` moves text glass away from the default: added to the
+/// software tint of the no-effect fallback (`gfx::Palette::menu_glass`), so it follows too.
+pub fn text_fill_delta(t: f32) -> f32 {
+    surface_fill(t, false) - FILL
+}
+
 /// macOS 26.1 "Liquid Glass: Tinted": every glass gets more opaque (more contrast), not only
-/// the dock and the bar. Nothing changes up to the default tint (0.25); fully tinted adds 0.2.
+/// the dock and the bar. Fully tinted adds 0.2 to the default fill.
 fn tinted(t: f32) -> f32 {
-    ((t - 0.25) / 0.75).clamp(0.0, 1.0) * 0.2
+    ((t - TINT_DEFAULT) / (1.0 - TINT_DEFAULT)).clamp(0.0, 1.0) * 0.2
 }
 
 /// Apply a 5x4 colour matrix to an opaque colour (clamped, like the DWM effect).
@@ -159,18 +189,35 @@ pub fn apply_matrix(m: &[f32; 20], c: D2D1_COLOR_F) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: o(0).clamp(0.0, 1.0), g: o(1).clamp(0.0, 1.0), b: o(2).clamp(0.0, 1.0), a: 1.0 }
 }
 
-/// Config `glass_tint` (0 = clear .. 1 = tinted): the dock and the glass bar follow all of it;
-/// menus, panels and Spotlight get more opaque above the default (`tinted`).
-static TINT: AtomicU32 = AtomicU32::new(0x3E80_0000); // 0.25
+/// Config `glass_tint` (0 = clear .. 1 = tinted): every glass follows it (`face`): the dock and
+/// the glass bar all the way, glass with text between 0.35 and 0.60 (`surface_fill`).
+#[cfg(not(test))]
+static TINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3E80_0000); // 0.25
 
+// Tests run in parallel threads: each keeps its own tint so one test's Clear/Tinted sweep
+// can't change another's glass.
+#[cfg(test)]
+thread_local! {
+    static TINT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.25) };
+}
+
+#[cfg(not(test))]
 fn tint() -> f32 {
     f32::from_bits(TINT.load(Ordering::Relaxed))
 }
 
-/// Set the `glass_tint` the dock and glass bar fills follow; then call `GlassHost::set_dark`
+#[cfg(test)]
+fn tint() -> f32 {
+    TINT.with(|t| t.get())
+}
+
+/// Set the `glass_tint` every glass fill follows; then call `GlassHost::set_dark`
 /// (it re-applies the fill).
 pub fn set_tint(t: f32) {
+    #[cfg(not(test))]
     TINT.store(t.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    #[cfg(test)]
+    TINT.with(|c| c.set(t.clamp(0.0, 1.0)));
 }
 
 /// true = glass faces are drawn by DWM (`draw_glass` then leaves its tint out).
@@ -822,4 +869,59 @@ impl Layer {
 /// The window's DPI scale (1.0 = 96 DPI).
 fn dpi_scale(hwnd: HWND) -> f32 {
     unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(r: f32, g: f32, b: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F { r, g, b, a: 1.0 }
+    }
+
+    fn over(top: D2D1_COLOR_F, a: f32, under: D2D1_COLOR_F) -> D2D1_COLOR_F {
+        c(top.r * a + under.r * (1.0 - a), top.g * a + under.g * (1.0 - a), top.b * a + under.b * (1.0 - a))
+    }
+
+    fn contrast(x: D2D1_COLOR_F, y: D2D1_COLOR_F) -> f32 {
+        let l = |c: D2D1_COLOR_F| crate::ui::appearance::luminance(c.r, c.g, c.b);
+        let (a, b) = (l(x), l(y));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Clear <-> Tinted moves every glass, and glass with text keeps primary labels at >= 4.5:1
+    /// at the Clear end over black, white, grey and saturated backdrops, in both themes.
+    #[test]
+    fn clear_end_keeps_text_contrast() {
+        assert!((surface_fill(0.0, false) - FILL_CLEAR).abs() < 1e-6);
+        assert!((surface_fill(TINT_DEFAULT, false) - FILL).abs() < 1e-6);
+        assert!((surface_fill(1.0, false) - 0.60).abs() < 1e-6);
+        assert!(surface_fill(0.1, false) < surface_fill(0.2, false) && surface_fill(0.5, false) < surface_fill(0.8, false));
+        let backdrops = [
+            c(0.0, 0.0, 0.0),
+            c(1.0, 1.0, 1.0),
+            c(0.5, 0.5, 0.5),
+            c(1.0, 0.0, 0.0),
+            c(0.0, 1.0, 0.0),
+            c(0.0, 0.0, 1.0),
+            c(1.0, 1.0, 0.0),
+            c(0.0, 1.0, 1.0),
+            c(1.0, 0.0, 1.0),
+            c(1.0, 0.5, 0.0),
+            c(0.05, 0.1, 0.3),
+        ];
+        // Primary label alphas of `gfx::Palette` (light black 0.86, dark white 0.92).
+        for (dark, text_a) in [(false, 0.86), (true, 0.92)] {
+            let rem = if dark { REG_DARK } else { REG_LIGHT };
+            let fill = if dark { c(0.0, 0.0, 0.0) } else { c(1.0, 1.0, 1.0) };
+            let ink = if dark { c(1.0, 1.0, 1.0) } else { c(0.0, 0.0, 0.0) };
+            for bg in backdrops {
+                let face = apply_matrix(&matrix(rem), bg);
+                let plate = over(fill, surface_fill(0.0, false), face);
+                let text = over(ink, text_a, plate);
+                let cr = contrast(text, plate);
+                assert!(cr >= 4.5, "dark={dark} over {bg:?}: {cr:.2}:1");
+            }
+        }
+    }
 }

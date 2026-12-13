@@ -1,19 +1,29 @@
 //! Spotlight: aroot's own search window (menu bar magnifier, Help > Search…, a global hotkey,
 //! default Ctrl+Space).
 //!
-//! One glass shape centred on the display in use (the Dock's while it visits one), its top at
-//! ~22% of the screen height: a big search field, and below it (inside the same glass, which grows on a spring) the
-//! results grouped under small headers. Look and motion follow macOS Tahoe Spotlight:
-//!  - Ctrl+1…4 filter to Applications / Files / Actions / Clipboard (a chip in the field).
+//! macOS 27 "Search or Ask" layout, centred on the display in use (the Dock's while it visits
+//! one): a dark capsule field (dark in light mode too) with its top at 30% of the screen
+//! height, and 14 DIP below it a separate glass panel (follows the theme) whose height moves on
+//! a spring:
+//!  - Empty field: the panel lists the four categories with their shortcuts (Ctrl+1…4 =
+//!    Applications / Files / Actions / Clipboard, a chip in the field); a click picks one.
+//!  - Typing: results grouped under small headers; the selected hit completes inline in the
+//!    field (" — Title" in the secondary colour, its icon at the field's right end); Tab
+//!    accepts it.
+//!  - Applications (Ctrl+1): an icon grid, 7 per row, arrows move in 2D; the field moves up to
+//!    24%. Category switches are instant (no glide, no fade).
 //!  - Ctrl+K (or → at the end of the text, or a right-click) shows the selected result's
 //!    actions with their shortcuts; the shortcuts also work straight from the results.
+//!  - With an asker registered by an extension (`features::ext::Asker`), one more row "Ask …"
+//!    ends the results, and its answers show in a card that grows below the field.
 //!  - The selection glides between rows; new rows fade in; nothing moves while idle.
 //!
-//! Windows, like the menus: a glass host (`GlassHost`, DWM blur) behind a per-pixel-alpha
-//! layered window that draws everything with software Direct2D. The layered window is
-//! activatable; a native EDIT child (never drawn: children of an `UpdateLayeredWindow` window
-//! aren't composed) holds the text, so caret keys, selection, clipboard, undo and IME are the
-//! system's own. The field is drawn from the EDIT's text and selection.
+//! Windows, like the menus: two glass hosts (`GlassHost`, DWM blur: the field and the panel)
+//! behind one per-pixel-alpha layered window that draws everything with software Direct2D.
+//! The layered window is activatable; a native EDIT child (never drawn: children of an
+//! `UpdateLayeredWindow` window aren't composed) holds the text, so caret keys, selection,
+//! clipboard, undo and IME are the system's own. The field is drawn from the EDIT's text and
+//! selection.
 //!
 //! Safety: no timers while closed (the caret blinks and frames run only while open/animating);
 //! every query runs on the search worker (`system::search`), icons on the icon loader threads.
@@ -34,6 +44,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, ShellExecuteW, SHObjectProperti
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::features::ext::SpotlightAnswer;
 use crate::system::search::{self, Act, Engine, Filter, Hit, Icon, Kind, Section, Sys, WinEntry};
 use crate::system::shell;
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
@@ -59,28 +70,57 @@ pub const HOTKEY_ID: i32 = 0xA203;
 
 const CLASS: PCWSTR = w!("arootSpotlight");
 
-// Geometry (DIP).
-const W: f32 = 680.0;
-const FIELD_H: f32 = 54.0;
-const ROW_H: f32 = 40.0;
-const ACT_H: f32 = 32.0;
-const HEADER_H: f32 = 26.0;
-const PAD_T: f32 = 4.0;
+// Geometry (DIP). macOS 27 measures the field at 521 x 86 pt; ours keeps its proportions at
+// 0.92 (Windows displays show fewer points per screen), the rows and the grid scale with it.
+const FIELD_W: f32 = 480.0;
+const FIELD_H: f32 = 80.0;
+/// Field to panel.
+const GAP: f32 = 14.0;
+const PANEL_R: f32 = 20.0;
+/// Result rows (62 pt at the reference field), the empty field's category rows, action rows.
+const ROW_H: f32 = 56.0;
+const CAT_H: f32 = 44.0;
+const ACT_H: f32 = 36.0;
+const HEADER_H: f32 = 28.0;
+const PAD_T: f32 = 8.0;
 const PAD_B: f32 = 8.0;
-/// Field text starts here (after the magnifier) and ends this far from the right edge.
-const TEXT_X: f32 = 54.0;
-const TEXT_R: f32 = 22.0;
+/// Row icons; the inline hit's icon at the field's right end.
+const ICON: f32 = 36.0;
+const HIT_ICON: f32 = 30.0;
+/// Field text starts here (after the magnifier) and ends this far from the right edge (the
+/// inline hit's icon sits there).
+const TEXT_X: f32 = 58.0;
+const TEXT_R: f32 = 62.0;
+/// Applications grid: 7 per row (reference cells 115 x 103 pt, icons 60 pt).
+const GRID_COLS: usize = 7;
+const CELL_W: f32 = 107.0;
+const CELL_H: f32 = 96.0;
+const GRID_ICON: f32 = 56.0;
+const GRID_PAD: f32 = 16.0;
 /// Rows visible before the list scrolls.
-const MAX_ROWS: f32 = 9.5;
-/// Field top, as a share of the monitor height (macOS: about a quarter down).
-const TOP_SHARE: f32 = 0.22;
+const MAX_ROWS: f32 = 7.5;
+/// Field top, as a share of the monitor height (the Applications grid sits higher).
+const TOP_SHARE: f32 = 0.30;
+const TOP_SHARE_GRID: f32 = 0.24;
 const SHADOW: f32 = 32.0;
+/// Answer card: a pill (share of the field width x height) while it waits, then up to the
+/// field width and this height.
+const CARD_PILL: (f32, f32) = (0.5, 44.0);
+const CARD_MAX_H: f32 = 440.0;
+const CARD_PAD: f32 = 20.0;
 
 // Motion (s).
-const FADE_IN: f32 = 0.12;
+const FADE_IN: f32 = 0.09;
 const FADE_OUT: f32 = 0.10;
-/// Glass height: a critically damped spring (no bounce), settles in ~0.25 s.
+/// Panel height: a critically damped spring (no bounce), settles in ~0.25 s.
 const SPRING_W: f32 = 26.0;
+/// Answer card: width at 95% after ~0.17 s, height after ~0.27 s (all in ~0.33 s, no overshoot).
+const CARD_SPRING_W: f32 = 28.0;
+const CARD_SPRING_H: f32 = 18.0;
+/// Status text swap: the old words blur out, the new ones blur in a little later.
+const SWAP_OUT: f32 = 0.10;
+const SWAP_IN: f32 = 0.20;
+const SWAP_DELAY: f32 = 0.06;
 const GLIDE: f32 = 0.11;
 const ROW_FADE: f32 = 0.14;
 const ROW_STAGGER: f32 = 0.012;
@@ -91,13 +131,19 @@ const WM_SPOT_ICONS: u32 = WM_APP + 61;
 const WM_SPOT_LAUNCH: u32 = WM_APP + 62;
 const WM_SPOT_HIDE: u32 = WM_APP + 64;
 const WM_SPOT_SYNC: u32 = WM_APP + 65;
+const WM_SPOT_ANSWER: u32 = WM_APP + 66;
 const TIMER_ANIM: usize = 1;
 const TIMER_CARET: usize = 2;
 
 use crate::ui::widgets::text_field::{self as tf, EM_LIMITTEXT, EM_REPLACESEL, EM_SETSEL, EN_CHANGE};
 
 fn spring(t: f32) -> f32 {
-    let x = SPRING_W * t.max(0.0);
+    spring_at(SPRING_W, t)
+}
+
+/// Critically damped spring progress (0..1) with angular frequency `w` after `t` seconds.
+fn spring_at(w: f32, t: f32) -> f32 {
+    let x = w * t.max(0.0);
     1.0 - (1.0 + x) * (-x).exp()
 }
 
@@ -131,6 +177,8 @@ struct ActRow {
 enum Line {
     Header(String),
     Hit(Hit),
+    /// The empty field's category rows (a click or Return picks the filter).
+    Category(Filter),
 }
 
 struct Row {
@@ -138,6 +186,9 @@ struct Row {
     /// Pixels from the top of the list content.
     top: f32,
     bottom: f32,
+    /// Pixels from the panel's left edge (grid cells; list rows span the panel).
+    left: f32,
+    right: f32,
     /// Name and subtitle fitted to the row (normal, selected width), UTF-16: made when the row
     /// is first drawn, so once per result set and scale instead of every frame.
     fit: [OnceCell<(Vec<u16>, Vec<u16>)>; 2],
@@ -145,10 +196,32 @@ struct Row {
     more: OnceCell<bool>,
 }
 
+/// The answer card (`features::ext::Asker`): status line, body, and its size on two springs.
+struct Card {
+    id: u64,
+    query: String,
+    status: String,
+    /// The status it replaced, blurring out since then.
+    swap: Option<(String, Instant)>,
+    body: String,
+    done: bool,
+    /// Size in pixels: now, where the springs started, where they go, since when.
+    w: f32,
+    h: f32,
+    from: (f32, f32),
+    to: (f32, f32),
+    t0: Option<Instant>,
+    scroll: f32,
+    /// The body laid out (text, width bits).
+    lay: RefCell<Option<(String, u32, IDWriteTextLayout)>>,
+}
+
 /// Everything that draws (no windows: `render_png` uses it on its own).
 struct View {
     gfx: Gfx,
     pal: Palette,
+    /// The field's palette: dark in both appearances (the contrast theme keeps its own).
+    fpal: Palette,
     s: f32,
     surf: Surface,
     f_field: IDWriteTextFormat,
@@ -160,6 +233,9 @@ struct View {
     f_glyph: IDWriteTextFormat,
     f_tile: IDWriteTextFormat,
     f_small_glyph: IDWriteTextFormat,
+    f_cell: IDWriteTextFormat,
+    f_body: IDWriteTextFormat,
+    f_status: IDWriteTextFormat,
     /// Field text and selection (UTF-16 indices; `caret` is the moving end).
     text: String,
     sel: (u32, u32),
@@ -171,6 +247,10 @@ struct View {
     field_lay: std::cell::RefCell<Option<(String, u32, IDWriteTextLayout)>>,
     scroll_x: f32,
     filter: Filter,
+    /// The rows are laid out as the Applications grid.
+    grid: bool,
+    /// The asker's label (read when Spotlight opens): the "Ask …" row and the placeholder.
+    ask_label: Option<String>,
     rows: Vec<Row>,
     content_h: f32,
     scroll: f32,
@@ -179,13 +259,16 @@ struct View {
     acts: Option<(Hit, Vec<ActRow>, usize)>,
     /// Sliding between the results and the action list: (start, towards the actions).
     slide: Option<(Instant, bool)>,
-    /// The highlight glides from this content y (results or actions) since this moment.
-    glide: Option<(Instant, f32)>,
+    /// The highlight glides from this content x, y (results or actions) since this moment.
+    glide: Option<(Instant, f32, f32)>,
     /// Rows that just arrived fade in: row index -> stagger order; since `fresh_t0`.
     fresh: HashMap<usize, usize>,
     fresh_t0: Option<Instant>,
+    /// Icons by `icon_key` (source and pixel size: rows and grid cells differ).
     bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
-    /// Glass size in pixels (h animates).
+    card: Option<Card>,
+    /// Content width in pixels (the wider of field and panel); panel height (animates; 0 =
+    /// no panel).
     w: f32,
     h: f32,
     margin: f32,
@@ -202,8 +285,13 @@ enum Fade {
 
 struct Spot {
     view: View,
+    /// Glass behind the field and behind the panel.
     host: GlassHost,
+    host2: GlassHost,
     bg: HWND,
+    bg2: HWND,
+    /// The panel's glass window is shown.
+    panel_on: bool,
     fg: HWND,
     edit: HWND,
     font: HFONT,
@@ -215,9 +303,11 @@ struct Spot {
     /// TIMER_ANIM is running (re-arming it would push its first tick back: with a steady
     /// stream of wheel events the glide would never get a frame).
     anim_timer: bool,
-    /// Glass top-left on screen (before the open/close scale).
+    /// Content top-left on screen (before the open/close scale): the field's top.
     gx: i32,
     gy: i32,
+    /// The display Spotlight opened on (the grid moves the field up on it).
+    mon: RECT,
     max_list: f32,
     fade: Fade,
     open: bool,
@@ -233,6 +323,11 @@ struct Spot {
     drag_anchor: Option<u32>,
     launch: Option<(Hit, Action)>,
     sync_queued: bool,
+    /// The query generation started by a category switch: its answer replaces the rows at
+    /// once (no fade, no spring).
+    snap_gen: u64,
+    /// Last ask request id.
+    ask_seq: u64,
 }
 
 thread_local! {
@@ -243,13 +338,38 @@ thread_local! {
     static CTRL: Cell<isize> = const { Cell::new(0) };
 }
 
+/// The content window (answers from other threads are posted to it) and the answer waiting
+/// for the UI thread.
+static FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ANSWER: std::sync::Mutex<Option<SpotlightAnswer>> = std::sync::Mutex::new(None);
+
 pub fn is_open() -> bool {
     with(|sp| sp.open).unwrap_or(false)
 }
 
 /// One of Spotlight's windows (so the app treats it as its own, not as a foreground app).
 pub fn owns(h: HWND) -> bool {
-    !h.is_invalid() && with(|sp| h == sp.fg || h == sp.bg || h == sp.edit).unwrap_or(false)
+    !h.is_invalid() && with(|sp| h == sp.fg || h == sp.bg || h == sp.bg2 || h == sp.edit).unwrap_or(false)
+}
+
+/// An answer for the card (`features::ext::answer`; any thread). Kept until the UI thread
+/// takes it; a newer one for the same request replaces it (an empty status keeps the last).
+pub fn post_answer(a: SpotlightAnswer) {
+    if let Ok(mut g) = ANSWER.lock() {
+        let mut a = a;
+        if let Some(old) = g.take() {
+            if old.id == a.id && a.status.is_empty() {
+                a.status = old.status;
+            }
+        }
+        *g = Some(a);
+    }
+    let fg = FG.load(std::sync::atomic::Ordering::Relaxed);
+    if fg != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(fg as *mut _)), WM_SPOT_ANSWER, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 enum FrameEnd {
@@ -291,6 +411,17 @@ pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, windows: Ve
     sync_from_edit();
 }
 
+/// Put `text` in the open field, caret at its end (shell mode: Win+R opens it in `>` mode).
+pub fn set_query(text: &str) {
+    let Some((_, _, edit)) = wins() else { return };
+    unsafe {
+        let _ = SetWindowTextW(edit, &HSTRING::from(text));
+        let n = text.encode_utf16().count();
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+    }
+    sync_from_edit();
+}
+
 /// Fade out (Esc, a click elsewhere, the toggle).
 pub fn close() {
     if with(|sp| sp.begin_close()).is_none() {
@@ -304,10 +435,10 @@ pub fn close() {
 
 /// Hide at once (game mode, display change).
 pub fn hide_now() {
-    let Some((bg, fg)) = with(|sp| {
+    let Some((bg, bg2, fg)) = with(|sp| {
         let was = sp.shown;
         sp.hidden();
-        was.then_some((sp.bg, sp.fg))
+        was.then_some((sp.bg, sp.bg2, sp.fg))
     })
     .flatten() else {
         return;
@@ -315,14 +446,15 @@ pub fn hide_now() {
     unsafe {
         let _ = ShowWindow(fg, SW_HIDE);
         let _ = ShowWindow(bg, SW_HIDE);
+        let _ = ShowWindow(bg2, SW_HIDE);
     }
 }
 
 /// Theme / accent / transparency changed.
 pub fn set_palette(pal: &Palette) {
     with(|sp| {
-        sp.view.pal = *pal;
-        sp.host.set_dark(pal.dark);
+        sp.view.set_palette(*pal);
+        sp.set_hosts_dark();
         if sp.shown {
             sp.draw();
         }
@@ -332,7 +464,10 @@ pub fn set_palette(pal: &Palette) {
 /// DWM restart / display change: rebuild the blur (and close, the geometry is stale).
 pub fn recover(bd: Option<&Backdrop>) {
     hide_now();
-    with(|sp| sp.host.recover(bd));
+    with(|sp| {
+        sp.host.recover(bd);
+        sp.host2.recover(bd);
+    });
 }
 
 /// (Un)register the global shortcut on `hwnd` (the app's control window). `spec` like

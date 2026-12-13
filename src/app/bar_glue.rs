@@ -76,26 +76,29 @@ impl App {
                     self.render_bar();
                 }
             }
-            // Tray icons: right button = the app's own menu.
-            WM_RBUTTONDOWN => {
-                if let Some(s @ Seg::Tray(_)) = seg {
+            // Tray icons: right button = the app's own menu. The chevron: which icons show.
+            WM_RBUTTONDOWN => match seg {
+                Some(s @ (Seg::Tray(_) | Seg::TrayHidden(_))) => {
                     bar.pressed = Some(s);
                     self.close_menu(false);
                     self.close_panel(false);
                     self.render_bar();
                 }
-            }
+                Some(Seg::TrayMore) => {
+                    self.close_panel(false);
+                    self.open_bar_menu(Seg::TrayMore);
+                }
+                _ => {}
+            },
             WM_RBUTTONUP => {
                 let p = bar.pressed.take();
-                if let (Some(Seg::Tray(i)), true) = (seg, p == seg) {
-                    if let Some(id) = self.bar.as_ref().and_then(|b| b.tray.get(i as usize)).map(|t| t.id) {
-                        crate::system::tray::click(id, true, self.tray_anchor(Seg::Tray(i)));
-                    }
+                if let (Some(s @ (Seg::Tray(_) | Seg::TrayHidden(_))), true) = (seg, p == seg) {
+                    self.tray_click(s, true);
                 }
                 self.render_bar();
             }
             WM_LBUTTONDOWN => match seg {
-                Some(Seg::TrayMore) => self.toggle_strip(),
+                Some(Seg::TrayMore) => self.toggle_tray_open(),
                 Some(s) if s.is_menu() || panel_kind(s).is_some() => {
                     let menu_here = matches!(&self.menu_ctx, Some(MenuCtx::Bar(c)) if *c == s) && self.menu.is_open();
                     let panel_here = self.panel.open && self.panel_seg == Some(s);
@@ -134,29 +137,8 @@ impl App {
                 if p.is_some() && p == seg {
                     match seg {
                         Some(Seg::Search) => self.toggle_spotlight(),
-                        // Tray icon: the app's main action (B12).
-                        Some(Seg::Tray(i)) => {
-                            if let Some(id) = self.bar.as_ref().and_then(|b| b.tray.get(i as usize)).map(|t| t.id) {
-                                let at = self.tray_anchor(Seg::Tray(i));
-                                let dbl = unsafe { GetDoubleClickTime() } as u128;
-                                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-                                match self.bar_tray_click {
-                                    // Ctrl+click takes it out of the menu bar (as in the strip).
-                                    _ if ctrl => {
-                                        self.bar_tray_click = None;
-                                        self.toggle_tray_pin(id);
-                                    }
-                                    Some((last, t)) if last == id && t.elapsed().as_millis() <= dbl => {
-                                        self.bar_tray_click = None;
-                                        crate::system::tray::dbl(id, at);
-                                    }
-                                    _ => {
-                                        self.bar_tray_click = Some((id, Instant::now()));
-                                        crate::system::tray::click(id, false, at);
-                                    }
-                                }
-                            }
-                        }
+                        // Tray icon (in the bar or the expanded overflow): the app's main action (B12).
+                        Some(s @ (Seg::Tray(_) | Seg::TrayHidden(_))) => self.tray_click(s, false),
                         _ => {}
                     }
                 }
@@ -167,13 +149,19 @@ impl App {
     }
 
     pub(super) fn open_panel(&mut self, seg: Seg) {
+        // The Notification Center hangs under the clock too: re-anchored as itself.
+        let nc = self.panel.open && self.panel_seg == Some(seg) && self.panel.kind == Some(PanelKind::Notifications);
+        let Some(kind) = (if nc { Some(PanelKind::Notifications) } else { panel_kind(seg) }) else { return };
+        self.open_panel_as(seg, kind);
+    }
+
+    /// Open panel `kind` under the bar item `seg` (the Notification Center: under the clock).
+    pub(super) fn open_panel_as(&mut self, seg: Seg, kind: PanelKind) {
         // Nothing of ours appears over a game (a script's `--panel` would take its focus).
         if self.game_mode {
             return;
         }
-        let Some(kind) = panel_kind(seg) else { return };
         crate::ui::motion::prof_note(&format!("panel {seg:?} open"), Instant::now());
-        self.close_strip();
         if kind == PanelKind::Calendar {
             self.panel.set_calendar_events(self.wf.calendar_events());
             // The dates may have been read again: the clock dot too.
@@ -232,6 +220,8 @@ impl App {
             self.restore_focus();
         }
         self.render_bar();
+        // The panel's watchers stopped: an open System Settings pane starts its own again.
+        self.settings_rewatch();
     }
 
     pub(super) fn panel_mouse(&mut self, msg: u32, x: f32, y: f32) {
@@ -284,6 +274,7 @@ impl App {
                 self.pending_keys = k;
                 self.one_shot(TIMER_KEYS, 120);
             }
+            Ext::Notify(r) => self.notify_request(r),
             Ext::Workflow(cmd) => {
                 self.close_panel(false);
                 let acts = self.wf.command(cmd, 0);

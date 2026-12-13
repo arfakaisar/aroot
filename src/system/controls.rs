@@ -673,6 +673,9 @@ pub struct WifiState {
     pub nets: Vec<WifiNet>,
     /// A scan is running (the list may still grow).
     pub scanning: bool,
+    /// Windows refused the network list: since 24H2 listing networks needs the location
+    /// permission for desktop apps (Privacy & Security > Location).
+    pub denied: bool,
 }
 
 impl WifiState {
@@ -727,14 +730,17 @@ impl Wlan {
 
     fn state(&self) -> WifiState {
         let Some(guid) = self.iface() else { return WifiState::default() };
-        let mut st = WifiState { present: true, radio_on: self.radio_on(&guid), nets: Vec::new(), scanning: false };
+        let mut st = WifiState { present: true, radio_on: self.radio_on(&guid), nets: Vec::new(), scanning: false, denied: false };
         if !st.radio_on {
             return st;
         }
         st.scanning = SCANNING.load(Ordering::Relaxed);
         unsafe {
             let mut nl: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-            if WlanGetAvailableNetworkList(self.0, &guid, 0, None, &mut nl) == 0 && !nl.is_null() {
+            let r = WlanGetAvailableNetworkList(self.0, &guid, 0, None, &mut nl);
+            // ERROR_ACCESS_DENIED: the location permission is off.
+            st.denied = r == 5;
+            if r == 0 && !nl.is_null() {
                 let n = (*nl).dwNumberOfItems as usize;
                 let items = std::slice::from_raw_parts((*nl).Network.as_ptr(), n);
                 for it in items {

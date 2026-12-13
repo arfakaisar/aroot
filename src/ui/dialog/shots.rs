@@ -49,6 +49,7 @@ pub fn render_png(dir: &std::path::Path) {
             ("alert-shutdown-12", alert(Exit::ShutDown, 12), false),
             ("alert-restart-1-focus", alert(Exit::Restart, 1), true),
             ("alert-logout-60", alert(Exit::LogOut, 60), false),
+            ("alert-takeover-sign-out", alert(Exit::TakeoverSignOut, 0), false),
             ("about", Body::About { info: Some(info.clone()), wall: wall.clone() }, false),
             ("forcequit", force(Some(2), false), false),
             ("forcequit-confirm", force(Some(2), true), false),

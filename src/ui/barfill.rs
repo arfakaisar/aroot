@@ -127,7 +127,7 @@ pub fn layout(mon: RECT, bottom: i32, row: i32, occluder: &dyn Fn(HWND) -> bool,
                 continue;
             }
             let class = crate::system::sysinfo::class_name(h);
-            if class == "Progman" || class == "WorkerW" {
+            if crate::system::sysinfo::is_desktop_class(&class) {
                 break;
             }
             if class.starts_with("VirtualDesktop") {

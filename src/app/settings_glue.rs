@@ -1,23 +1,30 @@
-//! The Settings window and applying its changes; config reload.
+//! System Settings: opening and closing it, what each pane reads and watches while it is open,
+//! applying its changes; config reload.
 
 use super::*;
+use crate::system::{controls, devices, display, prefs};
+use crate::ui::settings::{Act, Pane};
 
 impl App {
-    pub(super) fn open_settings(&mut self, pane: crate::ui::settings::Pane) {
+    pub(super) fn open_settings(&mut self, pane: Pane) {
         if self.game_mode {
             return;
         }
         if let Some(st) = &mut self.settings {
-            st.pane = pane;
+            if let Some(old) = st.go(pane, true) {
+                self.settings_leave(old);
+                self.settings_enter();
+            }
             self.refresh_settings(false);
             let h = self.settings.as_ref().map(|s| s.hwnd).unwrap_or_default();
             self.activate(h);
             return;
         }
-        match crate::ui::settings::Settings::open(&self.gfx, pane, self.mon, self.scale, self.pal.dark) {
+        match crate::ui::settings::Settings::open(&self.gfx, pane, self.scale, self.pal.dark) {
             Ok(st) => {
                 let h = st.hwnd;
                 self.settings = Some(st);
+                self.settings_enter();
                 self.refresh_settings(true);
                 unsafe {
                     let _ = ShowWindow(h, SW_SHOWNORMAL);
@@ -37,9 +44,13 @@ impl App {
         if self.game_mode || dpi == 0 {
             return;
         }
-        match crate::ui::settings::Settings::open(&self.gfx, pane, self.mon, dpi as f32 / 96.0, self.pal.dark) {
-            Ok(st) => {
+        match crate::ui::settings::Settings::open(&self.gfx, pane, dpi as f32 / 96.0, self.pal.dark) {
+            Ok(mut st) => {
                 let h = st.hwnd;
+                // The live values move over (watchers keep running for the same pane).
+                if let Some(old) = &mut self.settings {
+                    st.live = std::mem::take(&mut old.live);
+                }
                 let old = self.settings.replace(st);
                 self.refresh_settings(false);
                 unsafe {
@@ -62,20 +73,169 @@ impl App {
                 self.apply_setting(a, false);
             }
         }
+        if let Some(p) = self.settings.as_ref().map(|s| s.pane) {
+            self.settings_leave(p);
+        }
+        self.settings_popup = None;
         if let Some(mut st) = self.settings.take() {
             st.close();
         }
     }
 
     pub(super) fn refresh_settings(&mut self, center: bool) {
-        let extra = crate::ui::settings::Extra { autostart: shell::autostart_enabled() };
-        let dark = self.pal.dark;
         if let Some(st) = &mut self.settings {
-            unsafe {
-                let d: BOOL = dark.into();
-                let _ = DwmSetWindowAttribute(st.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const _, 4);
+            st.set_frame(&self.pal);
+            st.refresh(&self.gfx, &self.cfg, self.mon, center);
+        }
+    }
+
+    /// Where the window is (Displays reads the HDR of the display under it).
+    fn settings_origin(&self) -> (i32, i32) {
+        let Some(st) = &self.settings else { return (self.mon.left, self.mon.top) };
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(st.hwnd, &mut r);
+        }
+        ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+    }
+
+    /// The open pane's values: cheap ones now, slow ones on a worker, live ones through the
+    /// notifications they need (only while this pane is open; `settings_leave` stops them).
+    pub(super) fn settings_enter(&mut self) {
+        let origin = self.settings_origin();
+        let Some(st) = &mut self.settings else { return };
+        let l = &mut st.live;
+        l.autostart = shell::autostart_enabled();
+        l.input = prefs::read();
+        l.touchpad = prefs::touchpad();
+        l.battery = controls::battery();
+        l.power_mode = controls::power_mode();
+        l.link = crate::system::netlink::current();
+        let hwnd = st.hwnd;
+        match st.pane {
+            Pane::Wifi => controls::wifi_watch(true),
+            Pane::Bluetooth => {
+                controls::bluetooth_watch(true);
+                devices::bt_watch(true);
             }
-            st.refresh(&self.gfx, &self.cfg, &extra, self.mon, center);
+            Pane::Network => devices::hotspot_read(),
+            Pane::Displays => {
+                controls::brightness_read();
+                display::displays_read(origin);
+                l.night = display::night_read();
+                l.screens = prefs::screens();
+            }
+            Pane::Sound => {
+                l.audio = controls::Audio::open();
+                if let Some(a) = &mut l.audio {
+                    a.watch();
+                }
+                l.volume = l.audio.as_ref().and_then(|a| a.read());
+                devices::outputs_read();
+            }
+            Pane::Focus => devices::focus_watch(true),
+            Pane::Vpn => {
+                crate::system::vpn::read(hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA);
+                crate::system::vpn::watch(hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA);
+            }
+            Pane::Wallpaper => {
+                l.wallpaper = shell::wallpaper_path().and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+            }
+            _ => {}
+        }
+        // About, storage, adapters, login items, notifications, security, time zone.
+        if matches!(st.pane, Pane::General | Pane::Performance | Pane::About | Pane::Storage | Pane::LoginItems | Pane::DateTime | Pane::Network | Pane::Notifications | Pane::Privacy | Pane::Mouse | Pane::Users) {
+            crate::ui::settings::live::spawn_slow(hwnd);
+        }
+    }
+
+    /// `p` was left: stop what it watched (unless an open panel watches the same thing).
+    pub(super) fn settings_leave(&mut self, p: Pane) {
+        let panel = self.panel.open;
+        match p {
+            Pane::Wifi if !panel => controls::wifi_unwatch(),
+            Pane::Bluetooth if !panel => {
+                controls::bluetooth_watch(false);
+                devices::bt_watch(false);
+            }
+            Pane::Focus if !panel => devices::focus_watch(false),
+            Pane::Vpn => crate::system::vpn::unwatch(),
+            Pane::Sound => {
+                if let Some(st) = &mut self.settings {
+                    st.live.audio = None;
+                }
+            }
+            _ => {}
+        }
+        if let Some(st) = &mut self.settings {
+            st.live.wifi_details = None;
+            st.live.wifi_error = None;
+        }
+    }
+
+    /// The panel stopped its watchers: the open pane starts its own again.
+    pub(super) fn settings_rewatch(&mut self) {
+        if self.settings.as_ref().is_some_and(|s| matches!(s.pane, Pane::Wifi | Pane::Bluetooth | Pane::Focus)) {
+            self.settings_enter();
+        }
+    }
+
+    /// Results from the workers and system callbacks, before the panel takes them.
+    pub(super) fn settings_results(&mut self, results: &[controls::Res]) {
+        if results.is_empty() {
+            return;
+        }
+        if let Some(st) = &mut self.settings {
+            if st.live.absorb(results) {
+                self.refresh_settings(false);
+            }
+        }
+    }
+
+    /// The slow values, a finished padlock action or VPN news are in (`WM_APP_SETTINGS_DATA`).
+    pub(super) fn settings_slow(&mut self) {
+        use crate::system::vpn;
+        let slow = crate::ui::settings::live::take_slow();
+        let done = crate::system::admin::take_done();
+        let news = vpn::take();
+        let Some(st) = &mut self.settings else { return };
+        let mut changed = false;
+        if let Some(s) = slow {
+            st.live.slow = Some(s);
+            changed = true;
+        }
+        if !done.is_empty() {
+            for (k, d) in done {
+                if st.live.admin_busy == Some(k) {
+                    st.live.admin_busy = None;
+                }
+                st.live.admin_note = d.note().map(|n| (k, n));
+            }
+            // What the helper changed: read again.
+            crate::ui::settings::live::spawn_slow(st.hwnd);
+            changed = true;
+        }
+        for m in news {
+            match m {
+                vpn::Msg::List(list) => st.live.vpn = Some(list),
+                vpn::Msg::Done { name, err } => {
+                    if st.live.vpn_busy.as_deref() == Some(name.as_str()) {
+                        st.live.vpn_busy = None;
+                    }
+                    if err != 0 {
+                        let why = match err {
+                            691 => "User name or password is incorrect".to_string(),
+                            703 => "Needs a sign-in: connect once in Windows’ VPN settings".to_string(),
+                            e => format!("Couldn’t connect (error {e})"),
+                        };
+                        st.live.vpn_error = Some((name, why));
+                    }
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.refresh_settings(false);
         }
     }
 
@@ -84,7 +244,25 @@ impl App {
         match out {
             Outcome::None => {}
             Outcome::Close => self.close_settings(),
-            Outcome::Pane => self.refresh_settings(false),
+            Outcome::Pane(old) => {
+                self.settings_leave(old);
+                self.settings_enter();
+                self.refresh_settings(false);
+            }
+            Outcome::Relayout => {
+                self.refresh_settings(false);
+                if let Some(old) = self.settings.as_mut().and_then(|s| s.follow_search()) {
+                    self.settings_leave(old);
+                    self.settings_enter();
+                    self.refresh_settings(false);
+                }
+            }
+            Outcome::Popup { items, sel, at, act } => {
+                let items: Vec<MenuItem> = items.into_iter().enumerate().map(|(k, l)| MenuItem::new(l, CMD_SETTINGS_PICK).data(k as isize).checked(k == sel)).collect();
+                self.settings_popup = Some(act);
+                self.menu_ctx = Some(MenuCtx::DockBg);
+                self.show_menu(items, (at.x, at.y), false, false);
+            }
             // A slider being dragged: only its latest value counts, applied on the next frame.
             Outcome::Set(a, false) => {
                 self.pending_setting = Some(a);
@@ -98,18 +276,51 @@ impl App {
         }
     }
 
+    /// A choice in a Settings pop-up menu.
+    pub(super) fn settings_pick(&mut self, k: isize) {
+        if let Some(a) = self.settings_popup.take() {
+            self.apply_setting(a.with_index(k.clamp(0, 255) as u8), true);
+            self.refresh_settings(false);
+        }
+    }
+
+    // ---- Windows integration (ADR-023) ---------------------------------------------------
+    // General > Windows integration's two switches (ADR-023): 0 = "Take over Windows shortcuts",
+    // 1 = "Show all notifications in Aroot".
+    // Their state is read in `ui/settings/panes.rs` (`windows_integration_rows`).
+    pub(super) fn windows_integration(&mut self, which: u8) {
+        let todo: [fn(&mut App); 2] = [
+            |app| {
+                let on = !app.cfg.takeover;
+                app.set_takeover(on);
+            },
+            |app| {
+                let on = !app.cfg.notify_takeover;
+                app.set_notify_takeover(on);
+            },
+        ];
+        if let Some(f) = todo.get(which as usize) {
+            f(self);
+        }
+    }
+
     /// One Settings control changed. Everything applies at once (no OK/Apply, HIG).
-    pub(super) fn apply_setting(&mut self, a: crate::ui::settings::Act, fin: bool) {
-        use crate::config::{Accent, Theme, Tri};
-        use crate::ui::settings::Act;
+    pub(super) fn apply_setting(&mut self, a: Act, fin: bool) {
+        use crate::config::{Accent, LookTheme, Theme, Tri};
         match a {
+            Act::None | Act::Go(_) => {}
+            // Windows' own page, as it is (never back into this window).
+            Act::Win(uri) => defer(move || {
+                shell::open_windows_page(uri);
+            }),
+            Act::Integration(k) => self.windows_integration(k),
             Act::Theme(k) => {
                 self.cfg.theme = [Theme::Auto, Theme::Light, Theme::Dark][k.min(2) as usize];
                 self.save_cfg();
                 self.apply_palette();
             }
             Act::Accent(k) => {
-                self.cfg.accent = [Accent::Auto, Accent::System, Accent::Blue][k.min(2) as usize];
+                self.cfg.accent = Accent::SWATCHES[(k as usize).min(Accent::SWATCHES.len() - 1)];
                 self.save_cfg();
                 self.apply_palette();
             }
@@ -121,6 +332,57 @@ impl App {
                 self.palette_drag = !fin;
                 self.apply_palette();
                 self.palette_drag = false;
+            }
+            Act::LookTheme(k) => {
+                self.cfg.look_theme = [LookTheme::Keep, LookTheme::Light, LookTheme::Dark][k.min(2) as usize];
+                self.save_cfg();
+            }
+            Act::LookAccent => {
+                self.cfg.look_accent = !self.cfg.look_accent;
+                self.save_cfg();
+            }
+            Act::LookCursors => {
+                self.cfg.look_cursors = !self.cfg.look_cursors;
+                self.save_cfg();
+            }
+            Act::LookWallpaper => {
+                self.cfg.look_wallpaper = !self.cfg.look_wallpaper;
+                self.save_cfg();
+            }
+            // ADR-020: Windows' own settings, saved first; runs once on a worker thread.
+            Act::LookApply => {
+                if !crate::system::look::apply(crate::system::look::Choices::from_config(&self.cfg)) {
+                    log("look: Apply did nothing (no choice, busy, or the backup could not be saved)");
+                }
+            }
+            Act::LookRestore => {
+                crate::system::look::restore();
+            }
+            // ADR-021: other apps' windows follow at once (off puts them back).
+            Act::WinStyle => {
+                self.cfg.window_style = !self.cfg.window_style;
+                self.save_cfg();
+                self.window_style_changed();
+            }
+            Act::WinCorners => {
+                self.cfg.window_corners = !self.cfg.window_corners;
+                self.save_cfg();
+                self.window_style_changed();
+            }
+            Act::WinTitlebars => {
+                self.cfg.window_titlebars = !self.cfg.window_titlebars;
+                self.save_cfg();
+                self.window_style_changed();
+            }
+            Act::WinBorder(k) => {
+                self.cfg.window_border = crate::config::WinBorder::ALL[(k as usize).min(2)];
+                self.save_cfg();
+                self.window_style_changed();
+            }
+            Act::WinBackdrop(k) => {
+                self.cfg.window_backdrop = crate::config::WinBackdrop::ALL[(k as usize).min(2)];
+                self.save_cfg();
+                self.window_style_changed();
             }
             Act::ReduceMotion(k) => {
                 self.cfg.reduce_motion = [Tri::Auto, Tri::On, Tri::Off][k.min(2) as usize];
@@ -146,6 +408,11 @@ impl App {
                 self.sync_tray_host();
                 self.refresh_tray();
                 self.render_bar();
+            }
+            Act::TrayBanners => {
+                self.cfg.tray_banners = !self.cfg.tray_banners;
+                self.save_cfg();
+                self.sync_balloons();
             }
             Act::IconSize(v) => {
                 self.cfg.icon_size = v.round();
@@ -179,6 +446,18 @@ impl App {
             }
             Act::Minimize(k) => self.command(if k == 0 { CMD_TOGGLE_GENIE } else { CMD_SCALE_EFFECT }, 0, &MenuCtx::DockBg),
             Act::Previews => self.command(CMD_TOGGLE_PREVIEWS, 0, &MenuCtx::DockBg),
+            Act::Mission => {
+                let on = crate::ui::mission::hotkey_label(&self.cfg.mission_hotkey).is_some();
+                self.cfg.mission_hotkey = if on { "off".into() } else { crate::ui::mission::DEFAULT_HOTKEY.into() };
+                self.save_cfg();
+                self.register_hotkeys(!self.game_mode);
+            }
+            Act::Switcher(k) => {
+                self.cfg.switcher_hotkey = ["auto", "alt+`", "off"][k.min(2) as usize].into();
+                self.save_cfg();
+                self.register_hotkeys(!self.game_mode);
+                self.refresh_settings(false);
+            }
             Act::Squircle(k) => {
                 self.cfg.squircle_icons = k == 1;
                 self.save_and_apply();
@@ -220,6 +499,8 @@ impl App {
             }
             Act::Widgets => self.desk_toggle_all(),
             Act::Widget(k) => self.desk_toggle(k),
+            Act::WidgetStyle(k) => self.desk_style(k),
+            Act::DesktopIcons => self.desktop_toggle_icons(),
             Act::RemoveGame(i) => {
                 if i < self.cfg.games.len() {
                     self.cfg.games.remove(i);
@@ -243,9 +524,318 @@ impl App {
                     shell::shell_open(&d, None);
                 });
             }
+            Act::Tune(k) => self.tune_toggle(k as usize),
+            Act::TuneAdminAll => {
+                use crate::system::tune::{self, Scope, State};
+                let insider = self.settings.as_ref().and_then(|s| s.live.slow.as_ref()).is_some_and(|s| s.insider);
+                let ids: Vec<&'static str> = tune::catalog()
+                    .iter()
+                    .filter(|t| t.scope == Scope::Machine && !(t.not_on_insider && insider) && tune::state(t.id) != Some(State::On))
+                    .map(|t| t.id)
+                    .collect();
+                if !ids.is_empty() {
+                    self.tune_elevated("apply", ids);
+                }
+            }
+            Act::TuneRestore => {
+                // This user's values at once; the PC's in one elevated run (if any were saved).
+                if let Err(e) = crate::system::tune::restore_all() {
+                    log(&format!("tune: restore: {e}"));
+                }
+                if crate::system::tune::saved_machine().is_empty() {
+                    self.tune_reread();
+                } else {
+                    self.tune_elevated("restore", Vec::new());
+                }
+            }
+            Act::LoginItem(i) => {
+                let Some(st) = &mut self.settings else { return };
+                let Some(it) = st.live.slow.as_mut().and_then(|s| s.login.get_mut(i)) else { return };
+                if it.toggleable() {
+                    match crate::shell::startup::set_login_item(it, !it.on) {
+                        Ok(()) => it.on = !it.on,
+                        Err(e) => log(&format!("login items: {e}")),
+                    }
+                }
+                self.refresh_settings(false);
+            }
+            _ => self.apply_windows_setting(a, fin),
         }
     }
 
+    /// Performance: one tweak on or off. This user's apply here and now; the PC's go through one
+    /// elevated `aroot --tune` run on a worker (the pane greys out until it is back).
+    fn tune_toggle(&mut self, i: usize) {
+        use crate::system::tune::{self, Scope, State};
+        let Some(t) = tune::catalog().get(i) else { return };
+        let on = tune::state(t.id) == Some(State::On);
+        if t.scope == Scope::Machine {
+            self.tune_elevated(if on { "restore" } else { "apply" }, vec![t.id]);
+            return;
+        }
+        let r = if on { tune::restore(Some(&[t.id])).map(|r| if r.done.is_empty() { log(&format!("tune: {} was not set by Aroot; left as it is", t.id)) }) } else { tune::apply(&[t.id]) };
+        if let Err(e) = r {
+            log(&format!("tune: {}: {e}", t.id));
+        }
+        self.tune_reread();
+    }
+
+    /// The tweaks' state read again (registry reads only) and the pane redrawn.
+    fn tune_reread(&mut self) {
+        if let Some(s) = self.settings.as_mut().and_then(|st| st.live.slow.as_mut()) {
+            s.tune = crate::system::tune::statuses();
+        }
+        self.refresh_settings(false);
+    }
+
+    fn tune_elevated(&mut self, verb: &'static str, ids: Vec<&'static str>) {
+        let Some(h) = self.settings.as_ref().map(|s| s.hwnd.0 as isize) else { return };
+        crate::system::tune::run_elevated(verb, ids, move || crate::ui::settings::live::spawn_slow(HWND(h as *mut _)));
+        self.refresh_settings(false);
+    }
+
+    /// A Windows value changed in System Settings: the same calls the Control Center makes, or
+    /// a per-user `SPI_*` value (`prefs`). The pane shows the new value at once; the real one
+    /// follows through the result queue where Windows reports back.
+    fn apply_windows_setting(&mut self, a: Act, fin: bool) {
+        let origin = self.settings_origin();
+        let Some(st) = &mut self.settings else { return };
+        let l = &mut st.live;
+        match a {
+            Act::WifiPower => {
+                if let Some(w) = &mut l.wifi {
+                    w.radio_on = !w.radio_on;
+                    w.nets.clear();
+                    controls::radio_set(true, w.radio_on);
+                }
+            }
+            Act::WifiJoin(i) => {
+                let Some(net) = st.live.wifi.as_ref().and_then(|w| w.nets.get(i)).cloned() else { return };
+                st.live.wifi_error = None;
+                let sec = crate::system::wlan::Sec::from_scan(net.auth, net.cipher, net.secure);
+                if !net.profile.is_empty() || !net.secure {
+                    if controls::wifi_connect(&net) {
+                        st.live.wifi_busy = Some(net.ssid.clone());
+                    }
+                } else if sec.enterprise() || !sec.needs_key() {
+                    // Sign-in with a user name, or a kind of security Aroot can't set up.
+                    defer(|| {
+                        shell::open_windows_page("ms-availablenetworks:");
+                    });
+                } else {
+                    st.pw_for = Some(net.ssid.clone());
+                    let _ = st.take_password();
+                }
+            }
+            Act::WifiPassword => {
+                let Some(ssid) = st.pw_for.clone() else { return };
+                let key = st.take_password();
+                let Some(net) = st.live.wifi.as_ref().and_then(|w| w.nets.iter().find(|n| n.ssid == ssid)).cloned() else { return };
+                let sec = crate::system::wlan::Sec::from_scan(net.auth, net.cipher, net.secure);
+                if !crate::system::wlan::key_ok(sec, &key) {
+                    st.live.wifi_error = Some((ssid, "Enter a valid password".into()));
+                    st.pw_for = None;
+                    return;
+                }
+                st.pw_for = None;
+                st.live.wifi_error = None;
+                st.live.wifi_busy = Some(ssid.clone());
+                crate::system::wlan::join(crate::system::wlan::JoinReq { ssid, raw: net.raw.clone(), sec, cipher: net.cipher, key, ..Default::default() });
+            }
+            Act::WifiCancel => {
+                st.pw_for = None;
+                let _ = st.take_password();
+            }
+            Act::WifiDisconnect => {
+                l.wifi_details = None;
+                controls::wifi_disconnect();
+            }
+            Act::WifiDetails => {
+                if l.wifi_details.take().is_none() {
+                    crate::system::wlan::details();
+                }
+            }
+            Act::WifiForget => {
+                if let Some(n) = l.wifi.as_ref().and_then(|w| w.connected()).filter(|n| !n.profile.is_empty()) {
+                    crate::system::wlan::forget(n.profile.clone());
+                }
+            }
+            Act::BtPower => {
+                if let Some(Some(on)) = l.bt {
+                    l.bt = Some(Some(!on));
+                    controls::radio_set(false, !on);
+                }
+            }
+            Act::BtConnect(i) => {
+                if let Some(d) = l.bt_devs.as_ref().and_then(|d| d.as_ref()).and_then(|d| d.get(i)).filter(|d| d.audio) {
+                    devices::bt_connect(d.id.clone(), !d.connected);
+                }
+            }
+            Act::Hotspot => {
+                if let Some(h) = &mut l.hotspot {
+                    h.on = !h.on;
+                    devices::hotspot_set(h.on);
+                }
+            }
+            Act::Volume(v) => {
+                if let Some(au) = &l.audio {
+                    if au.set_volume(v) {
+                        l.volume = au.read();
+                    }
+                }
+            }
+            Act::Mute => {
+                if let Some(au) = &l.audio {
+                    if au.toggle_mute() {
+                        l.volume = au.read();
+                    }
+                }
+            }
+            Act::Output(i) => {
+                if let Some(o) = l.outputs.as_ref().and_then(|o| o.get(i)).filter(|o| !o.default) {
+                    devices::output_set(o.id.clone());
+                }
+            }
+            Act::Bright(v) => {
+                l.bright = Some(Some(v));
+                controls::brightness_set(v);
+            }
+            Act::NightShift => {
+                if let Some(n) = &l.night {
+                    if display::night_set(!n.on) {
+                        l.night = display::night_read();
+                    } else {
+                        defer(|| {
+                            shell::open_windows_page("ms-settings:nightlight");
+                        });
+                    }
+                }
+            }
+            Act::Hdr => {
+                if let Some(h) = l.displays.as_ref().and_then(|d| d.hdr.clone()) {
+                    display::hdr_set(&h, !h.on, origin);
+                }
+            }
+            Act::DisplayMode(k) => {
+                if let Some(m) = display::Mode::ALL.get(k as usize) {
+                    display::mode_set(*m, origin);
+                }
+            }
+            Act::PowerMode(k) => controls::set_power_mode(k.min(2) as usize),
+            // Sliders: shown while dragged, written to Windows on release.
+            Act::KeySpeed(v) => {
+                l.input.key_speed = (v * 31.0).round() as u32;
+                if fin {
+                    prefs::set(prefs::Pref::KeySpeed(l.input.key_speed));
+                }
+            }
+            Act::KeyDelay(v) => {
+                l.input.key_delay = ((1.0 - v) * 3.0).round() as u32;
+                if fin {
+                    prefs::set(prefs::Pref::KeyDelay(l.input.key_delay));
+                }
+            }
+            Act::MouseSpeed(v) => {
+                l.input.mouse_speed = (1.0 + v * 19.0).round() as u32;
+                if fin {
+                    prefs::set(prefs::Pref::MouseSpeed(l.input.mouse_speed));
+                }
+            }
+            Act::Wheel(v) => {
+                l.input.wheel = (1.0 + v * 9.0).round() as u32;
+                if fin {
+                    prefs::set(prefs::Pref::Wheel(l.input.wheel));
+                }
+            }
+            Act::Swap(k) => {
+                l.input.swap = k == 1;
+                prefs::set(prefs::Pref::Swap(l.input.swap));
+            }
+            Act::Animations => {
+                l.input.animations = !l.input.animations;
+                prefs::set(prefs::Pref::Animations(l.input.animations));
+            }
+            // The padlock: one elevated helper run per change (UAC), the row spins meanwhile.
+            Act::Admin(key, v) => {
+                use crate::system::admin::{Key, Op};
+                let op = match key {
+                    Key::TimeSync => Op::TimeSync,
+                    Key::TimeAuto => Op::SetTimeAuto(v),
+                    Key::TzAuto => Op::TzAuto(v),
+                    Key::Privacy(d) => Op::Privacy(d, v),
+                    Key::NaturalScroll => Op::NaturalScroll(v),
+                    Key::Update => Op::UpdateInstall,
+                    Key::Dns | Key::ExplorerPolicy => return,
+                };
+                start_admin(st, op);
+            }
+            Act::DnsMode(i, mode) => {
+                let Some(a) = st.live.slow.as_ref().and_then(|s| s.adapters.get(i as usize)).cloned() else { return };
+                if mode == 0 {
+                    st.dns_for = None;
+                    let _ = st.take_password();
+                    if a.dns_manual {
+                        start_admin(st, crate::system::admin::Op::Dns { luid: a.luid, servers: Vec::new() });
+                    }
+                } else if st.dns_for != Some(a.luid) {
+                    st.dns_for = Some(a.luid);
+                    st.live.admin_note = None;
+                    st.set_field(if a.dns_manual { a.dns.join(", ") } else { String::new() });
+                }
+            }
+            Act::DnsApply => {
+                let Some(luid) = st.dns_for else { return };
+                let text = st.take_password();
+                match crate::system::admin::parse_servers(&text) {
+                    Ok(servers) => {
+                        st.dns_for = None;
+                        start_admin(st, crate::system::admin::Op::Dns { luid, servers });
+                    }
+                    Err(_) => {
+                        st.set_field(text);
+                        st.live.admin_note = Some((crate::system::admin::Key::Dns, "Enter IP addresses, separated by commas".into()));
+                    }
+                }
+            }
+            Act::DnsCancel => {
+                st.dns_for = None;
+                let _ = st.take_password();
+            }
+            Act::VpnConnect(i) => {
+                let Some(e) = st.live.vpn.as_ref().and_then(|v| v.get(i)).cloned() else { return };
+                if st.live.vpn_busy.is_none() {
+                    st.live.vpn_busy = Some(e.name.clone());
+                    st.live.vpn_error = None;
+                    crate::system::vpn::set(e.name, !e.connected, st.hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA);
+                }
+            }
+            Act::ScreenSaver(k) => {
+                let secs = crate::ui::settings::model::SCREEN_SAVER.get(k as usize).map(|x| x.0).unwrap_or(0);
+                l.input.ss_active = secs > 0;
+                if secs > 0 {
+                    l.input.ss_timeout = secs;
+                }
+                prefs::set(prefs::Pref::ScreenSaver(secs));
+            }
+            _ => {}
+        }
+    }
+
+}
+
+/// Start a padlock action unless one is running; the row shows a spinner until it ends.
+fn start_admin(st: &mut crate::ui::settings::Settings, op: crate::system::admin::Op) {
+    if st.live.admin_busy.is_some() {
+        return;
+    }
+    let key = op.key();
+    st.live.admin_note = None;
+    if crate::system::admin::start(op, st.hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA) {
+        st.live.admin_busy = Some(key);
+    }
+}
+
+impl App {
     /// Settings > Games > Add Running App…: exe names of running apps with a window, from the
     /// Toolhelp snapshot (names only: a game is never opened, Safety rule 3).
     pub(super) fn add_game_menu(&mut self) {
@@ -343,6 +933,10 @@ impl App {
         self.layout_all();
         self.show_all(!self.game_mode);
         self.dock_bg_visible = true;
+        self.window_style_games_changed();
+        if !self.cfg.window_style {
+            crate::system::winstyle::revert_all();
+        }
         self.rescan();
         self.apply_palette();
         self.apply_dock_mode();

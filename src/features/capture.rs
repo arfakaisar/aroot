@@ -83,6 +83,11 @@ pub(crate) fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             "win" => mods |= MOD_WIN,
             "space" => vk = Some(VK_SPACE.0 as u32),
             "enter" => vk = Some(VK_RETURN.0 as u32),
+            "tab" => vk = Some(VK_TAB.0 as u32),
+            "up" => vk = Some(VK_UP.0 as u32),
+            "down" => vk = Some(VK_DOWN.0 as u32),
+            "left" => vk = Some(VK_LEFT.0 as u32),
+            "right" => vk = Some(VK_RIGHT.0 as u32),
             k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) => vk = Some(k.to_ascii_uppercase().as_bytes()[0] as u32),
             k if k.starts_with('f') && k[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) => {
                 vk = Some(VK_F1.0 as u32 + k[1..].parse::<u32>().unwrap() - 1)

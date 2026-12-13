@@ -17,6 +17,7 @@ and never conflict with games or anti-cheat.
   - [[Status Panels]] — Battery / Wi-Fi / Control Center
   - [[Flyout Repositioning]] — moving native Windows flyouts to the top
   - [[System Controls]] — Wi-Fi, Bluetooth, audio, brightness, power mode
+  - [[Notification Takeover]] — every app's toasts as Aroot banners (package identity, helper exe)
 - **Principles**
   - [[Game and Anti-cheat Safety]] (always wins)
 - **Design** (Apple HIG): [[Design Guidelines]] → [[HIG Visual System]] · [[HIG Menu Bar and Menus]] ·
@@ -25,7 +26,7 @@ and never conflict with games or anti-cheat.
   - [[Build and Install]]
   - [[Configuration]]
   - [[Testing Checklist]]
-- **Decisions**: [[ADR-001 Composition blur]] · [[ADR-002 PrintWindow flyout measurement]] · [[ADR-003 Software Direct2D]] · [[ADR-004 Install outside the repo]] · [[ADR-005 Rebrand to aroot]] · [[ADR-006 Genie via DWM thumbnail strips]] · [[ADR-007 Workflow features and IPC]] · [[ADR-008 Follow Apple HIG]] · [[ADR-009 Tray host]] (proposed) · [[ADR-010 Force Quit]] · [[ADR-011 DWM effect graph for glass]] · [[ADR-012 Live refraction via screen capture]] · [[ADR-013 Smooth motion]] · [[ADR-014 Brand name Aroot]] · [[ADR-015 Unibody menu bar]] · [[ADR-016 Pace to the primary display]] · [[ADR-017 Dock over fullscreen apps]] · [[ADR-018 Fullscreen report needs a window]]
+- **Decisions**: [[ADR-001 Composition blur]] · [[ADR-002 PrintWindow flyout measurement]] · [[ADR-003 Software Direct2D]] · [[ADR-004 Install outside the repo]] · [[ADR-005 Rebrand to aroot]] · [[ADR-006 Genie via DWM thumbnail strips]] · [[ADR-007 Workflow features and IPC]] · [[ADR-008 Follow Apple HIG]] · [[ADR-009 Tray host]] (proposed) · [[ADR-010 Force Quit]] · [[ADR-011 DWM effect graph for glass]] · [[ADR-012 Live refraction via screen capture]] · [[ADR-013 Smooth motion]] · [[ADR-014 Brand name Aroot]] · [[ADR-015 Unibody menu bar]] · [[ADR-016 Pace to the primary display]] · [[ADR-017 Dock over fullscreen apps]] · [[ADR-018 Fullscreen report needs a window]] · [[ADR-019 Mission Control overlay]]
 - **Planning**: [[Roadmap]]
 - **Local only** (not published): `Dev Log/`, `Audits/`, `Inbox/`
 

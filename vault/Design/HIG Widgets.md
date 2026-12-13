@@ -5,7 +5,7 @@ date: 2026-12-12
 # HIG Widgets
 
 What Apple writes down about widgets, what macOS does with them on the desktop (Sonoma and later), and how
-Aroot's desktop widgets follow it. Small size only for now. Scope: `src/ui/desk/` (windows, grid, drawing),
+Aroot's desktop widgets follow it. Small size, and medium for Calendar and Batteries. Scope: `src/ui/desk/` (windows, grid, drawing),
 `src/app/desk_glue.rs` (settings, menu, saving), Settings > Widgets.
 
 > [!important] Precedence
@@ -89,19 +89,24 @@ github.com/Zeldown/AppleWatchBattery
 
 | | |
 |---|---|
-| Size | 164 DIP square, 16 DIP between widgets and to the edges of the area, radius 28 DIP (continuous), at each monitor's own scale |
+| Size | small 164 DIP square; medium 344 × 164 DIP (two cells and the gap between) for Calendar and Batteries; 16 DIP between widgets and to the edges of the area, radius 28 DIP (continuous), at each monitor's own scale |
 | Area | primary monitor: under the menu bar, above the Dock's place; other monitors: the whole screen |
-| Grid | cells of 180 DIP, counted from the **top right** (column 0 = right edge, row 0 = top), like macOS fills the desktop |
+| Grid | cells of 180 DIP, counted from the **top right** (column 0 = right edge, row 0 = top), like macOS fills the desktop. A medium widget's cell is its right-hand one and it covers the next column too; it is moved in from the left edge so both fit; a widget whose place is taken (or covered) takes the first free place that fits it, down the right-hand column, then the next |
 | Default | Clock, Calendar, Batteries in the right-hand column of the primary monitor; Month is off |
-| Material | regular glass (the palette's menu glass, DWM blur) + a solid plate over it in full colour (light: white 0.62; dark: 0.11 grey 0.62) |
+| Style | Settings > Widgets "Widget style" (`widget_style`): **Default** = regular glass + a plate of white 0.62 (Dark mode: 0.11 grey 0.62), full colour · **Dark** = the dark plate and the dark palette's colours, in Light mode too · **Clear** = clear glass (the Dock's), a veil in a deep shade of the wallpaper's hue only as strong as white content needs (none over a dark wallpaper, at most 0.6), white content with a soft shadow · **Tinted** = clear glass + a plate in the wallpaper's colour (alpha 0.85), content in a light tint of it |
+| Wallpaper colour | the average of 8 × 8 points of the wallpaper under the widget's cell, mapped by the fit mode (fill / fit / stretch / centre / tile; span as fill per monitor). The wallpaper is decoded once, at most 256 px, on a short-lived thread when its file, fit mode or the desktop colour changes (`WM_SETTINGCHANGE` and the appearance events the menu bar's tone already follows); a widget samples it again only when its cell changes. Not while hidden (game mode) |
+| Tinted plate | the wallpaper's hue, chroma × 2.2 (at most 0.85), lightness chosen so its relative luminance is the wallpaper's × 0.55, at most **0.14** (white content ≥ 4.5:1, also dimmed); solved against the clear glass under it |
 | Margins | 16 DIP (Calendar, Month), 11 DIP (Clock face, Batteries rings) |
 | Type | Segoe UI Variable: caps 11 bold, date 34 regular, event title 12 semibold, secondary 11, clock numerals 14 semibold, month days 11 medium; nothing under 10 |
 | Full colour | the desktop is the front window (`Progman` / `WorkerW`) |
-| Dimmed | an app is in front: the plate goes (glass only), content in one colour (text tokens), alpha × 0.78; a 350 ms fade between the two (none with Reduce Motion) |
+| Dimmed | an app is in front: the wallpaper-tinted plate (as Tinted) with white content, everything × 0.88 (Clear stays see-through, white × 0.88); a **150 ms** fade (none with Reduce Motion). The glass switches to clear when a fade arrives at the dimmed look and back when one leaves it, under the strong plate |
+| Legibility | primary text against what is behind it (plate over the simulated glass over the wallpaper's colour), stand-in wallpapers light / dark / amber / white: Default 11–15:1, Dark 11–14:1, Clear ≥ 5.4:1, Tinted ≥ 4.8:1, dimmed ≥ 4.6:1 (`--desk-render` writes the table; a unit test holds ≥ 4.5:1 on eight wallpapers, white and black included) |
+| Transparency off | Default and Clear: no plate, full colour on the opaque surface; Dark and Tinted / dimmed: their plate, solid |
 | Contrast theme | opaque surface, one colour always |
 | Click | Calendar and Month open the Calendar panel, Batteries the Battery panel, Clock opens Windows Clock |
-| Right-click | header (name) · Small ✓ (disabled) · Remove Widget · Edit Widgets… (Settings > Widgets) |
-| Drag | after 4 DIP of movement; on release the widget slides (220 ms) into the nearest cell of the monitor under its middle; a widget already there takes the cell this one left; saved to `config.ini` |
+| Right-click | header (name) · the sizes it comes in, the current one ticked (Clock, Month: Small ✓ disabled; Calendar, Batteries: Small / Medium) · Remove Widget · Edit Widgets… (Settings > Widgets). A new size keeps the cell if it fits, else the first free place |
+| Medium look | Calendar "Up Next": weekday, date and month on the left (128 DIP), the next three dates on the right · Batteries: the four rings in a row (62 DIP), this PC's level under its ring |
+| Drag | after 4 DIP of movement the widget turns see-through (its glass window at opacity 0.75, its plate × 0.75, content as is) and goes above the other widgets; an empty rounded outline (radius 28 DIP continuous, white 1.5 DIP at 0.6 inside the cell's edge, black 1 DIP at 0.22 just outside it, so it shows on light wallpapers too) marks the cell it would land in, in a click-through layered window of its own right under the widget, drawn again only when that cell changes. On release it is solid at once, the outline goes, and it settles (200 ms ease-out, cubic, no overshoot) into the nearest cell of the monitor under its middle; a widget already there takes the cell this one left; saved to `config.ini` |
 
 ### When a widget is drawn
 | Widget | Data | Drawn again when |
@@ -110,9 +115,11 @@ github.com/Zeldown/AppleWatchBattery
 | Calendar | date + the Calendar panel's upcoming dates | minute timer, only if the date or the list changed |
 | Month | date | minute timer, only if the date changed |
 | Batteries | `GetSystemPowerStatus` | a power notification (level, adapter) changed it |
-| all | | theme / accent / contrast change, scale change, the fade's frames |
+| all | | theme / accent / contrast change, scale change, the fade's frames, the style, a new wallpaper colour under it (Clear, Tinted, dimmed) |
 
-No timer of its own except the frames of a fade or a slide. A widget that lies completely under the front
+No timer of its own except the frames of a fade or a slide (and, while dragging, nothing but the window move and,
+on a new target cell, one outline draw). On a drop onto a taken place, the widget there takes the place the dropped one
+left if it fits there (same size), else the first free place. A widget that lies completely under the front
 window is not drawn; it catches up at the next foreground change, minute tick or end of a window move. Hidden
 (no drawing, nothing read) in game mode and while the interface is hidden.
 
@@ -125,10 +132,10 @@ window is not drawn; it catches up at the next foreground change, minute tick or
 | Show Desktop (Win+D) | While the desktop window is raised over the windows, the widgets sit at the bottom of the topmost band; back to the bottom when an app comes to the front | Windows raises the desktop over everything that is not topmost |
 | Desktop icons | Do not move out of the way; the default column is at the right edge, icons start at the left | Moving icons means driving Explorer's list view from outside |
 | "Edit Widgets…" | Opens Settings > Widgets (a switch per widget); the desktop's own right-click menu has no entry | No gallery yet; Explorer's context menu can only be extended by a shell extension loaded into Explorer |
-| Placement | A cell grid per monitor from the top right, not free placement with snap guides | Same visible result (aligned, even gaps), survives scale and resolution changes, no guide overlay to draw |
-| Sizes | Small only | First step; the menu shows the size, ticked |
+| Placement | A cell grid per monitor from the top right, not free placement; while dragging, an empty rounded outline marks the target cell and the widget turns see-through (Arfa, 2026-12-13) | Same visible result (aligned, even gaps), survives scale and resolution changes; the outline is macOS 27's |
+| Sizes | Small; Medium (2:1) for Calendar and Batteries, chosen in the widget's menu (ticked) (Arfa, 2026-12-13) | Large and the other widgets later |
 | Glass | DWM's blur under the plate, never the live refraction | Under other windows the capture would show those windows and work on every change above the widget |
-| Dimmed look | One colour from the text tokens + lower alpha, no wallpaper tint | The glass already carries the wallpaper's colour; one palette, no inline colours |
+| Dimmed look | Widget style Default / Dark / Clear / Tinted (Settings > Widgets); Clear and Tinted take the wallpaper's colour like macOS 27; full colour → dimmed in ≈150 ms (Arfa, 2026-12-13) | macOS 27 "Icon & widget style"; measured ≤67 ms switch on macOS 27 recordings |
 | Clock | No second hand; redrawn once a minute | 0% CPU idle: no per-second work |
 | Batteries | This PC only; three empty rings | No event-driven source for Bluetooth levels in Aroot yet |
 | Low Power ring | Green / red only, no yellow | No palette token for it; Windows battery saver is shown in the Battery panel |
@@ -138,12 +145,16 @@ window is not drawn; it catches up at the next foreground change, minute tick or
 | Clicks | The body takes clicks without becoming the active window; a click on the soft shadow around it does nothing | The front app keeps the focus (`WS_EX_NOACTIVATE`); the shadow is part of the layered window |
 
 ## Gaps (not done)
-- Medium / large / extra large sizes, a widget gallery, per-widget options (clock city, calendar selection).
+- Large / extra large sizes, medium Clock and Month, a widget gallery, per-widget options (clock city, calendar selection).
 - Bluetooth device batteries, Weather, Reminders, Now Playing (no event-driven data source yet).
-- Settings for the dimming (Automatically / Always / Never) and for the widget style.
+- Settings for the dimming (Automatically / Always / Never).
+- Rim refraction under a dragged widget (macOS 27 bends the widgets under its edge): needs the live glass.
 - Show Desktop handling and the live look over real wallpapers still have to be checked on screen.
 
 ## Checking by eye
 `aroot --desk-render [dir]` (dev builds) writes PNGs without showing a window: every widget in full colour,
 dimmed and halfway, at scale 2 and 1, other states (no dates, long titles, a six-week and a four-week month,
-charging / low / full / no battery), light and dark, plus Settings > Widgets.
+charging / low / full / no battery), light and dark, plus Settings > Widgets; every style full colour and dimmed
+over four stand-in wallpapers (`desk-styles-<theme>-<light|dark|amber|white>`), Clear and Tinted close up, a widget
+being dragged with the outline (`desk-drag-*`), the medium widgets in every style (`desk-medium-<theme>`), and the
+contrast table in `desk-render.txt`.

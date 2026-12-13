@@ -1,6 +1,7 @@
 //! Windows integration: system controls, shell, flyouts, and process/window info.
 
 pub mod about; // About This PC data: model, chip, graphics, memory, disk, serial, Windows version
+pub mod admin; // the padlock: one fixed, validated operation run elevated (`aroot --admin`), and its launcher
 pub mod controls; // audio, brightness, Wi-Fi, radios, battery, power mode, dark mode
 pub mod btpair; // Control Center Bluetooth: nearby devices, pairing, forgetting
 pub mod devices; // Control Center: Bluetooth devices, audio outputs, hotspot, Focus, artwork
@@ -8,12 +9,22 @@ pub mod display; // Control Center: Night Shift, display mode (Win+P), HDR, wire
 pub mod quick; // Spotlight's instant answers: calculator, units, developer helpers
 pub mod search; // Spotlight sources: apps, System Settings, the Windows Search index, calculator
 pub mod netlink; // which link reaches the internet: Ethernet, Wi-Fi or other (menu bar icon)
+pub mod prefs; // System Settings: keyboard/mouse/motion/screen saver (SPI), time zone, drives, adapters, displays, touchpad, security
+pub mod look; // macOS look for Windows (ADR-020): light/dark, accent, our pointers and wallpaper, Restore
 pub mod json; // small JSON reader (other apps' settings files, messages)
+pub mod identity; // package identity for aroot.exe (sparse package, ADR-023): register, remove, status
+pub mod fullscreen; // own fullscreen detection (both shell modes): does a window fill its monitor
 pub mod flyout;// moves Windows flyouts (Quick Settings, Notifications, Search) to the top
 pub mod shell; // taskbar, autostart, power, EcoQoS
 pub mod sysinfo; // window & process enumeration
+pub mod toast_wire; // what Aroot and its notification helper (aroot-notify.exe) send each other
+pub mod toasts; // notification takeover (ADR-023): every app's toasts as Aroot banners, Windows' banners off
+pub mod users; // System Settings › Users & Groups: local accounts, administrators (read only)
+pub mod vpn; // System Settings › VPN: RAS phonebook entries, status, Connect / Disconnect
 pub mod tray; // tray host: notification area icons in the menu bar (ADR-009)
+pub mod tune; // "Optimize Windows" (ADR-023): reversible registry tweaks with exact backup, `--tune`
 pub mod winmenu; // read-only mirror of the front window's Win32 menu bar
+pub mod winstyle; // Window style (ADR-021): DWM corners, title bars, border, backdrop of other apps' windows
 pub mod wlan; // Wi-Fi joins in aroot's own UI: profiles, hidden networks, Forget, Auto-Join, details
 
 /// Run `f` on a new thread named `name` with COM set up for it: `sta` = a single-threaded

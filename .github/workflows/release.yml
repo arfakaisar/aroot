@@ -46,8 +46,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\aroot.exe dist\aroot.exe
-          $h = (Get-FileHash dist\aroot.exe -Algorithm SHA256).Hash.ToLower()
-          "$h  aroot.exe" | Set-Content -NoNewline -Encoding ascii dist\SHA256SUMS.txt
+          Copy-Item target\release\aroot-notify.exe dist\aroot-notify.exe
+          Copy-Item target\release\aroot_bgtask.dll dist\aroot_bgtask.dll
+          $sums = foreach ($f in 'aroot.exe', 'aroot-notify.exe', 'aroot_bgtask.dll') { "$((Get-FileHash dist\$f -Algorithm SHA256).Hash.ToLower())  $f" }
+          ($sums -join "`n") | Set-Content -NoNewline -Encoding ascii dist\SHA256SUMS.txt
 
       - name: Draft release
         env:
@@ -56,7 +58,7 @@ jobs:
         run: |
           gh release view "${{ github.ref_name }}" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload "${{ github.ref_name }}" dist\aroot.exe dist\SHA256SUMS.txt --clobber
+            gh release upload "${{ github.ref_name }}" dist\aroot.exe dist\aroot-notify.exe dist\aroot_bgtask.dll dist\SHA256SUMS.txt --clobber
           } else {
-            gh release create "${{ github.ref_name }}" dist\aroot.exe dist\SHA256SUMS.txt --draft --title "Aroot ${{ github.ref_name }}" --notes "Release notes to follow."
+            gh release create "${{ github.ref_name }}" dist\aroot.exe dist\aroot-notify.exe dist\aroot_bgtask.dll dist\SHA256SUMS.txt --draft --title "Aroot ${{ github.ref_name }}" --notes "Release notes to follow."
           }

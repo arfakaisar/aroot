@@ -67,6 +67,11 @@ pub const DLG_FORCE_QUIT: usize = 2;
 pub const DLG_RESTART: usize = 3;
 pub const DLG_SHUT_DOWN: usize = 4;
 pub const DLG_LOG_OUT: usize = 5;
+/// Shell mode (ADR-022): sign out to switch the shell (no countdown), and Restart with Explorer.
+pub const DLG_SHELL_SIGN_OUT: usize = 6;
+pub const DLG_TO_EXPLORER: usize = 7;
+/// "Take over Windows" (ADR-023) changed: sign out to finish (no countdown; Later / Sign Out).
+pub const DLG_TAKEOVER_SIGN_OUT: usize = 8;
 
 const CLASS: PCWSTR = w!("arootDialog");
 /// About: the worker finished reading (`ABOUT_DATA`).
@@ -297,6 +302,9 @@ pub fn open(kind: usize, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32
         DLG_RESTART => Some(Exit::Restart),
         DLG_SHUT_DOWN => Some(Exit::ShutDown),
         DLG_LOG_OUT => Some(Exit::LogOut),
+        DLG_SHELL_SIGN_OUT => Some(Exit::ShellSignOut),
+        DLG_TO_EXPLORER => Some(Exit::ToExplorer),
+        DLG_TAKEOVER_SIGN_OUT => Some(Exit::TakeoverSignOut),
         _ => None,
     };
     // One of each at a time: a second request brings the open one forward.
@@ -358,6 +366,8 @@ pub fn open(kind: usize, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32
         Err(e) => {
             log(&format!("dialog {kind}: cannot create the window: {e}"));
             match (kind, exit) {
+                // Nothing to fall back to: the switch is kept, Explorer comes at the next sign-in.
+                (_, Some(Exit::ShellSignOut | Exit::ToExplorer | Exit::TakeoverSignOut)) => {}
                 (_, Some(e)) => shell::confirm_exit(e.flags()),
                 (DLG_ABOUT, _) => {
                     shell::shell_open("ms-settings:about", None);

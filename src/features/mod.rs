@@ -91,6 +91,8 @@ pub enum Action {
     FocusTab(HWND, String),
     /// Hide dock + menu bar (and release their reserved space) for this many seconds.
     HideUi(u32),
+    /// Show a notification (`--notify`): title, body, the app or script it came from.
+    Notify { title: String, body: String, app: String },
 }
 
 pub struct Workflow {
@@ -194,6 +196,7 @@ impl Workflow {
                 }
                 ipc::Event::Focus(h) => acts.push(Action::Focus(h)),
                 ipc::Event::HideUi(secs) => acts.push(Action::HideUi(secs.clamp(1, 600))),
+                ipc::Event::Notify { title, body, app } => acts.push(Action::Notify { title, body, app }),
                 ipc::Event::Capture => {
                     if !self.game_mode {
                         capture::show();

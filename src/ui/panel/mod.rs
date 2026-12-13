@@ -41,6 +41,7 @@ mod cc; // Control Center: module grid + Hotspot / Focus / Display / Mirroring /
 mod draw; // fonts, frame and element drawing
 mod input; // pointer and keyboard input
 mod network; // the Wi‑Fi network list
+mod notifications; // Notification Center: today's notifications by app, upcoming dates
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--cc-render)
 // Wi‑Fi sheets (password, enterprise, Join Other Network), the saved-network menu, details.
@@ -49,6 +50,8 @@ mod wifi;
 use draw::*;
 #[cfg(aroot_dev)]
 pub use shots::render_cc_shots;
+#[cfg(aroot_dev)]
+pub use notifications::render_nc_shot;
 #[cfg(aroot_dev)]
 pub use wifi::render_wifi_shots;
 
@@ -60,6 +63,8 @@ pub fn panel_radius(kind: Option<PanelKind>) -> f32 {
     match kind {
         Some(PanelKind::Wifi) | Some(PanelKind::Battery) => crate::ui::menu::MENU_RADIUS,
         Some(PanelKind::Control) => 26.0,
+        // Cards (14) inset by 8: concentric, like the banners' 22.
+        Some(PanelKind::Notifications) => 22.0,
         _ => PANEL_RADIUS,
     }
 }
@@ -70,8 +75,10 @@ pub enum PanelKind {
     Wifi,
     Control,
     /// aroot's own calendar (clock click): month grid, dates from the vault, links to
-    /// Windows notifications and date settings.
+    /// the Notification Center and date settings.
     Calendar,
+    /// Notification Center (`ui::notify`): slides in from the right edge under the bar.
+    Notifications,
 }
 
 const A_WIFI: u32 = 1;
@@ -116,6 +123,8 @@ const A_SOUND_SETTINGS: u32 = 73;
 const A_NIGHT: u32 = 74;
 const A_NOTIF: u32 = 75;
 const A_NOTIF_SETTINGS: u32 = 76;
+/// Wi‑Fi list refused: open Privacy & Security > Location.
+const A_WIFI_LOCATION: u32 = 80;
 /// `A_FOCUS_FOR + i` = start Focus for `FOCUS_MINUTES[i]`.
 const A_FOCUS_FOR: u32 = 77;
 const FOCUS_MINUTES: [u32; 3] = [30, 60, 120];
@@ -233,6 +242,8 @@ pub enum Ext {
     Keys(Vec<u16>),
     /// Close the panel, then run a workflow command (`features::CMD_*`).
     Workflow(u32),
+    /// Notification Center: open it, clear, open a notification (`ui::notify::Request`).
+    Notify(crate::ui::notify::Request),
 }
 
 /// Result of one focus-watch tick (see [`Panel::focus_tick`]).
@@ -293,7 +304,8 @@ enum El {
     /// Now Playing artwork (or a placeholder note when there is none).
     Art(D2D_RECT_F),
     /// `lay` = the text laid out once (in `relayout`), drawn as is on every frame.
-    Text { r: D2D_RECT_F, t: String, f: Font, dim: bool, a: Align, lay: Option<IDWriteTextLayout> },
+    /// `wrap` = more than one line (the Notification Center's bodies); else one line with "…".
+    Text { r: D2D_RECT_F, t: String, f: Font, dim: bool, a: Align, lay: Option<IDWriteTextLayout>, wrap: bool },
     Glyph { r: D2D_RECT_F, ch: char, size: f32, dim: bool },
     Circle { r: D2D_RECT_F, ch: char, on: bool, flat: bool, wifi: Option<u8>, id: u32, pending: bool },
     Row { r: D2D_RECT_F, id: u32 },
@@ -311,6 +323,8 @@ enum El {
     Button { r: D2D_RECT_F, t: String, style: Btn, id: u32 },
     /// Wi‑Fi sheet / menu parts (`panel/wifi.rs`).
     Wifi(wifi::WEl),
+    /// A notification's icon (an app icon, or a glyph tile).
+    Icon { r: D2D_RECT_F, icon: crate::ui::notify::Icon },
 }
 
 /// Push button styles (HIG: one prominent button per view; destructive in red, never primary).
@@ -542,6 +556,12 @@ pub struct Panel {
     shot_bg: Option<D2D1_COLOR_F>,
     /// Wi‑Fi sheets, the saved-network menu, join spinner, details (`panel/wifi.rs`).
     wfx: wifi::WifiUi,
+    /// Notification Center: the groups it lists, and the note id / group key per row id.
+    nc: Vec<crate::ui::notify::Group>,
+    nc_rows: Vec<u64>,
+    nc_keys: Vec<String>,
+    /// Notification Center: Windows' own center is linked (companion mode: the toasts).
+    pub nc_windows_link: bool,
 }
 
 impl Panel {
@@ -654,6 +674,10 @@ impl Panel {
             offscreen: false,
             shot_bg: None,
             wfx: wifi::WifiUi::default(),
+            nc: Vec::new(),
+            nc_rows: Vec::new(),
+            nc_keys: Vec::new(),
+            nc_windows_link: false,
         })
     }
 
@@ -869,7 +893,7 @@ impl Panel {
                 // The Screen Mirroring tile shows the display mode.
                 display::displays_read(self.origin());
             }
-            PanelKind::Calendar => {}
+            PanelKind::Calendar | PanelKind::Notifications => {}
         }
     }
 
@@ -996,7 +1020,7 @@ impl Panel {
                 // (the default device may change meanwhile).
                 self.audio = None;
             }
-            Some(PanelKind::Calendar) | None => {}
+            Some(PanelKind::Calendar) | Some(PanelKind::Notifications) | None => {}
         }
         self.flush_brightness();
     }
@@ -1008,7 +1032,7 @@ impl Panel {
                 self.batt = controls::battery();
                 self.mode = controls::power_mode();
             }
-            PanelKind::Wifi | PanelKind::Calendar => {}
+            PanelKind::Wifi | PanelKind::Calendar | PanelKind::Notifications => {}
             PanelKind::Control => {
                 self.dark = shell::system_dark_mode();
                 if self.audio.is_none() {
@@ -1061,15 +1085,14 @@ impl Panel {
             PanelKind::Wifi => controls::wifi_watch(true),
             PanelKind::Control if self.view == CcView::Wifi => controls::wifi_watch(true),
             PanelKind::Control => controls::wifi_refresh(),
-            PanelKind::Battery | PanelKind::Calendar => {}
+            PanelKind::Battery | PanelKind::Calendar | PanelKind::Notifications => {}
         }
         self.relayout(g, pal);
     }
 
     /// Results from the workers / system callbacks (`WM_APP_PANEL_ASYNC`).
     /// May return an action (e.g. open Settings after a denied radio switch).
-    pub fn on_async(&mut self, g: &Gfx, pal: &Palette) -> Option<Ext> {
-        let results = controls::take_results();
+    pub fn on_async(&mut self, g: &Gfx, pal: &Palette, results: Vec<Res>) -> Option<Ext> {
         if !self.open {
             return None;
         }
@@ -1372,6 +1395,7 @@ impl Panel {
             PanelKind::Wifi => self.build_wifi(),
             PanelKind::Control => self.build_control(),
             PanelKind::Calendar => self.build_calendar(),
+            PanelKind::Notifications => self.build_notifications(g),
         };
         self.wifi_overlay(w, h);
         self.built_view = (kind == PanelKind::Control).then_some(self.view);
@@ -1406,10 +1430,15 @@ impl Panel {
         self.ensure_fonts(g);
         let mut els = std::mem::take(&mut self.els);
         for e in els.iter_mut() {
-            if let El::Text { r, t, f, a, lay, .. } = e {
+            if let El::Text { r, t, f, a, lay, wrap, .. } = e {
                 if let Some(fmt) = self.font(*f, *a) {
                     let w: Vec<u16> = t.encode_utf16().collect();
                     *lay = unsafe { g.dw.CreateTextLayout(&w, fmt, (r.right - r.left).max(0.0), (r.bottom - r.top).max(0.0)) }.ok();
+                    if let (true, Some(l)) = (*wrap, lay.as_ref()) {
+                        unsafe {
+                            let _ = l.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP);
+                        }
+                    }
                 }
             }
         }
@@ -1424,6 +1453,7 @@ impl Panel {
             El::Circle { r, .. } => Some((r.bottom - r.top) * 0.46),
             El::Slider { r, .. } => Some((r.bottom - r.top) * 0.56),
             El::Art(r) => Some((r.bottom - r.top) * 0.42),
+            El::Icon { r, .. } => Some(crate::ui::panel::notifications::icon_glyph_size(r)),
             El::Wifi(w) => w.glyph_size(),
             _ => None,
         };
@@ -1441,7 +1471,7 @@ impl Panel {
     }
 
     fn text(&mut self, r: D2D_RECT_F, t: impl Into<String>, f: Font, dim: bool, a: Align) {
-        self.els.push(El::Text { r, t: t.into(), f, dim, a, lay: None });
+        self.els.push(El::Text { r, t: t.into(), f, dim, a, lay: None, wrap: false });
     }
 
     fn glyph(&mut self, r: D2D_RECT_F, ch: char, size: f32, dim: bool) {

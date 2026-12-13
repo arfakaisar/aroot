@@ -54,6 +54,7 @@ mod bar_glue;
 mod blank;
 mod commands;
 mod desk_glue;
+mod desktop_glue;
 #[cfg(aroot_dev)]
 mod dev;
 mod dispatch;
@@ -64,12 +65,18 @@ mod flyouts;
 mod game_mode;
 mod genie_glue;
 mod hooks;
+pub(crate) mod msgstats;
 mod menus;
+mod notify_glue;
+pub use notify_glue::NOTIFY_TAKEOVER;
 mod settings_glue;
+mod shell_glue;
 mod smart_dock;
+mod switcher_glue;
 mod tray_glue;
 mod unibody;
 mod view;
+mod winstyle_glue;
 
 #[cfg(aroot_dev)]
 pub use dev::render_menus;
@@ -98,8 +105,6 @@ const ROLE_PREVIEW_FG: isize = 11;
 const ROLE_SUBMENU_BG: isize = 13;
 /// The Settings window (a normal, activatable top-level window).
 pub const ROLE_SETTINGS: isize = 15;
-const ROLE_STRIP_BG: isize = 16;
-const ROLE_STRIP_FG: isize = 17;
 const ROLE_SUBMENU_FG: isize = 14;
 /// The menu bar's travel copy and its hidden owner (see `Bar::travel_hwnd`).
 const ROLE_BAR_TRAVEL: isize = 18;
@@ -115,6 +120,8 @@ const WM_APP_APPBAR: u32 = WM_APP + 3;
 const WM_APP_NET: u32 = WM_APP + 4;
 /// An interface, route or address changed: the link to the internet is read again.
 const WM_APP_NETIF: u32 = WM_APP + 15;
+/// The game window own fullscreen detection watches was hidden or cloaked (`hooks.rs`).
+const WM_APP_FULLSCREEN: u32 = WM_APP + 150;
 const WM_APP_FLYOUT: u32 = WM_APP + 5;
 /// The foreground window moved/resized (coalesced: at most one in the queue).
 const WM_APP_LOCATION: u32 = WM_APP + 6;
@@ -218,6 +225,8 @@ const CMD_TRAY_SETTINGS: u32 = 42;
 const CMD_TRAY_MENU: u32 = 43;
 const CMD_DOCK_SETTINGS: u32 = 204;
 const CMD_ADD_GAME: u32 = 230;
+/// A choice in a System Settings pop-up button (data = its index).
+const CMD_SETTINGS_PICK: u32 = 233;
 const CMD_STACK_OPEN: u32 = 231;
 const CMD_STACK_FOLDER: u32 = 232;
 const CMD_RECENT: u32 = 120;
@@ -251,6 +260,8 @@ const CMD_TOGGLE_GENIE: u32 = 218;
 const CMD_TOGGLE_PREVIEWS: u32 = 219;
 const CMD_SCALE_EFFECT: u32 = 220;
 const CMD_SHAPE_ORIGINAL: u32 = 221;
+/// Window > Mission Control (ui/mission).
+const CMD_MISSION: u32 = 245;
 const CMD_WIN_BASE: u32 = 1000;
 
 /// Work that came in during game mode, done once when it ends (nothing runs while it lasts).
@@ -395,10 +406,6 @@ pub struct App {
     dock: Dock,
     bar: Option<Bar>,
     menu: Menu,
-    /// The tray overflow strip under the menu bar.
-    strip: crate::ui::traystrip::TrayStrip,
-    /// What the open strip draws (see `refresh_strip`).
-    strip_sig: tray_glue::StripSig,
     /// Last click on a tray icon in the menu bar (a second one soon after = double click).
     bar_tray_click: Option<(u64, Instant)>,
     /// Recent Items shown by the last logo menu (menu data indexes into it).
@@ -451,6 +458,8 @@ pub struct App {
     cfg_dirty: bool,
     /// The last step of a Settings slider drag, applied on the next frame (at most once a frame).
     pending_setting: Option<crate::ui::settings::Act>,
+    /// The Settings pop-up button whose menu is open (its pick is `act.with_index(k)`).
+    settings_popup: Option<crate::ui::settings::Act>,
     /// The menu bar extras (status items, extension) must be read again from the workflow.
     extras_dirty: bool,
     last_fg: HWND,
@@ -611,9 +620,6 @@ impl App {
         let sub_host = glass(ROLE_SUBMENU_BG)?;
         let sub_fg = create(WS_EX_LAYERED, Some(sub_host.hwnd), ROLE_SUBMENU_FG, false)?;
         let menu = Menu::new(Popup::new(&gfx, menu_host, menu_fg)?, Popup::new(&gfx, sub_host, sub_fg)?);
-        let strip_host = glass(ROLE_STRIP_BG)?;
-        let strip_fg = create(WS_EX_LAYERED, Some(strip_host.hwnd), ROLE_STRIP_FG, false)?;
-        let strip = crate::ui::traystrip::TrayStrip::new(&gfx, strip_host, strip_fg)?;
 
         let panel_host = glass(ROLE_PANEL_BG)?;
         let panel_fg = create(WS_EX_LAYERED, Some(panel_host.hwnd), ROLE_PANEL_FG, true)?;
@@ -669,8 +675,6 @@ impl App {
             dock,
             bar,
             menu,
-            strip,
-            strip_sig: Default::default(),
             bar_tray_click: None,
             recent: Vec::new(),
             settings: None,
@@ -701,6 +705,7 @@ impl App {
             pend: Pending::default(),
             cfg_dirty: false,
             pending_setting: None,
+            settings_popup: None,
             extras_dirty: true,
             last_fg: HWND::default(),
             pending_keys: Vec::new(),
@@ -746,6 +751,10 @@ impl App {
         app.sync_folders();
         app.layout_all();
         app.update_wallpaper_tone();
+        // Window style (ADR-021): undo what a session that ended without cleaning up left on
+        // other apps' windows; the rescan below styles them again if the setting is on.
+        let cfg = &app.cfg;
+        crate::system::winstyle::recover(&|n| cfg.protect(n));
         app.rescan();
 
         let _ = RegisterShellHookWindow(dock_fg);
@@ -803,10 +812,14 @@ impl App {
         if !app.game_mode {
             app.show_all(true);
         }
+        // Notifications: balloons, banner place, today's dates (after game mode was decided).
+        app.notify_start();
         app.dock.start_intro();
         app.update_dock_visibility();
         app.start_anim();
         app.render_all();
+        // Shell mode (ADR-022): ready signal, crash counter, login items, work area.
+        app.shell_ready();
         Ok(app)
     }
 
@@ -874,17 +887,21 @@ impl App {
         self.register_hotkeys(false);
         self.close_settings();
         crate::system::tray::stop();
+        crate::system::toasts::stop();
         shell::restore_min_animation();
         self.preview.hide();
         self.menu.hide_now();
-        self.strip.hide();
         self.panel.hide();
         if let Some(b) = &self.bar {
             shell::appbar_remove(b.fg);
         }
         shell::appbar_remove(self.dock.bg);
         shell::restore_taskbar();
+        self.shell_cleanup();
+        // Other apps' windows as they were before Window style (ADR-021).
+        crate::system::winstyle::revert_all();
         self.show_all(false);
+        crate::ui::desktop::close();
     }
 }
 
@@ -954,10 +971,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if role == ROLE_GENIE && msg == WM_NCHITTEST {
         return LRESULT(HTTRANSPARENT as isize);
     }
-    // Menus, panels and the tray strip hang under the menu bar; their shadow margin reaches over
+    // Menus and panels hang under the menu bar; their shadow margin reaches over
     // it. Over the bar they let the mouse through to it (same thread), so sliding to (or clicking)
     // the next title works everywhere along the bar, not only beside the open menu.
-    if msg == WM_NCHITTEST && matches!(role, ROLE_MENU_FG | ROLE_SUBMENU_FG | ROLE_PANEL_FG | ROLE_STRIP_FG) {
+    if msg == WM_NCHITTEST && matches!(role, ROLE_MENU_FG | ROLE_SUBMENU_FG | ROLE_PANEL_FG) {
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         if crate::ui::bar::over_bar(x, y) {
             return LRESULT(HTTRANSPARENT as isize);
@@ -1002,6 +1019,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         Outcome::NotReady => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// Whether game mode is on (everything hidden, no work); readable from any thread.
+#[cfg_attr(not(aroot_local), allow(dead_code))] // read by local extensions
+pub fn game_mode() -> bool {
+    hooks::GAME.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn run() {
@@ -1103,6 +1126,7 @@ pub fn run() {
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     break;
                 }
+                msgstats::note(&msg);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

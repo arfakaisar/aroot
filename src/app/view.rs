@@ -23,8 +23,6 @@ impl App {
             self.menu.root.fg,
             self.menu.sub.bg,
             self.menu.sub.fg,
-            self.strip.bg,
-            self.strip.fg,
             self.panel.bg,
             self.panel.fg,
             self.genie.hwnd,
@@ -41,7 +39,11 @@ impl App {
             || self.is_cover(h)
             || crate::ui::desk::owns(h)
             || crate::ui::spotlight::owns(h)
+            || crate::ui::mission::owns(h)
+            || crate::ui::switcher::owns(h)
             || crate::ui::dialog::owns(h)
+            || crate::ui::notify::owns(h)
+            || crate::ui::desktop::owns(h)
     }
 
     pub(super) fn register_appbars(&self) {
@@ -62,6 +64,8 @@ impl App {
         // and the dock slides over or away instead.
         let reserve = if self.cfg.dock_mode == DockMode::Always { self.dock.geo.reserve() } else { 0 };
         shell::appbar_set(self.dock.bg, false, self.mon, reserve);
+        // Shell mode: no AppBar host sets the work area (ADR-022).
+        self.shell_work_area();
     }
 
     pub(super) fn layout_all(&mut self) {
@@ -94,9 +98,15 @@ impl App {
         self.set_appbar_positions();
         // Desktop widgets: on the monitors as they are now, under the bar.
         self.desk_sync();
+        // Shell mode: the desktop under them.
+        self.desktop_sync();
+        // Notification banners: top right, under the bar.
+        self.notify_layout();
     }
 
     pub(super) fn update_wallpaper_tone(&mut self) {
+        // The desktop widgets take the wallpaper's colour too (decoded only if it changed).
+        crate::ui::desk::wallpaper();
         let dark = self.pal.dark;
         let Some(b) = &mut self.bar else { return };
         if b.glass {
@@ -127,6 +137,7 @@ impl App {
             return;
         }
         crate::ui::desk::show(show);
+        crate::ui::desktop::show(show);
         self.show_edges(show);
         for h in self.shell_windows() {
             // The dock's glass stays hidden while the dock itself is (smart / auto-hide), the
@@ -196,6 +207,7 @@ impl App {
                 self.start_anim();
             }
         }
+        self.shell_tray_rects();
     }
 
     pub(super) fn render_all(&mut self) {
@@ -224,7 +236,7 @@ impl App {
         if let Some(MenuEvent::Pick { cmd, data, secondary }) = picked {
             self.finish_pick(cmd, data, secondary);
         }
-        let fading = self.menu.animating() | self.panel.fade_step(&self.gfx, &self.pal) | self.preview.fade_step() | self.strip.fade_step();
+        let fading = self.menu.animating() | self.panel.fade_step(&self.gfx, &self.pal) | self.preview.fade_step();
         // Menu bar: the highlight capsule gliding / fading, titles fading in.
         let bar_moving = self.bar.as_mut().is_some_and(|b| b.tick());
         if bar_moving {
@@ -269,9 +281,12 @@ impl App {
         if !genie {
             self.recheck_deferred_fullscreen();
         }
+        let mission = self.mission_frame();
+        // Notification banners sliding in, out or back after a swipe.
+        let mission = crate::ui::notify::frame() | mission;
         // The genie paces itself to the display (vsync) instead of the frame timer.
         VSYNC.with(|v| v.set(genie));
-        moving || fading || genie
+        moving || fading || genie || mission
     }
 
     /// Liquid Glass off and, when `liquid_glass` is on (and no game runs), on again (after a
@@ -314,12 +329,14 @@ impl App {
             b.host.recover(bd);
         }
         self.menu.recover(bd);
-        self.strip.host.recover(bd);
         self.panel.host.recover(bd);
         self.preview.host.recover(bd);
         crate::ui::spotlight::recover(bd);
+        crate::ui::mission::hide_now();
+        crate::ui::switcher::hide_now();
         crate::ui::dialog::recover(bd);
         crate::ui::desk::recover(bd);
+        crate::ui::notify::recover(bd);
         self.genie.recover_glass(bd);
         let on = self.lens_wanted();
         self.dock.lens.set_enabled(on)
@@ -366,13 +383,14 @@ impl App {
             b.host.set_dark(dark);
         }
         self.menu.set_dark(dark);
-        self.strip.host.set_dark(dark);
         self.panel.host.set_dark(dark);
         self.preview.host.set_dark(dark);
         self.genie.set_glass_dark(dark);
         crate::ui::spotlight::set_palette(&self.pal);
         crate::ui::dialog::set_palette(&self.pal);
         crate::ui::desk::set_palette(&self.pal);
+        crate::ui::desktop::set_palette(&self.pal);
+        self.notify_palette();
         let on = self.lens_wanted();
         self.dock.lens.set_enabled(on)
     }
@@ -387,11 +405,13 @@ impl App {
         self.ui_hidden = true;
         self.close_menu(false);
         self.close_panel(false);
-        self.close_strip();
+        self.fold_tray(true);
         self.close_preview();
         self.kill(TIMER_PREVIEW);
         self.preview_wait = None;
         crate::ui::spotlight::hide_now();
+        crate::ui::mission::hide_now();
+        crate::ui::switcher::hide_now();
         self.show_all(false);
         unsafe {
             let _ = ShowWindow(self.dock.bg, SW_HIDE);

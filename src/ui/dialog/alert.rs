@@ -1,4 +1,6 @@
-//! The Shut Down / Restart / Log Out alert with its 60 s countdown.
+//! The Shut Down / Restart / Log Out alert with its 60 s countdown, and the two shell-mode
+//! alerts (ADR-022) that wait for an answer instead: sign out to switch the shell, and restart
+//! with File Explorer; and "Sign out to finish" after "Take over Windows" changed (ADR-023).
 
 use super::*;
 
@@ -8,6 +10,12 @@ pub enum Exit {
     Restart,
     ShutDown,
     LogOut,
+    /// The shell setting changed: sign out now (it applies at the next sign-in) or later.
+    ShellSignOut,
+    /// Shell mode: back to File Explorer for this session (and the next sign-ins).
+    ToExplorer,
+    /// "Take over Windows" changed: Explorer applies it when it starts again (sign out now or later).
+    TakeoverSignOut,
 }
 
 impl Exit {
@@ -24,7 +32,7 @@ impl Exit {
         match self {
             Exit::Restart => EWX_REBOOT,
             Exit::ShutDown => EWX_SHUTDOWN | EWX_POWEROFF,
-            Exit::LogOut => EWX_LOGOFF,
+            Exit::LogOut | Exit::ShellSignOut | Exit::ToExplorer | Exit::TakeoverSignOut => EWX_LOGOFF,
         }
     }
     pub(super) fn code(self) -> usize {
@@ -32,6 +40,20 @@ impl Exit {
             Exit::Restart => DLG_RESTART,
             Exit::ShutDown => DLG_SHUT_DOWN,
             Exit::LogOut => DLG_LOG_OUT,
+            Exit::ShellSignOut => DLG_SHELL_SIGN_OUT,
+            Exit::ToExplorer => DLG_TO_EXPLORER,
+            Exit::TakeoverSignOut => DLG_TAKEOVER_SIGN_OUT,
+        }
+    }
+    /// The 60 s countdown that runs the action by itself (not for the shell-mode alerts).
+    pub(super) fn countdown(self) -> bool {
+        matches!(self, Exit::Restart | Exit::ShutDown | Exit::LogOut)
+    }
+    /// The left button.
+    pub(super) fn cancel(self) -> &'static str {
+        match self {
+            Exit::ShellSignOut | Exit::TakeoverSignOut => "Later",
+            _ => "Cancel",
         }
     }
     pub(super) fn question(self) -> &'static str {
@@ -39,6 +61,9 @@ impl Exit {
             Exit::Restart => "Are you sure you want to restart your computer now?",
             Exit::ShutDown => "Are you sure you want to shut down your computer now?",
             Exit::LogOut => "Are you sure you want to quit all apps and log out now?",
+            Exit::ShellSignOut => "Sign out now to switch the Windows shell?",
+            Exit::ToExplorer => "Restart with File Explorer as the Windows shell?",
+            Exit::TakeoverSignOut => "Sign out to finish",
         }
     }
     pub(super) fn verb(self) -> &'static str {
@@ -46,6 +71,9 @@ impl Exit {
             Exit::Restart => "Restart",
             Exit::ShutDown => "Shut Down",
             Exit::LogOut => "Log Out",
+            Exit::ShellSignOut => "Sign Out Now",
+            Exit::ToExplorer => "Restart",
+            Exit::TakeoverSignOut => "Sign Out",
         }
     }
     pub(super) fn info(self, secs: u64) -> String {
@@ -54,6 +82,9 @@ impl Exit {
             Exit::Restart => format!("If you do nothing, the computer will restart automatically in {t}."),
             Exit::ShutDown => format!("If you do nothing, the computer will shut down automatically in {t}."),
             Exit::LogOut => format!("If you do nothing, you will be logged out automatically in {t}."),
+            Exit::ShellSignOut => "The change takes effect the next time you sign in. Save your work first.".into(),
+            Exit::ToExplorer => "Aroot keeps running beside File Explorer. Turn shell mode on again in Aroot Settings.".into(),
+            Exit::TakeoverSignOut => "Windows hands its keyboard shortcuts over the next time you sign in. Save your work first.".into(),
         }
     }
     /// Segoe Fluent Icons: PowerButton, UpdateRestore, SignOut-like person.
@@ -61,7 +92,8 @@ impl Exit {
         match self {
             Exit::Restart => '\u{E777}',
             Exit::ShutDown => '\u{E7E8}',
-            Exit::LogOut => '\u{E748}',
+            Exit::LogOut | Exit::ShellSignOut | Exit::TakeoverSignOut => '\u{E748}',
+            Exit::ToExplorer => '\u{E777}',
         }
     }
 }
@@ -119,12 +151,15 @@ impl Dlg {
         // Alert material: regular glass, a little thicker than a menu (bigger surface).
         let tint = if self.pal.dark { col(0.17, 0.17, 0.18, 0.80) } else { col(0.965, 0.965, 0.97, 0.82) };
         draw_glass(&self.gfx, rt, r, radius, s, &self.pal, tint, false);
-        self.draw_card(rt, brush, &c, 0.0, 0.0, exit.verb(), CardIcon::Glyph(exit.glyph()), hits, (0, 1));
+        self.draw_card(rt, brush, &c, 0.0, 0.0, (exit.cancel(), exit.verb()), CardIcon::Glyph(exit.glyph()), hits, (0, 1));
     }
 
     /// Next countdown tick when the shown number changes.
     pub(super) fn arm_countdown(&self) {
-        if let Body::Alert { deadline, .. } = &self.body {
+        if let Body::Alert { deadline, exit, .. } = &self.body {
+            if !exit.countdown() {
+                return;
+            }
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
             let next = if left == 0 { 1 } else { (left - 1) % 1000 + 1 };
             unsafe {

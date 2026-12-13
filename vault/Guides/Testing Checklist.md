@@ -42,6 +42,10 @@ URIs over simulated keys.
   fade in on arrival; Alt-Tab and Task View don't list an extra Aroot window
 - [ ] Spotlight: magnifier, Ctrl+Space; Ctrl+K actions (Run as Administrator, Show in Explorer, Copy Path), Ctrl+1–4 filters, Windows section (Switch To), `C:` + Tab, `> cmd`, units, clipboard history once turned on; typing, ↑↓, Return opens and the app comes to the front, Ctrl+Return,
       Esc clears then closes, click outside closes, IME; hidden in game mode.
+- [ ] Spotlight (macOS 27 layout): dark field in light mode too, panel 14 DIP below it; the empty field lists the four
+      categories (click / Return picks one, switch is instant); the inline top hit + its icon in the field, Tab takes it;
+      Ctrl+1 grid: arrows in 2D, Return opens, the field jumps up and back in one frame; a contrast theme and Reduce
+      Motion. With an asker (local build): the "Ask …" row, Shift+Return, the card grows from a pill, Esc back.
 - [ ] Control Center: Bluetooth label / right-click opens the device list; connect + disconnect headphones;
       Sound output button switches the output; Focus, Hotspot, Screen Mirroring; Esc goes back, then closes.
 - [ ] App menus: Chrome/Opera, File Explorer (Go menu), Terminal, VS Code, Discord items reach the app;
@@ -158,9 +162,10 @@ URIs over simulated keys.
 - [ ] App menu → About opens the Properties dialog on Details (also for Store apps such as Terminal).
 - [ ] Dock icon menu: windows ✓/◆, Options ▸ Open at Login adds/removes a Startup shortcut, Show All Windows
       opens the preview card, Hide / Alt: Hide Others, Quit.
-- [ ] Tray: ⌄ opens the icon strip; hover shows the name; double-click opens the app (Discord, Steam…),
-      right click shows its menu, Ctrl+click pins it to the bar, "…" = Show in Menu Bar checklist; the strip
-      closes when the app comes to the front or on a click elsewhere; a pinned icon in the bar also double-clicks;
+- [ ] Tray: « lays the hidden icons out in the bar (app menus give way, nothing overlaps), » folds them into the
+      chevron (≈250 ms, no frames afterwards); double-click opens the app (Discord, Steam…), right click shows its
+      menu (the icons stay out under it), Ctrl+click pins it to the bar, right click on the chevron = Show in Menu
+      Bar checklist; they fold when the app comes to the front; a pinned icon in the bar also double-clicks;
       restarting Explorer brings the icons back after ~2 s; maximized windows still stop below the bar.
 - [ ] Settings → General: *Hide the Windows taskbar* off shows the taskbar at once, on hides it again;
       Menu Bar → *Show the menu bar* restarts Aroot.
@@ -262,7 +267,244 @@ URIs over simulated keys.
 - [ ] Menus longer than the screen: first and last row whole at either end; the wheel moves the highlight with the
   rows; a wide submenu on a narrow screen stays on it.
 - [ ] Dock keyboard (Ctrl+Alt+F3, ↑ for the menu, pick an item): the focus ring goes and Ctrl+Alt+F3 works again.
-- [ ] Tray strip: a click on an icon of an app that updates its tooltip every second (a meter) arrives.
+- [ ] Tray overflow: a click on a hidden icon of an app that updates its tooltip every second (a meter) arrives.
 - [ ] Control Center: held Space on Dark Mode switches once; Space on Power Mode does nothing (←/→ choose); the
   Wi‑Fi list scans after the radio is switched on there; a second click on a joining network doesn't restart it.
 - [ ] Transparency effects off: menus and panels keep their whole shadow.
+
+## Shell mode ([[ADR-022 Two shell modes]], experimental, not yet tried)
+Before: save all work, have a second way in (another admin account or a phone to look this up). Nothing here
+changes Windows for good: every step has a way back.
+1. Build and install (`scripts\build.ps1`, `scripts\install.ps1`). Run `aroot --shell-dry` and read
+   `%APPDATA%\aroot\shots\shell-dry.txt`: the startup items marked `run` are the ones Aroot would start; the
+   ones you turned off in Task Manager must say `SKIP`.
+2. Settings › General › Windows shell › *Use Aroot as the Windows shell* on. The alert asks *Sign Out Now* /
+   *Later*. Check `reg query "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell` shows the
+   quoted Aroot path.
+3. Sign out and in. Expect: no taskbar, no Explorer desktop; Aroot's bar and Dock; log line
+   `shell mode: Shell (…)`. Wallpaper is Windows' own until the desktop window lands.
+- [ ] Login items from step 1 started once (Tailscale, vault-sync, …); turned-off ones did not; a restart of
+  Aroot (Reload) does not start them again.
+- [ ] Maximized windows stop under the menu bar (and above the Dock in `dock_mode=always`); after plugging a
+  monitor in or out too.
+- [ ] Tray icons in the bar; an app that pops its menu from its tray icon (Tailscale, Discord) opens it next to
+  the icon, not in a corner.
+- [ ] Win alone (press and release) = Spotlight; Win+Shift+S still takes a screenshot (Snipping Tool); Win+L
+  locks; Win+Space / Win+S = Spotlight; Win+R = Spotlight with `>`; Win+Tab = Mission Control; Win+D hides all
+  windows, again brings them back; Win+E = File Explorer at the user folder (a window, not a second shell); Win+A
+  / Win+N = Control Center; Win+I = Aroot Settings.
+- [ ] Minimized windows don't sit as small title bars at the bottom left.
+- [ ] Apple menu › System Settings… opens Aroot Settings; Microsoft Store greyed out.
+- [ ] A game: hotkeys released (Win+D does nothing in the game), everything hidden, idle CPU 0.000 s / 10 s
+  afterwards.
+- [ ] Apple menu › *Restart with Explorer…* › Restart: taskbar and desktop come back, Aroot is back beside
+  Explorer, the Winlogon value is gone (`reg query` as in step 2 says not found), the next sign-in is normal.
+
+Ways back if anything goes wrong (any one of them):
+- Apple menu › *Restart with Explorer…*, or *Quit Aroot* (Explorer starts after it; the next sign-in is shell
+  mode again until the switch is off).
+- Ctrl+Shift+Esc › Task Manager › *Run new task* › `explorer.exe`, then Settings › General switch off (or the
+  next step).
+- In Task Manager › *Run new task*: `"%LOCALAPPDATA%\Programs\aroot\aroot.exe" --restore-shell` (removes the
+  value, starts Explorer if nothing is the shell).
+- Aroot crashes three times before it is up for a minute: it removes the value itself and starts Explorer.
+- Last resort, from another account or Safe Mode: `reg delete "HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon" /v Shell /f`
+  (in another account load the user's hive first), or run `scripts\uninstall.ps1`.
+
+## Take over Windows ([[ADR-023 One Aroot over a hidden Explorer]], built and unit-tested, not yet tried live)
+Needs two sign-outs and key presses by hand. Save all work first. Way back at any point: `aroot --takeover off` (or
+`--restore-shell`, or `scripts\uninstall.ps1`) and sign out; last resort `reg delete
+"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v DisabledHotkeys /f` if the value was
+missing before (else put back the value in `%APPDATA%\aroot\takeover-backup.json`).
+1. Before: `aroot --takeover-probe | Out-String` (or read `%APPDATA%\aroot\shots\takeover-probe.txt`): expect
+   `take over: off`, and only Win+J, Win+Y, Win+Esc, Alt+Esc and the lone Win key free. Note `reg query
+   "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v DisabledHotkeys` (usually not found).
+2. Turn on: `aroot --takeover on` with Aroot running. Expect the *Sign out to finish* alert (Later / Sign Out, no
+   countdown; Later closes it and nothing happens). `reg query` as above shows `SDANQT` (after your own characters);
+   `takeover-backup.json` exists; config.ini has `takeover=true`; `aroot --takeover status | Out-String` says pending.
+3. Sign Out (from the alert), sign in. The log has `take over: Aroot answers Win+S, Win+D, Win+A, Win+N, Win+Q,
+   Win+T`; `aroot --takeover-probe` says `on` and that the running Aroot holds the letters.
+- [ ] Win+S and Win+Q: Spotlight (again: closes). Windows Search does not open.
+- [ ] Win+D: every window minimized; again: back, the front one in front. Windows' peek does not happen.
+- [ ] Win+A: Aroot's Control Center (Windows' Quick Settings do not open). Win+N: Aroot's Notification Center.
+- [ ] Win+T: focus ring on the Dock; the hidden taskbar does not come up.
+- [ ] Still Windows': Win+E (File Explorer), Win+R (Run), Win+X (menu), Win+I (Settings), Win+1…9, Win+Tab,
+  Win+Ctrl+←/→, Win+←/→ (Snap), Win+Shift+S, Win+V, Win+L, Ctrl+Esc and the lone Win key (Start).
+- [ ] Ctrl+Space, Ctrl+↑, Alt+\` still work (the fallbacks stay).
+- [ ] A game in front: the letters do nothing (Win+D does not minimize the game); after the game they work again.
+- [ ] Restart Explorer from Task Manager: about 2 s later the letters work again (log line once).
+- [ ] Quit Aroot: the letters do nothing (expected, documented); start Aroot: they work again.
+- [ ] Idle CPU 0.000 s / 10 s with the switch on.
+4. Turn off: `aroot --takeover off`. Expect the alert again; `reg query` shows the value as in step 1 (or not
+   found); the backup file is gone; config.ini `takeover=false`; the letters do nothing until the sign-out.
+5. Sign out and in: everything as in step 1 (Win+S opens Windows Search, Win+D peeks, Win+A Quick Settings).
+- [ ] Parts (Win+A / Win+N, 2026-12-13, unit-tested only). With `takeover_quick_settings=true` and, for Win+N,
+  `takeover_notification_center=true` and `notify_takeover=false`: `aroot --takeover on` (or Reload with the switch
+  already on). `reg query "HKCU\Software\Policies\Microsoft\Windows\Explorer"` shows `DisableControlCenter` (and
+  `DisableNotificationCenter`) = 1; `aroot --takeover status | Out-String` lists each part *written, pending sign-out*.
+  Sign out and in: status says *live*; the log has `Aroot answers … Win+A, Win+N`.
+  - [ ] Win+A: Aroot's Control Center; Windows' Quick Settings flyout does not open (also not from the clock area).
+  - [ ] Win+N: Aroot's Notification Center; Windows' notification/calendar flyout does not open.
+  - [ ] With `notify_takeover=true`: the log says the Notification Center part stays off, `DisableNotificationCenter`
+    is gone (or as before) and a test toast from another app (e.g. a browser notification) still arrives as an
+    Aroot banner and in Aroot's Notification Center.
+  - [ ] `aroot --takeover off`: both values gone (or as before), the policy key gone when Aroot made it; after a
+    sign-out Win+A / Win+N open Windows' flyouts again.
+- [ ] Lone Win key (separately, `win_key_spotlight=true`, Reload): log line, Win alone opens Spotlight on release;
+  note whether Start opens too (decides the flag's future, [[One Aroot]]); Win+<letter> combinations don't open
+  Spotlight.
+
+## App switcher (2026-12-13, built and rendered, not yet seen on screen)
+- [ ] Settings › General › App switcher says what the shortcut does (here: "Alt+Tab is in use by Windows: Alt+\`
+  instead"); the log has one line about it; Off frees the chord and Alt+\` reaches the front app again.
+- [ ] Hold Alt, tap \`: after ≈120 ms a glass panel in the middle of the display under the pointer, every running app
+  once (the Dock's grouping), the front app first, the previous one selected with its name under it.
+- [ ] A quick Alt+\` tap switches to the previous app without the panel showing; two quick taps switch back.
+- [ ] While held: \` / Shift+\` / ← → / Home / End move; Esc cancels (the app that was in front keeps the focus);
+  Return or a click picks; the pointer over an icon selects it (only after it moves).
+- [ ] Letting go of Alt on a minimized app brings it back (genie); on an app with several windows they all come
+  forward, the last active on top (like a Dock click).
+- [ ] Q quits the selected app (its icon leaves the row, a save prompt is the app's own), H hides it (faded icon,
+  Window › Show All brings it back); the panel stays open for both.
+- [ ] 14+ apps: icons shrink to fit the display width; light and dark wallpaper; transparency effects off (solid
+  glass); Reduce Motion: no fade; a contrast theme: accent highlight with a border.
+- [ ] Alt+Tab while the panel is open (Alt+\` trigger): Windows' switcher opens and Aroot's closes without
+  switching (no stuck panel).
+- [ ] Game mode: the chord does nothing (Windows' own Alt+\` behaviour), an open panel closes at the game's start,
+  and the chord works again after it; a listed game never shows in the row.
+- [ ] Idle CPU 0.000 s / 10 s after using the switcher (the icon workers sleep, no timer once closed).
+- [ ] Shell mode (when built): Alt+Tab registers with "auto" (log line "Alt+Tab opens the app switcher (Aroot is
+  the shell)"), Tab moves, the key above Tab cycles the selected app's windows.
+
+## Pass of 2026-12-13: own fullscreen detection, notifications (built and tested, not yet seen on screen)
+- [ ] Own fullscreen detection: a browser in F11, a borderless game started windowed then switched to borderless
+  fullscreen: game mode / fullscreen app as before, without waiting for a focus change. A maximized window with a
+  title bar, a snapped window and a frameless maximized app (Discord, Obsidian) never count.
+- [ ] Game fullscreen on monitor 2, click Aroot's dock or the desktop on monitor 1: stays hidden; click an ordinary
+  window on monitor 1: back (as before). Game closed while in the background: Aroot comes back.
+- [ ] Monitor plugged in or out and a scale change while a game runs: game mode stays right (checked 0.5 s after).
+- [ ] `aroot --notify "Build done" "All 131 tests passed" --app make`: a banner slides in at the top right under the
+  bar (light and dark wallpaper), leaves after 5 s; pointer on it keeps it; the close button on hover clears it; a
+  swipe right sends it away but it is still in the Notification Center; three more at once stack, newest on top.
+- [ ] Reduce Motion on: banners and the Notification Center fade instead of sliding.
+- [ ] Banners never take the focus (typing in an editor goes on while one comes in and when it is clicked).
+- [ ] `aroot --panel notifications`: slides in from the right edge; Clear for one app and Clear All; Esc closes;
+  arrows move the focus; the Calendar panel's *Notifications…* row opens it; companion mode shows *Windows
+  Notifications…* at the bottom.
+- [ ] Game mode: `aroot --notify x` while a game runs shows nothing (no window in Spy++/Window Detective, no timer);
+  after the game it is in the Notification Center. Focus on: no banner, listed.
+- [ ] Tray balloons (Settings › General › *Show tray notifications as banners* on, tray host running): an app's
+  balloon appears once as an Aroot banner (Explorer shows no toast for it); a click opens the app's window
+  (`NIN_BALLOONUSERCLICK`); the close button sends `NIN_BALLOONTIMEOUT`; an app taking its balloon back removes it.
+- [ ] A date in the vault that is today: one banner at the first start of the day, none after a restart that day.
+- [ ] Idle CPU still 0.000 s / 10 s with no banner on screen.
+
+## System Settings (2026-12-13, built and rendered, not yet seen on screen)
+Renders: `aroot --settings-render all` and `--settings-render all --dark` (every pane light + dark, sample values).
+- [ ] Opens from the logo menu (System Settings…), the Dock menu (Desktop & Dock), the tray overflow (Control Center)
+      and from any `ms-settings:` link in Aroot (Control Center tiles, the About window) on the matching pane.
+- [ ] Sidebar: hover, selection, wheel scrolls the sidebar under the pointer and the content elsewhere; the selected
+      pane scrolls into view; Trackpad only on a PC with a touchpad.
+- [ ] Search: typing filters the sidebar to panes with matching rows, marks the rows, Return/↓ jumps to the first
+      hit; Esc clears, then closes.
+- [ ] Back button and Backspace return to the previous pane; ↑/↓ step through the sidebar; About / Storage / Login Items / Date & Time come back to
+      General.
+- [ ] Every Aroot setting still works where it moved (Desktop & Dock, Menu Bar, Control Center, Widgets, Appearance,
+      Accessibility, Games, General › Aroot) and is written to `config.ini` once (sliders on release).
+- [ ] Windows values: Wi‑Fi (radio, join with password, Details, Disconnect, Forget), Bluetooth (radio, connect an
+      audio device), Sound (volume, mute, output), Displays (brightness, Night Shift, HDR, Use as), Battery (energy
+      mode), Keyboard (repeat rate/delay), Mouse (speed, scrolling, primary button), Lock Screen (screen saver),
+      Accessibility (animation effects): each matches Windows Settings afterwards.
+- [ ] ↗ rows open the Windows page (not Aroot again); Windows Security opens `windowsdefender:`.
+- [ ] Read-only lists: Login Items, Notifications apps, Privacy & Security health, Storage, Network adapters.
+- [ ] Idle: 0% CPU with the window open and untouched; watchers stop when it closes (and keep running while the
+      Control Center panel still needs them).
+- [ ] Game mode closes System Settings.
+- [ ] General › Windows Integration: "Take over Windows shortcuts" runs the takeover (sign-out alert); "Show all
+      notifications in Aroot" runs the notification takeover (UAC + consent prompts).
+
+## System Settings padlock, VPN, Users & Groups (2026-12-13, built, unit-tested and rendered, not yet run live)
+Each padlock step shows one UAC prompt; try Cancel once per kind (the row says “Not changed…”, nothing changes).
+- [ ] Network › adapter › DNS servers: Manual → type `1.1.1.1, 8.8.8.8` → Apply → UAC → the row shows them and
+      `Get-DnsClientServerAddress` agrees; a bad entry (`1.1.1`) keeps the field open with a note; Automatic → back
+      to the router's DNS. IPv6 address in the list sets the IPv6 servers.
+- [ ] Date & Time: “Set time and date automatically” off/on (W32Time `Type` NoSync/NTP, `w32tm /query /configuration`);
+      Sync Now (spinner “Syncing…”, `w32tm /query /status` shows a new last sync); “Set time zone automatically”
+      off/on (`tzautoupdate` Start 4/3).
+- [ ] Privacy & Security › This PC: Camera / Microphone / Location off → Windows Settings shows the device-wide
+      switch off and an app can't use it; on again.
+- [ ] Mouse › Natural scrolling (only with a HID mouse): on → replug the mouse → the wheel is reversed; off again.
+- [ ] General › Install Updates: spinner “Installing…” for as long as it takes, then “N updates installed” (or
+      “No updates to install”, “· Restart to finish”); the ↗ Software Update row still opens Windows Update.
+- [ ] While one padlock action runs, the other padlock controls are greyed; closing the window meanwhile is fine
+      (the helper finishes on its own).
+- [ ] `aroot.log` has one `admin: …` line per run (verb, exit) and `refused` for a hand-typed bad argument.
+- [ ] VPN (sidebar under Network): with no configuration the empty state + “Add VPN Configuration…” ↗; with one,
+      Connect (saved credentials) → “Connecting…” → Connected; Disconnect; a connect/disconnect from Windows' own
+      flyout updates the pane while it is open (and nothing is watched once it is closed: 0% CPU).
+- [ ] Users & Groups: the signed-in user's name and Admin/Standard, other enabled local users with their role;
+      “Picture and account info”, “Change Password…”, “Add User…” open Windows' pages.
+
+## Notification takeover ([[Notification Takeover]], built and unit-tested, not yet run live)
+Unit-tested: the identity manifest, package writing + signing without the SDK, `ShowBanner` backup/restore on
+`HKCU\Software\Aroot-test` (deleted after), the helper's message format, the config key. Checked by hand on
+this PC: both exes start without the package (`--identity status`, `aroot-notify --status`), the helper without
+identity says so and exits; the package and signature are well-formed (Windows rejected only the trust with the
+certificate in the user's store, 0x800B0109). Live steps (they show UAC and consent prompts, so they are Arfa's):
+- [ ] `scripts\install.ps1`, then `aroot --notify-takeover on` (Aroot running): one UAC prompt (certificate into
+  Local Machine › Trusted People), then Windows' "let Aroot access your notifications" prompt → Allow. Log:
+  `notification takeover on: registered Aroot_…; access allowed; Windows' banners off for N app(s)` and
+  `notification helper: listening`. `aroot --notify-takeover status`: `helper_identity=Aroot_…`, `helper_access=allowed`.
+- [ ] Task Manager › Details: `aroot-notify.exe` shows the package name column `Aroot_…`; **aroot.exe does not**; an
+  app started from the Dock (Notepad) and a game from the Dock show no package either.
+- [ ] Test toast from PowerShell (Windows PowerShell 5.1):
+  `[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] > $null;`
+  `$x=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1); $x.GetElementsByTagName('text')[0].AppendChild($x.CreateTextNode('Hello from a toast')) > $null;`
+  `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x))`
+  → an Aroot banner (PowerShell's icon, the text), no Windows banner from the second toast on (the first toast of an
+  app Windows did not list yet still shows Windows' banner once); it is in Aroot's Notification Center and in
+  Windows' (Win+N).
+- [ ] A real app's toast (Discord, Outlook, Store): title + body right, its icon, light and dark wallpaper.
+- [ ] Click the banner: the app opens (as from Start); the toast is gone from Windows' center too. Close button /
+  Clear / Clear All in Aroot's center: gone from Windows' center. Clearing it in Windows' center: gone from ours.
+- [ ] Game mode (a listed game in front): a toast shows nothing on screen (no Aroot banner, no Windows banner); after
+  the game it is in Aroot's Notification Center. Focus on: no banner, listed.
+- [ ] Idle CPU: aroot.exe and aroot-notify.exe 0.000 s / 10 s with no toast coming in.
+- [ ] Quit Aroot: aroot-notify.exe ends within a second. Start Aroot: it starts again (switch on).
+- [ ] If the helper logs `error: NotificationChanged …`: the event is not delivered to desktop processes on this
+  build; write it down here (there is no polling fallback by design).
+- [ ] `aroot --notify-takeover off`: every app's Windows banner back (Settings › System › Notifications › an app ›
+  *Show notification banners* as before), `notify-backup.json` gone, the helper stopped.
+- [ ] `scripts\uninstall.ps1`: banners restored, `aroot --identity status` → `registered=no`, one UAC prompt takes
+  the certificate out (`certmgr.msc` for the machine: no "Aroot package identity (this PC)" in Trusted People),
+  `%APPDATA%\aroot\identity` gone.
+
+
+## Optimize Windows ([[Windows Tuning]], built and unit-tested, not yet run live)
+Unit tests cover the backup round trip on `HKCU\Software\Aroot-test` (present value, missing value, created key),
+the id validator, the backup text and the catalog (no value in two tweaks, hive matches scope, nothing near games).
+- [ ] `aroot --tune list` / `status` on this PC: states match what Windows Settings shows.
+- [ ] Performance pane: switch `tips` on → `tune-backup.json` has its 12 values (`none` for missing ones); off →
+      `reg query` shows them exactly as before, the backup file gone.
+- [ ] Machine switch (`widgets`): one UAC prompt, the pane greys out, comes back On; sign out → Widgets board gone.
+      Switch off → UAC, `AllowNewsAndInterests` gone and the empty `Dsh` key removed.
+- [ ] Cancel the UAC prompt: nothing written, the pane comes back unchanged.
+- [ ] Insider PC: `telemetry`/`diagtrack` rows greyed with the Insider note; `--tune apply telemetry` refused.
+- [ ] Restore Windows Defaults with user + machine tweaks on: user ones at once, then one UAC for the rest.
+- [ ] `scripts\uninstall.ps1` with a machine tweak saved: one extra UAC, backup gone (or warned and kept).
+- [ ] `gamedvr` on, then a listed game: no change in game behaviour; Game Bar capture says it is off.
+- [ ] Login Items: switch a HKCU item off → Task Manager › Startup apps shows it Disabled; on again → Enabled.
+- [ ] Idle CPU stays 0% with the Performance pane closed (nothing polls).
+
+## Idle CPU hunts (tools)
+- `AROOT_MSGSTATS=1`: every 10 s the log lists the messages the UI thread woke for at rest (window class, message,
+  timer id) and the WinEvent callback counts. `AROOT_DEBUG=1` adds `liquid stats` (capture frames, renders, last
+  dirty rect). `AROOT_PROF=1` times animation frames.
+- Measure idle only with nothing moving on screen: a busy terminal or a video makes DWM report changes, and the
+  glass samples them (2026-12-13: Windows Terminal with a running spinner → full-screen dirty rects at ~23 fps →
+  ~0.4 s CPU / 10 s, the same on the v1.0 build and today's).
+- [ ] Full-screen dirty fingerprint: with that spinner running (and nothing moving under the glass), the
+  `liquid stats` line shows `N full-screen dirty` close to the frame count, `renders` near 0 and the rest as
+  `unchanged skipped`; within ~2 s the frame count drops to the slow rate (~20 frames / 5 s) and aroot's CPU is well
+  under 0.1 s / 10 s. Then drag a window, or scroll a page, under the dock or menu bar: the glass follows it
+  (first change within one slow frame, ≤ 250 ms, then every frame at full rate; `renders` rises again), and the slow rate returns ~1.5 s after it stops.

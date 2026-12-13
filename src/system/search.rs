@@ -171,6 +171,8 @@ pub enum Act {
     Clip(String),
     /// Run a command line in a terminal (`> …`).
     Shell(String),
+    /// Hand the text to the extension's asker (`features::ext::Asker`; Spotlight adds this row).
+    Ask(String),
 }
 
 #[derive(Clone, Debug)]
@@ -1280,7 +1282,9 @@ fn assemble(q: &str, filter: Filter, mut p: Pieces, cat: &Catalog) -> Vec<Sectio
         Kind::Clipboard,
     ];
     for k in order {
-        let v: Vec<Hit> = hits.iter().filter(|h| h.kind == k).take(k.cap(filtered)).cloned().collect();
+        // The Applications grid shows every app.
+        let cap = if filter == Filter::Apps && k == Kind::App { 2000 } else { k.cap(filtered) };
+        let v: Vec<Hit> = hits.iter().filter(|h| h.kind == k).take(cap).cloned().collect();
         if !v.is_empty() {
             sections.push(Section { title: k.group().into(), hits: v });
         }

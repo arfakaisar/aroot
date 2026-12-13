@@ -165,6 +165,14 @@ pub(super) fn run_out(hwnd: HWND, out: Out) {
     match out {
         Out::None => {}
         Out::Close => close(hwnd),
+        Out::Exit(Exit::ToExplorer) => {
+            close(hwnd);
+            log("Restart with Explorer confirmed");
+            let h = crate::app::ctrl_hwnd();
+            unsafe {
+                let _ = PostMessageW(Some(h), crate::shell::WM_APP_SHELL, WPARAM(crate::shell::OP_TO_EXPLORER), LPARAM(0));
+            }
+        }
         Out::Exit(e) => {
             close(hwnd);
             log(&format!("{} confirmed", e.verb()));
@@ -318,7 +326,7 @@ impl Dlg {
         rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, radius), brush);
         brush.SetColor(&if self.pal.hc { self.pal.text } else if self.pal.dark { col(1.0, 1.0, 1.0, 0.13) } else { col(0.0, 0.0, 0.0, 0.08) });
         rt.DrawRoundedRectangle(&rr(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, radius - 0.5), brush, 1.0, None);
-        self.draw_card(rt, brush, &c, ox, oy, "Force Quit", CardIcon::App(row.icon.clone()), hits, (10, 11));
+        self.draw_card(rt, brush, &c, ox, oy, ("Cancel", "Force Quit"), CardIcon::App(row.icon.clone()), hits, (10, 11));
     }
 
     pub(super) fn force_quit_selected(&mut self) {

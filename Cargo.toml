@@ -5,6 +5,14 @@ edition = "2021"
 description = "Aroot: a macOS-style Liquid Glass dock + menu bar for Windows 11: lightweight, no injection, game- and anti-cheat-safe"
 license = "MIT"
 
+# The identity package's background task (Windows loads it in the package's own host).
+[lib]
+name = "aroot_bgtask"
+path = "src/bgtask.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
 [dependencies]
 windows-numerics = "0.3"
 windows-core = "0.62"
@@ -15,6 +23,7 @@ windows-future = "0.3"
 version = "0.62"
 features = [
     "ApplicationModel",
+    "ApplicationModel_Background",
     "ApplicationModel_DataTransfer",
     "Foundation",
     "Foundation_Collections",
@@ -30,6 +39,7 @@ features = [
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Devices_Radios",
+    "Management_Deployment",
     "Media_Control",
     "Networking",
     "Networking_Connectivity",
@@ -40,11 +50,14 @@ features = [
     "UI",
     "UI_Composition",
     "UI_Composition_Desktop",
+    "UI_Notifications",
+    "UI_Notifications_Management",
     "UI_Shell",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
@@ -73,8 +86,11 @@ features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
+    "Win32_Security_Cryptography",
     "Win32_Storage_Packaging_Appx",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_NetworkManagement_Rras",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
@@ -85,9 +101,12 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
+    "Win32_System_Time",
+    "Win32_System_UpdateAgent",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",

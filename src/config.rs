@@ -25,9 +25,99 @@ pub enum DockMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
+    /// "Multicolour": the Windows accent, macOS blue while Windows still has its factory blue.
     Auto,
     System,
     Blue,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Graphite,
+}
+
+impl Accent {
+    /// The Appearance swatches in order (macOS: Multicolour, then the colours).
+    pub const SWATCHES: [Accent; 9] =
+        [Accent::Auto, Accent::Blue, Accent::Purple, Accent::Pink, Accent::Red, Accent::Orange, Accent::Yellow, Accent::Green, Accent::Graphite];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Accent::Auto => "auto",
+            Accent::System => "system",
+            Accent::Blue => "blue",
+            Accent::Purple => "purple",
+            Accent::Pink => "pink",
+            Accent::Red => "red",
+            Accent::Orange => "orange",
+            Accent::Yellow => "yellow",
+            Accent::Green => "green",
+            Accent::Graphite => "graphite",
+        }
+    }
+
+    pub fn parse(v: &str) -> Accent {
+        let v = v.to_ascii_lowercase();
+        [Accent::System, Accent::Blue, Accent::Purple, Accent::Pink, Accent::Red, Accent::Orange, Accent::Yellow, Accent::Green, Accent::Graphite]
+            .into_iter()
+            .find(|a| a.name() == v)
+            .unwrap_or(Accent::Auto)
+    }
+}
+
+/// Settings > Appearance > macOS look: what Apply sets Windows' own appearance to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookTheme {
+    Keep,
+    Light,
+    Dark,
+}
+
+/// Settings > Appearance > Windows (ADR-021): the edge drawn around other apps' windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WinBorder {
+    /// A thin neutral line like a macOS window edge (light and dark variants).
+    Hairline,
+    /// No border line at all.
+    None,
+    /// Windows' own border (not touched).
+    Default,
+}
+
+impl WinBorder {
+    pub const ALL: [WinBorder; 3] = [WinBorder::Hairline, WinBorder::None, WinBorder::Default];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            WinBorder::Hairline => "hairline",
+            WinBorder::None => "none",
+            WinBorder::Default => "default",
+        }
+    }
+}
+
+/// Settings > Appearance > Windows (ADR-021): the system backdrop asked for behind other apps'
+/// windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WinBackdrop {
+    /// Not touched.
+    Off,
+    Mica,
+    Acrylic,
+}
+
+impl WinBackdrop {
+    pub const ALL: [WinBackdrop; 3] = [WinBackdrop::Off, WinBackdrop::Mica, WinBackdrop::Acrylic];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            WinBackdrop::Off => "off",
+            WinBackdrop::Mica => "mica",
+            WinBackdrop::Acrylic => "acrylic",
+        }
+    }
 }
 
 /// auto / on / off.
@@ -62,6 +152,14 @@ impl DeskKind {
         }
     }
 
+    /// The sizes it comes in (macOS: Batteries and Calendar also come in medium).
+    pub fn sizes(self) -> &'static [DeskSize] {
+        match self {
+            DeskKind::Calendar | DeskKind::Batteries => &[DeskSize::Small, DeskSize::Medium],
+            DeskKind::Clock | DeskKind::Month => &[DeskSize::Small],
+        }
+    }
+
     /// The name people see (menus, Settings).
     pub fn title(self) -> &'static str {
         match self {
@@ -73,31 +171,95 @@ impl DeskKind {
     }
 }
 
-/// One widget on the desktop: its kind and its grid cell. `mon` 0 = the primary monitor;
-/// columns count from the right edge, rows from the top (under the menu bar), like macOS
-/// fills the desktop.
+/// A widget's size: small (one cell) or medium (two cells side by side, 2:1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DeskSize {
+    #[default]
+    Small,
+    Medium,
+}
+
+impl DeskSize {
+    /// Grid cells it spans across.
+    pub fn span(self) -> i32 {
+        match self {
+            DeskSize::Small => 1,
+            DeskSize::Medium => 2,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            DeskSize::Small => "Small",
+            DeskSize::Medium => "Medium",
+        }
+    }
+}
+
+/// How the desktop widgets look while the desktop is in front (macOS 27 "Icon & widget style").
+/// Behind an app every style dims to the wallpaper-tinted look.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WidgetStyle {
+    /// Full colour on a light plate (a dark one in Dark mode).
+    Default,
+    /// The dark plate, in Light mode too.
+    Dark,
+    /// See-through glass, white content.
+    Clear,
+    /// A plate in the wallpaper's colour, content tinted to match.
+    Tinted,
+}
+
+impl WidgetStyle {
+    pub const ALL: [WidgetStyle; 4] = [WidgetStyle::Default, WidgetStyle::Dark, WidgetStyle::Clear, WidgetStyle::Tinted];
+
+    /// The name in config.ini.
+    pub fn key(self) -> &'static str {
+        match self {
+            WidgetStyle::Default => "default",
+            WidgetStyle::Dark => "dark",
+            WidgetStyle::Clear => "clear",
+            WidgetStyle::Tinted => "tinted",
+        }
+    }
+}
+
+/// One widget on the desktop: its kind, its grid cell and its size. `mon` 0 = the primary
+/// monitor; columns count from the right edge, rows from the top (under the menu bar), like
+/// macOS fills the desktop. A medium widget's cell is its right-hand one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DeskItem {
     pub kind: DeskKind,
     pub mon: u8,
     pub col: u16,
     pub row: u16,
+    pub size: DeskSize,
 }
 
 impl DeskItem {
-    /// "clock,0,0,1": kind, monitor, column, row (missing numbers = 0).
+    /// "clock,0,0,1" or "batteries,0,0,2,medium": kind, monitor, column, row (missing numbers
+    /// = 0), then the size if it is not small (one the kind does not come in = small).
     fn parse(v: &str) -> Option<DeskItem> {
         let mut parts = v.split(',').map(str::trim);
         let name = parts.next()?.to_ascii_lowercase();
         let kind = DeskKind::ALL.into_iter().find(|k| k.key() == name)?;
         let mut n = || parts.next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0).min(63);
-        Some(DeskItem { kind, mon: n() as u8, col: n(), row: n() })
+        let (mon, col, row) = (n() as u8, n(), n());
+        let medium = parts.next().is_some_and(|p| p.eq_ignore_ascii_case("medium"));
+        let size = if medium && kind.sizes().contains(&DeskSize::Medium) { DeskSize::Medium } else { DeskSize::Small };
+        Some(DeskItem { kind, mon, col, row, size })
+    }
+
+    /// The config.ini value (`parse` reads it back).
+    fn render(&self) -> String {
+        let size = if self.size == DeskSize::Medium { ",medium" } else { "" };
+        format!("{},{},{},{}{size}", self.kind.key(), self.mon, self.col, self.row)
     }
 }
 
 /// Clock, Calendar and Batteries in a column at the top right of the primary monitor.
 pub fn default_widgets() -> Vec<DeskItem> {
-    [DeskKind::Clock, DeskKind::Calendar, DeskKind::Batteries].into_iter().enumerate().map(|(i, kind)| DeskItem { kind, mon: 0, col: 0, row: i as u16 }).collect()
+    [DeskKind::Clock, DeskKind::Calendar, DeskKind::Batteries].into_iter().enumerate().map(|(i, kind)| DeskItem { kind, mon: 0, col: 0, row: i as u16, size: DeskSize::Small }).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +293,9 @@ pub struct Config {
     /// Widgets on the desktop (macOS desktop widgets, small size), and which ones where.
     pub widgets: bool,
     pub widget_items: Vec<DeskItem>,
+    pub widget_style: WidgetStyle,
+    /// Shell mode: the Desktop folders' items on Aroot's desktop (Settings > Widgets).
+    pub desktop_icons: bool,
     /// 0.0 = ultra clear, 1.0 = fully tinted (like the macOS Liquid Glass slider).
     pub glass_tint: f32,
     pub theme: Theme,
@@ -139,12 +304,45 @@ pub struct Config {
     pub accent: Accent,
     /// Reduce Motion (HIG): `auto` follows Windows "Animation effects", `on`/`off` force it.
     pub reduce_motion: Tri,
+    /// macOS look (ADR-020), used only when Apply is pressed: Windows' light/dark, the accent,
+    /// Aroot's pointers and wallpaper.
+    pub look_theme: LookTheme,
+    pub look_accent: bool,
+    pub look_cursors: bool,
+    pub look_wallpaper: bool,
+    /// Window style (ADR-021): other apps' windows get macOS-like corners, title bars, border
+    /// and backdrop through DWM attributes. Off by default.
+    pub window_style: bool,
+    pub window_corners: bool,
+    /// Title bars follow Windows' app mode: neutral light, or dark (never the accent).
+    pub window_titlebars: bool,
+    pub window_border: WinBorder,
+    pub window_backdrop: WinBackdrop,
     pub eco_mode: bool,
     pub battery_percent: bool,
     pub max_fps: u32,
     pub logo_image: String,
     /// Global shortcut that opens Spotlight (default `ctrl+space`; `alt+space`, ...; empty or `off` = none).
     pub spotlight_hotkey: String,
+    /// Global shortcut that opens Mission Control (default `ctrl+up`, like macOS; `off` = none).
+    pub mission_hotkey: String,
+    /// The app switcher's trigger: `auto` (default: Alt+Tab where Windows lets Aroot have it,
+    /// else Alt+`), a chord like alt+tab, alt+`, ctrl+alt+tab, or off.
+    pub switcher_hotkey: String,
+    /// "Take over Windows" (ADR-023): Explorer leaves Aroot the Win+ letters it reimplements
+    /// (`shell::takeover`, HKCU `DisabledHotkeys`, backed up and restored exactly). Needs one
+    /// sign-out each way. Default off.
+    pub takeover: bool,
+    /// Part of "Take over Windows": the per-user policy `DisableControlCenter=1` removes Windows'
+    /// Quick Settings so Win+A opens Aroot's Control Center. Default on (used while `takeover`).
+    pub takeover_quick_settings: bool,
+    /// Part of "Take over Windows": `DisableNotificationCenter=1` removes Windows' Notification
+    /// Center (and calendar flyout) so Win+N opens Aroot's. Default off; never written while
+    /// `notify_takeover` is on (Windows may stop keeping the toasts it reads).
+    pub takeover_notification_center: bool,
+    /// The lone Win key opens Spotlight (`RegisterHotKey(MOD_WIN, VK_LWIN)`) next to Explorer.
+    /// Experimental: whether Start still opens as well is being tested. Default off.
+    pub win_key_spotlight: bool,
     /// Exe names (lowercase). These processes are never opened, and while one is
     /// in the foreground the dock and menu bar are hidden completely.
     pub games: Vec<String>,
@@ -152,6 +350,13 @@ pub struct Config {
     /// Host the notification area (tray icons) in the menu bar (ADR-009). Only while the
     /// Windows taskbar is hidden.
     pub tray_host: bool,
+    /// Show tray apps' notifications (balloons) as Aroot banners instead of Windows toasts.
+    /// Shell mode always does (Explorer shows none); this only matters next to Explorer.
+    pub tray_banners: bool,
+    /// Notification takeover (ADR-023): every app's notifications as Aroot banners and in
+    /// Aroot's Notification Center, Windows' own banners off (`system::toasts`). Off by default:
+    /// turning it on registers Aroot's package identity and asks Windows for notification access.
+    pub notify_takeover: bool,
     /// Tray icons shown in the menu bar, in order ("exe#uid" or "exe#{guid}").
     pub tray_pins: Vec<String>,
     /// Tray icons the user took out of the menu bar although Windows shows them.
@@ -275,18 +480,37 @@ impl Default for Config {
             screen_off_min: 5,
             widgets: true,
             widget_items: default_widgets(),
+            widget_style: WidgetStyle::Default,
+            desktop_icons: true,
             glass_tint: 0.25,
             theme: Theme::Auto,
             accent: Accent::Auto,
             reduce_motion: Tri::Auto,
+            look_theme: LookTheme::Keep,
+            look_accent: true,
+            look_cursors: true,
+            look_wallpaper: true,
+            window_style: false,
+            window_corners: true,
+            window_titlebars: true,
+            window_border: WinBorder::Hairline,
+            window_backdrop: WinBackdrop::Off,
             eco_mode: true,
             battery_percent: true,
             max_fps: 0,
             logo_image: String::new(),
             spotlight_hotkey: "ctrl+space".into(),
+            mission_hotkey: crate::ui::mission::DEFAULT_HOTKEY.into(),
+            switcher_hotkey: crate::ui::switcher::DEFAULT_HOTKEY.into(),
+            takeover: false,
+            takeover_quick_settings: true,
+            takeover_notification_center: false,
+            win_key_spotlight: false,
             games: DEFAULT_GAMES.iter().map(|s| s.to_lowercase()).collect(),
             pins: Vec::new(),
             tray_host: true,
+            tray_banners: false,
+            notify_takeover: false,
             tray_pins: Vec::new(),
             tray_hidden: Vec::new(),
             unreadable: false,
@@ -432,6 +656,8 @@ impl Config {
                 "screen_off_min" => c.screen_off_min = v.trim().parse::<u32>().map(|x| x.min(240)).unwrap_or(c.screen_off_min),
                 "glass_tint" => c.glass_tint = f(c.glass_tint, 0.0, 1.0),
                 "widgets" => c.widgets = parse_bool(v).unwrap_or(c.widgets),
+                "desktop_icons" => c.desktop_icons = parse_bool(v).unwrap_or(c.desktop_icons),
+                "widget_style" => c.widget_style = WidgetStyle::ALL.into_iter().find(|w| w.key().eq_ignore_ascii_case(v.trim())).unwrap_or(c.widget_style),
                 "widget" => {
                     saw_widget = true;
                     // One of each kind (the first line wins).
@@ -446,6 +672,12 @@ impl Config {
                 "max_fps" => c.max_fps = v.parse::<u32>().map(|x| if x == 0 || x == 120 { 0 } else { x.clamp(30, 360) }).unwrap_or(c.max_fps),
                 "logo_image" => c.logo_image = v.to_string(),
                 "spotlight_hotkey" => c.spotlight_hotkey = v.to_string(),
+                "mission_hotkey" => c.mission_hotkey = v.to_string(),
+                "switcher_hotkey" => c.switcher_hotkey = v.to_string(),
+                "takeover" => c.takeover = parse_bool(v).unwrap_or(c.takeover),
+                "takeover_quick_settings" => c.takeover_quick_settings = parse_bool(v).unwrap_or(c.takeover_quick_settings),
+                "takeover_notification_center" => c.takeover_notification_center = parse_bool(v).unwrap_or(c.takeover_notification_center),
+                "win_key_spotlight" => c.win_key_spotlight = parse_bool(v).unwrap_or(c.win_key_spotlight),
                 "theme" => {
                     c.theme = match v.to_ascii_lowercase().as_str() {
                         "dark" => Theme::Dark,
@@ -453,12 +685,27 @@ impl Config {
                         _ => Theme::Auto,
                     }
                 }
-                "accent" => {
-                    c.accent = match v.to_ascii_lowercase().as_str() {
-                        "system" => Accent::System,
-                        "blue" => Accent::Blue,
-                        _ => Accent::Auto,
+                "accent" => c.accent = Accent::parse(v),
+                "look_theme" => {
+                    c.look_theme = match v.to_ascii_lowercase().as_str() {
+                        "light" => LookTheme::Light,
+                        "dark" => LookTheme::Dark,
+                        _ => LookTheme::Keep,
                     }
+                }
+                "look_accent" => c.look_accent = parse_bool(v).unwrap_or(c.look_accent),
+                "look_cursors" => c.look_cursors = parse_bool(v).unwrap_or(c.look_cursors),
+                "look_wallpaper" => c.look_wallpaper = parse_bool(v).unwrap_or(c.look_wallpaper),
+                "window_style" => c.window_style = parse_bool(v).unwrap_or(c.window_style),
+                "window_corners" => c.window_corners = parse_bool(v).unwrap_or(c.window_corners),
+                "window_titlebars" => c.window_titlebars = parse_bool(v).unwrap_or(c.window_titlebars),
+                "window_border" => {
+                    let v = v.to_ascii_lowercase();
+                    c.window_border = WinBorder::ALL.into_iter().find(|b| b.key() == v).unwrap_or(c.window_border);
+                }
+                "window_backdrop" => {
+                    let v = v.to_ascii_lowercase();
+                    c.window_backdrop = WinBackdrop::ALL.into_iter().find(|b| b.key() == v).unwrap_or(c.window_backdrop);
                 }
                 "reduce_motion" => {
                     c.reduce_motion = match parse_bool(v) {
@@ -479,6 +726,8 @@ impl Config {
                     }
                 }
                 "tray_host" => c.tray_host = parse_bool(v).unwrap_or(c.tray_host),
+                "tray_banners" => c.tray_banners = parse_bool(v).unwrap_or(c.tray_banners),
+                "notify_takeover" => c.notify_takeover = parse_bool(v).unwrap_or(c.notify_takeover),
                 "tray_pin" => {
                     let v = v.to_lowercase();
                     if !v.is_empty() && !c.tray_pins.contains(&v) {
@@ -567,20 +816,40 @@ impl Config {
         s.push_str(&format!("glass_tint={}\r\n", self.glass_tint));
         s.push_str("# theme = auto | dark | light\r\n");
         s.push_str(&format!("theme={theme}\r\n"));
-        let accent = match self.accent {
-            Accent::Auto => "auto",
-            Accent::System => "system",
-            Accent::Blue => "blue",
-        };
-        s.push_str("# Highlight colour: auto = macOS blue unless you picked a Windows accent | system | blue\r\n");
-        s.push_str(&format!("accent={accent}\r\n"));
+        s.push_str("# Accent colour: auto = the Windows accent (macOS blue unless you picked one) | system |\r\n");
+        s.push_str("# blue | purple | pink | red | orange | yellow | green | graphite\r\n");
+        s.push_str(&format!("accent={}\r\n", self.accent.name()));
         let rm = match self.reduce_motion {
             Tri::Auto => "auto",
             Tri::On => "on",
             Tri::Off => "off",
         };
         s.push_str("# Reduce motion: auto = follow Windows \"Animation effects\" | on | off\r\n");
-        s.push_str(&format!("reduce_motion={rm}\r\n\r\n"));
+        s.push_str(&format!("reduce_motion={rm}\r\n"));
+        let lt = match self.look_theme {
+            LookTheme::Keep => "keep",
+            LookTheme::Light => "light",
+            LookTheme::Dark => "dark",
+        };
+        s.push_str("# macOS look for Windows (Settings > Appearance > Apply; Restore puts Windows back):\r\n");
+        s.push_str("# look_theme = keep | light | dark; the accent, Aroot's pointers and wallpaper on/off\r\n");
+        s.push_str(&format!(
+            "look_theme={lt}\r\nlook_accent={}\r\nlook_cursors={}\r\nlook_wallpaper={}\r\n\r\n",
+            b(self.look_accent),
+            b(self.look_cursors),
+            b(self.look_wallpaper)
+        ));
+        s.push_str("# Window style for other apps' windows (Settings > Appearance > Windows): on/off, rounded corners,\r\n");
+        s.push_str("# title bars following light/dark, window_border = hairline | none | default,\r\n");
+        s.push_str("# window_backdrop = off | mica | acrylic. Games and full-screen windows are never touched.\r\n");
+        s.push_str(&format!(
+            "window_style={}\r\nwindow_corners={}\r\nwindow_titlebars={}\r\nwindow_border={}\r\nwindow_backdrop={}\r\n\r\n",
+            b(self.window_style),
+            b(self.window_corners),
+            b(self.window_titlebars),
+            self.window_border.key(),
+            self.window_backdrop.key()
+        ));
         s.push_str("# Top menu bar (transparent like macOS; menubar_glass=true for a glass background;\r\n# menubar_match=true: takes the colour of a maximized or snapped window that meets it)\r\n");
         s.push_str(&format!(
             "menubar={}\r\nmenubar_height={}\r\nmenubar_glass={}\r\nmenubar_match={}\r\nbattery_percent={}\r\n",
@@ -595,11 +864,30 @@ impl Config {
         s.push_str("# Spotlight: global shortcut (default ctrl+space; alt+space, win+shift+s, ...; off = none).\r\n");
         s.push_str("# The menu bar magnifier and Help > Search... always open it.\r\n");
         s.push_str(&format!("spotlight_hotkey={}\r\n\r\n", self.spotlight_hotkey));
+        s.push_str("# Mission Control: global shortcut (default ctrl+up; off = none). Window > Mission Control always opens it.\r\n");
+        s.push_str(&format!("mission_hotkey={}\r\n\r\n", self.mission_hotkey));
+        s.push_str("# App switcher (hold, Tab to move, let go to switch): auto = Alt+Tab where Windows lets Aroot\r\n");
+        s.push_str("# have it, else Alt+` (logged); or a shortcut like alt+tab, alt+`, ctrl+alt+tab; off = none.\r\n");
+        s.push_str(&format!("switcher_hotkey={}\r\n\r\n", self.switcher_hotkey));
+        s.push_str("# Take over Windows: Explorer leaves Win+S, D, A, N, Q, T to Aroot (Spotlight, Show Desktop,\r\n");
+        s.push_str("# Control Center, Notification Center, Dock focus). Sign out once after changing it; off puts\r\n");
+        s.push_str("# Windows' own value back exactly (also: aroot --takeover off, aroot --restore-shell).\r\n");
+        s.push_str(&format!("takeover={}\r\n", b(self.takeover)));
+        s.push_str("# With it: Windows' Quick Settings off so Win+A opens Aroot's Control Center (policy DisableControlCenter).\r\n");
+        s.push_str(&format!("takeover_quick_settings={}\r\n", b(self.takeover_quick_settings)));
+        s.push_str("# With it: Windows' Notification Center off so Win+N opens Aroot's (policy DisableNotificationCenter).\r\n");
+        s.push_str("# Never while notify_takeover is on.\r\n");
+        s.push_str(&format!("takeover_notification_center={}\r\n", b(self.takeover_notification_center)));
+        s.push_str("# Experimental: the Win key alone opens Spotlight (Start may still open too).\r\n");
+        s.push_str(&format!("win_key_spotlight={}\r\n\r\n", b(self.win_key_spotlight)));
         s.push_str("# Hide the Windows taskbar (restored automatically when Aroot exits)\r\n");
         s.push_str(&format!("hide_taskbar={}\r\n", b(self.hide_taskbar)));
         s.push_str("# Tray icons (notification area) in the menu bar while the taskbar is hidden.\r\n");
         s.push_str("# tray_pin = shown in the menu bar (in order), tray_hide = kept in the overflow menu\r\n");
         s.push_str(&format!("tray_host={}\r\n", b(self.tray_host)));
+        s.push_str(&format!("tray_banners={}\r\n", b(self.tray_banners)));
+        s.push_str("# Every app's notifications as Aroot banners, Windows' own banners off (aroot --notify-takeover on|off)\r\n");
+        s.push_str(&format!("notify_takeover={}\r\n", b(self.notify_takeover)));
         for p in &self.tray_pins {
             s.push_str(&format!("tray_pin={p}\r\n"));
         }
@@ -631,15 +919,20 @@ impl Config {
         s.push_str(&format!("screen_off_min={}\r\n\r\n", self.screen_off_min));
         s.push_str("# Desktop widgets (small, like macOS): on the desktop, under every window.\r\n");
         s.push_str("# widget = clock | calendar | month | batteries, then monitor (0 = primary), column from the\r\n");
-        s.push_str("# right edge, row from the top. Drag a widget to move it; Settings > Widgets adds and removes.\r\n");
+        s.push_str("# right edge, row from the top, and \"medium\" for a medium one (batteries, calendar). Drag a\r\n");
+        s.push_str("# widget to move it, right-click it for its size; Settings > Widgets adds and removes.\r\n");
         s.push_str(&format!("widgets={}\r\n", b(self.widgets)));
+        s.push_str("# Look on the desktop: default | dark | clear | tinted (behind apps they all dim)\r\n");
+        s.push_str(&format!("widget_style={}\r\n", self.widget_style.key()));
         for w in &self.widget_items {
-            s.push_str(&format!("widget={},{},{},{}\r\n", w.kind.key(), w.mon, w.col, w.row));
+            s.push_str(&format!("widget={}\r\n", w.render()));
         }
         if self.widget_items.is_empty() {
             // An empty list stays empty (without any widget= line the defaults would come back).
             s.push_str("widget=\r\n");
         }
+        s.push_str("# Shell mode only: the items of your Desktop folders on Aroot's desktop\r\n");
+        s.push_str(&format!("desktop_icons={}\r\n", b(self.desktop_icons)));
         s.push_str("\r\n");
         s.push_str("# Animation FPS cap (only while something moves; idle = 0 FPS). 0 = the display's refresh rate\r\n");
         s.push_str(&format!("max_fps={}\r\n", self.max_fps));
@@ -753,8 +1046,21 @@ mod tests {
         assert!(Config::parse(&c.render()).0.widget_items.is_empty());
         let (c, _) = Config::parse("widgets=off\r\nwidget=month, 1, 2, 3\r\nwidget=month,0,0,0\r\nwidget=nonsense\r\nwidget=clock\r\n");
         assert!(!c.widgets);
-        assert_eq!(c.widget_items, vec![DeskItem { kind: DeskKind::Month, mon: 1, col: 2, row: 3 }, DeskItem { kind: DeskKind::Clock, mon: 0, col: 0, row: 0 }]);
+        let small = DeskSize::Small;
+        assert_eq!(c.widget_items, vec![DeskItem { kind: DeskKind::Month, mon: 1, col: 2, row: 3, size: small }, DeskItem { kind: DeskKind::Clock, mon: 0, col: 0, row: 0, size: small }]);
         assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
+        // Medium: only the kinds that come in it; it round-trips.
+        let (c, _) = Config::parse("widget=batteries,0,1,2,medium\r\nwidget=clock,0,0,0,Medium\r\nwidget=calendar,0,0,1,small\r\n");
+        assert_eq!(c.widget_items.iter().map(|w| w.size).collect::<Vec<_>>(), vec![DeskSize::Medium, small, small]);
+        assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
+        // The style: default unless set, and it round-trips.
+        assert_eq!(c.widget_style, WidgetStyle::Default);
+        for st in WidgetStyle::ALL {
+            let c = Config { widget_style: st, ..Config::default() };
+            assert_eq!(Config::parse(&c.render()).0.widget_style, st);
+        }
+        assert_eq!(Config::parse("widget_style=Tinted\r\n").0.widget_style, WidgetStyle::Tinted);
+        assert_eq!(Config::parse("widget_style=nonsense\r\n").0.widget_style, WidgetStyle::Default);
     }
 
     #[test]
@@ -762,10 +1068,18 @@ mod tests {
         let c = Config {
             icon_size: 60.0,
             theme: Theme::Light,
-            accent: Accent::Blue,
+            accent: Accent::Graphite,
             reduce_motion: Tri::On,
+            look_theme: LookTheme::Dark,
+            look_cursors: false,
             dock_mode: DockMode::AutoHide,
             spotlight_hotkey: "alt+space".into(),
+            mission_hotkey: "off".into(),
+            switcher_hotkey: "alt+`".into(),
+            takeover: true,
+            takeover_quick_settings: false,
+            takeover_notification_center: true,
+            win_key_spotlight: true,
             games: vec!["a.exe".into(), "b.exe".into()],
             pins: vec!["C:\\x\\y.exe".into(), "aumid:app!id".into()],
             tray_pins: vec!["x.exe#1".into()],
@@ -778,6 +1092,40 @@ mod tests {
         assert_eq!(back.render(), text);
         assert_eq!(back.games, c.games);
         assert_eq!(back.spotlight_hotkey, "alt+space"); // no migration at the current version
+        assert_eq!(back.mission_hotkey, "off");
+        assert_eq!(back.switcher_hotkey, "alt+`");
+        assert_eq!((back.accent, back.look_theme, back.look_cursors), (Accent::Graphite, LookTheme::Dark, false));
+        assert!(back.takeover && back.win_key_spotlight);
+        assert!(!back.takeover_quick_settings && back.takeover_notification_center);
+        let d = Config::parse(&format!("version={CONFIG_VERSION}\r\n")).0;
+        assert!(!d.takeover && !d.win_key_spotlight, "Take over Windows and the lone Win key stay off unless chosen");
+        assert!(d.takeover_quick_settings && !d.takeover_notification_center);
+    }
+
+    #[test]
+    fn window_style_keys_round_trip_and_default_off() {
+        let d = Config::parse(&format!("version={CONFIG_VERSION}\r\n")).0;
+        assert!(!d.window_style, "window style must stay off unless chosen");
+        assert_eq!((d.window_corners, d.window_titlebars, d.window_border, d.window_backdrop), (true, true, WinBorder::Hairline, WinBackdrop::Off));
+        for border in WinBorder::ALL {
+            for backdrop in WinBackdrop::ALL {
+                let c = Config { window_style: true, window_corners: false, window_titlebars: false, window_border: border, window_backdrop: backdrop, ..Config::default() };
+                let back = Config::parse(&c.render()).0;
+                assert_eq!((back.window_style, back.window_corners, back.window_titlebars, back.window_border, back.window_backdrop), (true, false, false, border, backdrop));
+            }
+        }
+        let c = Config::parse("window_border=NONE\r\nwindow_backdrop=Acrylic\r\nwindow_style=on\r\n").0;
+        assert_eq!((c.window_style, c.window_border, c.window_backdrop), (true, WinBorder::None, WinBackdrop::Acrylic));
+        let c = Config::parse("window_border=thick\r\nwindow_backdrop=glass\r\n").0;
+        assert_eq!((c.window_border, c.window_backdrop), (WinBorder::Hairline, WinBackdrop::Off));
+    }
+
+    #[test]
+    fn notify_takeover_defaults_off_and_round_trips() {
+        let d = Config::parse(&format!("version={CONFIG_VERSION}\r\n")).0;
+        assert!(!d.notify_takeover, "the takeover must stay off unless chosen");
+        let c = Config { notify_takeover: true, ..Config::default() };
+        assert!(Config::parse(&c.render()).0.notify_takeover);
     }
 
     #[test]

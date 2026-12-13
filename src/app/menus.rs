@@ -272,7 +272,7 @@ impl App {
 
     /// The desktop (File Explorer with no window) is in front.
     pub(super) fn front_is_desktop(&self) -> bool {
-        matches!(sysinfo::class_name(self.last_fg).as_str(), "Progman" | "WorkerW")
+        sysinfo::is_desktop_class(&sysinfo::class_name(self.last_fg))
     }
 
     /// The program About *App* describes (File Explorer for the desktop).
@@ -292,7 +292,7 @@ impl App {
         // The app's own menu bar titles, read once per foreground change.
         let mut raw: Option<Vec<String>> = None;
         let src = if sysinfo::is_shell_window(h) {
-            if matches!(class.as_str(), "Progman" | "WorkerW") {
+            if sysinfo::is_desktop_class(&class) {
                 MenuSrc::Profile(appmenus::Profile::Finder)
             } else {
                 MenuSrc::Fallback
@@ -394,7 +394,16 @@ impl App {
         let win = crate::ui::dock::is_command_target(self.last_fg);
         let keys = self.keys_reach_front();
         let bring = win && self.front_item().is_some();
-        window_menu(win, keys, bring, extras, if list { self.window_list() } else { Vec::new() })
+        let mut v = window_menu(win, keys, bring, extras, if list { self.window_list() } else { Vec::new() });
+        // Mission Control after Bring All to Front, with its shortcut.
+        if let Some(i) = v.iter().position(|m| m.cmd == CMD_BRING_ALL) {
+            let mut mc = MenuItem::new("Mission Control", CMD_MISSION);
+            if let Some(k) = crate::ui::mission::hotkey_label(&self.cfg.mission_hotkey) {
+                mc = mc.key(&k);
+            }
+            v.insert(i + 1, mc);
+        }
+        v
     }
 
     pub(super) fn bar_menu_items(&mut self, seg: Seg) -> Vec<MenuItem> {
@@ -410,11 +419,12 @@ impl App {
                 rec.push(MenuItem::new("Clear Menu", CMD_RECENT_CLEAR).enabled(!self.recent.is_empty()));
                 let user = shell::user_display_name();
                 let logout = if user.is_empty() { "Log Out…".to_string() } else { format!("Log Out {user}…") };
-                vec![
+                let mut items = vec![
                     MenuItem::new("About This PC", CMD_ABOUT),
                     MenuItem::sep(),
                     MenuItem::new("System Settings…", CMD_SETTINGS),
-                    MenuItem::new("Microsoft Store", CMD_STORE),
+                    // Store apps can't start without Explorer (shell mode, ADR-022).
+                    MenuItem::new("Microsoft Store", CMD_STORE).enabled(!crate::shell::is_shell()),
                     MenuItem::sep(),
                     MenuItem::submenu("Recent Items", rec),
                     MenuItem::sep(),
@@ -431,8 +441,10 @@ impl App {
                     MenuItem::submenu("Dock", self.dock_settings_flat()),
                     MenuItem::new("Aroot Settings…", CMD_EDIT_CONFIG).alt(MenuItem::new("Reload Aroot", CMD_RELOAD)),
                     MenuItem::new("Open Aroot at Login", CMD_AUTOSTART).checked(shell::autostart_enabled()),
-                    MenuItem::new("Quit Aroot", CMD_QUIT),
-                ]
+                ];
+                // Quit Aroot (shell mode: also Restart with Explorer…, ADR-022).
+                items.extend(self.shell_logo_items());
+                items
             }
             Seg::App => self.app_menu_items(),
             Seg::Menu(i) => {
@@ -549,7 +561,6 @@ impl App {
         }
         let t0 = Instant::now();
         self.close_panel(false);
-        self.close_strip();
         let items = self.bar_seg_items(seg);
         crate::ui::motion::prof_note(&format!("menu {seg:?} items"), t0);
         let (x, y) = (self.bar_menu_x(seg), self.bar_menu_y());
@@ -806,6 +817,7 @@ impl App {
                 | CMD_LOGOFF
                 | CMD_EMPTY_TRASH
                 | CMD_SHOW_APP_WINDOWS
+                | CMD_MISSION
                 | CMD_WIN_BASE
                 | appmenus::CMD_APP_OPEN
         );

@@ -49,5 +49,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: aroot-${{ github.sha }}
-          path: target/release/aroot.exe
+          path: |
+            target/release/aroot.exe
+            target/release/aroot-notify.exe
+            target/release/aroot_bgtask.dll
           retention-days: 14

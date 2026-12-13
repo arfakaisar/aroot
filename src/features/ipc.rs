@@ -27,6 +27,10 @@ pub const STATUS_TTL_MAX: u64 = 7 * 24 * 3600;
 /// Longest status text and id kept (in characters).
 pub const STATUS_TEXT_MAX: usize = 200;
 const STATUS_ID_MAX: usize = 64;
+/// Longest notification title, body and app name kept (in characters).
+const NOTE_TITLE_MAX: usize = 120;
+const NOTE_BODY_MAX: usize = 400;
+const NOTE_APP_MAX: usize = 40;
 
 #[derive(Debug)]
 pub enum Event {
@@ -36,6 +40,8 @@ pub enum Event {
     Focus(HWND),
     HideUi(u32),
     Capture,
+    /// `--notify`: a notification banner (and a row in the Notification Center).
+    Notify { title: String, body: String, app: String },
 }
 
 thread_local! {
@@ -97,6 +103,7 @@ fn parse(text: &str) -> Option<Event> {
         }
         "uihide" if f.len() >= 2 => Some(Event::HideUi(f[1].parse().unwrap_or(20))),
         "capture" => Some(Event::Capture),
+        "notify" if f.len() >= 4 && !f[1].trim().is_empty() => Some(Event::Notify { title: clip(f[1].trim(), NOTE_TITLE_MAX), body: clip(f[2].trim(), NOTE_BODY_MAX), app: clip(f[3].trim(), NOTE_APP_MAX) }),
         "" => None,
         _ => Some(Event::Ext(f.iter().map(|s| s.to_string()).collect())),
     }
@@ -179,7 +186,8 @@ const USAGE: &str = "aroot workflow commands:
   --focus <exe, title or hwnd>    bring a window to the front (via aroot)
   --record on|off                 screen recorders see the dock and menus (glass frozen; demo videos)
   --ui-hide [seconds]             hide dock + menu bar for a while (screenshots, remote clicks)
-  --capture [text]                open Quick Capture, or append text directly (\"k idea\" picks a target)";
+  --capture [text]                open Quick Capture, or append text directly (\"k idea\" picks a target)
+  --notify <title> [body] [--app name]  show a notification banner (kept in the Notification Center)";
 
 /// Handle workflow CLI flags. true = handled (the process should exit).
 pub fn run_cli(args: &[String]) -> bool {
@@ -191,7 +199,7 @@ pub fn run_cli(args: &[String]) -> bool {
         }
     }
     let Some(i) = args.iter().position(|a| {
-        matches!(a.as_str(), "--event" | "--status" | "--focus" | "--ui-hide" | "--capture" | "--workflow-help")
+        matches!(a.as_str(), "--event" | "--status" | "--focus" | "--ui-hide" | "--capture" | "--notify" | "--workflow-help")
     }) else {
         return false;
     };
@@ -238,6 +246,26 @@ pub fn run_cli(args: &[String]) -> bool {
                     0
                 }
                 None => 1,
+            }
+        }
+        "--notify" => {
+            // `--notify <title> [body…] [--app name]`
+            let mut app = String::new();
+            let mut words = Vec::new();
+            let mut it = rest.iter().skip(1);
+            while let Some(w) = it.next() {
+                if *w == "--app" {
+                    app = it.next().map(|s| s.to_string()).unwrap_or_default();
+                } else {
+                    words.push(*w);
+                }
+            }
+            match rest.first() {
+                Some(title) if !title.trim().is_empty() => {
+                    send(&["notify", title, &words.join(" "), &app]);
+                    0
+                }
+                _ => 2,
             }
         }
         "--ui-hide" => {
@@ -306,5 +334,20 @@ mod tests {
         assert!(matches!(parse("capture"), Some(Event::Capture)));
         assert!(parse("focus\u{1f}0").is_none());
         assert!(matches!(parse("uihide\u{1f}abc"), Some(Event::HideUi(20))));
+    }
+
+    #[test]
+    fn notify_needs_a_title_and_is_capped() {
+        let long = "x".repeat(2000);
+        match parse(&["notify", " Build done ", &long, "make"].join("\u{1f}")) {
+            Some(Event::Notify { title, body, app }) => {
+                assert_eq!(title, "Build done");
+                assert_eq!(body.chars().count(), NOTE_BODY_MAX);
+                assert_eq!(app, "make");
+            }
+            _ => panic!("not a notification"),
+        }
+        // No title: not a notification (an extension's event).
+        assert!(matches!(parse(&["notify", " ", "b", ""].join("\u{1f}")), Some(Event::Ext(_))));
     }
 }

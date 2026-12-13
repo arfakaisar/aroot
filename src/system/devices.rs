@@ -810,6 +810,20 @@ pub fn focus_watch(on: bool) {
     });
 }
 
+/// Is Focus on right now? Asked once before notification banners show (never polled). The
+/// answer goes to `to` as `msg` with wParam `what`, lParam 1 = on (0 = off or unsupported).
+pub fn focus_ask(to: windows::Win32::Foundation::HWND, msg: u32, what: usize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let to = to.0 as isize;
+    CC.run(move || {
+        let on = focus_mgr().and_then(|m| m.IsFocusActive().ok()).unwrap_or(false);
+        unsafe {
+            let _ = PostMessageW(Some(HWND(to as *mut _)), msg, WPARAM(what), LPARAM(on as isize));
+        }
+    });
+}
+
 /// Start (for `minutes`, or Windows' default length) or end a Focus session -> `Res::FocusSet`.
 pub fn focus_set(on: bool, minutes: Option<u32>) {
     CC.run(move || {
@@ -824,7 +838,10 @@ pub fn focus_set(on: bool, minutes: Option<u32>) {
                 m.DeactivateFocus()
             };
             if let Err(e) = r {
+                // Starting/ending Focus is a Limited Access Feature: Windows may refuse an app
+                // without Microsoft's unlock token. Hand the switch to Windows' own page then.
                 crate::util::log(&format!("focus: switch failed: {e:?}"));
+                crate::system::shell::shell_open("ms-settings:quiethours", None);
             }
             m.IsFocusActive().ok()
         });

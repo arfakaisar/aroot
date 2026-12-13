@@ -479,6 +479,7 @@ impl Panel {
             }
             A_NOTIF => return Some(Ext::Keys(vec![0x5B, b'N' as u16])),
             A_NOTIF_SETTINGS => return Some(Ext::Uri("ms-settings:notifications")),
+            A_WIFI_LOCATION => return Some(Ext::Uri("ms-settings:privacy-location")),
             A_BT_SETTINGS => return Some(Ext::Uri("ms-settings:bluetooth")),
             A_HOT_SETTINGS => return Some(Ext::Uri("ms-settings:network-mobilehotspot")),
             A_DISPLAY_SETTINGS => return Some(Ext::Uri("ms-settings:display")),
@@ -519,10 +520,11 @@ impl Panel {
             }
             A_DISCONNECT => controls::wifi_disconnect(),
             n if wifi::owns(n) => return self.wifi_click(g, pal, n),
+            n if notifications::owns(n) => return self.nc_click(n),
             A_CAL_PREV => self.cal_offset -= 1,
             A_CAL_NEXT => self.cal_offset += 1,
             A_CAL_TODAY => self.cal_offset = 0,
-            A_CAL_NOTIF => return Some(Ext::Keys(vec![0x5B, b'N' as u16])),
+            A_CAL_NOTIF => return Some(Ext::Notify(crate::ui::notify::Request::Center)),
             A_CAL_SETTINGS => return Some(Ext::Uri("ms-settings:dateandtime")),
             n if (A_CAL_EVENT..A_CAL_EVENT + 20).contains(&n) => return Some(Ext::Workflow(crate::features::CMD_TODAY_OPEN)),
             n if (A_BTDEV..A_OUT).contains(&n) => return self.bt_click(g, pal, n),

@@ -152,6 +152,10 @@ impl Panel {
 
     /// Bloom: (scale, origin x, origin y in surface pixels) while the panel grows open.
     pub(super) fn bloom_k(&self) -> Option<(f32, f32, f32)> {
+        // The Notification Center slides in instead (`slide_dx`).
+        if self.kind == Some(PanelKind::Notifications) {
+            return None;
+        }
         let b = self.bloom?;
         let k = 0.86 + 0.14 * b.x;
         let m = self.margin;
@@ -251,6 +255,15 @@ impl Panel {
         }
     }
 
+    /// The Notification Center opening: how far right of its place it still is (px), from off
+    /// the screen's edge to 0 on the opening spring (Reduce Motion: no slide, only the fade).
+    pub(super) fn slide_dx(&self) -> i32 {
+        match (self.kind, self.bloom) {
+            (Some(PanelKind::Notifications), Some(b)) => ((1.0 - b.x) * (self.w + 16.0 * self.s + self.margin)).round() as i32,
+            _ => 0,
+        }
+    }
+
     /// Position the windows: the glass at its current height, the content window big enough for
     /// the whole animation (its extra rows are transparent, so clicks go through them).
     pub(super) fn place(&mut self) {
@@ -259,6 +272,7 @@ impl Panel {
             .min(self.mon.right as f32 - self.w - 8.0 * s)
             .max(self.mon.left as f32 + 8.0 * s)
             .round() as i32;
+        let x = x + self.slide_dx();
         let y = self.top;
         self.sx = x - self.margin as i32;
         self.sy = y - self.margin as i32;

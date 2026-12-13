@@ -647,7 +647,7 @@ pub unsafe fn glass_shadow(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush,
 /// diagonal. Per corner the brightness is a linear gradient across the corner (exact for a
 /// circular arc, where n.L is proportional to (p - c).L), cut out with pixel-aligned clips so
 /// the pieces never overlap.
-unsafe fn glass_rim(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, i_tl: f32, i_br: f32) {
+pub(crate) unsafe fn glass_rim(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, i_tl: f32, i_br: f32) {
     if i_tl <= 0.0 && i_br <= 0.0 {
         return;
     }
@@ -1077,6 +1077,17 @@ fn rgb8(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
 }
 
 impl Palette {
+    /// The software tint for glass that holds text (shared by menus, panels, Spotlight, widgets):
+    /// `large` = a bigger surface (Spotlight, alerts), a little more opaque (HIG Materials).
+    /// Follows `glass_tint` like the DWM face.
+    pub fn text_glass(&self, large: bool) -> D2D1_COLOR_F {
+        if large {
+            with_a(self.menu_glass, (self.menu_glass.a + 0.06).min(1.0))
+        } else {
+            self.menu_glass
+        }
+    }
+
     /// Fingerprint of everything that changes how baked glass, labels and tiles look (dark,
     /// contrast theme, transparency off, glass/rim/shadow strengths, text and accent colours).
     pub fn look_key(&self) -> u64 {
@@ -1099,8 +1110,10 @@ impl Palette {
         h
     }
 
-    /// `tint` (config `glass_tint`) only changes the dock and the glass menu bar: menus and
-    /// panels hold text, so they always use the "regular" glass (HIG Materials).
+    /// `tint` (config `glass_tint`, Clear 0 .. Tinted 1) drives every glass: the dock and the
+    /// glass bar (`glass`) all the way, glass with text (`menu_glass`: menus, panels, Spotlight,
+    /// widgets, previews) between a floor that keeps labels readable and fully tinted (see
+    /// `backdrop::surface_fill`). DWM's face follows the same numbers (`backdrop::face`).
     pub fn new(dark: bool, tint: f32, accent: crate::config::Accent) -> Self {
         use crate::ui::appearance;
         let mut p = Self::base(dark, tint);
@@ -1160,7 +1173,7 @@ impl Palette {
                 red: rgb8(255, 66, 69),
                 green: rgb8(48, 209, 88),
                 glass: col(0.08, 0.08, 0.09, 0.06 + 0.60 * t),
-                menu_glass: col(0.10, 0.10, 0.11, 0.70),
+                menu_glass: col(0.10, 0.10, 0.11, 0.70 + crate::ui::backdrop::text_fill_delta(t)),
                 rim_top: 0.55,
                 rim_bottom: 0.10,
                 rim: 0.34,
@@ -1193,7 +1206,7 @@ impl Palette {
                 red: rgb8(255, 56, 60),
                 green: rgb8(52, 199, 89),
                 glass: col(1.0, 1.0, 1.0, 0.10 + 0.62 * t),
-                menu_glass: col(0.97, 0.97, 0.98, 0.74),
+                menu_glass: col(0.97, 0.97, 0.98, 0.74 + crate::ui::backdrop::text_fill_delta(t)),
                 rim_top: 0.95,
                 rim_bottom: 0.32,
                 rim: 0.5,

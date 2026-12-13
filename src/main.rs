@@ -7,11 +7,10 @@
 mod app; // message loop, state, and wiring of all components
 mod config; // %APPDATA%\aroot\config.ini
 mod features; // daily workflow: projects, calendar dates, Quick Capture, status items
+mod shell; // shell mode (ADR-022): Aroot as the Windows shell, behind one mode flag
 mod system; // Windows integration
 mod ui; // everything visible
 mod util; // logging & string helpers
-
-use system::shell;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -37,17 +36,83 @@ fn main() {
     if dev_command(&args) {
         return;
     }
+    if let Some(i) = args.iter().position(|a| a == "--admin") {
+        // The padlock (System Settings): one fixed, validated operation as administrator.
+        std::process::exit(system::admin::cli(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--identity") {
+        // Aroot's package identity (sparse package, ADR-023): install | remove | status.
+        std::process::exit(system::identity::cli(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--notify-takeover") {
+        // Every app's notifications as Aroot banners (ADR-023): on | off | status.
+        std::process::exit(notify_takeover_cli(args.get(i + 1).map(|s| s.as_str())));
+    }
     if args.iter().any(|a| a == "--restore-taskbar") {
-        shell::restore_taskbar();
+        system::shell::restore_taskbar();
+        return;
+    }
+    if args.iter().any(|a| a == "--restore-shell") {
+        // Explorer as the shell again (ADR-022; uninstall runs this): the Winlogon value goes,
+        // and Explorer starts now if nothing is the shell.
+        shell::restore_shell_cli();
+        // Windows' own notification banners back, if the notification takeover turned them off.
+        if !system::toasts::restore_banners() {
+            util::log("--restore-shell: Windows' notification banners could not all be restored; the backup is kept");
+        }
+        // "Take over Windows" (ADR-023) off: Explorer's DisabledHotkeys as it was.
+        shell::takeover::restore_cli(running_instance());
+        // "Optimize Windows" (ADR-023): every saved tweak back (machine ones only when elevated).
+        if let Err(e) = system::tune::restore_all() {
+            util::log(&format!("--restore-shell: tune restore: {e}"));
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--tune") {
+        // "Optimize Windows" (ADR-023): list | status | apply <ids> | restore [ids].
+        std::process::exit(system::tune::cli(&args[i + 1..]));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--takeover") {
+        // "Take over Windows" (ADR-023): on | off | status. Through the running instance when
+        // there is one (it asks about signing out), here otherwise.
+        let code = shell::takeover::cli(args.get(i + 1).map(|s| s.as_str()), running_instance());
+        std::process::exit(code);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--takeover-probe") {
+        // Which chords Windows lets Aroot register right now, and the switch's state: each chord
+        // is registered and released at once (nothing pressed, no hook). Writes
+        // takeover-probe.txt (`<dir>`, default the shots folder), prints and logs it.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        shell::takeover::probe(&dir);
+        return;
+    }
+    if let Some(pid) = args.iter().position(|a| a == "--explorer-after").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) {
+        // Started by a crashing shell-mode Aroot: Explorer once that process is gone.
+        shell::explorer_after(pid);
+        return;
+    }
+    if args.iter().any(|a| a == "--restore-look") {
+        // Put Windows' own look back as it was before "macOS look" (ADR-020; uninstall runs this).
+        if !system::look::restore_now() {
+            util::log("--restore-look: some values could not be written; the backup is kept");
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--restore-window-style") {
+        // Put back what Window style set on other apps' windows if a session ended without
+        // doing it (ADR-021; uninstall runs this). Listed games are never touched.
+        let cfg = config::Config::load();
+        system::winstyle::recover(&|n| cfg.protect(n));
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--panel") {
-        // Open a status panel in the running instance: battery | wifi | control | close
+        // Open a status panel in the running instance: battery | wifi | control | calendar | notifications | close
         let w = match args.get(i + 1).map(|s| s.as_str()) {
             Some("battery") => 0,
             Some("wifi") => 1,
             Some("control") => 2,
             Some("calendar") => 3,
+            Some("notifications") => 4,
             _ => 9,
         };
         if let Some(h) = running_instance() {
@@ -57,6 +122,18 @@ fn main() {
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);
                 let _ = PostMessageW(Some(h), app::WM_APP_PANEL, WPARAM(w), LPARAM(0));
+            }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--mission") {
+        // Open or close Mission Control in the running instance (it takes the foreground).
+        if let Some(h) = running_instance() {
+            unsafe {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(h), ui::mission::WM_APP_MISSION, WPARAM(1), LPARAM(0));
             }
         }
         return;
@@ -123,14 +200,72 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
-    // Even on a crash, the Windows taskbar is restored.
+    // Companion or shell mode, once (after the single-instance check: an instance handing over
+    // is gone by now).
+    shell::init(&args);
+    ui::notify::set_shell_mode(shell::is_shell());
+    // Even on a crash, the Windows taskbar is restored (shell mode: Explorer takes over).
     std::panic::set_hook(Box::new(|info| {
         util::log(&format!("PANIC: {info}"));
-        shell::emergency_restore();
+        system::shell::emergency_restore();
+        shell::emergency();
     }));
     install_crash_handler();
     features::ext::startup();
     app::run();
+    // Shell mode, Quit / Restart with Explorer: Explorer once our windows are gone.
+    shell::on_exit();
+}
+
+/// `aroot --notify-takeover on|off|status`. A running Aroot does the switching itself (it runs
+/// the helper); without one this process does it and saves `notify_takeover`.
+fn notify_takeover_cli(verb: Option<&str>) -> i32 {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let on = match verb {
+        Some("on") => true,
+        Some("off") => false,
+        Some("status") | None => {
+            println!("{}", system::toasts::status_text(config::Config::load().notify_takeover).trim_end());
+            return 0;
+        }
+        Some(v) => {
+            println!("error: unknown verb {v:?} (on | off | status)");
+            return 1;
+        }
+    };
+    if let Some(h) = running_instance() {
+        unsafe {
+            let _ = PostMessageW(Some(h), ui::notify::WM_APP_NOTIFY, WPARAM(app::NOTIFY_TAKEOVER), LPARAM(on as isize));
+        }
+        println!("asked the running Aroot to turn the notification takeover {}", if on { "on (it may ask for permission)" } else { "off" });
+        return 0;
+    }
+    match system::toasts::set_takeover(on) {
+        Ok(m) => {
+            let mut cfg = config::Config::load();
+            if !cfg.is_unreadable() && cfg.notify_takeover != on {
+                cfg.notify_takeover = on;
+                cfg.save();
+            }
+            // "Take over Windows" on: its Notification Center part follows (never with this on).
+            if cfg.takeover && shell::takeover::written() && !cfg.is_unreadable() {
+                let parts = shell::takeover::parts_from(&cfg);
+                if shell::takeover::parts_written() != parts {
+                    if let Err(e) = shell::takeover::set(true, parts) {
+                        println!("take over: {e}");
+                    }
+                }
+            }
+            println!("{m}");
+            0
+        }
+        Err(e) => {
+            println!("error: {e}");
+            1
+        }
+    }
 }
 
 /// Hard crashes (access violation, stack overflow, ...) never reach the panic hook: restore the
@@ -165,7 +300,8 @@ unsafe extern "system" fn crash_cleanup(info: *mut core::ffi::c_void) -> u32 {
         let addr = *(rec.add(2) as *const *const u32).add(1);
         util::log(&format!("CRASH: exception {code:#010x} at {addr:?}"));
     }
-    shell::emergency_restore();
+    system::shell::emergency_restore();
+    shell::emergency();
     0
 }
 
@@ -181,12 +317,72 @@ fn dev_command(_args: &[String]) -> bool {
 /// Developer and test flags (renders, benches, `--menu`, `--menu-test`, `--tray-*`). true = handled
 /// (the process ends).
 fn dev_command(args: &[String]) -> bool {
+    // Renders only: `--tint <0..1>` draws the glass at that Liquid Glass tint (Clear 0, Tinted 1).
+    if let Some(t) = args.iter().position(|a| a == "--tint").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<f32>().ok()) {
+        ui::backdrop::set_tint(t);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--look-render") {
+        // Check Aroot's pointers and wallpapers by eye: `--look-render <dir>` writes the pointer
+        // sheets, the pointer files and both wallpapers. Nothing is applied to Windows.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = system::look::render(&dir);
+        let _ = std::fs::write(dir.join("look-render.txt"), report.join("\n"));
+        return true;
+    }
+    if args.iter().any(|a| a == "--shell-dry") {
+        // What shell mode would decide on this PC (mode, work areas, startup items, Win+ keys):
+        // `--shell-dry [dir]` writes shell-dry.txt. Nothing is changed, started or shown.
+        shell::dry::run(args);
+        return true;
+    }
+    if args.iter().any(|a| a == "--winstyle-helper") {
+        // Only started by --winstyle-test: a hidden window of this helper process to style.
+        system::winstyle::helper();
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--winstyle-test") {
+        // Window style (ADR-021) on our own hidden test window in a helper process: applies,
+        // reads back, recovers; writes winstyle-test.txt. No other window is touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let _ = system::winstyle::self_test(&dir);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--settings-render") {
+        // System Settings panes as PNGs with sample Windows values, never shown:
+        // `--settings-render <pane-id|all> [--dark] [--search <text>] [--out <dir>]`.
+        let which = args.get(i + 1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| "all".into());
+        let dark = args.iter().any(|a| a == "--dark");
+        let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|k| args.get(k + 1)).cloned();
+        let dir = after("--out").map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = ui::settings::render_png(&which, dark, &dir, after("--search").as_deref());
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("settings-render.txt"), report.join("\n"));
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--menus-render") {
         // Off-screen check of an app's menus: PNGs only, no window, no running instance touched.
         // --menus-render <dir> <exe|desktop|mirror-sample> [dark]
         let out = args.get(i + 1).cloned().unwrap_or_else(|| "menus".into());
         let exe = args.get(i + 2).cloned().unwrap_or_else(|| "chrome.exe".into());
         app::render_menus(&out, &exe, args.iter().any(|a| a == "dark"));
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--bar-render") {
+        // Check the menu bar by eye without touching the screen: `--bar-render <dir>` writes PNGs
+        // of the bar (light and dark) with sample tray icons, the overflow folded, expanded and
+        // in the middle of folding, a crowded bar, the battery states, and Dock name labels.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::bar::render_png(&dir);
         return true;
     }
     if let Some(i) = args.iter().position(|a| a == "--cc-render") {
@@ -272,6 +468,38 @@ fn dev_command(args: &[String]) -> bool {
         ui::spotlight::render_png(std::path::Path::new(&dir), &queries);
         return true;
     }
+    if let Some(i) = args.iter().position(|a| a == "--mission-render") {
+        // Check Mission Control's layout by eye without showing anything: `--mission-render <dir>`
+        // writes PNGs (sample window sets, the enter animation, Reduce Motion, this PC's windows
+        // with stand-ins for the live thumbnails) and mission-render.txt. No instance touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::mission::render_png(&dir);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--switcher-render") {
+        // Check the app switcher by eye without showing anything: `--switcher-render <dir>`
+        // writes PNGs (6 and 14 apps, selection first/middle/last; light + dark, scale 1.5)
+        // and switcher-render.txt. No window, no hotkey, no instance touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::switcher::render_png(&dir);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--switcher-probe") {
+        // Which switcher chords Windows lets Aroot register now (Alt+Tab, Alt+`, Win+Tab, ...):
+        // each is registered and unregistered at once (held for microseconds, nothing pressed,
+        // no hook). Writes switcher-probe.txt (`<dir>`, default the shots folder) and logs it.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        ui::switcher::probe(&dir);
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--dialog-render") {
         // Check the Apple-menu dialogs by eye without showing anything: `--dialog-render <dir>`
         // writes PNGs (alerts, About This PC, Force Quit; light + dark, scale 1.5) and
@@ -284,6 +512,19 @@ fn dev_command(args: &[String]) -> bool {
         ui::dialog::render_png(&dir);
         return true;
     }
+    if let Some(i) = args.iter().position(|a| a == "--desktop-render") {
+        // Check the shell-mode desktop by eye without showing anything: `--desktop-render <dir>`
+        // writes PNGs (this PC's Desktop items over its wallpaper at 2560 x 1600 @ 150 % and
+        // 1920 x 1080 @ 100 %, light and dark: selection, rubber band, menus, drag) and
+        // desktop-render.txt. No window, no instance touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::desktop::render_png(&dir);
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--desk-render") {
         // Check the desktop widgets by eye without showing anything: `--desk-render <dir>` writes
         // PNGs (every widget in full colour, dimmed and halfway; other states; light + dark)
@@ -294,6 +535,17 @@ fn dev_command(args: &[String]) -> bool {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         }
         ui::desk::render_png(&dir);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--notify-render") {
+        // Check the notification banners and the Notification Center by eye without showing
+        // anything: `--notify-render <dir>` writes PNGs and notify-render.txt.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::notify::render_png(&dir);
         return true;
     }
     if let Some(i) = args.iter().position(|a| a == "--glass-peek" || a == "--liquid-peek") {
@@ -348,7 +600,7 @@ fn dev_command(args: &[String]) -> bool {
 
 #[cfg(aroot_dev)]
 /// A menu's code for `--menu` / `--menu-test` (see `App::cli_menu`):
-/// logo|app|file|edit|view|window|help|dock|extra0|extra1|tray|strip|settings<N>|menu<N>|item<N>
+/// logo|app|file|edit|view|window|help|dock|extra0|extra1|tray|settings<N>|menu<N>|item<N>
 /// (file/edit/view = the front app's first three menus, window/help its last two, menu<N> = its
 /// Nth menu title, item<N> = the Nth dock icon). Unknown: 99 (no menu).
 fn menu_code(name: Option<&str>) -> usize {
@@ -365,8 +617,7 @@ fn menu_code(name: Option<&str>) -> usize {
         Some("extra0") => 8,
         Some("extra1") => 9,
         Some("tray") => 10,
-        Some("strip") => 11,
-        Some(x) if x.starts_with("settings") => 20 + num(&x[8..]).min(4),
+        Some(x) if x.starts_with("settings") => 20 + num(&x[8..]).min(5),
         Some(x) if x.starts_with("menu") => 40 + num(&x[4..]).min(19),
         Some(x) if x.starts_with("item") => 100 + num(&x[4..]),
         _ => 99,

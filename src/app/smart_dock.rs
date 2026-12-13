@@ -54,8 +54,10 @@ impl App {
         self.kill(TIMER_LOCATION);
         self.last_location = Some(Instant::now());
         if !self.game_mode {
-            // The fullscreen app came out of full screen without a shell report.
-            if self.full_app.is_some() {
+            // The fullscreen app came out of full screen without a shell report, or the front app
+            // went into it (F11, a game going borderless after its splash screen): own
+            // fullscreen detection, needed where the shell sends no report (shell mode).
+            if self.full_app.is_some() || self.fullscreen_changed() {
                 self.evaluate_game_mode();
             }
             self.evaluate_cover();
@@ -145,7 +147,13 @@ impl App {
     /// Follow position changes of the foreground app only (re-targeted on focus change).
     pub(super) fn retarget_location_hook(&mut self) {
         let fg = unsafe { GetForegroundWindow() };
-        let wanted = self.cfg.dock_mode == DockMode::Smart || self.cfg.genie || self.dock.lens.enabled() || (self.bar.is_some() && self.cfg.menubar_match);
+        // Own fullscreen detection rides on it (`on_location`). On by default (smart dock, genie,
+        // unibody bar); in shell mode always, where no shell report comes. Off in game mode.
+        let wanted = self.cfg.dock_mode == DockMode::Smart
+            || self.cfg.genie
+            || self.dock.lens.enabled()
+            || (self.bar.is_some() && self.cfg.menubar_match)
+            || crate::ui::notify::shell_mode();
         let pid = if self.game_mode || !wanted || fg.is_invalid() || self.is_own(fg) {
             0
         } else {

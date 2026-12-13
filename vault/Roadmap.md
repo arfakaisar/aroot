@@ -14,8 +14,8 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
    elevated app); About opens the exe's Details; Exit Full Screen; Recent Items ▸; window lists ✓/◆; Dock
    menus with Options ▸ (Keep in Dock, Open at Login, Show in File Explorer), Show All Windows, Hide (Alt: Hide
    Others); projects as a submenu.
-3. **Menu bar extras**: tray host ([[ADR-009 Tray host]]) with icons in the menu bar and a ⌄ overflow **strip**
-   (glass row of icons under the bar: click, double-click, right-click behave as on the taskbar).
+3. **Menu bar extras**: tray host ([[ADR-009 Tray host]]) with icons in the menu bar and a « / » overflow
+   chevron that lays the hidden icons out in the bar (click, double-click, right-click behave as on the taskbar).
 4. **Panels**: Settings window (General, Dock, Menu Bar, Games, Workflow); Quick Capture keeps its draft and
    confirms saves; Now Playing dims its buttons when nothing plays; Nearby Sharing labelled as a link.
 5. **Keyboard**: Ctrl+Alt+F2 = menu bar, Ctrl+Alt+F3 = Dock (focus ring, ←/→, Return, ↑ for the menu, Esc);

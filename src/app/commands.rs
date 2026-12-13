@@ -61,7 +61,6 @@ impl App {
         }
         self.close_menu(false);
         self.close_panel(false);
-        self.close_strip();
         // Open windows become results (switch to / close), straight from the dock's list.
         let windows = self
             .dock
@@ -83,7 +82,7 @@ impl App {
 
     /// Where Spotlight opens: on the display the Dock is on while it visits one, otherwise on
     /// the display in use (the pointer's, as macOS opens it on the active display).
-    fn spotlight_space(&self) -> (RECT, f32) {
+    pub(super) fn spotlight_space(&self) -> (RECT, f32) {
         if self.dock_away.is_some() {
             return self.dock_space();
         }
@@ -115,6 +114,71 @@ impl App {
         crate::ui::dialog::open(kind, &self.pal, self._backdrop.as_ref(), self.mon, self.scale, apps, guard);
     }
 
+    /// Mission Control (ui/mission): `mission_hotkey`, Window > Mission Control, `aroot
+    /// --mission`. On the display in use, with the Dock's windows (listed games left out by
+    /// name: no process is opened). Never in game mode.
+    pub(super) fn open_mission(&mut self) {
+        if self.game_mode || crate::ui::mission::is_open() {
+            return;
+        }
+        self.close_menu(false);
+        self.close_panel(false);
+        self.fold_tray(true);
+        self.close_preview();
+        crate::ui::spotlight::hide_now();
+        let (mon, s) = self.spotlight_space();
+        let cfg = &self.cfg;
+        let procs = &mut self.procs;
+        procs.begin_pass();
+        let mut wins = Vec::new();
+        for it in &self.dock.items {
+            for &h in &it.windows {
+                let game = cfg.is_unreadable() || procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()));
+                if !game {
+                    wins.push(crate::ui::mission::win(h, &it.name));
+                }
+            }
+        }
+        // The Dock stays above the overlay on its display, up even when it hides itself.
+        let here = self.dock_space().0 == mon;
+        if here && self.dock.wants_hidden() && !self.revealed {
+            self.revealed = true;
+            self.update_dock_visibility();
+        }
+        let dock = here.then(|| self.dock.rest_bounds());
+        let space = crate::ui::mission::Space { mon, s, dock };
+        if crate::ui::mission::open(&self.gfx, &self.pal, self._backdrop.as_ref(), space, wins, self.last_fg, self.dock.fg) {
+            if here {
+                self.raise_dock();
+            }
+            self.start_anim();
+        } else {
+            self.arm_conceal(400);
+        }
+    }
+
+    pub(super) fn toggle_mission(&mut self) {
+        if crate::ui::mission::is_open() {
+            crate::ui::mission::close();
+            self.start_anim();
+        } else {
+            self.open_mission();
+        }
+    }
+
+    /// Mission Control's frame: the window it picked comes to the front (the dock's way), and a
+    /// Dock it brought up may slide away again once it is gone.
+    pub(super) fn mission_frame(&mut self) -> bool {
+        let t = crate::ui::mission::frame();
+        if let Some(h) = t.activate {
+            self.activate(h);
+        }
+        if t.closed {
+            self.arm_conceal(400);
+        }
+        t.more
+    }
+
     pub(super) fn toggle_spotlight(&mut self) {
         if crate::ui::spotlight::is_open() {
             crate::ui::spotlight::close();
@@ -128,6 +192,13 @@ impl App {
     /// kept for the bar's next render (after the game).
     pub(super) fn apply_wf(&mut self, acts: Vec<crate::features::Action>) {
         use crate::features::Action;
+        // Notifications are kept in game mode too (no banner there: `notify_glue`).
+        let (notes, acts): (Vec<Action>, Vec<Action>) = acts.into_iter().partition(|a| matches!(a, Action::Notify { .. }));
+        for n in notes {
+            if let Action::Notify { title, body, app } = n {
+                self.notify_script(title, body, app);
+            }
+        }
         if self.game_mode {
             if !acts.is_empty() {
                 self.extras_dirty = true;
@@ -151,6 +222,7 @@ impl App {
                     }
                 }
                 Action::HideUi(secs) => self.hide_ui(secs),
+                Action::Notify { .. } => {}
                 Action::FocusTab(h, title) => {
                     if unsafe { IsWindow(Some(h)).as_bool() } {
                         self.bring_forward(h);
@@ -194,7 +266,7 @@ impl App {
             self.one_shot(TIMER_KEYS, 70);
             return;
         }
-        if self.desk_command(cmd, data) {
+        if self.desk_command(cmd, data) || self.desktop_command(cmd) {
             return;
         }
         let item = match ctx {
@@ -205,6 +277,7 @@ impl App {
         match cmd {
             // Help > Search…
             341 => self.open_spotlight(),
+            CMD_MISSION => self.open_mission(),
             CMD_LAUNCH => {
                 if let Some(i) = item {
                     self.launch(i);
@@ -310,6 +383,8 @@ impl App {
             }
             CMD_RECENT_CLEAR => defer(shell::clear_recent),
             CMD_EDIT_CONFIG => self.open_settings(crate::ui::settings::Pane::General),
+            CMD_SETTINGS => self.open_settings(crate::ui::settings::Pane::General),
+            CMD_SETTINGS_PICK => self.settings_pick(data),
             CMD_STACK_OPEN => {
                 if let Some(p) = self.stack.paths.get(data.max(0) as usize).cloned() {
                     defer(move || {
@@ -323,21 +398,21 @@ impl App {
                     shell::shell_open(&d, None);
                 });
             }
-            CMD_DOCK_SETTINGS => self.open_settings(crate::ui::settings::Pane::Dock),
+            CMD_DOCK_SETTINGS => self.open_settings(crate::ui::settings::Pane::Desktop),
             CMD_ADD_GAME => {
                 if let Some(name) = self.game_candidates.get(data.max(0) as usize).cloned() {
                     if !self.cfg.games.contains(&name) {
                         self.cfg.games.push(name);
                         self.save_cfg();
                         self.game_listed = None;
+                        // Its windows are never touched again (not even put back, ADR-021).
+                        self.window_style_games_changed();
                     }
                     self.refresh_settings(false);
                 }
             }
             CMD_TRAY_PIN => self.toggle_tray_pin(data as u64),
-            CMD_TRAY_SETTINGS => defer(|| {
-                shell::shell_open("ms-settings:taskbar", None);
-            }),
+            CMD_TRAY_SETTINGS => self.open_settings(crate::ui::settings::Pane::ControlCenter),
             // Never send window commands to the desktop/taskbar (WM_CLOSE to Progman = Shut Down dialog).
             CMD_HIDE_APP | CMD_QUIT_APP | CMD_MINIMIZE | CMD_ZOOM | CMD_CLOSE_WINDOW | appmenus::CMD_APP_CLOSE if !crate::ui::dock::is_command_target(self.last_fg) => {}
             CMD_HIDE_APP => {
@@ -409,6 +484,7 @@ impl App {
                 };
                 self.save_and_apply();
             }
+            c if shell_glue::is_shell_cmd(c) => self.shell_command(c),
             CMD_QUIT => {
                 self.cleanup();
                 unsafe { PostQuitMessage(0) };
