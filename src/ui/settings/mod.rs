@@ -2,9 +2,9 @@
 //! Windows settings that have a per-user API.
 //!
 //! - A normal top-level window with the Windows caption (close button only, its colour the
-//!   window's background), a floating sidebar on the left (search field, grouped panes with
-//!   coloured symbol tiles), the pane on the right: a title with a back button, then inset
-//!   cards of rows (label left, control right).
+//!   window's background), a sidebar flush to the window on the left (search field, grouped
+//!   panes with coloured symbol tiles), the pane on the right: a ‹ | › capsule and the pane's
+//!   title (hidden while a hero shows it), then inset cards of rows (label left, control right).
 //! - Search filters the sidebar to the panes whose title, keywords or rows match, opens the
 //!   first one and marks the matching rows.
 //! - Every control applies at once: no OK / Apply / Cancel. Sliders preview live while dragging
@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub use catalog::Pane;
 pub use live::Live;
 pub use model::Act;
-use model::{Block, Ctl, Row};
+use model::{Block, Ctl, Pics, Row};
 
 use crate::config::{Accent, Config};
 use crate::ui::gfx::*;
@@ -55,16 +55,32 @@ const SIDE_TOP: f32 = 56.0;
 const SIDE_GAP: f32 = 10.0;
 const TOOLBAR_H: f32 = 52.0;
 const ROW_H: f32 = 36.0;
+/// A row led by a coloured symbol tile (General's list): taller, as measured on macOS 27
+/// (row pitch 1.38× the sidebar's 28).
+const ROW_TILE_H: f32 = 40.0;
 const ROW_NOTE_H: f32 = 50.0;
-const CARD_RADIUS: f32 = 10.0;
-const GROUP_GAP: f32 = 20.0;
-const SWITCH_W: f32 = 32.0;
+const CARD_RADIUS: f32 = crate::ui::radii::SETTINGS_GROUP;
+/// Between two cards (macOS 27 General: ≈7–10 pt between single-row cards).
+const GROUP_GAP: f32 = 12.0;
+/// Extra room above a group's heading.
+const HEAD_GAP: f32 = 8.0;
+/// The back / forward capsule in the toolbar: one half's width, its height.
+const NAV_W: f32 = 29.0;
+const NAV_H: f32 = 30.0;
+/// Tahoe's mini switch in a form: the iOS 26 proportions (track ≈ 2.2 : 1, a capsule knob).
+const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 18.0;
 
 /// Accent swatches: diameter and gap (DIP).
 const SWATCH_D: f32 = 18.0;
 const SWATCH_GAP: f32 = 7.0;
 const SWATCHES_W: f32 = SWATCH_D * 9.0 + SWATCH_GAP * 8.0;
+/// Picture choices (Appearance, Icon style): thumbnail size, gap, the name under each, the row.
+const PIC_W: f32 = 66.0;
+const PIC_H: f32 = 44.0;
+const PIC_GAP: f32 = 14.0;
+const PIC_LABEL: f32 = 20.0;
+const PIC_ROW_H: f32 = 92.0;
 /// The Liquid Glass preview card (DIP): its size and the picture inside it.
 const GLASS_W: f32 = 320.0;
 const GLASS_H: f32 = 214.0;
@@ -81,6 +97,8 @@ enum K {
     /// label, enabled, prominent
     Push(String, bool, bool),
     Swatches(usize),
+    /// Pictures to pick from, their names under them: what they show, the selected one.
+    Pictures(Pics, usize),
     /// The whole row is the control (chevron, ↗, list choice).
     Whole,
     /// The inline password field.
@@ -137,12 +155,17 @@ pub struct Settings {
     pub pane: Pane,
     /// Panes to go back to (the back button).
     history: Vec<Pane>,
+    /// Panes gone back from (the forward button); a new pane clears them (a browser's rule).
+    forward: Vec<Pane>,
     pub live: Live,
     s: f32,
     w: f32,
     h: f32,
     scroll: f32,
     content_h: f32,
+    /// The bottom of the pane's hero title (content y): the toolbar shows the pane's name only
+    /// once it has scrolled under the toolbar (macOS 27).
+    hero_title: Option<f32>,
     side_scroll: f32,
     side_h: f32,
     widgets: Vec<Widget>,
@@ -191,11 +214,17 @@ pub struct Settings {
     fmt_hero_text: IDWriteTextFormat,
     fmt_seg: IDWriteTextFormat,
     fmt_center: IDWriteTextFormat,
+    /// The selected picture's name (macOS: bold).
+    fmt_center_sel: IDWriteTextFormat,
     fmt_card_title: IDWriteTextFormat,
     icon_tile: IDWriteTextFormat,
+    /// The symbol in the icon-style pictures.
+    icon_pic: IDWriteTextFormat,
     icon_row: IDWriteTextFormat,
     icon_hero: IDWriteTextFormat,
     icon_small: IDWriteTextFormat,
+    /// The toolbar's back / forward chevrons.
+    icon_nav: IDWriteTextFormat,
     fx: Vec<(Act, Fx)>,
     clock: crate::ui::motion::Clock,
 }
@@ -214,6 +243,17 @@ fn utf16(t: &str) -> Vec<u16> {
 fn swatch_rect(r: &D2D_RECT_F, k: usize, s: f32) -> D2D_RECT_F {
     let x = r.left + k as f32 * (SWATCH_D + SWATCH_GAP) * s;
     rf(x, r.top, x + SWATCH_D * s, r.top + SWATCH_D * s)
+}
+
+/// Picture `k`'s thumbnail inside the pictures strip `r` (its name goes under it).
+fn pic_rect(r: &D2D_RECT_F, k: usize, s: f32) -> D2D_RECT_F {
+    let x = r.left + k as f32 * (PIC_W + PIC_GAP) * s;
+    rf(x.round(), r.top, (x + PIC_W * s).round(), (r.top + PIC_H * s).round())
+}
+
+/// The picture under `x` (the nearest one) of `n`.
+fn pic_at(r: &D2D_RECT_F, n: usize, x: f32, s: f32) -> usize {
+    (((x - r.left + PIC_GAP * s / 2.0) / ((PIC_W + PIC_GAP) * s)).floor().max(0.0) as usize).min(n.saturating_sub(1))
 }
 
 /// The swatch under `x` (the nearest one).
@@ -245,17 +285,21 @@ fn colors(pal: &Palette) -> Colors {
             line: col(1.0, 1.0, 1.0, 0.08),
             control: col(1.0, 1.0, 1.0, 0.10),
             raised: col(0.42, 0.42, 0.44, 1.0),
-            side: col(0.17, 0.17, 0.18, 1.0),
+            // The flush sidebar is the window's own surface (it continues the caption above it).
+            side: col(0.118, 0.118, 0.125, 1.0),
         }
     } else {
+        // macOS 26/27 light: a near-white window, the grouped cards a faint grey fill on it
+        // (macOS 27 General: the cards differ from the window by < 3 % luminance), not white
+        // cards on grey (iOS's grouped look).
         Colors {
-            bg: col(0.925, 0.925, 0.935, 1.0),
-            card: col(1.0, 1.0, 1.0, 1.0),
-            card_edge: col(0.0, 0.0, 0.0, 0.06),
-            line: col(0.0, 0.0, 0.0, 0.08),
-            control: col(0.0, 0.0, 0.0, 0.07),
+            bg: col(0.972, 0.972, 0.976, 1.0),
+            card: col(0.0, 0.0, 0.0, 0.034),
+            card_edge: col(0.0, 0.0, 0.0, 0.035),
+            line: col(0.0, 0.0, 0.0, 0.075),
+            control: col(0.0, 0.0, 0.0, 0.065),
             raised: col(1.0, 1.0, 1.0, 1.0),
-            side: col(0.965, 0.965, 0.97, 1.0),
+            side: col(0.972, 0.972, 0.976, 1.0),
         }
     }
 }
@@ -277,12 +321,14 @@ impl Settings {
             surf: Surface::new(g, 1, 1)?,
             pane,
             history: Vec::new(),
+            forward: Vec::new(),
             live: Live::default(),
             s,
             w: WIN_W * s,
             h: WIN_H * s,
             scroll: 0.0,
             content_h: 0.0,
+            hero_title: None,
             side_scroll: 0.0,
             side_h: 0.0,
             widgets: Vec::new(),
@@ -317,21 +363,25 @@ impl Settings {
             fmt: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_note: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_head: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            fmt_title: g.text_format(15.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            fmt_hero: g.text_format_scaled(17.0 * s, s, DWRITE_FONT_WEIGHT_BOLD)?,
-            fmt_hero_text: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_title: g.text_format(15.0 * s, DWRITE_FONT_WEIGHT_BOLD)?,
+            fmt_hero: g.text_format_scaled(20.0 * s, s, DWRITE_FONT_WEIGHT_BOLD)?,
+            fmt_hero_text: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_seg: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_center: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_center_sel: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             fmt_card_title: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             icon_tile: g.icon_format((12.0 * s).round())?,
+            icon_pic: g.icon_format((15.0 * s).round())?,
             icon_row: g.icon_format((15.0 * s).round())?,
             icon_hero: g.icon_format((32.0 * s).round())?,
             icon_small: g.icon_format((12.0 * s).round())?,
+            icon_nav: g.icon_format((13.0 * s).round())?,
             fx: Vec::new(),
             clock: crate::ui::motion::Clock::new(),
         };
         center(&st.fmt_seg);
         center(&st.fmt_center);
+        center(&st.fmt_center_sel);
         center(&st.fmt_hero);
         center(&st.fmt_hero_text);
         unsafe {
@@ -339,6 +389,7 @@ impl Settings {
             let _ = st.fmt_hero_text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = st.fmt_note.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = st.icon_small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = st.icon_nav.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
         Ok(st)
     }
@@ -366,6 +417,7 @@ impl Settings {
             if self.history.len() > 32 {
                 self.history.remove(0);
             }
+            self.forward.clear();
         }
         self.pane = p;
         self.scroll = 0.0;
@@ -463,6 +515,7 @@ impl Settings {
         self.marks.clear();
         self.rows.clear();
         self.side.clear();
+        self.hero_title = None;
         // Sidebar.
         self.found = self.search_panes(cfg);
         let mut y = SIDE_TOP * s;
@@ -529,38 +582,50 @@ impl Settings {
 
     #[allow(clippy::too_many_arguments)]
     fn lay_hero(&mut self, g: &Gfx, left: f32, right: f32, y: f32, glyph: char, tint: catalog::tint::Rgb, title: &str, text: &str) -> f32 {
+        // macOS 27: the pane's icon, name and description stand on the window itself (no card),
+        // the name ≈ 1.5× the row text, the icon ≈ 2× a row's tile (General, measured).
         let s = self.s;
         let pad = 16.0 * s;
-        let tile = 54.0 * s;
+        let tile = 48.0 * s;
         let cx = (left + right) / 2.0;
-        let t0 = y + 18.0 * s;
+        let t0 = y + 6.0 * s;
         self.tiles.push((rf((cx - tile / 2.0).round(), t0.round(), (cx + tile / 2.0).round(), (t0 + tile).round()), glyph, tint));
         let ty = t0 + tile + 10.0 * s;
-        self.texts.push((rf(left + pad, ty, right - pad, ty + 24.0 * s), title.to_string(), Ts::HeroTitle));
-        let mut bottom = ty + 26.0 * s;
+        self.texts.push((rf(left + pad, ty, right - pad, ty + 27.0 * s), title.to_string(), Ts::HeroTitle));
+        let mut bottom = ty + 29.0 * s;
+        self.hero_title = Some(bottom);
         if !text.is_empty() {
-            let avail = (right - left - 2.0 * pad - 40.0 * s).max(10.0);
+            let avail = (right - left - 2.0 * pad - 80.0 * s).max(10.0);
             let lines = (g.measure(&self.fmt_hero_text, text) / avail).ceil().clamp(1.0, 4.0);
-            let th = lines * 17.0 * s;
-            self.texts.push((rf(left + pad + 20.0 * s, bottom, right - pad - 20.0 * s, bottom + th + 2.0 * s), text.to_string(), Ts::HeroText));
+            let th = lines * 16.0 * s;
+            self.texts.push((rf(left + pad + 40.0 * s, bottom, right - pad - 40.0 * s, bottom + th + 2.0 * s), text.to_string(), Ts::HeroText));
             bottom += th + 2.0 * s;
         }
-        bottom += 16.0 * s;
-        self.cards.push(rf(left, y, right, bottom));
-        bottom + GROUP_GAP * s
+        bottom + 20.0 * s
     }
 
     #[allow(clippy::too_many_arguments)]
     fn lay_group(&mut self, g: &Gfx, left: f32, right: f32, mut y: f32, title: Option<&str>, rows: Vec<Row>, foot: Option<&str>, q: &str) -> f32 {
         let s = self.s;
         if let Some(t) = title {
+            y += HEAD_GAP * s;
             self.texts.push((rf(left + 2.0 * s, y, right, y + 18.0 * s), t.to_string(), Ts::Head));
             y += 24.0 * s;
         }
         let top = y;
         let n = rows.len();
         for (i, row) in rows.into_iter().enumerate() {
-            let h = if row.note.is_empty() && !matches!(row.ctl, Ctl::Meter(_)) { ROW_H * s } else { ROW_NOTE_H * s };
+            let h = if matches!(row.ctl, Ctl::Pictures(..)) {
+                PIC_ROW_H * s
+            } else if row.note.is_empty() && !matches!(row.ctl, Ctl::Meter(_)) {
+                if row.tile.is_some() {
+                    ROW_TILE_H * s
+                } else {
+                    ROW_H * s
+                }
+            } else {
+                ROW_NOTE_H * s
+            };
             let rr_ = rf(left, y, right, y + h);
             if !q.is_empty() && model::matches(&row.haystack(), q) {
                 self.marks.push(rr_);
@@ -626,8 +691,8 @@ impl Settings {
             }
             Ctl::Popup(items, sel, en) => {
                 let label = items.get(*sel).cloned().unwrap_or_default();
-                let w = g.measure(&self.fmt, &label) + 30.0 * s;
-                let c = rf(cr - w, cy - ctl_h / 2.0, cr, cy + ctl_h / 2.0);
+                let w = g.measure(&self.fmt, &label) + 34.0 * s;
+                let c = rf(cr - w + 4.0 * s, cy - ctl_h / 2.0, cr + 4.0 * s, cy + ctl_h / 2.0);
                 self.widgets.push(Widget { r: c, k: K::Popup(items.clone(), *sel, *en), act: row.act });
                 ctl_left = c.left;
             }
@@ -684,6 +749,14 @@ impl Settings {
                 self.widgets.push(Widget { r: c, k: K::Swatches(*sel), act: row.act });
                 ctl_left = c.left;
             }
+            Ctl::Pictures(kind, sel) => {
+                let n = kind.labels().len() as f32;
+                let w = (n * PIC_W + (n - 1.0) * PIC_GAP) * s;
+                let top = cy - (PIC_H + PIC_LABEL) * s / 2.0;
+                let c = rf(cr - w, top.round(), cr, (top + (PIC_H + PIC_LABEL) * s).round());
+                self.widgets.push(Widget { r: c, k: K::Pictures(*kind, *sel), act: row.act });
+                ctl_left = c.left;
+            }
             Ctl::Meter(v) => {
                 let w = 160.0 * s;
                 self.meters.push((rf(cr - w, cy - 3.0 * s, cr, cy + 3.0 * s), *v));
@@ -719,7 +792,15 @@ impl Settings {
         let lr = (ctl_left - 12.0 * s).max(tx + 20.0 * s);
         if !row.title.is_empty() {
             let title = fit_text(g, &self.fmt, &row.title, lr - tx);
-            if row.note.is_empty() {
+            if matches!(row.ctl, Ctl::Pictures(..)) {
+                // Picture rows: the label at the pictures' top (macOS), the note under it.
+                let t0 = r.top + 12.0 * s;
+                self.texts.push((rf(tx, t0, lr, t0 + 19.0 * s), title, Ts::Body));
+                if !row.note.is_empty() {
+                    let note = fit_text(g, &self.fmt_note, &row.note, lr - tx);
+                    self.texts.push((rf(tx, t0 + 19.0 * s, lr, t0 + 36.0 * s), note, Ts::Note));
+                }
+            } else if row.note.is_empty() {
                 self.texts.push((rf(tx, r.top, lr, r.bottom), title, Ts::Body));
             } else {
                 self.texts.push((rf(tx, r.top + 7.0 * s, lr, r.top + 26.0 * s), title, Ts::Body));
@@ -836,7 +917,7 @@ impl Settings {
     #[allow(clippy::too_many_arguments)]
     unsafe fn tile(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D_RECT_F, glyph: char, tint: catalog::tint::Rgb, f: &IDWriteTextFormat, pal: &Palette) {
         let d = r.right - r.left;
-        let rad = (d * 0.225).max(3.0);
+        let rad = crate::ui::radii::icon(d).max(3.0);
         let (cr, cg, cb) = tint;
         let lift = |v: f32| (v + (1.0 - v) * 0.18).min(1.0);
         let stops = [(0.0, col(lift(cr), lift(cg), lift(cb), 1.0)), (1.0, col(cr * 0.92, cg * 0.92, cb * 0.92, 1.0))];
@@ -937,8 +1018,9 @@ impl Settings {
             let (r, rad) = match &w.k {
                 K::Switch(..) => (r, wg::switch::radius(&r)),
                 K::Chip(_) | K::Push(..) => (r, h / 2.0),
-                K::Seg(..) => (r, segmented::INSET_RADIUS * s),
-                K::Popup(..) | K::Field(_) => (r, 6.0 * s),
+                K::Seg(..) => (r, segmented::inset_radius(&r)),
+                K::Popup(..) => (r, h / 2.0),
+                K::Field(_) => (r, 6.0 * s),
                 K::Whole => (rf(r.left + 3.0 * s, r.top + 2.0 * s, r.right - 3.0 * s, r.bottom - 2.0 * s), 7.0 * s),
                 K::Swatches(sel) => {
                     let c = swatch_rect(&r, *sel, s);
@@ -946,6 +1028,11 @@ impl Settings {
                     (rf(c.left - gp, c.top - gp, c.right + gp, c.bottom + gp), (c.bottom - c.top) / 2.0 + gp)
                 }
                 K::Preview => (r, 14.0 * s),
+                K::Pictures(_, sel) => {
+                    let p = pic_rect(&r, *sel, s);
+                    let gp = 3.5 * s;
+                    (rf(p.left - gp, p.top - gp, p.right + gp, p.bottom + gp), 9.0 * s)
+                }
                 K::Slider(v, _) => {
                     let k = slider::inline_knob(&r, *v, s);
                     (k, (k.bottom - k.top) / 2.0)
@@ -992,14 +1079,15 @@ impl Settings {
             }
             K::Popup(items, sel, en) => {
                 // macOS Tahoe pop-up: the value and ⌃⌄, a bezel only when hovered or pressed.
+                // Tahoe: the bezel is a capsule (as every control's hover shape).
                 if (hot || down) && *en {
-                    brush.SetColor(&with_a(c.control, c.control.a * if down { 2.2 } else { 1.4 }));
-                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, 6.0 * s), brush);
+                    brush.SetColor(&with_a(c.control, c.control.a * if down { 2.2 } else { 1.3 }));
+                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, (r.bottom - r.top) / 2.0), brush);
                 }
                 let label = items.get(*sel).cloned().unwrap_or_default();
                 let fg = if *en { pal.text } else { pal.text3 };
-                self.text(rt, brush, &rf(r.left + 8.0 * s, r.top, r.right - 18.0 * s, r.bottom), &label, &self.fmt, fg);
-                let cx = r.right - 11.0 * s;
+                self.text(rt, brush, &rf(r.left + 11.0 * s, r.top, r.right - 18.0 * s, r.bottom), &label, &self.fmt, fg);
+                let cx = r.right - 13.0 * s;
                 let cy = (r.top + r.bottom) / 2.0;
                 brush.SetColor(&if *en { pal.text2 } else { pal.text3 });
                 let k = 2.6 * s;
@@ -1022,6 +1110,26 @@ impl Settings {
                 }
             }
             K::Preview => self.draw_card(g, rt, brush, r, pal),
+            K::Pictures(kind, sel) => {
+                for (k, label) in kind.labels().iter().enumerate() {
+                    let p = pic_rect(&r, k, s);
+                    self.draw_picture(g, rt, brush, pal, *kind, k, &p);
+                    let rad = 7.0 * s;
+                    if k == *sel {
+                        // The selection ring in the accent colour, a little outside the picture.
+                        let gp = 2.5 * s;
+                        brush.SetColor(&pal.accent);
+                        rt.DrawRoundedRectangle(&rr(p.left - gp, p.top - gp, p.right + gp, p.bottom + gp, rad + gp), brush, 2.5 * s, None);
+                    } else {
+                        brush.SetColor(&c.line);
+                        rt.DrawRoundedRectangle(&rr(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5, rad), brush, 1.0, None);
+                    }
+                    let lr = rf(p.left - 8.0 * s, p.bottom + 5.0 * s, p.right + 8.0 * s, p.bottom + PIC_LABEL * s);
+                    // The selected one's name in bold (macOS 27 Appearance).
+                    let (f, fg) = if k == *sel { (&self.fmt_center_sel, pal.text) } else { (&self.fmt_center, pal.text2) };
+                    self.text(rt, brush, &lr, label, f, fg);
+                }
+            }
             K::Whole => {}
             K::Field(ph) => {
                 brush.SetColor(&if pal.dark { col(0.0, 0.0, 0.0, 0.25) } else { col(1.0, 1.0, 1.0, 1.0) });
@@ -1061,21 +1169,132 @@ impl Settings {
         }
     }
 
+    /// One picture of a `Pictures` row, drawn (no image files): Appearance's Light / Dark /
+    /// Auto as a small desktop with a window in that appearance (Auto: light left, dark right),
+    /// the icon styles as an app icon in that style on the wallpaper.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_picture(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, kind: Pics, k: usize, p: &D2D_RECT_F) {
+        let s = self.s;
+        let (w, h) = (p.right - p.left, p.bottom - p.top);
+        let Ok(shape) = g.d2d.CreateRoundedRectangleGeometry(&rr(p.left, p.top, p.right, p.bottom, 7.0 * s)) else { return };
+        // A blue wave wallpaper, lighter or darker.
+        let wall = |dark: bool| {
+            let (a, b) = if dark { (col(0.14, 0.27, 0.62, 1.0), col(0.04, 0.07, 0.24, 1.0)) } else { (col(0.52, 0.72, 0.98, 1.0), col(0.17, 0.36, 0.88, 1.0)) };
+            if let Some(br) = linear(rt, pt(p.left, p.top), pt(p.right, p.bottom), &[(0.0, a), (1.0, b)]) {
+                rt.FillRectangle(p, &br);
+            }
+            brush.SetColor(&col(1.0, 1.0, 1.0, if dark { 0.10 } else { 0.22 }));
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(p.left + 0.15 * w, p.bottom + 0.05 * h), radiusX: 0.75 * w, radiusY: 0.42 * h }, brush);
+        };
+        with_clip(rt, &shape, || match kind {
+            Pics::Appearance => {
+                let scene = |dark: bool| {
+                    wall(dark);
+                    // The menu bar, then a window with its three lights.
+                    brush.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.45) } else { col(1.0, 1.0, 1.0, 0.6) });
+                    rt.FillRectangle(&rf(p.left, p.top, p.right, p.top + 5.0 * s), brush);
+                    let win = rf(p.left + 0.30 * w, p.top + 0.36 * h, p.right - 0.08 * w, p.bottom - 0.10 * h);
+                    brush.SetColor(&col(0.0, 0.0, 0.0, 0.18));
+                    rt.FillRoundedRectangle(&rr(win.left, win.top + 1.0 * s, win.right, win.bottom + 1.0 * s, 3.5 * s), brush);
+                    brush.SetColor(&if dark { col(0.17, 0.17, 0.18, 1.0) } else { col(0.98, 0.98, 0.98, 1.0) });
+                    rt.FillRoundedRectangle(&rr(win.left, win.top, win.right, win.bottom, 3.5 * s), brush);
+                    brush.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.06) });
+                    rt.FillRectangle(&rf(win.left + 3.0 * s, win.top + 9.0 * s, win.left + 0.30 * (win.right - win.left), win.bottom - 3.0 * s), brush);
+                    for (i, c) in [col(1.0, 0.37, 0.34, 1.0), col(1.0, 0.74, 0.18, 1.0), col(0.16, 0.79, 0.25, 1.0)].iter().enumerate() {
+                        brush.SetColor(c);
+                        let d = 1.5 * s;
+                        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(win.left + 4.5 * s + i as f32 * 4.2 * s, win.top + 4.5 * s), radiusX: d, radiusY: d }, brush);
+                    }
+                };
+                scene(k == 1);
+                if k == 2 {
+                    rt.PushAxisAlignedClip(&rf(p.left + w / 2.0, p.top, p.right, p.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+                    scene(true);
+                    rt.PopAxisAlignedClip();
+                }
+            }
+            Pics::IconStyle => {
+                wall(pal.dark || k == 1);
+                let d = 28.0 * s;
+                let (cx, cy) = ((p.left + p.right) / 2.0, (p.top + p.bottom) / 2.0);
+                let Some(tile) = g.squircle(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0, d * 0.225) else { return };
+                let blue = col(0.22, 0.60, 1.0, 1.0);
+                let glyph = match k {
+                    // Default: the app's own colours.
+                    0 => {
+                        if let Some(br) = linear(rt, pt(cx, cy - d / 2.0), pt(cx, cy + d / 2.0), &[(0.0, col(0.40, 0.75, 1.0, 1.0)), (1.0, col(0.08, 0.42, 0.98, 1.0))]) {
+                            rt.FillGeometry(&tile, &br, None);
+                        }
+                        col(1.0, 1.0, 1.0, 1.0)
+                    }
+                    // Dark: a dark tile, the symbol in colour.
+                    1 => {
+                        brush.SetColor(&col(0.12, 0.12, 0.13, 1.0));
+                        rt.FillGeometry(&tile, brush, None);
+                        blue
+                    }
+                    // Clear: frosted glass, a white symbol.
+                    2 => {
+                        brush.SetColor(&col(1.0, 1.0, 1.0, 0.30));
+                        rt.FillGeometry(&tile, brush, None);
+                        brush.SetColor(&col(1.0, 1.0, 1.0, 0.55));
+                        rt.DrawGeometry(&tile, brush, 1.0 * s, None);
+                        col(1.0, 1.0, 1.0, 0.95)
+                    }
+                    // Tinted: one colour from the accent, on a dark tile.
+                    _ => {
+                        let a = pal.accent;
+                        brush.SetColor(&col(a.r * 0.30, a.g * 0.30, a.b * 0.30, 1.0));
+                        rt.FillGeometry(&tile, brush, None);
+                        col(0.55 + a.r * 0.45, 0.55 + a.g * 0.45, 0.55 + a.b * 0.45, 1.0)
+                    }
+                };
+                brush.SetColor(&glyph);
+                let mut buf = [0u16; 2];
+                rt.DrawText('\u{E753}'.encode_utf16(&mut buf), &self.icon_pic, &rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        });
+    }
+
     unsafe fn paint_toolbar(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors) {
         let s = self.s;
         let x0 = (SIDE_W + 16.0) * s;
-        // The back button (Tahoe: a glass capsule with ‹), dimmed with nowhere to go back to.
-        let back = self.back_rect();
-        let can = self.can_back();
-        if can && self.hover_side == Some(usize::MAX) {
-            brush.SetColor(&c.control);
-            rt.FillRoundedRectangle(&rr(back.left, back.top, back.right, back.bottom, (back.bottom - back.top) / 2.0), brush);
+        // Back and forward (macOS 27: ‹ | › in one glass capsule with a hairline between the
+        // halves), each dimmed with nowhere to go.
+        let (back, fwd) = (self.back_rect(), self.fwd_rect());
+        let h = back.bottom - back.top;
+        let cap = rr(back.left, back.top, fwd.right, fwd.bottom, h / 2.0);
+        if !pal.dark && !pal.hc {
+            // A light glass capsule: a faint drop under it, a white face, a hairline.
+            brush.SetColor(&col(0.0, 0.0, 0.0, 0.05));
+            rt.FillRoundedRectangle(&rr(cap.rect.left, cap.rect.top + 1.0 * s, cap.rect.right, cap.rect.bottom + 1.0 * s, h / 2.0), brush);
+            brush.SetColor(&col(1.0, 1.0, 1.0, 0.9));
+        } else {
+            brush.SetColor(&with_a(c.control, c.control.a * 0.9));
         }
-        brush.SetColor(&if can { pal.text } else { pal.text3 });
+        rt.FillRoundedRectangle(&cap, brush);
+        brush.SetColor(&if pal.dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.07) });
+        rt.DrawRoundedRectangle(&rr(cap.rect.left + 0.5, cap.rect.top + 0.5, cap.rect.right - 0.5, cap.rect.bottom - 0.5, cap.radiusX - 0.5), brush, 1.0, None);
+        brush.SetColor(&c.line);
+        let mx = back.right.round();
+        rt.FillRectangle(&rf(mx - 0.5 * s.max(1.0), back.top + h * 0.28, mx + 0.5 * s.max(1.0), back.bottom - h * 0.28), brush);
         let mut buf = [0u16; 2];
-        rt.DrawText('\u{E76B}'.encode_utf16(&mut buf), &self.icon_small, &back, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        let tx = back.right + 10.0 * s;
-        self.text(rt, brush, &rf(tx, 12.0 * s, self.w - 20.0 * s, 40.0 * s), self.pane.title(), &self.fmt_title, pal.text);
+        for (r, can, hot, glyph) in [(back, self.can_back(), usize::MAX, '\u{E76B}'), (fwd, !self.forward.is_empty(), usize::MAX - 1, '\u{E76C}')] {
+            if can && self.hover_side == Some(hot) {
+                brush.SetColor(&c.control);
+                let i = 2.0 * s;
+                let (l, rr_) = if hot == usize::MAX { (r.left + i, r.right - 0.5 * i) } else { (r.left + 0.5 * i, r.right - i) };
+                rt.FillRoundedRectangle(&rr(l, r.top + i, rr_, r.bottom - i, h / 2.0 - i), brush);
+            }
+            brush.SetColor(&if can { pal.text } else { pal.text3 });
+            rt.DrawText(glyph.encode_utf16(&mut buf), &self.icon_nav, &r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        // A pane with a hero names itself there; its name comes up in the toolbar once the hero's
+        // title has scrolled under it (macOS 27 General: no toolbar title above the hero).
+        if self.hero_title.is_none_or(|b| self.scroll + TOOLBAR_H * s > b) {
+            let tx = fwd.right + 14.0 * s;
+            self.text(rt, brush, &rf(tx, back.top, self.w - 20.0 * s, back.bottom), self.pane.title(), &self.fmt_title, pal.text);
+        }
         if self.scroll > 0.5 {
             brush.SetColor(&c.line);
             rt.FillRectangle(&rf(x0 - 16.0 * s, TOOLBAR_H * s - 1.0, self.w, TOOLBAR_H * s), brush);
@@ -1084,8 +1303,14 @@ impl Settings {
 
     fn back_rect(&self) -> D2D_RECT_F {
         let s = self.s;
-        let x0 = (SIDE_W + 18.0) * s;
-        rf(x0, 12.0 * s, x0 + 28.0 * s, 40.0 * s)
+        let x0 = ((SIDE_W + 18.0) * s).round();
+        let top = ((TOOLBAR_H - NAV_H) / 2.0 * s).round();
+        rf(x0, top, x0 + (NAV_W * s).round(), top + (NAV_H * s).round())
+    }
+
+    fn fwd_rect(&self) -> D2D_RECT_F {
+        let b = self.back_rect();
+        rf(b.right, b.top, b.right + (b.right - b.left), b.bottom)
     }
 
     fn can_back(&self) -> bool {
@@ -1099,24 +1324,18 @@ impl Settings {
 
     fn side_panel(&self) -> D2D_RECT_F {
         let s = self.s;
-        rf(8.0 * s, 8.0 * s, (SIDE_W - 6.0) * s, self.h - 8.0 * s)
+        rf(0.0, 0.0, SIDE_W * s, self.h)
     }
 
     unsafe fn paint_sidebar(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors) {
         let s = self.s;
         let p = self.side_panel();
-        let rad = 14.0 * s;
-        // A floating panel (Tahoe's sidebar): a lighter surface, hairline edge, rim light.
-        if !pal.hc {
-            glass_shadow(rt, brush, p, rad, if pal.dark { 0.30 } else { 0.08 }, 5.0 * s, 1.5 * s, 8.0 * s);
-        }
+        // macOS 27: the sidebar is part of the window, flush to its edges ("floating sidebars
+        // are gone"), set off from the content by a hairline only.
         brush.SetColor(&c.side);
-        rt.FillRoundedRectangle(&rr(p.left, p.top, p.right, p.bottom, rad), brush);
-        brush.SetColor(&c.card_edge);
-        rt.DrawRoundedRectangle(&rr(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5, rad - 0.5), brush, 1.0, None);
-        if !pal.hc {
-            glass_rim(g, rt, p, rad, s, pal.rim * 0.8, pal.rim * pal.rim_fill * 0.8);
-        }
+        rt.FillRectangle(&p, brush);
+        brush.SetColor(&c.line);
+        rt.FillRectangle(&rf(p.right - 1.0, p.top, p.right, p.bottom), brush);
         // Search field.
         let f = self.search_rect();
         let fh = f.bottom - f.top;
@@ -1335,6 +1554,7 @@ impl Settings {
         Some(match &w.k {
             K::Slider(_, false) | K::Switch(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Field(_) => return None,
             K::Swatches(_) => Act::Accent(swatch_at(&w.r, x, self.s) as u8),
+            K::Pictures(kind, _) => w.act.with_index(pic_at(&w.r, kind.labels().len(), x, self.s) as u8),
             K::Slider(..) => w.act.with_value(slider::value_at(&w.r, 0.0, x)),
             K::Seg(labels, _) => w.act.with_index(segmented::segment_at(&w.r, labels.len(), x) as u8),
             _ => w.act,
@@ -1429,10 +1649,27 @@ impl Settings {
 
     fn go_back(&mut self) -> Outcome {
         let target = self.history.pop().or(self.pane.parent());
+        let here = self.pane;
         match target {
-            Some(p) => self.open_pane(p, false),
+            Some(p) => {
+                let out = self.open_pane(p, false);
+                if matches!(out, Outcome::Pane(_)) {
+                    self.forward.push(here);
+                }
+                out
+            }
             None => Outcome::None,
         }
+    }
+
+    fn go_forward(&mut self) -> Outcome {
+        let Some(p) = self.forward.pop() else { return Outcome::None };
+        let here = self.pane;
+        let out = self.open_pane(p, false);
+        if matches!(out, Outcome::Pane(_)) {
+            self.history.push(here);
+        }
+        out
     }
 
     pub fn on_mouse(&mut self, msg: u32, x: f32, y: f32) -> Outcome {
@@ -1457,8 +1694,13 @@ impl Settings {
                     self.tracking = wg::track_leave(self.hwnd);
                 }
                 let h = self.hit(x, y);
-                let b = self.back_rect();
-                let hs = if wg::inside(&b, x, y) { Some(usize::MAX) } else { self.side_hit(x, y) };
+                let hs = if wg::inside(&self.back_rect(), x, y) {
+                    Some(usize::MAX)
+                } else if wg::inside(&self.fwd_rect(), x, y) {
+                    Some(usize::MAX - 1)
+                } else {
+                    self.side_hit(x, y)
+                };
                 if h != self.hover || hs != self.hover_side {
                     self.hover = h;
                     self.hover_side = hs;
@@ -1488,6 +1730,10 @@ impl Settings {
                 if wg::inside(&self.back_rect(), x, y) {
                     self.invalidate();
                     return self.go_back();
+                }
+                if wg::inside(&self.fwd_rect(), x, y) {
+                    self.invalidate();
+                    return self.go_forward();
                 }
                 if let Some(k) = self.side_hit(x, y) {
                     let p = self.side[k].0;
@@ -1721,6 +1967,16 @@ impl Settings {
                 let Some(k) = k else { return Outcome::None };
                 let c = swatch_rect(&r, k, self.s);
                 match self.value_act(i, (c.left + c.right) / 2.0) {
+                    Some(a) => Outcome::Set(a, true),
+                    None => Outcome::None,
+                }
+            }
+            (K::Pictures(kind, sel), VK_LEFT | VK_RIGHT) => {
+                let n = kind.labels().len();
+                let k = if vk == VK_LEFT { sel.checked_sub(1) } else { Some(sel + 1).filter(|k| *k < n) };
+                let Some(k) = k else { return Outcome::None };
+                let p = pic_rect(&r, k, self.s);
+                match self.value_act(i, (p.left + p.right) / 2.0) {
                     Some(a) => Outcome::Set(a, true),
                     None => Outcome::None,
                 }

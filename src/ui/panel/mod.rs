@@ -55,16 +55,15 @@ pub use notifications::render_nc_shot;
 #[cfg(aroot_dev)]
 pub use wifi::render_wifi_shots;
 
-pub const PANEL_RADIUS: f32 = 18.0;
+pub const PANEL_RADIUS: f32 = crate::ui::radii::POPOVER;
 
-/// Corner radius per panel (HIG concentric corners): Wi‑Fi and Battery are status *menus*
-/// (menu radius 12, rows 6); Control Center = card 14 + padding 12; the calendar keeps 18.
+/// Corner radius per panel (HIG concentric corners, `radii`): Wi‑Fi, Battery and the calendar are
+/// popovers; Control Center = card + padding 12; Notification Center = card + 8, like the banners.
 pub fn panel_radius(kind: Option<PanelKind>) -> f32 {
     match kind {
-        Some(PanelKind::Wifi) | Some(PanelKind::Battery) => crate::ui::menu::MENU_RADIUS,
-        Some(PanelKind::Control) => 26.0,
-        // Cards (14) inset by 8: concentric, like the banners' 22.
-        Some(PanelKind::Notifications) => 22.0,
+        Some(PanelKind::Wifi) | Some(PanelKind::Battery) => crate::ui::radii::POPOVER,
+        Some(PanelKind::Control) => crate::ui::radii::CONTROL_CENTER,
+        Some(PanelKind::Notifications) => crate::ui::radii::BANNER,
         _ => PANEL_RADIUS,
     }
 }
@@ -309,12 +308,17 @@ enum El {
     Glyph { r: D2D_RECT_F, ch: char, size: f32, dim: bool },
     Circle { r: D2D_RECT_F, ch: char, on: bool, flat: bool, wifi: Option<u8>, id: u32, pending: bool },
     Row { r: D2D_RECT_F, id: u32 },
+    /// A card's close button (Notification Center): shown while the pointer is on the card
+    /// `row` or on the button itself, at the card's top-left corner like macOS.
+    Dismiss { r: D2D_RECT_F, row: u32, id: u32 },
     Switch { r: D2D_RECT_F, on: bool, id: u32, pending: bool },
     /// `dim` = muted: the level is shown faded.
     Slider { r: D2D_RECT_F, v: Option<f32>, ch: char, id: u32, dim: bool },
     Seg { r: D2D_RECT_F, labels: [&'static str; 3], sel: Option<usize>, id: u32 },
     Sep(f32, f32, f32),
     Battery { r: D2D_RECT_F, pct: u8, power: bar::Power },
+    /// An upcoming date's calendar-colour bar (macOS Calendar "Up Next" list).
+    Mark(D2D_RECT_F),
     /// A calendar day: `today` = accent circle, `mark` = a vault date (dot), `dim` = other month.
     Day { r: D2D_RECT_F, n: u32, today: bool, mark: bool, dim: bool },
     /// macOS indeterminate spinner (12 spokes), turning since `t0`.
@@ -342,7 +346,7 @@ impl El {
     /// Rect of an actionable element (for the focus ring and keyboard activation).
     fn rect_id(&self) -> Option<(D2D_RECT_F, u32)> {
         match self {
-            El::Circle { r, id, .. } | El::Row { r, id } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } if *id != 0 => Some((*r, *id)),
+            El::Circle { r, id, .. } | El::Row { r, id } | El::Dismiss { r, id, .. } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } if *id != 0 => Some((*r, *id)),
             El::Wifi(w) => w.rect_id(),
             _ => None,
         }
@@ -353,7 +357,7 @@ impl El {
             return w.hit(x, y);
         }
         let (r, id) = match self {
-            El::Circle { r, id, .. } | El::Row { r, id } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } => (r, *id),
+            El::Circle { r, id, .. } | El::Row { r, id } | El::Dismiss { r, id, .. } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } => (r, *id),
             _ => return None,
         };
         (id != 0 && wg::inside(r, x, y)).then_some(id)
@@ -497,6 +501,8 @@ pub struct Panel {
     clock: crate::ui::motion::Clock,
     // ---- Control Center views
     view: CcView,
+    /// The view the next `show` of the Control Center opens on (the menu bar's Focus item).
+    open_view: Option<CcView>,
     /// The view the current `els` were built for (a change cross-fades).
     built_view: Option<CcView>,
     /// Height animation: (start, height in px at the start).
@@ -636,6 +642,7 @@ impl Panel {
             fx: Vec::new(),
             clock: crate::ui::motion::Clock::new(),
             view: CcView::Main,
+            open_view: None,
             built_view: None,
             hanim: None,
             xfade: None,
@@ -689,10 +696,12 @@ impl Panel {
     pub fn show(&mut self, g: &Gfx, pal: &Palette, kind: PanelKind, anchor_right: i32, top: i32, mon: RECT, s: f32) {
         // Reopened while it still fades out: that fade ends now.
         self.finish_close();
+        let want = self.open_view.take();
         if self.kind != Some(kind) || !self.open {
             self.kbd_focus = None;
-            // The Control Center always opens on its module grid, without a view animation.
-            self.view = CcView::Main;
+            // The Control Center opens on its module grid (from the Focus item: on Focus),
+            // without a view animation.
+            self.view = want.filter(|_| kind == PanelKind::Control).unwrap_or(CcView::Main);
             self.built_view = None;
             self.hanim = None;
             self.xfade = None;
@@ -973,6 +982,16 @@ impl Panel {
         self.wifi_view_changed();
         self.watch_view(v);
         self.relayout(g, pal);
+    }
+
+    /// The menu bar's Focus item: the next Control Center opens on its Focus view; one that is
+    /// open already goes there.
+    pub fn focus_view(&mut self, g: &Gfx, pal: &Palette) {
+        if self.open && self.kind == Some(PanelKind::Control) {
+            self.set_view(g, pal, CcView::Focus);
+        } else {
+            self.open_view = Some(CcView::Focus);
+        }
     }
 
     /// Esc: a detail view goes back to the module grid. false = nothing to go back to (close).
@@ -1476,10 +1495,6 @@ impl Panel {
 
     fn glyph(&mut self, r: D2D_RECT_F, ch: char, size: f32, dim: bool) {
         self.els.push(El::Glyph { r, ch, size, dim });
-    }
-
-    fn circle(&mut self, r: D2D_RECT_F, ch: char, on: bool, pending: bool) {
-        self.els.push(El::Circle { r, ch, on, flat: false, wifi: None, id: 0, pending });
     }
 
     fn row(&mut self, y: f32, w: f32, ch: char, label: &str, id: u32) -> f32 {

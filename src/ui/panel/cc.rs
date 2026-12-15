@@ -121,21 +121,22 @@ impl Panel {
         let fr = rf(x0 + 4.0 * s, y + 4.0 * s, x0 + cw - 4.0 * s, y + u - 4.0 * s);
         self.cc_item(fr, G_MOON, "Focus", focus_sub.into(), self.focus == Some(true), self.focus_pending.is_some(), A_FOCUS, A_FOCUS_MORE);
         let ys = y + u + gap;
-        let (mirror_on, mirror_sub) = self.mirror_sub();
-        let dark_sub = if self.dark { "On" } else { "Off" };
-        let tiles: [(char, [&str; 2], bool, u32, String); 2] = [(G_DARK, ["Dark", "Mode"], self.dark, A_DARK, dark_sub.into()), (G_MIRROR, ["Screen", "Mirroring"], mirror_on, A_MIRROR, mirror_sub)];
-        for (k, (ch, label, on, id, sub)) in tiles.into_iter().enumerate() {
+        let (mirror_on, _) = self.mirror_sub();
+        let tiles: [(char, [&str; 2], bool, u32); 2] = [(G_DARK, ["Dark", "Mode"], self.dark, A_DARK), (G_MIRROR, ["Screen", "Mirroring"], mirror_on, A_MIRROR)];
+        for (k, (ch, label, on, id)) in tiles.into_iter().enumerate() {
             let bx = x0 + k as f32 * (u + gap);
             self.els.push(El::Card(rf(bx, ys, bx + u, ys + u)));
             self.els.push(El::Row { r: rf(bx + 3.0 * s, ys + 3.0 * s, bx + u - 3.0 * s, ys + u - 3.0 * s), id });
-            // Icon, a two-line caption and a status line (the boxes overlap so descenders are
-            // never clipped). Screen Mirroring's status is the display mode.
-            let d = 22.0 * s;
+            // macOS 1×1 control: a round toggle (glass off, accent on) over a two-line label.
+            // The state lives in the toggle; Screen Mirroring's display mode is in its view.
+            let d = 32.0 * s;
             let cx = bx + (u - d) / 2.0;
-            self.circle(rf(cx, ys + 5.0 * s, cx + d, ys + 5.0 * s + d), ch, on, false);
-            for (k, (t, dim)) in [(label[0], false), (label[1], false), (sub.as_str(), true)].into_iter().enumerate() {
-                let ty = ys + 27.0 * s + k as f32 * 12.0 * s;
-                self.text(rf(bx, ty, bx + u, ty + 15.0 * s), t, Font::Tiny, dim, Align::Center);
+            let cy = ys + 6.0 * s;
+            self.els.push(El::Circle { r: rf(cx, cy, cx + d, cy + d), ch, on, flat: false, wifi: None, id: 0, pending: false });
+            // (The boxes overlap so descenders are never clipped.)
+            for (k, t) in label.into_iter().enumerate() {
+                let ty = cy + d + 2.0 * s + k as f32 * 12.5 * s;
+                self.text(rf(bx + 2.0 * s, ty, bx + u - 2.0 * s, ty + 15.0 * s), t, Font::Tiny, false, Align::Center);
             }
         }
         y += hc + gap;
@@ -164,7 +165,7 @@ impl Panel {
         let s = self.s;
         let p = 12.0 * s;
         let full = CC_W * s - p;
-        let hs = 62.0 * s;
+        let hs = 64.0 * s;
         self.els.push(El::Card(rf(p, y, full, y + hs)));
         self.els.push(El::Row { r: rf(p + 4.0 * s, y + 4.0 * s, full - 4.0 * s, y + 26.0 * s), id: more });
         self.text(rf(p + 12.0 * s, y + 5.0 * s, full - 30.0 * s, y + 25.0 * s), title, Font::SmallBold, false, Align::Left);
@@ -173,11 +174,11 @@ impl Panel {
         }
         self.glyph(rf(full - 26.0 * s, y + 5.0 * s, full - 10.0 * s, y + 25.0 * s), G_RIGHT, 10.0 * s, true);
         let sr = if output.is_some() { full - 42.0 * s } else { full - 10.0 * s };
-        self.els.push(El::Slider { r: rf(p + 10.0 * s, y + 31.0 * s, sr, y + 53.0 * s), v, ch, id, dim });
+        self.els.push(El::Slider { r: rf(p + 10.0 * s, y + 31.0 * s, sr, y + 55.0 * s), v, ch, id, dim });
         if let Some(g) = output {
             let d = 26.0 * s;
             let cx = full - 8.0 * s - d;
-            self.els.push(El::Circle { r: rf(cx, y + 42.0 * s - d / 2.0, cx + d, y + 42.0 * s + d / 2.0), ch: g, on: false, flat: true, wifi: None, id: A_OUTPUT, pending: false });
+            self.els.push(El::Circle { r: rf(cx, y + 43.0 * s - d / 2.0, cx + d, y + 43.0 * s + d / 2.0), ch: g, on: false, flat: true, wifi: None, id: A_OUTPUT, pending: false });
         }
         y + hs + 10.0 * s
     }
@@ -352,8 +353,8 @@ impl Panel {
             Bright::Unsupported => y = self.cc_note(y + 2.0 * s, "This display’s brightness can’t be changed here"),
             b => {
                 let v = if let Bright::Value(v) = b { Some(v) } else { None };
-                self.els.push(El::Slider { r: rf(p, y + 4.0 * s, wr, y + 26.0 * s), v, ch: G_SUN, id: A_BRIGHT, dim: false });
-                y += 34.0 * s;
+                self.els.push(El::Slider { r: rf(p, y + 4.0 * s, wr, y + 28.0 * s), v, ch: G_SUN, id: A_BRIGHT, dim: false });
+                y += 36.0 * s;
             }
         }
         y = self.cc_row(y, A_DARK, G_DARK, self.dark, false, "Dark Mode", None, None);
@@ -400,7 +401,7 @@ impl Panel {
         }
     }
 
-    /// One display-mode row: icon, title, tick when active; dimmed and inert when `enabled` is false.
+    /// One display-mode row: icon (accent when active) and title; dimmed and inert when `enabled` is false.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mode_row(&mut self, y: f32, id: u32, ch: char, title: &str, on: bool, pending: bool, enabled: bool) -> f32 {
         let s = self.s;
@@ -412,9 +413,8 @@ impl Panel {
         self.els.push(El::Circle { r: rf(p, y + (h - d) / 2.0, p + d, y + (h + d) / 2.0), ch, on: on && enabled, flat: false, wifi: None, id: 0, pending: pending || !enabled });
         let tx = p + d + 10.0 * s;
         self.text(rf(tx, y, wr - 22.0 * s, y + h), title, Font::Body, !enabled, Align::Left);
-        if on && enabled && !pending {
-            self.glyph(rf(wr - 16.0 * s, y, wr, y + h), G_CHECK, 12.0 * s, false);
-        }
+        // (The mode in use is marked by its accent circle alone, as macOS marks a choice in a
+        // status menu; no tick.)
         y + h
     }
 
@@ -475,8 +475,8 @@ impl Panel {
         let (p, wr) = (14.0 * s, CC_W * s - 14.0 * s);
         let mut y = self.cc_header("Sound", None);
         let muted = self.vol.map(|v| v.1).unwrap_or(false);
-        self.els.push(El::Slider { r: rf(p, y + 4.0 * s, wr, y + 26.0 * s), v: self.vol.map(|v| v.0), ch: if muted { G_MUTE } else { G_VOL }, id: A_VOL, dim: muted });
-        y += 36.0 * s;
+        self.els.push(El::Slider { r: rf(p, y + 4.0 * s, wr, y + 28.0 * s), v: self.vol.map(|v| v.0), ch: if muted { G_MUTE } else { G_VOL }, id: A_VOL, dim: muted });
+        y += 38.0 * s;
         if self.outputs_loaded {
             y = self.cc_label(y, "Output");
             if self.outputs.is_empty() {
@@ -488,9 +488,9 @@ impl Panel {
                 self.out_rows.push(o.id.clone());
                 let pending = self.out_pending.as_deref() == Some(o.id.as_str());
                 let failed = self.out_failed.as_deref() == Some(o.id.as_str());
+                // macOS marks the output in use by its accent circle alone (no tick).
                 let on = (o.default && self.out_pending.is_none()) || pending;
-                let trail = (o.default && self.out_pending.is_none()).then_some(G_CHECK);
-                y = self.cc_row(y, id, out_glyph(o.kind), on, pending, &o.name, failed.then_some("Couldn’t switch"), trail);
+                y = self.cc_row(y, id, out_glyph(o.kind), on, pending, &o.name, failed.then_some("Couldn’t switch"), None);
             }
             y += 4.0 * s;
         }

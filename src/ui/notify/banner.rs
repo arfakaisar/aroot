@@ -18,7 +18,7 @@ use crate::ui::motion::{Curve, Spring};
 const CLASS: PCWSTR = w!("arootBanner");
 /// A macOS banner: 344 pt wide, at least 64 pt high, continuous corners.
 pub(super) const WIDTH: f32 = 344.0;
-pub(super) const RADIUS: f32 = 22.0;
+pub(super) const RADIUS: f32 = crate::ui::radii::BANNER;
 const MIN_H: f32 = 64.0;
 const PAD: f32 = 14.0;
 pub(super) const ICON: f32 = 32.0;
@@ -35,6 +35,10 @@ const BODY_LINES: u32 = 2;
 const TIMER_DISMISS: usize = 1;
 /// Reduce Motion: in and out by a fade this long (s).
 const FADE_S: f32 = 0.15;
+/// The entry spring (`Curve`): period and bounce. 0.30 s / 0.45 = damping ratio 0.55, ≈ 12 %
+/// overshoot, one ≈ 1.4 % rebound, settled in ≈ 400 ms.
+const ENTER_S: f32 = 0.30;
+const ENTER_BOUNCE: f32 = 0.45;
 /// A swipe further than this part of the width (or a quick flick) dismisses the banner.
 const SWIPE_FRACTION: f32 = 0.3;
 /// Pointer travel (DIP) before a press becomes a swipe.
@@ -130,7 +134,7 @@ pub(super) unsafe fn draw(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &
     // The icon, centred vertically (macOS).
     let ic = ICON * s;
     let iy = body.top + (h - ic) / 2.0;
-    draw_icon(rt, &brush, &n.icon, rf(body.left + PAD * s, iy, body.left + PAD * s + ic, iy + ic), fonts.glyph.as_ref());
+    draw_icon_tiled(g, rt, &brush, pal, &n.icon, rf(body.left + PAD * s, iy, body.left + PAD * s + ic, iy + ic), fonts.glyph.as_ref());
     let (l, r) = text_x(s, w);
     let (l, r) = (body.left + l, body.left + r);
     let (title, text) = texts(n);
@@ -157,7 +161,7 @@ pub(super) unsafe fn draw(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &
         }
     }
     if hover {
-        draw_close(rt, &brush, pal, close_center(body, s), CLOSE_R * s, s, close_hot);
+        draw_close(rt, &brush, pal, close_center(body, s), CLOSE_R * s, s, close_hot, 1.0);
     }
 }
 
@@ -165,20 +169,22 @@ fn close_center(body: D2D_RECT_F, s: f32) -> (f32, f32) {
     (body.left + CLOSE_AT * s, body.top + CLOSE_AT * s)
 }
 
-/// The close button: a small disc with a hairline and an ×.
-unsafe fn draw_close(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, (cx, cy): (f32, f32), r: f32, s: f32, hot: bool) {
+/// The close button: a small disc with a hairline and an × (`a`: its opacity; the
+/// Notification Center fades it in over a hovered card).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn draw_close(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, (cx, cy): (f32, f32), r: f32, s: f32, hot: bool, a: f32) {
     let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r };
-    let face = if pal.dark { col(0.24, 0.24, 0.26, 1.0) } else { col(0.97, 0.97, 0.98, 1.0) };
+    let face = if pal.dark { col(0.24, 0.24, 0.26, a) } else { col(0.97, 0.97, 0.98, a) };
     brush.SetColor(&face);
     rt.FillEllipse(&e, brush);
     if hot {
-        brush.SetColor(&pal.hover);
+        brush.SetColor(&with_a(pal.hover, pal.hover.a * a));
         rt.FillEllipse(&e, brush);
     }
-    brush.SetColor(&pal.hairline);
+    brush.SetColor(&with_a(pal.hairline, pal.hairline.a * a));
     rt.DrawEllipse(&e, brush, 1.0 * s, None);
     let k = r * 0.36;
-    brush.SetColor(&pal.text2);
+    brush.SetColor(&with_a(pal.text2, pal.text2.a * a));
     rt.DrawLine(pt(cx - k, cy - k), pt(cx + k, cy + k), brush, 1.4 * s, None);
     rt.DrawLine(pt(cx + k, cy - k), pt(cx - k, cy + k), brush, 1.4 * s, None);
 }
@@ -352,8 +358,9 @@ impl Banner {
     pub fn step(&mut self, dt: f32, place: &Place) -> (bool, bool) {
         let mut moving = false;
         if self.press.as_ref().is_none_or(|p| !p.moved) {
-            // In: a spring with a little overshoot (about 0.4 s); out: smooth.
-            let curve = if self.leaving { crate::ui::motion::smooth(0.32) } else { Curve::new(0.45, 0.12).tamed() };
+            // In: an underdamped spring from the right edge (damping ≈ 0.55: ≈ 12 % overshoot past
+            // its place, one small rebound, settled in ≈ 400 ms, as measured); out: smooth.
+            let curve = if self.leaving { crate::ui::motion::smooth(0.32) } else { Curve::new(ENTER_S, ENTER_BOUNCE).tamed() };
             moving |= self.x.step(curve, dt, 0.3);
         }
         moving |= self.y.step(crate::ui::motion::smooth(0.35), dt, 0.3);

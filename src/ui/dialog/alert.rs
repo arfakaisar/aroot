@@ -122,7 +122,7 @@ impl Dlg {
         let (l, t, rr_, b) = (r.left, r.top, r.right, r.bottom);
         let inset = 4.0 * s;
         let (l, t, rr_, b) = (l + inset, t + inset, rr_ - inset, b - inset);
-        let radius = (rr_ - l) * 0.225;
+        let radius = crate::ui::radii::icon(rr_ - l);
         let Some(geom) = self.gfx.squircle(l, t, rr_, b, radius) else { return };
         // Drop shadow under the icon.
         brush.SetColor(&col(0.0, 0.0, 0.0, 0.18));

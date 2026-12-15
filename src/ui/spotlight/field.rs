@@ -10,6 +10,10 @@ pub(super) fn sync_from_edit() {
     let (text, a, b) = edit_text(edit);
     with(|sp| {
         sp.sync_queued = false;
+        // The EDIT is about to get other text (entering or leaving the reply field).
+        if sp.pending_edit.is_some() {
+            return;
+        }
         let v = &mut sp.view;
         // The caret is the end that moved: the other one is the anchor (the old selection's
         // end that wasn't the caret). Shift+Home from a selection keeps its anchor.
@@ -24,6 +28,16 @@ pub(super) fn sync_from_edit() {
         let moved = (a, b) != v.sel || caret != v.caret || !v.caret_on;
         v.sel = (a, b);
         v.caret = caret;
+        // The answer card's reply field holds the EDIT: its text, no search.
+        if let Some(r) = v.reply.as_mut() {
+            let changed = *r != text;
+            *r = text;
+            sp.restart_caret();
+            if changed || moved {
+                sp.refresh();
+            }
+            return;
+        }
         if changed {
             v.text = text;
             v.acts = None;
@@ -74,7 +88,11 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         // Alt+Return: Properties.
         WM_SYSKEYDOWN if wp.0 == VK_RETURN.0 as usize => {
-            with(|sp| sp.activate(Some(Action::Properties)));
+            with(|sp| {
+                if sp.view.reply.is_none() {
+                    sp.activate(Some(Action::Properties));
+                }
+            });
             return LRESULT(0);
         }
         WM_SYSCHAR if wp.0 == 0x0D => return LRESULT(0),
@@ -82,6 +100,60 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             let vk = VIRTUAL_KEY(wp.0 as u16);
             let ctrl = key_down(VK_CONTROL);
             let shift = key_down(VK_SHIFT);
+            // The answer card's reply field: Return asks, Esc goes back to the field, the
+            // arrows and Page keys scroll the answer; Spotlight's own shortcuts rest.
+            if with(|sp| sp.view.reply.is_some()).unwrap_or(false) {
+                let scroll = |d: f32| {
+                    with(|sp| {
+                        let max = sp.view.card_max_scroll();
+                        let s = sp.view.s;
+                        if let Some(c) = &mut sp.view.card {
+                            c.scroll = clampf(c.scroll + d * s, 0.0, max);
+                        }
+                        sp.refresh();
+                    });
+                };
+                match vk {
+                    VK_RETURN => {
+                        with(|sp| sp.ask_reply());
+                        return LRESULT(0);
+                    }
+                    VK_ESCAPE => {
+                        with(|sp| sp.close_card());
+                        return LRESULT(0);
+                    }
+                    VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT => {
+                        let page = with(|sp| sp.view.card_parts().map(|p| (p.body.bottom - p.body.top) / sp.view.s)).flatten().unwrap_or(200.0) - 24.0;
+                        scroll(match vk {
+                            VK_UP => -40.0,
+                            VK_DOWN => 40.0,
+                            VK_PRIOR => -page,
+                            _ => page,
+                        });
+                        return LRESULT(0);
+                    }
+                    VK_TAB => return LRESULT(0),
+                    _ if ctrl && (matches!(vk, VK_K | VK_O | VK_T | VK_W) || (0x31..=0x34).contains(&vk.0)) => return LRESULT(0),
+                    _ if ctrl && vk == VK_A => {
+                        tf::set_sel(hwnd, 0, -1);
+                        sync_from_edit();
+                        return LRESULT(0);
+                    }
+                    _ if ctrl && vk == VK_C => {
+                        let (_, a, b) = edit_text(hwnd);
+                        if a == b {
+                            if let Some(b) = with(|sp| sp.view.card.as_ref().map(|c| c.body.clone())).flatten().filter(|b| !b.is_empty()) {
+                                search::copy_text(&b);
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+                    _ => {}
+                }
+                let r = DefSubclassProc(hwnd, msg, wp, lp);
+                queue_sync();
+                return r;
+            }
             let in_acts = with(|sp| sp.view.acts.is_some()).unwrap_or(false);
             // The Applications grid: arrows move in 2D.
             let grid = !in_acts && with(|sp| sp.view.grid && sp.view.card.is_none()).unwrap_or(false);
@@ -95,6 +167,14 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 VK_DOWN => moved = Some(1),
                 VK_UP => moved = Some(-1),
                 VK_TAB => {
+                    // Tab accepts the inline hint: " — Ask <label>" asks.
+                    if !shift && !in_acts && with(|sp| sp.view.return_asks()).unwrap_or(false) {
+                        with(|sp| {
+                            let q = sp.view.text.clone();
+                            sp.ask(&q);
+                        });
+                        return LRESULT(0);
+                    }
                     if !shift {
                         if let Some(c) = with(|sp| sp.completion()).flatten() {
                             set_field(hwnd, &c);
@@ -106,7 +186,7 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 VK_NEXT => moved = Some(8),
                 VK_PRIOR => moved = Some(-8),
                 // Shift+Return: ask the extension's asker (when there is one).
-                VK_RETURN if shift && !ctrl && !in_acts && with(|sp| sp.view.ask_label.is_some()).unwrap_or(false) => {
+                VK_RETURN if shift && !ctrl && !in_acts && with(|sp| sp.view.can_ask()).unwrap_or(false) => {
                     with(|sp| {
                         let q = sp.view.text.clone();
                         sp.ask(&q);

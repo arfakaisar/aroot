@@ -100,3 +100,53 @@ Results of the test program (`scratchpad/glassprobe`):
 - DWM GPU use with Task Manager or PresentMon while a video plays under the dock, compared before and after.
 - #1 and #3 change the glass in DWM, which counts as rendering code, so they need an ADR ("ADR-011 DWM effect
   graph for glass").
+
+## 5. macOS 27 measured, 2026-12-13
+**Sources:** native screen recordings of macOS 27 (a light Battery menu over an orange wallpaper at ~2.3 px/pt, a
+"Clear" desktop widget and the Search field at ~1 px/pt) and hand-held camera tours (Dock, widgets being dragged:
+ratios only). Pixel values sampled with the learn tools; frames stay local (`vault/Research/`).
+
+| Characteristic | macOS 27 (measured) | Aroot before (wip wave 9) | Aroot now |
+|---|---|---|---|
+| Face, light, over a light backdrop | luma 0.69 → **0.88**, chroma kept ×~0.85 (orange `#F3A74B` → `#FDE18D`): Apple's remap 0.5..1.03 with a **~0.15** white fill | remap 0.5..1.03 **+ 0.40 white fill** (`backdrop.rs` `FILL`): `#FEDDAE`, milky | remap 0.5..1.03, sat 1.06, fill **0.15** (`backdrop.rs:210`, `:215`): `#FDCE88` |
+| Centre clarity | content behind reads through (clock numerals, wallpaper streaks); blur a few pt | σ 6 DIP regular, 8 large (`liquid.rs` old `optics`) | σ **3** regular, **3.5** large, 1 Dock (`liquid.rs:73`) |
+| Edge refraction | content bends only in a band along the rim, ~0.1× the widget size; centre undisplaced | Kyant band 16–20 DIP, 44–54 DIP pull | same profile, band 14/18/16 DIP, pull 36/46/40 DIP (`liquid.rs:73`) |
+| Specular rim | ~1 pt bright line on top **and** bottom (two diagonal lights), +15–40 luma ≈ white 0.25–0.35 | 1 DIP software rim 0.5 light / 0.34 dark (`gfx.rs` `Palette`) + equal-strength bevel `|n·L|` 0.32 over 2 DIP | software rim kept; shader glow key 0.24 / fill 0.55× (dark 0.9×) over 4–5 DIP (`liquid.rs:83`, `glass()`) |
+| Contour | 0.5–1 pt darker line just outside, ≈ black 0.15–0.25 | 0.75 DIP, 0.10 light / 0.30 dark | unchanged |
+| Inner shadow | faint darkening inside the lower edge on light glass; dark glass glows at the bottom instead | none | shade 0.05 light along the lower edge, half on dark (`liquid.rs`, "Inner shade") |
+| Outer shadow | soft, ~7 % darker at the edge, gone after ~10 pt | σ 8 DIP, y +7, 0.25 light | unchanged |
+| Chromatic dispersion | none visible on regular glass | none | none |
+| Saturation | regular: none to slight; tinted widgets take the wallpaper hue | sat 1.0 regular, 1.06 clear | 1.06 everywhere |
+| Legibility | plate only lightened / darkened as far as the labels need | fixed fill floor 0.35 at Clear | **adaptive fill** from a 32 px local average to luminance 0.40 (light) / 0.062 (dark) (`backdrop.rs:219`, `need()` in the shader) |
+| Clear ↔ Tinted | slider from see-through to frosted | fill 0.35 → 0.60 | Clear = clear remap, no fill (adaptive only) → Regular 0.15 / 0.22 at 0.25 → 0.62 / 0.66 at 1 (`backdrop.rs:216`) |
+
+**How it is built now.** One pass per glass surface, as before: the copy's mips are always generated (the blur
+level, the fingerprint level and the adaptive level 5); `glass()` samples the refracted blurred backdrop, applies the
+face matrix and fill, then the adaptive extra fill computed from the same face of the local average (so it varies
+smoothly, never per glyph), then the glow and the shade. `backdrop::liquid_face_at` holds the numbers and
+`backdrop::liquid_px` mirrors the shader on the CPU for off-screen renders and the contrast tests
+(`liquid_glass_keeps_text_contrast`: every text look, both themes, tint 0 / 0.26 / 0.6 / 1, >= 4.5:1). The DWM
+fallback (`backdrop::face`) keeps its old, heavier recipe: it can't adapt.
+
+**Check by eye:** `aroot --liquid-render <dir> <image…> [--tint T] [--scale S]` runs the real shader off-screen over
+any picture (Dock, menu, panel, Spotlight, glass bar; light and dark).
+
+### 5.1 One material, one lens; motion at the display's rate (2026-12-13, wave 10)
+Arfa: the Dock and the widgets "look inconsistent", "the adjustment and the refraction look odd"; widgets "stop
+being Liquid Glass when out of focus"; the glass "has a much lower frame rate than the real one".
+- **One lens.** The band no longer has a fixed width per look (14–18 DIP band pulling 36–46 DIP: content squeezed
+  ~3.5x, a pixel-art moon smeared into a 40 DIP blob). Now `band = 0.55 × corner radius` (4–16 DIP, at most 0.4 of
+  the half size) and the edge samples `1.1 × band` outside: widget (r 22) ≈ 12 DIP, Dock (r ≈ 0.34 × height) and
+  Spotlight ≈ 13–15, a menu (r 12) ≈ 7. Content near the rim bends outward ~2x, the centre stays flat, like the
+  macOS 27 Dock and widget close-ups (`liquid.rs` `LENS_K`, `LENS_PULL`).
+- **One light.** Glow 0.26 over 4 DIP and shade 0.05 for every glass with an edge (the Dock had 0.30 / 0.06); only
+  the blur differs (clear variant σ 1, regular σ 3, large σ 3.5). The clear variant's extra specular rim
+  (`gfx::clear_rim`, 0.45 light / 0.30 dark from the upper left, 0.10 opposite) is drawn by the Dock **and** the
+  widgets now (it was the Dock's alone).
+- **Unfocused widgets stay glass.** The dimmed look and the Tinted style lie on the style's own glass (no switch at
+  the end of the fade any more) with a wallpaper-hue plate of alpha 0.42 … 0.88: the least that keeps white content
+  at 4.5:1, raised where the plate would have to go past black to keep the hue. A dark wallpaper (Arfa's night
+  pixel art) shows its detail and the lensed rim through the tint, as macOS 27 does.
+- **Motion.** The glass follows the screen at the monitor's refresh (≤ 60), widgets included, only while what is
+  under it changes; numbers in [[ADR-012 Live refraction via screen capture]] (motion amendment): +0.07 % machine
+  CPU at full rate.

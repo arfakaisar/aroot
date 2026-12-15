@@ -90,6 +90,9 @@ const REG_LIGHT: Remap = Remap { black: 0.5, white: 1.03, sat: 1.0 };
 const REG_DARK: Remap = Remap { black: 0.2, white: 0.6, sat: 1.0 };
 /// Clear glass (the dock); the lens bakes its band with it too.
 pub(crate) const CLEAR: Remap = Remap { black: 0.075, white: 1.15, sat: 1.06 };
+/// The Dock's clear glass in Dark mode: a raised floor, so the plate stays lighter than a dark
+/// wallpaper (macOS 27 Dock contrast), and a lower ceiling, so it stays darker than a bright one.
+pub(crate) const CLEAR_DARK: Remap = Remap { black: 0.17, white: 0.95, sat: 1.06 };
 // The edge band: the same backdrop, brighter and a little more saturated.
 const EDGE_LIGHT: Remap = Remap { black: 0.64, white: 1.12, sat: 1.25 };
 const EDGE_DARK: Remap = Remap { black: 0.30, white: 0.80, sat: 1.25 };
@@ -136,7 +139,8 @@ pub struct FaceFx {
 pub fn face(look: Look, dark: bool) -> FaceFx {
     let t = tint();
     let (face, edge, a) = match look {
-        Look::Dock => (CLEAR, EDGE_CLEAR, 0.55 * t),
+        // A floor under the Dock's fill: at Clear the plate must still read as a plate.
+        Look::Dock => (if dark { CLEAR_DARK } else { CLEAR }, EDGE_CLEAR, dock_fill(t, dark)),
         // Even "Ultra Clear" keeps 0.3: white bar text over a bright wallpaper stays >= 4.5:1.
         Look::Bar => (if dark { REG_DARK } else { REG_LIGHT }, if dark { EDGE_DARK } else { EDGE_LIGHT }, 0.3 + 0.3 * t),
         Look::Large => (if dark { REG_DARK } else { REG_LIGHT }, if dark { EDGE_DARK } else { EDGE_LIGHT }, surface_fill(t, true)),
@@ -144,6 +148,17 @@ pub fn face(look: Look, dark: bool) -> FaceFx {
     };
     let v = if dark { 0.0 } else { 1.0 };
     FaceFx { face: matrix(face), edge: matrix(edge), fill: D2D1_COLOR_F { r: v, g: v, b: v, a } }
+}
+
+/// The Dock's fill at tint `t`: white in Light mode, black in Dark mode, never below a floor
+/// (macOS 27 "more contrast" Dock: the plate reads on dark and on light wallpapers).
+pub fn dock_fill(t: f32, dark: bool) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if dark {
+        0.06 + 0.40 * t
+    } else {
+        0.14 + 0.45 * t
+    }
 }
 
 /// The fill at the Clear end of the slider for glass that holds text (menus, panels, Spotlight,
@@ -180,6 +195,92 @@ pub fn text_fill_delta(t: f32) -> f32 {
 /// the dock and the bar. Fully tinted adds 0.2 to the default fill.
 fn tinted(t: f32) -> f32 {
     ((t - TINT_DEFAULT) / (1.0 - TINT_DEFAULT)).clamp(0.0, 1.0) * 0.2
+}
+
+// ---------------------------------------------------------------- the Liquid Glass face
+//
+// The live shader (`liquid.rs`) sees the sharp backdrop, so unlike DWM it can keep the glass
+// clear and add fill only where the content needs it (macOS 27, measured: a light menu over an
+// orange wallpaper keeps the wallpaper's hue, luma 0.69 -> 0.88, chroma ~0.85: Apple's remap
+// with a ~0.15 fill, not the 0.40 white wash DWM's blur needs). `glass_tint` runs from the Clear
+// variant (0: clear remap, no fill) through Regular (0.25) to fully tinted (1: much more fill).
+
+/// Regular glass remaps, liquid path: light = Apple's regular remap with a slight saturation lift;
+/// dark = a clearer version of Apple's (its 0.40 black fill is folded into the adaptive fill).
+const LQ_LIGHT: Remap = Remap { black: 0.5, white: 1.03, sat: 1.06 };
+const LQ_DARK: Remap = Remap { black: 0.10, white: 0.62, sat: 1.06 };
+/// Clear variant in Dark mode: content stays visible, a little darker.
+const LQ_CLEAR_DARK: Remap = Remap { black: 0.03, white: 0.88, sat: 1.06 };
+/// Fill of regular glass at the default tint (light, dark) and fully tinted.
+const LQ_FILL: (f32, f32) = (0.15, 0.22);
+const LQ_FILL_TINTED: (f32, f32) = (0.62, 0.66);
+/// Target luminance of glass that holds text (light glass: black labels, at least this light;
+/// dark glass: white labels, at most this dark). Keeps primary labels >= 4.5:1 (see `tests`).
+const LQ_TARGET: (f32, f32) = (0.40, 0.062);
+
+/// One Liquid Glass look for the live shader and its CPU mirror (`liquid_px`).
+#[derive(Clone, Copy)]
+pub struct LiquidFace {
+    /// Luma remap + saturation (D2D 5x4 layout, as `FaceFx::face`).
+    pub face: [f32; 20],
+    /// The variant's straight-alpha fill (white in Light mode, black in Dark).
+    pub fill: D2D1_COLOR_F,
+    /// Adaptive legibility: target luminance, darken (dark glass) or lighten, strength 0..1.
+    pub target: f32,
+    pub darken: bool,
+    pub adapt: f32,
+}
+
+fn mix(a: Remap, b: Remap, k: f32) -> Remap {
+    Remap { black: a.black + (b.black - a.black) * k, white: a.white + (b.white - a.white) * k, sat: a.sat + (b.sat - a.sat) * k }
+}
+
+/// The Liquid Glass face for a look at the current `glass_tint`.
+pub fn liquid_face(look: Look, dark: bool) -> LiquidFace {
+    liquid_face_at(look, dark, tint())
+}
+
+/// The Liquid Glass face for a look at tint `t`: Clear (0) -> Regular (`TINT_DEFAULT`) -> Tinted (1).
+pub fn liquid_face_at(look: Look, dark: bool, t: f32) -> LiquidFace {
+    let t = t.clamp(0.0, 1.0);
+    let k = (t / TINT_DEFAULT).min(1.0);
+    let up = ((t - TINT_DEFAULT) / (1.0 - TINT_DEFAULT)).clamp(0.0, 1.0);
+    let (f0, f1) = if dark { (LQ_FILL.1, LQ_FILL_TINTED.1) } else { (LQ_FILL.0, LQ_FILL_TINTED.0) };
+    let regular = k * f0 + up * (f1 - f0);
+    let (rem, fill, adapt) = match look {
+        // The Dock holds icons, not text: clear glass, a light fill, no adaptive dimming.
+        Look::Dock => (if dark { CLEAR_DARK } else { CLEAR }, if dark { 0.08 + 0.45 * t } else { 0.03 + 0.47 * t }, 0.0),
+        Look::Large => (mix(if dark { LQ_CLEAR_DARK } else { CLEAR }, if dark { LQ_DARK } else { LQ_LIGHT }, k), regular + 0.04 * k, 1.0),
+        _ => (mix(if dark { LQ_CLEAR_DARK } else { CLEAR }, if dark { LQ_DARK } else { LQ_LIGHT }, k), regular, 1.0),
+    };
+    let v = if dark { 0.0 } else { 1.0 };
+    LiquidFace {
+        face: matrix(rem),
+        fill: D2D1_COLOR_F { r: v, g: v, b: v, a: fill.clamp(0.0, 1.0) },
+        target: if dark { LQ_TARGET.1 } else { LQ_TARGET.0 },
+        darken: dark,
+        adapt,
+    }
+}
+
+/// CPU mirror of the shader's face for one pixel: `c` = the (blurred, refracted) backdrop,
+/// `avg` = its local average (the adaptive fill follows it). Edge light and shade left out.
+/// Off-screen renders and the contrast tests use it.
+pub fn liquid_px(f: &LiquidFace, c: D2D1_COLOR_F, avg: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let face = |c: D2D1_COLOR_F| {
+        let o = apply_matrix(&f.face, c);
+        let a = f.fill.a;
+        D2D1_COLOR_F { r: o.r + (f.fill.r - o.r) * a, g: o.g + (f.fill.g - o.g) * a, b: o.b + (f.fill.b - o.b) * a, a: 1.0 }
+    };
+    let need = |o: D2D1_COLOR_F| {
+        let l = (REC709[0] * o.r * o.r + REC709[1] * o.g * o.g + REC709[2] * o.b * o.b).sqrt();
+        let t = f.target.sqrt();
+        let a = if f.darken { (l - t) / l.max(1e-4) } else { (t - l) / (1.0 - l).max(1e-4) };
+        a.clamp(0.0, 1.0) * f.adapt
+    };
+    let o = face(c);
+    let a = need(face(avg));
+    D2D1_COLOR_F { r: o.r + (f.fill.r - o.r) * a, g: o.g + (f.fill.g - o.g) * a, b: o.b + (f.fill.b - o.b) * a, a: 1.0 }
 }
 
 /// Apply a 5x4 colour matrix to an opaque colour (clamped, like the DWM effect).
@@ -344,6 +445,7 @@ pub struct GlassFx {
     light: CompositionEffectFactory,
     dark: CompositionEffectFactory,
     clear: CompositionEffectFactory,
+    clear_dark: CompositionEffectFactory,
     d2d: ID2D1Factory,
 }
 
@@ -354,12 +456,14 @@ impl GlassFx {
             light: build_factory(comp, REG_LIGHT, EDGE_LIGHT)?,
             dark: build_factory(comp, REG_DARK, EDGE_DARK)?,
             clear: build_factory(comp, CLEAR, EDGE_CLEAR)?,
+            clear_dark: build_factory(comp, CLEAR_DARK, EDGE_CLEAR)?,
             d2d,
         })
     }
 
     fn factory(&self, look: Look, dark: bool) -> &CompositionEffectFactory {
         match look {
+            Look::Dock if dark => &self.clear_dark,
             Look::Dock => &self.clear,
             _ if dark => &self.dark,
             _ => &self.light,
@@ -528,6 +632,8 @@ pub struct GlassHost {
     liquid: bool,
     /// Never `liquid` (see `new_static`).
     no_liquid: bool,
+    /// Desktop glass (see `new_under`).
+    under: bool,
 }
 
 impl Drop for GlassHost {
@@ -571,10 +677,21 @@ impl GlassHost {
         Self::make(bd, hwnd, dark, false)
     }
 
-    /// Glass that never takes the live refraction: always DWM's effect graph. For glass under
-    /// other windows (desktop widgets): the screen capture shows whatever covers it, not what
-    /// is behind it, and it would work for every change in a window lying over it. DWM blurs
-    /// what really is behind and leaves a covered window alone.
+    /// Liquid Glass for glass that lies on the desktop under every other window (desktop
+    /// widgets): the screen capture shows a window lying over it in its place, so it renders
+    /// only while nothing covers it, at most 10 times a second for changes behind it, and its
+    /// renders don't keep the capture at full rate (`liquid::set_under`, ADR-012).
+    pub fn new_under(bd: Option<&Backdrop>, hwnd: HWND, dark: bool) -> GlassHost {
+        let mut g = Self::make(bd, hwnd, dark, false);
+        g.under = true;
+        if g.liquid {
+            crate::ui::liquid::set_under(hwnd, true);
+        }
+        g
+    }
+
+    /// Glass that never takes the live refraction: always DWM's effect graph (the app switcher:
+    /// up for a moment, no capture session started for it).
     pub fn new_static(bd: Option<&Backdrop>, hwnd: HWND, dark: bool) -> GlassHost {
         Self::make(bd, hwnd, dark, true)
     }
@@ -594,6 +711,7 @@ impl GlassHost {
             solid: solid(),
             liquid: false,
             no_liquid,
+            under: false,
         };
         g.build();
         g
@@ -643,6 +761,9 @@ impl GlassHost {
             let rect = (r4 >= 0).then_some((x, y, w, h, r4 as f32 / 4.0));
             if crate::ui::liquid::attach(self.hwnd, &l.sprite, self.look, self.dark, rect, self.opacity.get()) {
                 self.liquid = true;
+                if self.under {
+                    crate::ui::liquid::set_under(self.hwnd, true);
+                }
                 return;
             }
         }
@@ -747,7 +868,8 @@ impl GlassHost {
         self.invalidate();
     }
 
-    /// Place the glass at screen (x, y, w, h) with corner radius `radius` (pixels).
+    /// Place the glass at screen (x, y, w, h) with corner radius `radius` (pixels). `topmost`
+    /// raises it to the top of the topmost band with the windows it owns still above it.
     pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, topmost: bool) {
         self.check_liquid();
         let key = (x, y, w, h, (radius * 4.0) as i32);
@@ -765,11 +887,13 @@ impl GlassHost {
             self.apply_size(w as f32, h as f32, radius);
         }
         unsafe {
+            // Raised to the top of the topmost band, the glass takes the windows it owns (the
+            // layered window that draws its content) along above it. With SWP_NOOWNERZORDER it
+            // would land on top of its own content: the host-backdrop blur then smears the text
+            // and icons under it (seen live: an empty blurred game stats panel and banners).
+            // Glass windows have no owner of their own, so nothing else moves.
             let after = if topmost { Some(HWND_TOPMOST) } else { None };
-            let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            if !topmost {
-                flags |= SWP_NOZORDER;
-            }
+            let flags = if topmost { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER };
             crate::ui::motion::prof_phase(crate::ui::motion::PH_PLACE, || {
                 let _ = SetWindowPos(self.hwnd, after, x, y, w.max(1), h.max(1), flags);
             });
@@ -923,5 +1047,59 @@ mod tests {
                 assert!(cr >= 4.5, "dark={dark} over {bg:?}: {cr:.2}:1");
             }
         }
+    }
+
+    /// Liquid Glass: Clear has no fill, the fill grows with the tint, and the adaptive fill keeps
+    /// primary labels >= 4.5:1 on glass with text at every tint, in both themes, over the same
+    /// backdrops (plus mid greys, where neither end of the remap helps).
+    #[test]
+    fn liquid_glass_keeps_text_contrast() {
+        for dark in [false, true] {
+            assert!(liquid_face_at(Look::Regular, dark, 0.0).fill.a < 1e-6);
+            let f = |t| liquid_face_at(Look::Regular, dark, t).fill.a;
+            assert!(f(0.1) < f(0.2) && f(0.2) < f(0.26) && f(0.26) < f(0.6) && f(0.6) < f(1.0));
+            assert!(liquid_face_at(Look::Dock, dark, 0.26).adapt == 0.0);
+        }
+        let backdrops = [
+            c(0.0, 0.0, 0.0),
+            c(1.0, 1.0, 1.0),
+            c(0.5, 0.5, 0.5),
+            c(0.35, 0.35, 0.35),
+            c(0.7, 0.7, 0.7),
+            c(1.0, 0.0, 0.0),
+            c(0.0, 1.0, 0.0),
+            c(0.0, 0.0, 1.0),
+            c(1.0, 1.0, 0.0),
+            c(0.0, 1.0, 1.0),
+            c(1.0, 0.0, 1.0),
+            c(1.0, 0.5, 0.0),
+            c(0.05, 0.1, 0.3),
+            c(0.95, 0.65, 0.3),
+        ];
+        for (dark, text_a) in [(false, 0.86), (true, 0.92)] {
+            let ink = if dark { c(1.0, 1.0, 1.0) } else { c(0.0, 0.0, 0.0) };
+            for look in [Look::Regular, Look::Large, Look::Bar] {
+                for t in [0.0, 0.26, 0.6, 1.0] {
+                    let fx = liquid_face_at(look, dark, t);
+                    for bg in backdrops {
+                        let plate = liquid_px(&fx, bg, bg);
+                        let cr = contrast(over(ink, text_a, plate), plate);
+                        assert!(cr >= 4.5, "{look:?} dark={dark} tint {t} over {bg:?}: {cr:.2}:1");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The adaptive fill only acts where it is needed: light glass over a light backdrop at the
+    /// default tint keeps the backdrop's hue (macOS 27: orange stays a pale orange, not white).
+    #[test]
+    fn liquid_glass_keeps_hue_over_light_backdrops() {
+        let fx = liquid_face_at(Look::Regular, false, 0.26);
+        let bg = c(243.0 / 255.0, 167.0 / 255.0, 75.0 / 255.0);
+        let o = liquid_px(&fx, bg, bg);
+        // Measured plate: (253, 225, 141). Blue stays well below red: the hue survives.
+        assert!(o.r - o.b > 0.3, "{o:?}");
+        assert!((o.g - 225.0 / 255.0).abs() < 0.06, "{o:?}");
     }
 }

@@ -1,6 +1,7 @@
 //! Everything visible: glass, rendering, and all on-screen windows.
 
 pub mod appearance; // contrast themes, accent colour, Reduce Motion (HIG)
+pub mod apptile; // app icons on uniform squircle tiles (Dock, Spotlight, switcher), icon styles
 pub mod appmenus; // the front app's menus: mirrored Win32 menu bar, app profiles, fallback
 pub mod barfill; // unibody menu bar: takes the colour of maximized / snapped windows
 pub mod backdrop; // Windows.UI.Composition blur behind the glass
@@ -22,9 +23,13 @@ pub mod motion; // frame pacing (compositor clock), QoS while animating, springs
 pub mod menu; // glass popup menus
 pub mod mission; // Mission Control: the display's windows side by side (DWM thumbnails)
 pub mod notify; // notification banners and the Notification Center's list
+pub mod perf; // the game stats panel (ADR-026): FPS, CPU / GPU load and temperature on the free display
 pub mod panel; // Battery / Wi-Fi / Control Center panels
 pub mod preview; // live window previews above the dock
+pub mod radii; // corner radii: one source of truth (macOS 27, concentric)
 pub mod settings; // the Aroot Settings window
 pub mod spotlight; // Spotlight: the search window under the menu bar magnifier
+pub mod traffic; // traffic lights: pure geometry, filter, button scan, pixels (ADR-024)
+pub mod traffic_plate; // traffic light plates: one owned window per window, own threads (ADR-024)
 pub mod switcher; // the app switcher (macOS Command-Tab): running apps in a glass row
 pub mod widgets; // shared controls: switch, slider, segments, buttons, focus ring, spinner, text field

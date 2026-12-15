@@ -21,7 +21,8 @@ impl App {
             let pid = sysinfo::window_pid(h);
             let Some(name) = self.procs.name(pid) else { continue };
             let name = name.to_lowercase();
-            if !self.cfg.protect(&name) {
+            // (Nor a running game's window found by its window alone: ADR-026.)
+            if !self.cfg.protect(&name) && !sysinfo::is_game_pid(pid) {
                 wins.push((h, pid, name));
             }
         }

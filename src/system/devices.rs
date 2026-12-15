@@ -784,13 +784,44 @@ fn focus_mgr() -> Option<FocusSessionManager> {
     FocusSessionManager::GetDefault().ok()
 }
 
+/// Who wants the live Focus state: 1 = the Control Center / Settings, 2 = the menu bar's
+/// Focus item.
+static FOCUS_USERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// Live Focus state while the Control Center is open -> `Res::Focus` (None = unsupported).
 pub fn focus_watch(on: bool) {
+    focus_users(1, on);
+}
+
+/// Live Focus state for the menu bar's Focus item (an event, nothing polled): on while the
+/// bar exists, off in game mode.
+pub fn focus_watch_bar(on: bool) {
+    focus_users(2, on);
+}
+
+fn focus_users(bit: u8, on: bool) {
+    use std::sync::atomic::Ordering;
+    if on {
+        FOCUS_USERS.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        FOCUS_USERS.fetch_and(!bit, Ordering::Relaxed);
+    }
     CC.run(move || {
+        let users = FOCUS_USERS.load(Ordering::Relaxed);
+        // One subscription for everyone: kept while anyone wants it; a new user is told the
+        // state at once.
+        if users != 0 {
+            if let Some(m) = FOCUS.with(|f| f.borrow().as_ref().map(|(m, _)| m.clone())) {
+                if on {
+                    post(Res::Focus(m.IsFocusActive().ok()));
+                }
+                return;
+            }
+        }
         if let Some((m, t)) = FOCUS.with(|f| f.borrow_mut().take()) {
             let _ = m.RemoveIsFocusActiveChanged(t);
         }
-        if !on {
+        if users == 0 {
             return;
         }
         let Some(m) = focus_mgr() else {

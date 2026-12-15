@@ -214,7 +214,7 @@ impl Panel {
         };
         for e in els {
             match e {
-                El::Card(r) => draw_card(rt, *r, 14.0 * s, s, pal),
+                El::Card(r) => platter(g, rt, brush, *r, crate::ui::radii::CARD * s, s, pal),
                 El::Art(r) => {
                     let rad = 8.0 * s;
                     match (&self.art_bmp, g.rounded(*r, rad)) {
@@ -234,11 +234,11 @@ impl Panel {
                         brush.SetColor(&with_a(pal.hover, pal.hover.a * a));
                         // Notification Center rows are whole cards (their corners).
                         let rad = if self.kind == Some(PanelKind::Notifications) {
-                            14.0
-                        } else if panel_radius(self.kind) <= 12.0 {
-                            6.0
+                            crate::ui::radii::CARD
+                        } else if panel_radius(self.kind) <= crate::ui::radii::MENU {
+                            crate::ui::radii::MENU_ITEM
                         } else {
-                            8.0
+                            crate::ui::radii::POPOVER_ROW
                         };
                         rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad * s), brush);
                     }
@@ -255,6 +255,13 @@ impl Panel {
                     }
                 }
                 El::Glyph { r, ch, size, dim } => glyph(*ch, r, *size, if *dim { pal.text2 } else { pal.text }),
+                El::Dismiss { r, row, id } => {
+                    let a = hov(*row).max(hov(*id));
+                    if a > 0.003 {
+                        let c = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                        crate::ui::notify::draw_close(rt, brush, pal, c, (r.right - r.left) / 2.0, s, hov(*id) > 0.5, a);
+                    }
+                }
                 El::Circle { r, ch, on, flat, wifi, id, pending } => {
                     let d = r.bottom - r.top;
                     let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
@@ -263,12 +270,14 @@ impl Panel {
                     let k_on = fx(*id).map(|f| f.on.clamp(0.0, 1.0)).unwrap_or(if *on { 1.0 } else { 0.0 });
                     pushed(r, 0.08 * press(*id));
                     if !*flat && k_on < 0.999 {
-                        brush.SetColor(&pal.control);
-                        rt.FillEllipse(&ell, brush);
+                        // Off: a small glass bead (macOS 26), the symbol in the label colour.
+                        glass_bead(rt, brush, c, d / 2.0, s, pal, 1.0 - k_on);
                     }
                     if k_on > 0.001 {
+                        // Focus is on in its own colour (macOS: Do Not Disturb's indigo).
+                        let base = if *ch == G_MOON && !pal.hc { indigo(pal) } else { pal.accent };
                         // Pending = the switch was asked for but not confirmed yet: half strength.
-                        let acc = if *pending { with_a(pal.accent, 0.5) } else { pal.accent };
+                        let acc = if *pending { with_a(base, 0.5) } else { base };
                         brush.SetColor(&with_a(acc, acc.a * k_on));
                         rt.FillEllipse(&ell, brush);
                     }
@@ -283,6 +292,10 @@ impl Panel {
                         Some(bars) => {
                             brush.SetColor(&fc);
                             bar::draw_wifi(rt, brush, g, c.X, c.Y - d * 0.06, s * d / (34.0 * s), *bars, fc);
+                        }
+                        None if matches!(*ch, G_PREV | G_PLAY | G_PAUSE | G_NEXT) => {
+                            brush.SetColor(&fc);
+                            transport(rt, brush, g, *ch, c, d * 0.36);
                         }
                         None => glyph(*ch, r, d * 0.46, fc),
                     }
@@ -359,6 +372,11 @@ impl Panel {
                         rt.FillEllipse(&D2D1_ELLIPSE { point: pt(c.X, c.Y + rad - 3.0 * s), radiusX: dr, radiusY: dr }, brush);
                     }
                 }
+                El::Mark(r) => {
+                    brush.SetColor(if pal.hc { &pal.text } else { &pal.red });
+                    let w = r.right - r.left;
+                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, w / 2.0), brush);
+                }
                 El::Battery { r, pct, power } => {
                     let cy = (r.top + r.bottom) / 2.0;
                     bar::draw_battery(rt, brush, r.left, cy, s, *pct, *power, pal.text, true, pal.green, pal.red);
@@ -404,7 +422,7 @@ impl Panel {
                 El::Icon { r, icon } => {
                     let key = (notifications::icon_glyph_size(r) * 10.0) as u32;
                     let f = self.glyphs.iter().find(|(k, _)| *k == key).map(|(_, f)| f);
-                    crate::ui::notify::draw_icon(rt, brush, icon, *r, f);
+                    crate::ui::notify::draw_icon_tiled(g, rt, brush, pal, icon, *r, f);
                 }
             }
         }
@@ -417,6 +435,68 @@ impl Panel {
             wg::focus_ring(rt, brush, &r, ((r.bottom - r.top) / 2.0).min(12.0 * s), pal, s);
         }
     }
+}
+
+/// The off look of a round toggle: a glass bead. The control fill, a sheen in its upper half
+/// and a rim lit from above (bright on top, faint below); `a` fades it (on/off cross-fade).
+unsafe fn glass_bead(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: windows_numerics::Vector2, rad: f32, s: f32, pal: &Palette, a: f32) {
+    let ell = D2D1_ELLIPSE { point: c, radiusX: rad, radiusY: rad };
+    let fill = if pal.dark || pal.hc || pal.opaque.is_some() { pal.control } else { col(0.0, 0.0, 0.0, 0.075) };
+    brush.SetColor(&with_a(fill, fill.a * a));
+    rt.FillEllipse(&ell, brush);
+    if pal.hc || pal.opaque.is_some() {
+        return;
+    }
+    let (sheen, hi, lo) = if pal.dark { (0.07, 0.34, 0.10) } else { (0.30, 0.95, 0.45) };
+    if let Some(b) = linear(rt, pt(c.X, c.Y - rad), pt(c.X, c.Y + rad * 0.2), &[(0.0, col(1.0, 1.0, 1.0, sheen * a)), (1.0, col(1.0, 1.0, 1.0, 0.0))]) {
+        rt.FillEllipse(&ell, &b);
+    }
+    let w = (1.0 * s).max(1.0);
+    let rim = D2D1_ELLIPSE { point: c, radiusX: rad - w / 2.0, radiusY: rad - w / 2.0 };
+    if let Some(b) = linear(rt, pt(c.X, c.Y - rad), pt(c.X, c.Y + rad), &[(0.0, col(1.0, 1.0, 1.0, hi * a)), (0.5, col(1.0, 1.0, 1.0, lo * 0.4 * a)), (1.0, col(1.0, 1.0, 1.0, lo * a))]) {
+        rt.DrawEllipse(&rim, &b, w, None);
+    }
+}
+
+/// System indigo (HIG colours), Focus / Do Not Disturb.
+fn indigo(pal: &Palette) -> D2D1_COLOR_F {
+    if pal.dark {
+        col(94.0 / 255.0, 92.0 / 255.0, 230.0 / 255.0, 1.0)
+    } else {
+        col(88.0 / 255.0, 86.0 / 255.0, 214.0 / 255.0, 1.0)
+    }
+}
+
+/// A module platter (Control Center modules, Notification Center cards), macOS 26: glass on the
+/// panel's glass, not a flat card. A translucent fill lit from above (a little more opaque at
+/// the top), the specular rim of the glass (`glass_rim`, both diagonals) and a faint contour
+/// just outside that sets it off the panel. Continuous corners like the panel. No blur and no
+/// lens (software drawing only, ADR-012). Opaque surfaces (transparency off, contrast themes)
+/// keep the plain card with a hairline.
+pub(super) unsafe fn platter(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: D2D_RECT_F, rad: f32, s: f32, pal: &Palette) {
+    if pal.opaque.is_some() {
+        draw_card(rt, r, rad, s, pal);
+        return;
+    }
+    let Some(shape) = g.glass_shape(r, rad) else {
+        draw_card(rt, r, rad, s, pal);
+        return;
+    };
+    // Contour: 1 px outside the edge (the platter sits on the glass, a hair above it).
+    if let Some(ring) = g.glass_ring(r, rad, 1.0 * s, 0.0) {
+        brush.SetColor(&col(0.0, 0.0, 0.0, if pal.dark { 0.28 } else { 0.035 }));
+        rt.FillGeometry(&ring, brush, None);
+    }
+    let (top, bottom) = if pal.dark { (0.115, 0.07) } else { (0.44, 0.24) };
+    match linear(rt, pt(0.0, r.top), pt(0.0, r.bottom), &[(0.0, col(1.0, 1.0, 1.0, top)), (1.0, col(1.0, 1.0, 1.0, bottom))]) {
+        Some(b) => rt.FillGeometry(&shape, &b, None),
+        None => {
+            brush.SetColor(&col(1.0, 1.0, 1.0, (top + bottom) / 2.0));
+            rt.FillGeometry(&shape, brush, None);
+        }
+    }
+    let (tl, br) = if pal.dark { (0.30, 0.14) } else { (0.95, 0.60) };
+    glass_rim(g, rt, r, rad, s, tl, br);
 }
 
 /// Run `f` inside a layer: an optional clip geometry and a group opacity (1.0 and no clip =
@@ -466,4 +546,44 @@ pub(super) unsafe fn draw_str(rt: &ID2D1RenderTarget, t: &str, fmt: &IDWriteText
         n += 1;
     }
     rt.DrawText(&buf[..n], fmt, r, brush, opt, DWRITE_MEASURING_MODE_NATURAL);
+}
+
+/// The Now Playing transport symbols filled, like SF Symbols' `backward.fill`, `play.fill`,
+/// `pause.fill` and `forward.fill` (the icon font only has outlined ones). `h` = symbol height.
+unsafe fn transport(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, ch: char, c: windows_numerics::Vector2, h: f32) {
+    let Ok(path) = g.d2d.CreatePathGeometry() else { return };
+    let Ok(sink) = path.Open() else { return };
+    // A triangle pointing right (`dir` 1) or left (-1), its tip at `tip`; corners softened by
+    // a round line join drawn over it.
+    let tri = |tip_x: f32, w: f32, dir: f32| {
+        sink.BeginFigure(pt(tip_x - dir * w, c.Y - h / 2.0), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(pt(tip_x, c.Y));
+        sink.AddLine(pt(tip_x - dir * w, c.Y + h / 2.0));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    };
+    match ch {
+        G_PLAY => tri(c.X + h * 0.48, h * 0.86, 1.0),
+        G_NEXT | G_PREV => {
+            let dir = if ch == G_NEXT { 1.0 } else { -1.0 };
+            let w = h * 0.66;
+            tri(c.X + dir * w, w, dir);
+            tri(c.X, w, dir);
+        }
+        _ => {
+            let (bw, gap) = (h * 0.30, h * 0.26);
+            for x0 in [c.X - gap / 2.0 - bw, c.X + gap / 2.0] {
+                sink.BeginFigure(pt(x0, c.Y - h / 2.0), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(x0 + bw, c.Y - h / 2.0));
+                sink.AddLine(pt(x0 + bw, c.Y + h / 2.0));
+                sink.AddLine(pt(x0, c.Y + h / 2.0));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+        }
+    }
+    if sink.Close().is_err() {
+        return;
+    }
+    rt.FillGeometry(&path, brush, None);
+    // Soft corners (SF's filled symbols are slightly rounded).
+    rt.DrawGeometry(&path, brush, h * 0.10, &g.round);
 }

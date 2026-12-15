@@ -47,7 +47,7 @@ breaks Safety rule 5 ("no GPU"), so the rule gets an exception under the conditi
   blurred mip level, which the glass reads). When no visible glass is left on a monitor the session, held frame and pool close; one still
   copy of the last frame stays so glass that reappears renders at once.
 - Device lost: rendering stops, the engine shuts down (DWM glass takes over) and the app restarts it like a display
-  change (`WM_APP_LIQUID_LOST`); a second loss within 10 s stays on DWM glass until the next display change. Full rate is config `liquid_fps`, default 30, range 15–60.
+  change (`WM_APP_LIQUID_LOST`); a second loss within 10 s stays on DWM glass until the next display change. Full rate was config `liquid_fps`, default 30, range 15–60; since the motion amendment below it is the display's refresh, at most `glass_fps` (default 60).
 
 **Render**
 - Copy the sampled region of the frame (padded to 64 px).
@@ -106,3 +106,53 @@ and battery saver keep the solid surfaces.
 - **Capturing each window behind the glass separately.** One copy per window, and the z-order has to be composed by
   hand.
 - **Chromatic dispersion.** Apple does not use it.
+
+## Amendment (2026-12-13): a dragged desktop widget
+*Superseded the same day by the amendment below.* Desktop widgets kept DWM's glass and went live only while dragged.
+
+## Amendment (2026-12-13): desktop widgets join the live glass
+Every desktop widget's glass is a liquid surface (`GlassHost::new_under` → `liquid::set_under`), so widgets are
+Liquid Glass plates like on macOS 27. They lie under every other window, which the capture shows in their place, so
+desktop glass ("under" surfaces) follows extra rules in `liquid.rs`:
+- **Covered = no work.** A change near a widget first checks whether another app's visible window lies over it
+  (`covered`: walks the windows above it; our own, cloaked, minimised and click-through layered ones don't count).
+  Covered: no render, the last picture stays, and it doesn't count as visible glass, so a monitor where all glass is
+  covered (a maximised or full-screen app, the dock hidden) gives back its capture session. The widgets' foreground
+  and move-end events (`desk::foreground` / `desk::refresh`, already there) look again (`GlassHost::shown`).
+- **Fps cap** *(superseded by the motion amendment below)*. A widget renders at most every `UNDER_FRAME` (100 ms, 10 fps) for changes behind it; a change sooner
+  renders once that time is over (one one-shot thread timer, no repeating timer). A still wallpaper sends no
+  changes: 0 renders, 0 CPU.
+- **No full rate for widgets** *(superseded below)*. Widget renders don't hold the capture at `liquid_fps`: with only widgets seeing
+  changes (Wallpaper Engine) the session drops to its slow rate after 1.5 s, and that slow rate is 10 fps while
+  widget glass keeps seeing changes (4 fps otherwise, as before).
+- Placing (drag) renders at once, uncapped: a dragged widget follows the pointer. Its glass bends the wallpaper only
+  (the other widgets are excluded from capture like all our glass).
+- Game mode hides the widgets and shuts the renderer down, as before. Liquid Glass off = DWM's glass.
+
+## Amendment (2026-12-13): the glass follows the screen at the display's refresh
+Arfa (animated Wallpaper Engine scene): "the background under the glass has a much lower frame rate than the real
+one". The 30 fps session cap, the 10 fps widget cap (`UNDER_FRAME`) and widgets not holding the capture at full rate
+made the refracted copy stutter next to the real wallpaper.
+- **Rate = the display's.** Each capture session's interval is that monitor's refresh rate (`EnumDisplaySettingsW`),
+  at most `glass_fps` (config, 15–60, default 60; the old key `liquid_fps`, default 30, is ignored). A 75 Hz or
+  165 Hz panel gets 60.
+- **Widgets like any glass.** Desktop glass renders every frame that changes what it shows and holds the capture at
+  full rate while it does, so an animated wallpaper under a widget is followed frame for frame.
+- **Unchanged:** a static screen sends no frames (0 renders); changes away from all glass drop the session to 4/s
+  after 1.5 s; hidden glass and glass a window wholly covers render nothing and hold no capture; game mode shuts the
+  renderer down. "Covered" now means one window over the *whole* widget: a widget half under a window stays live.
+- **Measured** (`--liquid-bench`, this laptop, 28 logical threads, primary 60 Hz; our own window animating a
+  gradient at ~50 paints/s under a Dock-like plate and a widget's glass, 6 s each; GPU = the process's
+  "GPU Engine" counters, 1 s samples):
+
+  | Phase | Frames | Renders | Process CPU | GPU (process) |
+  |---|---|---|---|---|
+  | smooth, animating under both glasses | 310 (≈52/s, the source's rate) | 593 (both glasses every frame) | 328 ms = 5.5 % of one core = **0.20 %** of the machine | ≈0.59 % |
+  | saver (the old 30 fps + 10 fps widget caps) | 163 | 214 | 219 ms = 3.6 % of a core = 0.13 % | ≈0.57 % |
+  | smooth, animating away from the glass | 310 | 120 | 3.4 % of a core = 0.12 % | ≈0.40 % |
+  | smooth, still (only Arfa's own live desktop behind) | 186 | 81 | 2.7 % of a core = 0.10 % | ≈0.30 % |
+
+  Full rate costs about +0.07 % of the machine (+1.9 % of one core) and ≈0.03–0.06 ms of GPU per glass render
+  (≈+0.3 % GPU over the still phase for ≈99 renders/s). Far under the 2 % budget, so there is **no
+  `glass_motion` setting**: smooth always. The saver path stays in `liquid.rs` (`set_motion(false)`) only so the
+  bench can compare against the old rates.

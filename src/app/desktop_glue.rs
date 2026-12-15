@@ -1,6 +1,8 @@
-//! The desktop (`ui/desktop`, shell mode only): what the app hands it (monitors, the icon area,
-//! the widgets' rects, the setting) and what it asks of the app (its right-click menu, "the
-//! desktop came to the front"). In companion mode it never starts: Explorer's desktop stays.
+//! The desktop (`ui/desktop`): what the app hands it (monitors, the icon area, the widgets'
+//! rects, the setting) and what it asks of the app (its right-click menu, "the desktop came to
+//! the front"). Shell mode: always (it draws the wallpaper too). Companion mode (One Aroot,
+//! ADR-023): only with "Show desktop icons", as see-through windows right above Explorer's
+//! desktop, which keeps the wallpaper; off = no window at all, Explorer's desktop as it is.
 
 use super::*;
 use crate::ui::desktop::{self, Action};
@@ -16,9 +18,14 @@ pub(super) const CMD_DT_WALLPAPER: u32 = 266;
 pub(super) const CMD_DT_CLEAN_UP: u32 = 267;
 pub(super) const CMD_DT_DESKTOP_INFO: u32 = 268;
 
-/// Is Aroot the Windows shell? Only then does Aroot draw the desktop (ADR-022).
+/// Is Aroot the Windows shell? Then Aroot draws the whole desktop, wallpaper included (ADR-022).
 fn shell_mode() -> bool {
     crate::shell::is_shell()
+}
+
+/// Does Aroot's desktop run? Shell mode always; companion mode only with its icons.
+pub(super) fn desktop_runs(shell: bool, icons: bool) -> bool {
+    shell || icons
 }
 
 /// Tell the shell-mode core which window is the desktop (`SetShellWindow`).
@@ -29,14 +36,17 @@ fn announce_desktop(hwnd: Option<HWND>) {
 impl App {
     /// Start, update or stop the desktop (startup, display change, a setting, widgets moved).
     pub(super) fn desktop_sync(&mut self) {
-        if !shell_mode() {
+        let shell = shell_mode();
+        if !desktop_runs(shell, self.cfg.desktop_icons) {
             if desktop::active() {
                 desktop::close();
-                announce_desktop(None);
+                if shell {
+                    announce_desktop(None);
+                }
             }
             return;
         }
-        let area = self.desk_mons().first().map(|m| m.area).unwrap_or(self.mon);
+        let area = self.desk_mons_all().first().map(|m| m.area).unwrap_or(self.mon);
         let mut mons = vec![(self.mon, self.scale)];
         mons.extend(super::dock_visit::other_monitors(self.mon));
         desktop::sync(desktop::Spec {
@@ -46,8 +56,12 @@ impl App {
             icons: self.cfg.desktop_icons,
             widgets: crate::ui::desk::rects(),
             visible: !self.game_mode && !self.ui_hidden,
+            companion: !shell,
         });
-        announce_desktop(desktop::primary_hwnd());
+        // Only the shell names a shell window (companion: Explorer's desktop stays it).
+        if shell {
+            announce_desktop(desktop::primary_hwnd());
+        }
     }
 
     /// A message from the desktop (`desktop::WM_APP_DESKTOP`).
@@ -130,5 +144,19 @@ impl App {
         self.cfg.desktop_icons = !self.cfg.desktop_icons;
         self.save_cfg();
         self.desktop_sync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::desktop_runs;
+
+    #[test]
+    fn desktop_runs_in_shell_mode_and_with_icons() {
+        assert!(desktop_runs(true, false));
+        assert!(desktop_runs(true, true));
+        assert!(desktop_runs(false, true));
+        // Companion mode without icons: no window, Explorer's desktop (and its right-click) as is.
+        assert!(!desktop_runs(false, false));
     }
 }

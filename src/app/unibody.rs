@@ -11,7 +11,8 @@ impl App {
     pub(super) fn bar_fill(&mut self, sample: bool) {
         let Some((bx, bw, bottom)) = self.bar.as_ref().map(|b| (b.x, b.w, b.y + b.h)) else { return };
         // While desktops slide the bar stays clear (see `start_vd_switch`).
-        if self.game_mode || self.vd.on {
+        // (No screen reads while a game runs on another display either, ADR-026.)
+        if self.game_mode || self.vd.on || self.staged() {
             return;
         }
         if !self.cfg.menubar_match || self.pal.hc {

@@ -56,6 +56,11 @@ fn main() {
         // Explorer as the shell again (ADR-022; uninstall runs this): the Winlogon value goes,
         // and Explorer starts now if nothing is the shell.
         shell::restore_shell_cli();
+        // Traffic light plates (ADR-024): caption colours a crashed session left on windows.
+        let n = ui::traffic_plate::restore_marked();
+        if n > 0 {
+            util::log(&format!("--restore-shell: caption colours of {n} window(s) put back"));
+        }
         // Windows' own notification banners back, if the notification takeover turned them off.
         if !system::toasts::restore_banners() {
             util::log("--restore-shell: Windows' notification banners could not all be restored; the backup is kept");
@@ -66,7 +71,17 @@ fn main() {
         if let Err(e) = system::tune::restore_all() {
             util::log(&format!("--restore-shell: tune restore: {e}"));
         }
+        // Native title bars: other apps' settings as they were (running apps stay saved).
+        match system::apptitle::restore_all() {
+            Ok(r) if !r.busy.is_empty() || !r.failed.is_empty() => util::log(&format!("--restore-shell: app title bars kept for {:?} {:?}", r.busy, r.failed)),
+            Ok(_) => {}
+            Err(e) => util::log(&format!("--restore-shell: app title bars: {e}")),
+        }
         return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--app-titlebars") {
+        // Native title bars in other apps' own settings: list | apply <id> | restore [ids].
+        std::process::exit(system::apptitle::cli(&args[i + 1..]));
     }
     if let Some(i) = args.iter().position(|a| a == "--tune") {
         // "Optimize Windows" (ADR-023): list | status | apply <ids> | restore [ids].
@@ -332,6 +347,14 @@ fn dev_command(args: &[String]) -> bool {
         let _ = std::fs::write(dir.join("look-render.txt"), report.join("\n"));
         return true;
     }
+    if let Some(i) = args.iter().position(|a| a == "--perf-probe") {
+        // The game stats panel's numbers on this PC (ADR-026): CPU/GPU load and temperature
+        // sources, trace permission, FPS of the window in front. Writes perf-probe.txt.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let text = system::perf::probe(&dir);
+        util::log(&format!("perf probe:\n{text}"));
+        return true;
+    }
     if args.iter().any(|a| a == "--shell-dry") {
         // What shell mode would decide on this PC (mode, work areas, startup items, Win+ keys):
         // `--shell-dry [dir]` writes shell-dry.txt. Nothing is changed, started or shown.
@@ -348,6 +371,16 @@ fn dev_command(args: &[String]) -> bool {
         // reads back, recovers; writes winstyle-test.txt. No other window is touched.
         let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
         let _ = system::winstyle::self_test(&dir);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--traffic-test") {
+        // Traffic light plates (ADR-024) on off-screen test windows of our own (a native caption:
+        // owned plate; a self-drawn one: child plate), probes, PNGs (traffic-*.png), then a fast
+        // move across two monitors on the real screen with our own window (skip: --no-screen),
+        // traffic-motion.csv + traffic-test.txt. No other window is touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let report = ui::traffic_plate::self_test(&dir);
+        let _ = std::fs::write(dir.join("traffic-test.txt"), report);
         return true;
     }
     if let Some(i) = args.iter().position(|a| a == "--settings-render") {
@@ -537,6 +570,28 @@ fn dev_command(args: &[String]) -> bool {
         ui::desk::render_png(&dir);
         return true;
     }
+    if let Some(i) = args.iter().position(|a| a == "--desk-liquid") {
+        // The desktop widgets through the real Liquid Glass shader over still wallpapers:
+        // `--desk-liquid <dir> [image...]` writes PNGs and desk-liquid.txt. No window, no capture.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let images: Vec<String> = args.iter().skip(i + 2).filter(|a| !a.starts_with("--")).cloned().collect();
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::desk::render_liquid(&dir, &images);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--perf-render") {
+        // The game stats panel (ADR-026) in its states, light and dark: PNGs and perf-render.txt.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::perf::render_png(&dir);
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--notify-render") {
         // Check the notification banners and the Notification Center by eye without showing
         // anything: `--notify-render <dir>` writes PNGs and notify-render.txt.
@@ -582,6 +637,42 @@ fn dev_command(args: &[String]) -> bool {
         let report = ui::dock::bench();
         let _ = std::fs::create_dir_all(config::dir().join("shots"));
         let _ = std::fs::write(config::dir().join("shots").join("dock-bench.txt"), report);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--dock-render") {
+        // Check the Dock by eye without showing anything: `--dock-render <dir> [--size N]
+        // [--tint T] [--scale S]` writes PNGs (light/dark mode over a dark and a light wallpaper sample,
+        // magnified, every icon style) and dock-render.txt. No window, no instance touched.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let num = |k: &str| args.iter().position(|a| a == k).and_then(|j| args.get(j + 1)).and_then(|v| v.parse::<f32>().ok());
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let d = config::Config::default();
+        let report = ui::dock::render_png(&dir, num("--size").unwrap_or(d.icon_size), num("--tint").unwrap_or(d.glass_tint), num("--scale").unwrap_or(1.5).clamp(1.0, 3.0));
+        print!("{report}");
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--liquid-render") {
+        // The real Liquid Glass shader off-screen: `--liquid-render <dir> <image…> [--tint T]
+        // [--scale S]` writes the Dock, a menu, a panel, Spotlight and a glass bar over each image,
+        // light and dark (liquid-<image>-light|dark.png + liquid-render.txt). Nothing shown.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let num = |k: &str| args.iter().position(|a| a == k).and_then(|j| args.get(j + 1)).and_then(|v| v.parse::<f32>().ok());
+        let mut images = Vec::new();
+        let mut j = i + 2;
+        while let Some(a) = args.get(j).filter(|a| !a.starts_with("--")) {
+            images.push(std::path::PathBuf::from(a));
+            j += 1;
+        }
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let tint = num("--tint").unwrap_or(config::Config::default().glass_tint);
+        ui::backdrop::set_tint(tint);
+        print!("{}", ui::liquid::render_png(&dir, &images, tint, num("--scale").unwrap_or(1.5).clamp(1.0, 3.0)));
         return true;
     }
     if let Some(i) = args.iter().position(|a| a == "--lens-render") {

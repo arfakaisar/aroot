@@ -18,7 +18,7 @@ use crate::system::sysinfo;
 use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 
-const RADIUS: f32 = 16.0;
+const RADIUS: f32 = crate::ui::radii::POPOVER;
 const MAX_WINDOWS: usize = 5;
 
 struct Entry {

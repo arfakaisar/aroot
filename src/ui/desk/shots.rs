@@ -78,7 +78,7 @@ unsafe fn fill_paper(rt: &ID2D1RenderTarget, p: &Paper, w: i32, h: i32) {
 /// being dragged (its glass see-through as the window's opacity makes it).
 #[allow(clippy::too_many_arguments)]
 unsafe fn tile(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palette, dark: &Palette, s: f32, t: &Tile, wall: tint::Rgb, body: D2D_RECT_F, drag: bool) {
-    let glass = look::glass(pal, t.style, t.tone >= 1.0);
+    let glass = look::glass(pal, t.style);
     let lk = look::look(pal, dark, t.style, t.tone, wall, glass, drag);
     let gp = if glass.dark && !pal.dark { dark } else { pal };
     let (kind, tint) = if glass.clear { (Glass::Clear, gp.glass) } else { (Glass::Regular, gp.menu_glass) };
@@ -93,8 +93,32 @@ unsafe fn tile(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palette, da
     };
     rt.PushLayer(&params, None);
     draw_glass_as(kind, g, rt, body, RADIUS * s, s, gp, tint, true);
+    if glass.clear {
+        crate::ui::gfx::clear_rim(g, rt, body, RADIUS * s, s, gp);
+    }
     rt.PopLayer();
+    // The simulated face is drawn with the chrome: the plate over it (live, under the rim).
+    draw::plate(g, rt, &lk, s, body);
     draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, &lk, body);
+}
+
+/// The widgets `items` on monitor 0 of `mons` as the live ones are laid out (`layout`), drawn
+/// on `rt` whose top-left is the screen point `origin`, over a wallpaper of colour `wall` (the
+/// desktop render puts them over Aroot's desktop). Full colour (the desktop is in front).
+pub fn draw_layout(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, items: &[DeskItem], mons: &[Mon], origin: (i32, i32), wall: D2D1_COLOR_F) {
+    let Some(s) = mons.first().map(|m| m.s) else { return };
+    let Ok(fonts) = Fonts::new(g, s) else { return };
+    let dark = dark_of(pal);
+    set_sim_backdrop(Some(wall));
+    for (w, (m, r)) in items.iter().zip(layout(items, mons)) {
+        if m != 0 {
+            continue;
+        }
+        let t = Tile { kind: w.kind, size: w.size, data: sample(10, 9), style: WidgetStyle::Default, tone: 0.0 };
+        let body = rf((r.left - origin.0) as f32, (r.top - origin.1) as f32, (r.right - origin.0) as f32, (r.bottom - origin.1) as f32);
+        unsafe { tile(g, rt, &fonts, pal, &dark, s, &t, [wall.r, wall.g, wall.b], body, false) };
+    }
+    set_sim_backdrop(None);
 }
 
 /// Cells a row of tiles takes (a medium one takes two).
@@ -175,7 +199,7 @@ fn legibility(pal: &Palette, paper: &Paper) -> String {
     let mut out = format!("  {:<5} {:<6}", if pal.dark { "dark" } else { "light" }, paper.name);
     for style in WidgetStyle::ALL {
         for tone in [0.0, 1.0] {
-            let lk = look::look(pal, &dark, style, tone, wall, look::glass(pal, style, tone >= 1.0), false);
+            let lk = look::look(pal, &dark, style, tone, wall, look::glass(pal, style), false);
             let bg = look::behind(&lk, wall, pal);
             let t = look::over([lk.ink.text.r, lk.ink.text.g, lk.ink.text.b], lk.ink.text.a, bg);
             out.push_str(&format!(" {}{}={:.1}", style.key(), if tone > 0.0 { "-dim" } else { "" }, look::contrast(look::lum(t), look::lum(bg))));
@@ -315,4 +339,226 @@ fn settings_pane(g: &Gfx, pal: &Palette, cfg: &crate::config::Config, path: &std
         }
         Err(e) => format!("failed {}: {e}", path.display()),
     }
+}
+
+// ---------------------------------------------------------------- real Liquid Glass (--desk-liquid)
+
+/// A picture as premultiplied BGRA.
+struct Pic {
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
+}
+
+/// An image file scaled to cover `w` x `h` (centred crop, box filter).
+fn load_cover(path: &str, w: u32, h: u32) -> Option<Pic> {
+    let src = crate::ui::icons::load_image(path, 16384, 16384)?;
+    let k = (src.w as f32 / w as f32).min(src.h as f32 / h as f32);
+    let (ox, oy) = ((src.w as f32 - w as f32 * k) / 2.0, (src.h as f32 - h as f32 * k) / 2.0);
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let n = k.ceil().max(1.0) as u32;
+    for y in 0..h {
+        for x in 0..w {
+            let (sx0, sy0) = ((ox + x as f32 * k) as u32, (oy + y as f32 * k) as u32);
+            let mut acc = [0u32; 4];
+            let mut c = 0;
+            for dy in 0..n {
+                for dx in 0..n {
+                    let (sx, sy) = ((sx0 + dx).min(src.w - 1), (sy0 + dy).min(src.h - 1));
+                    let i = ((sy * src.w + sx) * 4) as usize;
+                    for (a, v) in acc.iter_mut().zip(&src.data[i..i + 4]) {
+                        *a += *v as u32;
+                    }
+                    c += 1;
+                }
+            }
+            let o = ((y * w + x) * 4) as usize;
+            for k in 0..3 {
+                px[o + k] = (acc[k] / c) as u8;
+            }
+            px[o + 3] = 255;
+        }
+    }
+    Some(Pic { w, h, px })
+}
+
+/// A stand-in wallpaper with soft shapes (something for the rim to bend), as a picture.
+fn paper_pic(g: &Gfx, p: &Paper, w: u32, h: u32, tmp: &std::path::Path) -> Option<Pic> {
+    let surf = Surface::new(g, w as i32, h as i32).ok()?;
+    let rt: ID2D1RenderTarget = (*surf.rt).clone();
+    unsafe {
+        rt.BeginDraw();
+        fill_paper(&rt, p, w as i32, h as i32);
+        let br = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None).ok()?;
+        // Soft discs and bands in the paper's two colours, lighter and darker.
+        let shapes = [(0.70, 0.30, 0.22, p.b, 0.55), (0.88, 0.70, 0.30, p.a, 0.65), (0.55, 0.85, 0.18, p.b, 0.5), (0.95, 0.10, 0.14, col(1.0, 1.0, 1.0, 1.0), 0.35)];
+        for (cx, cy, r, c, a) in shapes {
+            br.SetColor(&with_a(c, a));
+            let e = D2D1_ELLIPSE { point: pt(cx * w as f32, cy * h as f32), radiusX: r * w as f32, radiusY: r * w as f32 };
+            rt.FillEllipse(&e, &br);
+        }
+        br.SetColor(&col(0.0, 0.0, 0.0, 0.18));
+        for k in 0..6 {
+            let x = w as f32 * (0.5 + 0.08 * k as f32);
+            rt.FillRectangle(&rf(x, 0.0, x + 6.0, h as f32), &br);
+        }
+        rt.EndDraw(None, None).ok()?;
+    }
+    surf.save_png(tmp).ok()?;
+    load_cover(&tmp.to_string_lossy(), w, h)
+}
+
+/// The mean colour of `pic` inside `r`.
+fn mean(pic: &Pic, r: RECT) -> tint::Rgb {
+    let mut acc = [0f64; 3];
+    let mut n = 0f64;
+    for y in r.top.max(0)..r.bottom.min(pic.h as i32) {
+        for x in r.left.max(0)..r.right.min(pic.w as i32) {
+            let i = ((y as u32 * pic.w + x as u32) * 4) as usize;
+            acc[0] += pic.px[i + 2] as f64;
+            acc[1] += pic.px[i + 1] as f64;
+            acc[2] += pic.px[i] as f64;
+            n += 1.0;
+        }
+    }
+    let n = n.max(1.0) * 255.0;
+    [(acc[0] / n) as f32, (acc[1] / n) as f32, (acc[2] / n) as f32]
+}
+
+fn bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, px: Vec<u8>) -> Option<ID2D1Bitmap> {
+    crate::ui::icons::to_bitmap(rt, &crate::ui::icons::Pixels { w, h, data: px, bbox: (0, 0, w, h), full: false })
+}
+
+/// One widget's chrome (shadow, contour, rim) and content over its live glass, as `Desk::draw`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn live_tile(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palette, dark: &Palette, s: f32, t: &Tile, wall: tint::Rgb, body: D2D_RECT_F, drag: bool) {
+    let glass = look::glass(pal, t.style);
+    let lk = look::look(pal, dark, t.style, t.tone, wall, glass, drag);
+    let gp = if glass.dark && !pal.dark { dark } else { pal };
+    let (kind, tint) = if glass.clear { (Glass::Clear, gp.glass) } else { (Glass::Regular, gp.menu_glass) };
+    // The face is the live glass behind: only the invisible clickable fill here, as live, and
+    // the plate under the rim (`Desk::draw`).
+    let under = pal.opaque.is_none();
+    if under {
+        draw::plate(g, rt, &lk, s, body);
+    }
+    draw_glass_as(kind, g, rt, body, RADIUS * s, s, gp, with_a(tint, 2.0 / 255.0), true);
+    if glass.clear {
+        crate::ui::gfx::clear_rim(g, rt, body, RADIUS * s, s, gp);
+    }
+    if !under {
+        draw::plate(g, rt, &lk, s, body);
+    }
+    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, &lk, body);
+}
+
+/// One sheet over `bg`: a small row (Clock, Calendar, Month, Batteries) and a medium row
+/// (Calendar, Batteries) at the top right like macOS, through the real shader; `drag` = the
+/// Batteries widget held over the Calendar, see-through.
+#[allow(clippy::too_many_arguments)]
+fn liquid_sheet(g: &Gfx, pal: &Palette, s: f32, bg: &Pic, style: WidgetStyle, tone: f32, drag: bool, path: &std::path::Path) -> Result<()> {
+    let (sz, gap) = unit(s);
+    let pad = (40.0 * s) as i32;
+    let (w, h) = (bg.w as i32, bg.h as i32);
+    let fonts = Fonts::new(g, s)?;
+    let dark = dark_of(pal);
+    let mk = |kind, size| Tile { kind, size, data: sample(10, 9), style, tone };
+    let mut tiles: Vec<(Tile, RECT)> = Vec::new();
+    let small = [DeskKind::Batteries, DeskKind::Month, DeskKind::Calendar, DeskKind::Clock];
+    for (c, k) in small.iter().enumerate() {
+        let x = w - pad - sz - c as i32 * (sz + gap);
+        tiles.push((mk(*k, DeskSize::Small), RECT { left: x, top: pad, right: x + sz, bottom: pad + sz }));
+    }
+    for (c, k) in [DeskKind::Batteries, DeskKind::Calendar].iter().enumerate() {
+        let wd = width(s, 2);
+        let x = w - pad - wd - c as i32 * (wd + gap);
+        tiles.push((mk(*k, DeskSize::Medium), RECT { left: x, top: pad + sz + gap, right: x + wd, bottom: pad + 2 * sz + gap }));
+    }
+    let held = drag.then(|| {
+        let home = tiles[2].1;
+        let (dx, dy) = ((0.42 * sz as f32) as i32, (0.30 * sz as f32) as i32);
+        (mk(DeskKind::Batteries, DeskSize::Small), RECT { left: home.left + dx, top: home.top + dy, right: home.right + dx, bottom: home.bottom + dy })
+    });
+    // The held one left the top-right cell: the outline marks it.
+    let slot = drag.then(|| tiles.remove(0).1);
+    let still = |t: &Tile, r: RECT, opacity: f32| {
+        let gl = look::glass(pal, t.style);
+        crate::ui::liquid::StillGlass { rect: (r.left, r.top, r.right - r.left, r.bottom - r.top), radius: RADIUS * s, look: gl.look(), dark: gl.dark, opacity, scale: s }
+    };
+    let glasses: Vec<_> = tiles.iter().map(|(t, r)| still(t, *r, 1.0)).collect();
+    let base = crate::ui::liquid::render_still(&bg.px, bg.w, bg.h, &glasses, false)?;
+    // Other widgets are kept out of the capture: the held one bends the wallpaper only.
+    let lifted = match &held {
+        Some((t, r)) => Some(crate::ui::liquid::render_still(&bg.px, bg.w, bg.h, &[still(t, *r, DRAG_OPACITY)], true)?),
+        None => None,
+    };
+    let surf = Surface::new(g, w, h)?;
+    let rt: ID2D1RenderTarget = (*surf.rt).clone();
+    unsafe {
+        rt.BeginDraw();
+        let full = rf(0.0, 0.0, w as f32, h as f32);
+        if let Some(b) = bitmap(&rt, bg.w, bg.h, base) {
+            rt.DrawBitmap(&b, Some(&full), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        }
+        for (t, r) in &tiles {
+            let body = rf(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+            live_tile(g, &rt, &fonts, pal, &dark, s, t, mean(bg, *r), body, false);
+        }
+        if let (Some((t, r)), Some(px), Some(home)) = (&held, lifted, slot) {
+            draw_outline(g, &rt, rf(home.left as f32, home.top as f32, home.right as f32, home.bottom as f32), s);
+            if let Some(b) = bitmap(&rt, bg.w, bg.h, px) {
+                rt.DrawBitmap(&b, Some(&full), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            }
+            let body = rf(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+            live_tile(g, &rt, &fonts, pal, &dark, s, t, mean(bg, *r), body, true);
+        }
+        rt.EndDraw(None, None)?;
+    }
+    surf.save_png(path)
+}
+
+/// `aroot --desk-liquid <dir> [image...]`: the widgets through the real Liquid Glass shader
+/// (`liquid::render_still`, no capture, no window) over a light and a dark stand-in wallpaper
+/// and each image given (default: a Windows wallpaper photo), scale 2: every style in full
+/// colour, dimmed, and a widget being dragged. Writes desk-liquid.txt.
+pub fn render_liquid(dir: &std::path::Path, images: &[String]) {
+    let _ = std::fs::create_dir_all(dir);
+    let cfg = crate::config::Config::default();
+    let mut report = Vec::new();
+    let Ok(g) = Gfx::new() else { return };
+    let (w, h) = (1700u32, 980u32);
+    let mut bgs: Vec<(String, Pic)> = Vec::new();
+    for p in [LIGHT, DARK] {
+        if let Some(pic) = paper_pic(&g, &p, w, h, &dir.join(format!("desk-liquid-bg-{}.png", p.name))) {
+            bgs.push((p.name.to_string(), pic));
+        }
+    }
+    let photos: Vec<String> = if images.is_empty() {
+        ["C:\\Windows\\Web\\Wallpaper\\ThemeA\\img20.jpg", "C:\\Windows\\Web\\Wallpaper\\Windows\\img0.jpg"].iter().filter(|p| std::path::Path::new(p).exists()).take(1).map(|p| p.to_string()).collect()
+    } else {
+        images.to_vec()
+    };
+    for (k, p) in photos.iter().enumerate() {
+        match load_cover(p, w, h) {
+            Some(pic) => bgs.push((format!("photo{k}"), pic)),
+            None => report.push(format!("cannot load {p}")),
+        }
+    }
+    for dark in [false, true] {
+        let theme = if dark { "dark" } else { "light" };
+        let pal = Palette::new(dark, cfg.glass_tint, cfg.accent);
+        for (name, bg) in &bgs {
+            let mut shots: Vec<(String, WidgetStyle, f32, bool)> = WidgetStyle::ALL.iter().map(|st| (st.key().to_string(), *st, 0.0, false)).collect();
+            shots.push(("dimmed".into(), WidgetStyle::Default, 1.0, false));
+            shots.push(("drag".into(), WidgetStyle::Default, 0.0, true));
+            for (what, style, tone, drag) in shots {
+                let path = dir.join(format!("desk-liquid-{theme}-{name}-{what}.png"));
+                match liquid_sheet(&g, &pal, 2.0, bg, style, tone, drag, &path) {
+                    Ok(()) => report.push(format!("wrote {}", path.display())),
+                    Err(e) => report.push(format!("failed {}: {e}", path.display())),
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(dir.join("desk-liquid.txt"), report.join("\n"));
 }

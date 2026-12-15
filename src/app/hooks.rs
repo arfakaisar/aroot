@@ -71,6 +71,10 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
             if !top {
                 return;
             }
+            // Traffic light plates (ADR-024): a top-level window came or went (coalesced).
+            if !PLATES_PENDING.swap(true, Ordering::Relaxed) && PostMessageW(Some(ctrl), WM_APP_PLATES, WPARAM(0), LPARAM(0)).is_err() {
+                PLATES_PENDING.store(false, Ordering::Relaxed);
+            }
             // Desktop switch: Windows' switcher covers every window of ours while the desktops
             // slide (it is created already visible; its HIDE often never comes).
             if sysinfo::is_desktop_switcher(_hwnd) {
@@ -161,6 +165,9 @@ pub(super) unsafe extern "system" fn loc_event(_h: HWINEVENTHOOK, _event: u32, h
         LOC_PENDING.store(false, Ordering::Relaxed);
     }
 }
+
+/// A WM_APP_PLATES is already queued.
+pub(super) static PLATES_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// A WM_APP_NETIF is already queued or its settle timer runs (cleared when the link is read).
 pub(super) static NETIF_PENDING: AtomicBool = AtomicBool::new(false);

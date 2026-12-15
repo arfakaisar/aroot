@@ -22,9 +22,9 @@ const LINE_H: f32 = 15.0;
 const LABEL_W: f32 = grid::CELL_W - 8.0;
 /// The selection's backdrop around the icon and the label's plate (DIP).
 const ICON_PAD: f32 = 4.0;
-const ICON_RADIUS: f32 = 6.0;
+const ICON_RADIUS: f32 = crate::ui::radii::SELECTION_ICON;
 const PLATE_PAD_X: f32 = 4.0;
-const PLATE_RADIUS: f32 = 4.0;
+const PLATE_RADIUS: f32 = crate::ui::radii::SELECTION_LABEL;
 /// The white label's soft shadow: (dx, dy, alpha) of each pass, DIP (as the widgets' content).
 const SHADOW: [(f32, f32, f32); 5] = [(0.0, 1.0, 0.30), (0.0, 1.6, 0.16), (0.7, 1.0, 0.12), (-0.7, 1.0, 0.12), (0.0, 0.0, 0.18)];
 /// Dragged icons are drawn see-through at the pointer.

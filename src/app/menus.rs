@@ -70,6 +70,9 @@ impl App {
         self.last_fg = root;
         let name = if sysinfo::is_shell_window(root) {
             "File Explorer".to_string()
+        } else if sysinfo::is_game_pid(sysinfo::window_pid(root)) {
+            // A running game: its exe name as people say it (the process is never opened).
+            super::game_mode::pretty_game_name(&self.procs.name(sysinfo::window_pid(root)).unwrap_or_default())
         } else if let Some(i) = self.dock.find_by_hwnd(root) {
             self.dock.items[i].name.clone()
         } else {
@@ -301,7 +304,7 @@ impl App {
             let pid = sysinfo::window_pid(h);
             let cfg = &self.cfg;
             let exe = self.procs.info(pid, |n| cfg.protect(n)).name.to_lowercase();
-            if exe.is_empty() || self.cfg.protect(&exe) {
+            if exe.is_empty() || self.cfg.protect(&exe) || sysinfo::is_game_pid(pid) {
                 // A game (or a process we may not look at): nothing of it is read.
                 MenuSrc::Fallback
             } else {
@@ -402,6 +405,10 @@ impl App {
                 mc = mc.key(&k);
             }
             v.insert(i + 1, mc);
+            // A game on another display: its stats panel (ADR-026).
+            if let Some(gs) = self.game_stats_item() {
+                v.insert(i + 2, gs);
+            }
         }
         v
     }

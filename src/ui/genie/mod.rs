@@ -10,7 +10,8 @@
 //! path: the GPU (`genie_gpu`: Direct3D 11 + DirectComposition, mipmapped texture, MSAA edges,
 //! paced by the swap chain). Fallback (no GPU, or the device is lost mid-animation): a per-row CPU
 //! warp (mipmapped, antialiased, multi-core) through a per-pixel-alpha layered window. Either only
-//! runs for the ~0.5 s of the animation and never in game mode.
+//! runs for the ~0.5 s of the animation and never in game mode. While a game runs on another
+//! display (ADR-026) only the CPU warp runs (`set_cpu_only`: no device, fewer threads).
 //!
 //! The snapshot stays cached while the window is minimized, so the restore pours the same image
 //! back out of the icon. A window without one (minimized in a burst such as Win+M, or before aroot
@@ -37,6 +38,8 @@ use warp::{build_mips, lerp, render_warp, to_f, warp_vertices, Anim, Canvas, Kin
 
 use crate::ui::motion::ease_in_out;
 
+/// Most CPU warp threads while a game runs on another display (it keeps the rest).
+const CPU_ONLY_THREADS: usize = 4;
 /// Minimize events closer than this (message time) belong to one burst (Win+M, "Hide Others").
 const BURST_MS: u32 = 150;
 /// GPU failures (device lost, out of memory) before the GPU path is given up until the device is
@@ -135,6 +138,8 @@ pub struct Genie {
     fullscreen_deferred: bool,
     settle: Settle,
     threads: usize,
+    /// A game runs on another display: the CPU warp only, no GPU device (ADR-026).
+    cpu_only: bool,
 }
 
 impl Genie {
@@ -174,7 +179,22 @@ impl Genie {
             fullscreen_deferred: false,
             settle: Settle::default(),
             threads,
+            cpu_only: false,
         }
+    }
+
+    /// The CPU warp only (`on`: a game runs on another display, ADR-026): any GPU renderer is
+    /// released and the warp uses at most `CPU_ONLY_THREADS` threads.
+    pub fn set_cpu_only(&mut self, on: bool) {
+        if on == self.cpu_only {
+            return;
+        }
+        if on {
+            self.release_gpu();
+        }
+        self.cpu_only = on;
+        let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        self.threads = if on { all.min(CPU_ONLY_THREADS) } else { all };
     }
 
     pub fn active(&self) -> bool {
@@ -655,6 +675,9 @@ impl Genie {
     /// While Liquid Glass runs, the renderer is built on its device (no second D3D device); its
     /// own device otherwise, or when sharing fails.
     pub fn prewarm(&mut self) {
+        if self.cpu_only {
+            return;
+        }
         if !self.on_gpu && self.gpu.as_ref().is_some_and(gpu_stale) {
             self.gpu = None;
         }
@@ -682,6 +705,9 @@ impl Genie {
 
     /// Create the GPU renderer on first use and load this animation into it.
     fn gpu_begin(&mut self, s: &Snapshot, b: RECT) -> bool {
+        if self.cpu_only {
+            return false;
+        }
         let (w, h) = ((b.right - b.left).max(0) as u32, (b.bottom - b.top).max(0) as u32);
         // Bigger than a texture may be (an area across several monitors): the CPU warp, and the
         // device is fine.

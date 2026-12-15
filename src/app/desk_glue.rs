@@ -2,7 +2,7 @@
 //! and what they ask of it (their menu, saving a moved widget, opening a panel).
 
 use super::*;
-use crate::config::{DeskItem, DeskKind};
+use crate::config::{DeskItem, DeskKind, WidgetsDisplay};
 use crate::ui::desk;
 
 /// A widget's menu (data = its index in `DeskKind::ALL`).
@@ -13,10 +13,9 @@ pub(super) const CMD_DESK_EDIT: u32 = 241;
 pub(super) const CMD_DESK_SIZE: u32 = 242;
 
 impl App {
-    /// Where widgets can be: the primary monitor first (under the menu bar and above the Dock's
-    /// place, also while the Dock visits another monitor: the grid stays as it is), then the
-    /// others whole.
-    pub(super) fn desk_mons(&self) -> Vec<desk::Mon> {
+    /// Every monitor: the primary first (under the menu bar and above the Dock's place, also
+    /// while the Dock visits another monitor: the grid stays as it is), then the others whole.
+    pub(super) fn desk_mons_all(&self) -> Vec<desk::Mon> {
         let mut area = self.mon;
         if let Some(b) = &self.bar {
             area.top = (b.y + b.h).max(area.top);
@@ -25,6 +24,45 @@ impl App {
         let mut v = vec![desk::Mon { area, s: self.scale }];
         v.extend(super::dock_visit::other_monitors(self.mon).into_iter().map(|(area, s)| desk::Mon { area, s }));
         v
+    }
+
+    /// Where widgets can be (`widgets_display`): the main display (macOS), every display, or
+    /// one display by its device name (gone: the main display). The first is index 0.
+    pub(super) fn desk_mons(&self) -> Vec<desk::Mon> {
+        let all = self.desk_mons_all();
+        match &self.cfg.widgets_display {
+            WidgetsDisplay::All => all,
+            WidgetsDisplay::Main => all.into_iter().take(1).collect(),
+            WidgetsDisplay::Id(id) => {
+                let rect = crate::system::shell::monitor_names().into_iter().find(|(_, n, _)| n.eq_ignore_ascii_case(id)).map(|(r, _, primary)| (r, primary));
+                let pick = match rect {
+                    // The main display keeps its menu bar and Dock insets.
+                    Some((_, true)) | None => 0,
+                    Some((r, false)) => all.iter().position(|m| m.area == r).unwrap_or(0),
+                };
+                all.get(pick).or(all.first()).copied().into_iter().collect()
+            }
+        }
+    }
+
+    /// Settings > Desktop & Dock: "Show widgets on" (0 = main, 1 = all, 2.. = the other
+    /// displays in `monitor_names` order without the primary).
+    pub(super) fn desk_display(&mut self, k: u8) {
+        let want = match k {
+            0 => WidgetsDisplay::Main,
+            1 => WidgetsDisplay::All,
+            k => match crate::system::shell::monitor_names().into_iter().filter(|m| !m.2).nth(k as usize - 2) {
+                Some((_, id, _)) => WidgetsDisplay::Id(id),
+                None => return,
+            },
+        };
+        if want != self.cfg.widgets_display {
+            self.cfg.widgets_display = want;
+            self.save_cfg();
+            self.desk_sync();
+            self.desktop_sync();
+            self.refresh_settings(false);
+        }
     }
 
     /// The widgets as the settings and the monitors are now (startup, a display change,
@@ -39,7 +77,7 @@ impl App {
             bd: self._backdrop.as_ref(),
             mons: self.desk_mons(),
             events,
-            visible: !self.game_mode && !self.ui_hidden,
+            visible: !self.game_mode && !self.ui_hidden && !self.staged(),
         });
         // Shell mode: desktop icons keep out of the widgets.
         crate::ui::desktop::set_widgets(desk::rects());

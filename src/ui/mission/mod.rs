@@ -70,7 +70,7 @@ const DOCK_GAP: f32 = 48.0;
 const GAP_X: f32 = 48.0;
 const GAP_Y: f32 = 60.0;
 /// Windows 11 frame corner radius (DIP), scaled down with the window.
-const WIN_RADIUS: f32 = 8.0;
+const WIN_RADIUS: f32 = crate::ui::radii::DWM_WINDOW;
 /// Most windows shown.
 const MAX_WINDOWS: usize = 48;
 

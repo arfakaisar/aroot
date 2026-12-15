@@ -138,6 +138,8 @@ impl App {
                 crate::system::vpn::read(hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA);
                 crate::system::vpn::watch(hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA);
             }
+            // Native title bars: settings files and which apps have a window, read once here.
+            Pane::Appearance => l.apptitle = crate::system::apptitle::statuses(),
             Pane::Wallpaper => {
                 l.wallpaper = shell::wallpaper_path().and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
             }
@@ -184,6 +186,17 @@ impl App {
     pub(super) fn settings_results(&mut self, results: &[controls::Res]) {
         if results.is_empty() {
             return;
+        }
+        // The menu bar's Focus item follows Windows Focus (an event, `focus_watch_bar`).
+        let focus = results.iter().rev().find_map(|r| match r {
+            controls::Res::Focus(f) | controls::Res::FocusSet(f) => Some(f.unwrap_or(false)),
+            _ => None,
+        });
+        if let (Some(on), Some(bar)) = (focus, &mut self.bar) {
+            if bar.focus != on {
+                bar.focus = on;
+                self.render_bar();
+            }
         }
         if let Some(st) = &mut self.settings {
             if st.live.absorb(results) {
@@ -315,12 +328,18 @@ impl App {
             }),
             Act::Integration(k) => self.windows_integration(k),
             Act::Theme(k) => {
-                self.cfg.theme = [Theme::Auto, Theme::Light, Theme::Dark][k.min(2) as usize];
+                // Appearance's pictures in macOS order: Light, Dark, Auto.
+                self.cfg.theme = [Theme::Light, Theme::Dark, Theme::Auto][k.min(2) as usize];
                 self.save_cfg();
                 self.apply_palette();
             }
             Act::Accent(k) => {
                 self.cfg.accent = Accent::SWATCHES[(k as usize).min(Accent::SWATCHES.len() - 1)];
+                self.save_cfg();
+                self.apply_palette();
+            }
+            Act::Highlight(k) => {
+                self.cfg.highlight = Accent::SWATCHES[(k as usize).min(Accent::SWATCHES.len() - 1)];
                 self.save_cfg();
                 self.apply_palette();
             }
@@ -363,6 +382,16 @@ impl App {
                 self.cfg.window_style = !self.cfg.window_style;
                 self.save_cfg();
                 self.window_style_changed();
+            }
+            Act::TrafficLights => {
+                self.cfg.traffic_lights = !self.cfg.traffic_lights;
+                self.save_cfg();
+                self.traffic_update(true);
+            }
+            Act::TrafficSelfdrawn => {
+                self.cfg.traffic_lights_selfdrawn = !self.cfg.traffic_lights_selfdrawn;
+                self.save_cfg();
+                self.traffic_update(true);
             }
             Act::WinCorners => {
                 self.cfg.window_corners = !self.cfg.window_corners;
@@ -408,6 +437,23 @@ impl App {
                 self.sync_tray_host();
                 self.refresh_tray();
                 self.render_bar();
+            }
+            Act::TrayMono => {
+                self.cfg.tray_monochrome = !self.cfg.tray_monochrome;
+                self.save_cfg();
+                if let Some(b) = &mut self.bar {
+                    b.tray_mono = self.cfg.tray_monochrome;
+                }
+                self.render_bar();
+            }
+            Act::Font(k) => {
+                let inter = k == 0;
+                if inter != self.cfg.font_inter {
+                    self.cfg.font_inter = inter;
+                    self.save_cfg();
+                    // Text formats are made and cached all over: a fresh instance picks it up.
+                    self.restart();
+                }
             }
             Act::TrayBanners => {
                 self.cfg.tray_banners = !self.cfg.tray_banners;
@@ -458,6 +504,10 @@ impl App {
                 self.register_hotkeys(!self.game_mode);
                 self.refresh_settings(false);
             }
+            Act::IconStyle(k) => {
+                self.cfg.icon_style = crate::config::WidgetStyle::ALL[(k as usize).min(3)];
+                self.save_and_apply();
+            }
             Act::Squircle(k) => {
                 self.cfg.squircle_icons = k == 1;
                 self.save_and_apply();
@@ -501,6 +551,17 @@ impl App {
             Act::Widget(k) => self.desk_toggle(k),
             Act::WidgetStyle(k) => self.desk_style(k),
             Act::DesktopIcons => self.desktop_toggle_icons(),
+            Act::GameOtherDisplay => {
+                self.cfg.game_other_display = !self.cfg.game_other_display;
+                self.save_cfg();
+                self.evaluate_game_mode();
+            }
+            Act::GameStats => {
+                self.cfg.game_stats = !self.cfg.game_stats;
+                self.save_cfg();
+                self.perf_sync();
+            }
+            Act::WidgetsDisplay(k) => self.desk_display(k),
             Act::RemoveGame(i) => {
                 if i < self.cfg.games.len() {
                     self.cfg.games.remove(i);
@@ -525,6 +586,30 @@ impl App {
                 });
             }
             Act::Tune(k) => self.tune_toggle(k as usize),
+            Act::AppTitle(k) => {
+                // Native title bars: on or off in the app's own settings (refused while it runs;
+                // the row then says to quit it, and the next click checks again).
+                use crate::system::apptitle;
+                if let Some(app) = apptitle::catalog().get(k as usize) {
+                    let on = apptitle::state(app.id).is_some_and(|s| s.on);
+                    let r = if on {
+                        apptitle::restore(Some(&[app.id])).map(|r| {
+                            if r.done.is_empty() && r.busy.is_empty() {
+                                log(&format!("apptitle: {} was not set by Aroot; left as it is", app.id));
+                            }
+                        })
+                    } else {
+                        apptitle::apply(app.id)
+                    };
+                    if let Err(e) = r {
+                        log(&format!("apptitle: {}: {e}", app.id));
+                    }
+                }
+                if let Some(st) = &mut self.settings {
+                    st.live.apptitle = apptitle::statuses();
+                }
+                self.refresh_settings(false);
+            }
             Act::TuneAdminAll => {
                 use crate::system::tune::{self, Scope, State};
                 let insider = self.settings.as_ref().and_then(|s| s.live.slow.as_ref()).is_some_and(|s| s.insider);
@@ -765,6 +850,11 @@ impl App {
                     Key::Privacy(d) => Op::Privacy(d, v),
                     Key::NaturalScroll => Op::NaturalScroll(v),
                     Key::Update => Op::UpdateInstall,
+                    // FPS in the game stats panel (ADR-026): this account into Performance Log Users.
+                    Key::PerfUsers => match crate::system::perf::etw::user_sid() {
+                        Some(sid) => Op::PerfUsers(sid),
+                        None => return,
+                    },
                     Key::Dns | Key::ExplorerPolicy => return,
                 };
                 start_admin(st, op);
@@ -879,6 +969,7 @@ impl App {
         let old_eco = self.cfg.eco_mode;
         let old_genie = self.cfg.genie;
         let old_menubar = self.cfg.menubar;
+        let old_font = self.cfg.font_inter;
         let old_liquid = (self.cfg.liquid_glass, self.cfg.liquid_fps);
         self.game_listed = None;
         // Changes of the last moment are on disk before the file is read again.
@@ -896,7 +987,7 @@ impl App {
             self.procs = ProcCache::default();
         }
         self.cfg = new_cfg;
-        if self.cfg.menubar != old_menubar {
+        if self.cfg.menubar != old_menubar || self.cfg.font_inter != old_font {
             // The menu bar's windows, appbar and notifications are built once at startup:
             // hand over to a fresh instance instead of rebuilding everything in place.
             if self.restart() {
@@ -924,6 +1015,7 @@ impl App {
         }
         if let Some(b) = &mut self.bar {
             b.show_percent = self.cfg.battery_percent;
+            b.tray_mono = self.cfg.tray_monochrome;
         }
         self.dock.squircle = self.cfg.squircle_icons;
         self.dock.set_pins(&self.cfg.pins);

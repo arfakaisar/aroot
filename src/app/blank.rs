@@ -63,7 +63,8 @@ impl App {
     /// Clock minute tick: note what is in use, turn off what wasn't for `screen_off_min`.
     pub(super) fn screens_tick(&mut self) {
         let min = self.cfg.screen_off_min;
-        if min == 0 || self.screens.is_empty() || self.ui_hidden {
+        // Never a black cover over a game's display (ADR-026).
+        if min == 0 || self.screens.is_empty() || self.ui_hidden || self.staged() {
             return;
         }
         self.screens_note_use();

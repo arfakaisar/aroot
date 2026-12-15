@@ -5,14 +5,20 @@
 use super::*;
 use crate::ui::notify::{Group, Request};
 
-/// Element ids 2000..2400 belong to this module.
+/// Element ids 2000..2600 belong to this module.
 const A_NC_CLEAR_ALL: u32 = 2000;
 const A_NC_WINDOWS: u32 = 2001;
 /// + group index (`nc_keys`).
 const A_NC_GROUP: u32 = 2100;
 /// + row index (`nc_rows`).
 const A_NC_NOTE: u32 = 2200;
-const A_NC_END: u32 = 2400;
+/// + row index: the card's close button (on hover).
+const A_NC_DISMISS: u32 = 2400;
+const A_NC_END: u32 = 2600;
+/// The card's close button: radius and its centre's inset from the card's top-left corner
+/// (on the corner's curve, as on a banner).
+const DISMISS_R: f32 = 9.0;
+const DISMISS_AT: f32 = 6.0;
 /// A cleared group's close button.
 const G_CLOSE: char = '\u{E711}';
 
@@ -62,25 +68,13 @@ impl Panel {
         // ---- upcoming dates (vault), as a card
         let events: Vec<crate::features::CalEvent> = self.cal_events.iter().take(3).cloned().collect();
         if !events.is_empty() {
-            let rh = 34.0 * s;
             let top = y;
-            let ch = 26.0 * s + rh * events.len() as f32 + 6.0 * s;
+            let ch = (28.0 + 38.0 * events.len() as f32 + 6.0) * s;
             self.els.push(El::Card(rf(p, top, wr, top + ch)));
-            self.text(rf(p + inner, top + 8.0 * s, wr - inner, top + 24.0 * s), "Upcoming", Font::SmallBold, true, Align::Left);
-            let mut yy = top + 26.0 * s;
+            self.text(rf(p + inner, top + 9.0 * s, wr - inner, top + 25.0 * s), "Upcoming", Font::SmallBold, true, Align::Left);
+            let mut yy = top + 28.0 * s;
             for (i, e) in events.iter().enumerate() {
-                self.els.push(El::Row { r: rf(p + 4.0 * s, yy, wr - 4.0 * s, yy + rh), id: A_CAL_EVENT + i as u32 });
-                let soon = !e.approx && e.days <= 2;
-                let when = match (e.approx, e.days) {
-                    (true, _) => "this month".to_string(),
-                    (false, 0) => "today".into(),
-                    (false, 1) => "tomorrow".into(),
-                    (false, n) => format!("in {n} days"),
-                };
-                self.text(rf(p + inner, yy + 2.0 * s, p + inner + 72.0 * s, yy + 17.0 * s), e.label.clone(), Font::SmallBold, !soon, Align::Left);
-                self.text(rf(p + inner, yy + 17.0 * s, p + inner + 72.0 * s, yy + 31.0 * s), when, Font::Tiny, true, Align::Left);
-                self.text(rf(p + inner + 78.0 * s, yy, wr - inner, yy + rh), e.what.clone(), Font::Body, false, Align::Left);
-                yy += rh;
+                yy = self.upcoming_row(rf(p + 4.0 * s, yy, wr - 4.0 * s, yy), p + inner, wr - inner, e, A_CAL_EVENT + i as u32);
             }
             y = top + ch + 12.0 * s;
         }
@@ -120,10 +114,12 @@ impl Panel {
                     cut = true;
                     break;
                 }
-                let id = A_NC_NOTE + self.nc_rows.len() as u32;
+                let k = self.nc_rows.len() as u32;
+                let id = A_NC_NOTE + k;
                 let r = rf(p, y, wr, y + ch);
                 self.els.push(El::Card(r));
-                if id < A_NC_END {
+                let close = id < A_NC_DISMISS;
+                if close {
                     self.nc_rows.push(n.id);
                     self.els.push(El::Row { r, id });
                 }
@@ -135,6 +131,11 @@ impl Panel {
                 self.text(rf(l, ty, rr_ - 68.0 * s, ty + th), title, Font::BodyBold, false, Align::Left);
                 if bh > 0.0 {
                     self.els.push(El::Text { r: rf(l, ty + th, rr_, ty + th + bh), t: n.body.trim().to_string(), f: Font::Small, dim: false, a: Align::Left, lay: None, wrap: true });
+                }
+                // Last, so it takes the pointer before the card under it.
+                if close {
+                    let (cx, cy, d) = (p + DISMISS_AT * s, y + DISMISS_AT * s, DISMISS_R * s);
+                    self.els.push(El::Dismiss { r: rf(cx - d, cy - d, cx + d, cy + d), row: id, id: A_NC_DISMISS + k });
                 }
                 y += ch + 6.0 * s;
             }
@@ -178,16 +179,18 @@ impl Panel {
             A_NC_CLEAR_ALL => Some(Ext::Notify(Request::ClearAll)),
             A_NC_WINDOWS => Some(Ext::Notify(Request::Windows)),
             n if (A_NC_GROUP..A_NC_NOTE).contains(&n) => self.nc_keys.get((n - A_NC_GROUP) as usize).map(|k| Ext::Notify(Request::ClearGroup(k.clone()))),
-            n if (A_NC_NOTE..A_NC_END).contains(&n) => self.nc_rows.get((n - A_NC_NOTE) as usize).map(|id| Ext::Notify(Request::Open(*id))),
+            n if (A_NC_NOTE..A_NC_DISMISS).contains(&n) => self.nc_rows.get((n - A_NC_NOTE) as usize).map(|id| Ext::Notify(Request::Open(*id))),
+            n if (A_NC_DISMISS..A_NC_END).contains(&n) => self.nc_rows.get((n - A_NC_DISMISS) as usize).map(|id| Ext::Notify(Request::Dismiss(*id))),
             _ => None,
         }
     }
 }
 
 /// `--notify-render`: the Notification Center with these groups and dates, as a PNG (no window).
+/// `hover`: the pointer on the first card (its close button shows).
 #[cfg(aroot_dev)]
 #[allow(clippy::too_many_arguments)]
-pub fn render_nc_shot(g: &Gfx, pal: &Palette, groups: Vec<Group>, events: Vec<crate::features::CalEvent>, windows_link: bool, s: f32, path: &std::path::Path) -> String {
+pub fn render_nc_shot(g: &Gfx, pal: &Palette, groups: Vec<Group>, events: Vec<crate::features::CalEvent>, windows_link: bool, hover: bool, s: f32, path: &std::path::Path) -> String {
     let mut p = match Panel::offscreen(g, pal.dark) {
         Ok(p) => p,
         Err(e) => return format!("failed {}: {e}", path.display()),
@@ -203,6 +206,10 @@ pub fn render_nc_shot(g: &Gfx, pal: &Palette, groups: Vec<Group>, events: Vec<cr
     p.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });
     set_sim_backdrop(p.shot_bg);
     p.relayout(g, pal);
+    if hover && !p.nc_rows.is_empty() {
+        p.hover = Some(A_NC_NOTE);
+        p.render(g, pal);
+    }
     let r = match p.surf.save_png(path) {
         Ok(()) => format!("wrote {} ({}x{} px)", path.display(), p.surf.w, p.surf.h),
         Err(e) => format!("failed {}: {e}", path.display()),

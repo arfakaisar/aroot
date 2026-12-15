@@ -123,9 +123,10 @@ pub fn render_png(dir: &std::path::Path) {
             crate::features::CalEvent { day: 0, label: "13 Dec".into(), what: "Team review".into(), days: 0, approx: false },
             crate::features::CalEvent { day: 0, label: "21 Dec".into(), what: "Winter break begins".into(), days: 8, approx: false },
         ];
-        for (name, groups, events, link) in [("nc", groups.clone(), events.clone(), false), ("nc-companion", groups, Vec::new(), true), ("nc-empty", Vec::new(), Vec::new(), false)] {
+        let runs = [("nc", groups.clone(), events.clone(), false, false), ("nc-hover", groups.clone(), Vec::new(), false, true), ("nc-companion", groups, Vec::new(), true, false), ("nc-empty", Vec::new(), Vec::new(), false, false)];
+        for (name, groups, events, link, hover) in runs {
             let path = dir.join(format!("{name}-{theme}.png"));
-            report.push(crate::ui::panel::render_nc_shot(&g, &pal, groups, events, link, 2.0, &path));
+            report.push(crate::ui::panel::render_nc_shot(&g, &pal, groups, events, link, hover, 2.0, &path));
         }
     }
     let _ = std::fs::write(dir.join("notify-render.txt"), report.join("\n"));

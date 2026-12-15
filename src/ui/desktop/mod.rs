@@ -1,10 +1,13 @@
-//! The desktop (shell mode only, vault: Shell Mode > Desktop): what the Finder shows under every
-//! window. One window per monitor at the very bottom of the window order with the wallpaper as
-//! Windows has set it, and on the primary monitor the items of the user's and the Public Desktop
-//! folders as macOS lays them out: a grid from the top right, 64 DIP icons, white labels.
+//! The desktop (vault: Shell Mode > Desktop, One Aroot): what the Finder shows under every
+//! window. One window per monitor at the very bottom of the window order, and on the primary
+//! monitor the items of the user's and the Public Desktop folders as macOS lays them out: a grid
+//! from the top right, 64 DIP icons, white labels.
 //!
-//! In companion mode nothing here runs: Explorer's desktop stays, no window is made, no folder is
-//! watched (the app only calls `sync` in shell mode).
+//! Shell mode: the windows are opaque and show the wallpaper as Windows has set it. Companion
+//! mode (Explorer runs, its icons hidden): the windows are layered and see-through (alpha 1/255,
+//! so clicks still land on them), right above Explorer's desktop, which keeps drawing the
+//! wallpaper; no wallpaper is decoded. `HWND_BOTTOM` puts a window right above the shell's
+//! desktop window, and Show Desktop (Win+D) raises them under the widgets (`raise`).
 //!
 //! Safety (vault: Game and Anti-cheat Safety): no polling and no timers. The wallpaper is
 //! decoded once per change (`WM_SETTINGCHANGE`, display change) on a short-lived thread; the
@@ -76,6 +79,14 @@ const WM_DT_EDIT_END: u32 = WM_APP + 166;
 const DRAG_SLOP: f32 = 4.0;
 /// Shown until the wallpaper is decoded (and around a picture that does not fill).
 const NO_WALL: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.16, g: 0.18, b: 0.22, a: 1.0 };
+/// Companion mode: Explorer's wallpaper shows through; 1/255 keeps every pixel clickable (a fully
+/// clear pixel of a layered window lets the click through to Explorer's desktop).
+const SEE_THROUGH: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 / 255.0 };
+
+thread_local! {
+    /// Our own call moves the windows up the order (Show Desktop): `WM_WINDOWPOSCHANGING` lets it.
+    static RAISING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// One monitor: the wallpaper window and the row under it.
 struct Screen {
@@ -145,6 +156,10 @@ struct Desktop {
     menu_cell: Option<Cell>,
     front: bool,
     visible: bool,
+    /// Companion mode: layered see-through windows, no wallpaper (`Spec::companion`).
+    layered: bool,
+    /// Show Desktop has them raised under the widgets.
+    raised: bool,
     scan_gen: u64,
     wall_gen: u64,
     wall_key: String,
@@ -201,6 +216,8 @@ pub struct Spec<'a> {
     pub widgets: Vec<RECT>,
     /// false in game mode and while the interface is hidden.
     pub visible: bool,
+    /// Companion mode: Explorer draws the wallpaper under see-through windows.
+    pub companion: bool,
 }
 
 // ---------------------------------------------------------------- windows
@@ -223,27 +240,35 @@ unsafe fn register() {
     }
 }
 
-/// The two windows of a monitor, created hidden at the bottom of the window order.
-unsafe fn create_screen(gfx: &Gfx, mon: RECT, s: f32) -> Result<Screen> {
+/// The two windows of a monitor, created hidden at the bottom of the window order. Layered
+/// (companion mode): one see-through window, no edge row (Explorer's desktop shows there).
+unsafe fn create_screen(gfx: &Gfx, mon: RECT, s: f32, layered: bool) -> Result<Screen> {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let (w, h) = (mon.right - mon.left, mon.bottom - mon.top);
-    let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, w!("aroot desktop"), WS_POPUP | WS_CLIPCHILDREN, mon.left, mon.top, w, h - 1, None, None, Some(hinst.into()), None)?;
-    let edge = match CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, EDGE_CLASS, w!("aroot desktop edge"), WS_POPUP, mon.left, mon.bottom - 1, w, 1, None, None, Some(hinst.into()), None) {
-        Ok(e) => e,
-        Err(e) => {
-            let _ = DestroyWindow(hwnd);
-            return Err(e);
+    let ex = if layered { WS_EX_TOOLWINDOW | WS_EX_LAYERED } else { WS_EX_TOOLWINDOW };
+    let hwnd = CreateWindowExW(ex, CLASS, w!("aroot desktop"), WS_POPUP | WS_CLIPCHILDREN, mon.left, mon.top, w, h - 1, None, None, Some(hinst.into()), None)?;
+    let edge = if layered {
+        HWND::default()
+    } else {
+        match CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, EDGE_CLASS, w!("aroot desktop edge"), WS_POPUP, mon.left, mon.bottom - 1, w, 1, None, None, Some(hinst.into()), None) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
         }
     };
     let surf = match Surface::new(gfx, w, h - 1) {
         Ok(s) => s,
         Err(e) => {
             let _ = DestroyWindow(hwnd);
-            let _ = DestroyWindow(edge);
+            if !edge.is_invalid() {
+                let _ = DestroyWindow(edge);
+            }
             return Err(e);
         }
     };
-    for x in [hwnd, edge] {
+    for x in [hwnd, edge].into_iter().filter(|x| !x.is_invalid()) {
         // No fade when it first shows (it is the desktop, not a window that opens).
         let on: BOOL = TRUE;
         let _ = DwmSetWindowAttribute(x, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as *const _, std::mem::size_of::<BOOL>() as u32);
@@ -306,6 +331,8 @@ impl Desktop {
             menu_cell: None,
             front: false,
             visible: false,
+            layered: false,
+            raised: false,
             scan_gen: 0,
             wall_gen: 0,
             wall_key: String::new(),
@@ -317,21 +344,22 @@ impl Desktop {
         })
     }
 
-    #[allow(dead_code)]
     fn owns(&self, h: HWND) -> bool {
         self.screens.iter().any(|s| s.hwnd == h || s.edge == h) || self.edit.as_ref().is_some_and(|e| e.hwnd == h)
     }
 
     fn apply(&mut self, spec: Spec) {
         self.pal = *spec.pal;
-        let same = spec.mons.len() == self.screens.len() && spec.mons.iter().zip(&self.screens).all(|((m, s), sc)| *m == sc.mon && (*s - sc.s).abs() < 0.01);
+        let same = spec.companion == self.layered && spec.mons.len() == self.screens.len() && spec.mons.iter().zip(&self.screens).all(|((m, s), sc)| *m == sc.mon && (*s - sc.s).abs() < 0.01);
         if !same {
             self.end_edit(false);
             for sc in self.screens.drain(..) {
                 sc.destroy();
             }
+            self.layered = spec.companion;
+            self.raised = false;
             for &(m, s) in &spec.mons {
-                match unsafe { create_screen(&self.gfx, m, s) } {
+                match unsafe { create_screen(&self.gfx, m, s, self.layered) } {
                     Ok(sc) => self.screens.push(sc),
                     Err(e) => log(&format!("desktop: {e}")),
                 }
@@ -385,9 +413,10 @@ impl Desktop {
             }
             self.flush();
             for sc in &self.screens {
-                unsafe {
-                    let _ = ShowWindow(sc.hwnd, SW_SHOWNOACTIVATE);
-                    let _ = ShowWindow(sc.edge, SW_SHOWNOACTIVATE);
+                for h in [sc.hwnd, sc.edge].into_iter().filter(|h| !h.is_invalid()) {
+                    unsafe {
+                        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    }
                 }
             }
             self.sink();
@@ -395,9 +424,10 @@ impl Desktop {
             self.cancel_press();
             self.end_edit(false);
             for sc in &self.screens {
-                unsafe {
-                    let _ = ShowWindow(sc.edge, SW_HIDE);
-                    let _ = ShowWindow(sc.hwnd, SW_HIDE);
+                for h in [sc.edge, sc.hwnd].into_iter().filter(|h| !h.is_invalid()) {
+                    unsafe {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
                 }
             }
         }
@@ -407,7 +437,8 @@ impl Desktop {
 
     /// Find out (on a worker) whether the wallpaper changed; decoded only if it did.
     fn want_wall(&mut self) {
-        if self.screens.is_empty() {
+        // Companion mode: Explorer draws the wallpaper.
+        if self.screens.is_empty() || self.layered {
             return;
         }
         // Hidden (game mode) with a wallpaper already there: looked at once shown again.
@@ -626,8 +657,14 @@ impl Desktop {
                 continue;
             }
             self.render(k, Some(d));
-            unsafe {
-                let _ = InvalidateRect(Some(self.screens[k].hwnd), Some(&d), false);
+            let sc = &self.screens[k];
+            if self.layered {
+                // Only the part that changed goes to the compositor.
+                sc.surf.present_dirty(sc.hwnd, sc.mon.left, sc.mon.top, d);
+            } else {
+                unsafe {
+                    let _ = InvalidateRect(Some(sc.hwnd), Some(&d), false);
+                }
             }
         }
     }
@@ -649,7 +686,8 @@ impl Desktop {
             editing: self.edit.as_ref().map(|e| e.item),
             pal: &self.pal,
         });
-        let scene = draw::Scene { origin: (sc.mon.left, sc.mon.top), wall: sc.wall.as_ref(), bg: NO_WALL, icons };
+        let (wall, bg) = if self.layered { (None, SEE_THROUGH) } else { (sc.wall.as_ref(), NO_WALL) };
+        let scene = draw::Scene { origin: (sc.mon.left, sc.mon.top), wall, bg, icons };
         unsafe {
             rt.BeginDraw();
             if let Some(c) = clip {
@@ -914,12 +952,21 @@ impl Desktop {
         let r = self.grid.rect(self.cells[i]);
         let (_, (lx, ly)) = draw::parts(r, s);
         let (w, h) = (((grid::CELL_W - 8.0) * s) as i32, (36.0 * s) as i32);
-        let (x, y) = (lx as i32 - sc.mon.left, ly as i32 - sc.mon.top - (2.0 * s) as i32);
+        let (mut x, mut y) = (lx as i32 - sc.mon.left, ly as i32 - sc.mon.top - (2.0 * s) as i32);
         let name = self.items[i].name.clone();
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let style = WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_MULTILINE | ES_AUTOVSCROLL) as u32);
-            let Ok(e) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), &HSTRING::from(name.as_str()), style, x, y, w, h, Some(sc.hwnd), None, Some(hinst.into()), None) else { return };
+            // A layered window does not show child windows: there the field is a popup it owns
+            // (screen coordinates; `GetParent` still gives the desktop window).
+            let (kind, ex) = if self.layered {
+                x += sc.mon.left;
+                y += sc.mon.top;
+                (WS_POPUP, WS_EX_TOOLWINDOW)
+            } else {
+                (WS_CHILD, WINDOW_EX_STYLE(0))
+            };
+            let style = kind | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_MULTILINE | ES_AUTOVSCROLL) as u32);
+            let Ok(e) = CreateWindowExW(ex, w!("EDIT"), &HSTRING::from(name.as_str()), style, x, y, w, h, Some(sc.hwnd), None, Some(hinst.into()), None) else { return };
             let font = CreateFontW(-(12.0 * s).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
             SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
             let _ = SetWindowSubclass(e, Some(edit_proc), 1, 0);
@@ -1011,15 +1058,60 @@ impl Desktop {
         }
     }
 
-    /// The windows to the bottom of the window order.
-    fn sink(&self) {
+    /// The windows to the bottom of the window order (right above the shell's desktop window).
+    fn sink(&mut self) {
+        let raised = std::mem::take(&mut self.raised);
         for s in &self.screens {
-            for h in [s.edge, s.hwnd] {
+            for h in [s.edge, s.hwnd].into_iter().filter(|h| !h.is_invalid()) {
                 unsafe {
+                    if raised {
+                        RAISING.with(|r| r.set(true));
+                        let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        RAISING.with(|r| r.set(false));
+                    }
                     let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
             }
         }
+    }
+
+    /// An Explorer desktop window lies over the primary's window (Show Desktop raised it).
+    fn covered(&self) -> bool {
+        let Some(sc) = self.screens.first() else { return false };
+        let m = sc.mon;
+        unsafe {
+            let mut h = GetWindow(sc.hwnd, GW_HWNDPREV);
+            let mut n = 0;
+            while let Ok(x) = h {
+                if x.is_invalid() || n > 4000 {
+                    break;
+                }
+                let mut r = RECT::default();
+                if !self.owns(x) && IsWindowVisible(x).as_bool() && matches!(sysinfo::class_name(x).as_str(), "Progman" | "WorkerW") && GetWindowRect(x, &mut r).is_ok() && r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom - 1 {
+                    return true;
+                }
+                h = GetWindow(x, GW_HWNDPREV);
+                n += 1;
+            }
+        }
+        false
+    }
+
+    /// Show Desktop (companion mode: Explorer lays its desktop over the windows): right under
+    /// `after` (the lowest widget, or the lowest topmost window that is not ours).
+    fn raise(&mut self, after: HWND) {
+        if !self.layered || !self.visible || after.is_invalid() {
+            return;
+        }
+        self.raised = true;
+        RAISING.with(|r| r.set(true));
+        for s in &self.screens {
+            unsafe {
+                let _ = SetWindowPos(s.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(s.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        RAISING.with(|r| r.set(false));
     }
 
     fn set_front(&mut self, front: bool) {
@@ -1158,6 +1250,57 @@ pub fn sink() {
     with(|d| d.sink());
 }
 
+/// Show Desktop in companion mode: the desktop goes right under `after` (the lowest widget),
+/// above Explorer's raised desktop. `sink` brings it back down.
+pub fn raise(after: HWND) {
+    with(|d| d.raise(after));
+}
+
+/// The front window changed (companion mode, Show Desktop without widgets: the widgets raise
+/// the desktop themselves, `desk::layer`). Explorer's desktop in front and laid over our
+/// windows: ours go right under the lowest topmost window; an app in front: back down.
+pub fn foreground() {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() || crate::ui::desk::owns(fg) {
+        return;
+    }
+    let class = sysinfo::class_name(fg);
+    let desktop = sysinfo::is_desktop_class(&class);
+    with(|d| {
+        if !d.layered || !d.visible {
+            return;
+        }
+        if desktop && !d.raised && !d.owns(fg) && d.covered() {
+            if let Some(after) = lowest_topmost(|h| d.owns(h) || crate::ui::desk::owns(h)) {
+                d.raise(after);
+            }
+        } else if !desktop && d.raised && sysinfo::window_pid(fg) != unsafe { windows::Win32::System::Threading::GetCurrentProcessId() } {
+            d.sink();
+        }
+    });
+}
+
+/// The lowest topmost window that `skip` does not take (the Dock, the menu bar, other apps').
+fn lowest_topmost(skip: impl Fn(HWND) -> bool) -> Option<HWND> {
+    let mut last = None;
+    unsafe {
+        let mut h = GetTopWindow(None);
+        let mut n = 0;
+        while let Ok(x) = h {
+            if x.is_invalid() || n > 4000 || GetWindowLongW(x, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+                break;
+            }
+            if !skip(x) {
+                last = Some(x);
+            }
+            h = GetWindow(x, GW_HWNDNEXT);
+            n += 1;
+        }
+    }
+    last
+}
+
+
 /// Show Desktop (Win+D in shell mode): app windows minimized and the desktop in front; `false`
 /// brings them back. Nothing when the desktop is not running. Wired to Win+D by the shell core.
 #[allow(dead_code)]
@@ -1245,7 +1388,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Always the bottom window: activation (a click) must not raise it over the widgets
             // or the apps. Only a move to the bottom changes its place in the order.
             let pos = &mut *(lp.0 as *mut WINDOWPOS);
-            if pos.flags & SWP_NOZORDER == SET_WINDOW_POS_FLAGS(0) && pos.hwndInsertAfter != HWND_BOTTOM {
+            if pos.flags & SWP_NOZORDER == SET_WINDOW_POS_FLAGS(0) && pos.hwndInsertAfter != HWND_BOTTOM && !RAISING.with(|r| r.get()) {
                 pos.flags |= SWP_NOZORDER;
             }
             return LRESULT(0);

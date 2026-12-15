@@ -5,7 +5,8 @@ use super::*;
 impl Panel {
     pub(super) fn build_battery(&mut self) -> (f32, f32) {
         let s = self.s;
-        let w = 292.0;
+        // ≈ 319 pt wide on macOS 27 (measured).
+        let w = 318.0;
         let (p, wr) = (14.0 * s, w * s - 14.0 * s);
         let mut y = 10.0 * s;
         self.text(rf(p, y, wr, y + 26.0 * s), "Battery", Font::Title, false, Align::Left);

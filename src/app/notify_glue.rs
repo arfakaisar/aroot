@@ -371,6 +371,13 @@ impl App {
                 self.close_panel(false);
                 self.notify_open(id);
             }
+            Request::Dismiss(id) => {
+                let (n, anim) = notify::take(id);
+                self.notify_closed(n.into_iter().collect());
+                if anim {
+                    self.start_anim();
+                }
+            }
         }
     }
 }

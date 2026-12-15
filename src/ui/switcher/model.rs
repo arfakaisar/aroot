@@ -48,8 +48,8 @@ pub const LABEL_GAP: f32 = 5.0;
 pub const LABEL_H: f32 = 18.0;
 pub const BOTTOM: f32 = 12.0;
 /// Panel and highlight corner radii (DIP, at full size).
-pub const PANEL_R: f32 = 18.0;
-pub const HL_R: f32 = 12.0;
+pub const PANEL_R: f32 = crate::ui::radii::SWITCHER;
+pub const HL_R: f32 = crate::ui::radii::SWITCHER_ITEM;
 /// Space kept free at each side of the display (DIP).
 pub const EDGE: f32 = 40.0;
 /// Icons never get smaller than this (DIP); more apps than fit at this size are left out.

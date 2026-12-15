@@ -257,6 +257,38 @@ impl DeskItem {
     }
 }
 
+/// Which display the widgets are on (`widgets_display`): the main display (macOS, the
+/// default), every display (each widget's `mon` index: 0 = main, then the others), or one
+/// display by its device name (`DISPLAY2`; missing = the main display).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum WidgetsDisplay {
+    #[default]
+    Main,
+    All,
+    Id(String),
+}
+
+impl WidgetsDisplay {
+    pub fn parse(v: &str) -> WidgetsDisplay {
+        let v = v.trim().trim_start_matches(r"\\.\");
+        if v.is_empty() || v.eq_ignore_ascii_case("main") || v.eq_ignore_ascii_case("primary") {
+            WidgetsDisplay::Main
+        } else if v.eq_ignore_ascii_case("all") {
+            WidgetsDisplay::All
+        } else {
+            WidgetsDisplay::Id(v.to_ascii_uppercase())
+        }
+    }
+
+    pub fn key(&self) -> &str {
+        match self {
+            WidgetsDisplay::Main => "main",
+            WidgetsDisplay::All => "all",
+            WidgetsDisplay::Id(id) => id,
+        }
+    }
+}
+
 /// Clock, Calendar and Batteries in a column at the top right of the primary monitor.
 pub fn default_widgets() -> Vec<DeskItem> {
     [DeskKind::Clock, DeskKind::Calendar, DeskKind::Batteries].into_iter().enumerate().map(|(i, kind)| DeskItem { kind, mon: 0, col: 0, row: i as u16, size: DeskSize::Small }).collect()
@@ -267,6 +299,8 @@ pub struct Config {
     pub icon_size: f32,
     pub magnification: f32,
     pub squircle_icons: bool,
+    /// How app icons look on their tiles (macOS 26/27 icon style): Dock, Spotlight, switcher.
+    pub icon_style: WidgetStyle,
     pub menubar: bool,
     pub menubar_height: f32,
     pub menubar_glass: bool,
@@ -286,15 +320,28 @@ pub struct Config {
     /// Liquid Glass: the glass refracts and lightly blurs a live copy of what is behind it
     /// (screen capture + a small shader; off = DWM's blurred glass).
     pub liquid_glass: bool,
-    /// Most frames per second the liquid glass follows moving content behind it (15-60).
+    /// Most frames per second the liquid glass follows moving content behind it (15-60, key
+    /// `glass_fps`; never more than the monitor's refresh). The old key `liquid_fps` (default
+    /// 30, which made the glass stutter next to a 60 fps animated wallpaper) is ignored.
     pub liquid_fps: u32,
     /// Minutes a screen other than the primary may go unused before it turns black (0 = never).
     pub screen_off_min: u32,
+    /// A game filling one display: the menu bar and the Dock move to a free display for as long
+    /// as it runs (ADR-026). Off: everything hides (with Spotlight and a visiting Dock on the
+    /// free display, ADR-025).
+    pub game_other_display: bool,
+    /// The game stats panel (FPS, CPU / GPU load and temperature) on that display (ADR-026).
+    pub game_stats: bool,
+    /// Where the game stats panel was dragged to: its top left from the display's top left
+    /// (DIP). None = under the menu bar at the left.
+    pub game_stats_at: Option<(f32, f32)>,
     /// Widgets on the desktop (macOS desktop widgets, small size), and which ones where.
     pub widgets: bool,
     pub widget_items: Vec<DeskItem>,
     pub widget_style: WidgetStyle,
-    /// Shell mode: the Desktop folders' items on Aroot's desktop (Settings > Widgets).
+    pub widgets_display: WidgetsDisplay,
+    /// The Desktop folders' items on Aroot's desktop (shell and companion mode). Default off: a clean
+    /// desktop with widgets only (Arfa's choice, 2026-12-13); Explorer's icons stay hidden.
     pub desktop_icons: bool,
     /// 0.0 = ultra clear, 1.0 = fully tinted (like the macOS Liquid Glass slider).
     pub glass_tint: f32,
@@ -302,6 +349,15 @@ pub struct Config {
     /// Highlight colour: `auto` = macOS blue unless the user picked a Windows accent,
     /// `system` = always the Windows accent, `blue` = always macOS blue.
     pub accent: Accent,
+    /// Text selection colour (macOS "Highlight colour"): `auto` = from the accent colour, or one
+    /// of the swatch colours.
+    pub highlight: Accent,
+    /// Aroot's own text: `font = inter` (bundled Inter, the open stand-in for SF Pro; default)
+    /// or `segoe` (Segoe UI Variable). Needs a restart (Settings does it).
+    pub font_inter: bool,
+    /// Third-party tray icons in the menu bar as template (single-colour) images in the bar's
+    /// text colour, like macOS menu bar extras. Off: only icons that are single-colour already.
+    pub tray_monochrome: bool,
     /// Reduce Motion (HIG): `auto` follows Windows "Animation effects", `on`/`off` force it.
     pub reduce_motion: Tri,
     /// macOS look (ADR-020), used only when Apply is pressed: Windows' light/dark, the accent,
@@ -318,6 +374,13 @@ pub struct Config {
     pub window_titlebars: bool,
     pub window_border: WinBorder,
     pub window_backdrop: WinBackdrop,
+    /// Traffic lights (ADR-024): close / minimize / zoom as macOS lights drawn by Aroot in place of
+    /// each window's own caption buttons (top right), on a patch coloured and shaped like its title
+    /// bar. On by default; games and full-screen windows never get them.
+    pub traffic_lights: bool,
+    /// Lights also on windows that draw their own title bar (browsers, Electron, WinUI, Explorer,
+    /// Terminal), over their own caption buttons.
+    pub traffic_lights_selfdrawn: bool,
     pub eco_mode: bool,
     pub battery_percent: bool,
     pub max_fps: u32,
@@ -334,7 +397,8 @@ pub struct Config {
     /// sign-out each way. Default off.
     pub takeover: bool,
     /// Part of "Take over Windows": the per-user policy `DisableControlCenter=1` removes Windows'
-    /// Quick Settings so Win+A opens Aroot's Control Center. Default on (used while `takeover`).
+    /// Quick Settings so Win+A can open Aroot's Control Center. Default off: on build 26300 the
+    /// policy removes Quick Settings but Explorer keeps Win+A registered, so the key did nothing.
     pub takeover_quick_settings: bool,
     /// Part of "Take over Windows": `DisableNotificationCenter=1` removes Windows' Notification
     /// Center (and calendar flyout) so Win+N opens Aroot's. Default off; never written while
@@ -462,9 +526,10 @@ pub fn path() -> PathBuf {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            icon_size: 48.0,
+            icon_size: 54.0,
             magnification: 1.75,
             squircle_icons: true,
+            icon_style: WidgetStyle::Default,
             menubar: true,
             menubar_height: 24.0,
             menubar_glass: false,
@@ -476,15 +541,22 @@ impl Default for Config {
             window_previews: true,
             dock_lens: true,
             liquid_glass: true,
-            liquid_fps: 30,
+            liquid_fps: 60,
             screen_off_min: 5,
+            game_other_display: true,
+            game_stats: true,
+            game_stats_at: None,
             widgets: true,
             widget_items: default_widgets(),
             widget_style: WidgetStyle::Default,
-            desktop_icons: true,
+            widgets_display: WidgetsDisplay::Main,
+            desktop_icons: false,
             glass_tint: 0.25,
             theme: Theme::Auto,
             accent: Accent::Auto,
+            highlight: Accent::Auto,
+            font_inter: true,
+            tray_monochrome: true,
             reduce_motion: Tri::Auto,
             look_theme: LookTheme::Keep,
             look_accent: true,
@@ -495,6 +567,8 @@ impl Default for Config {
             window_titlebars: true,
             window_border: WinBorder::Hairline,
             window_backdrop: WinBackdrop::Off,
+            traffic_lights: true,
+            traffic_lights_selfdrawn: true,
             eco_mode: true,
             battery_percent: true,
             max_fps: 0,
@@ -503,7 +577,7 @@ impl Default for Config {
             mission_hotkey: crate::ui::mission::DEFAULT_HOTKEY.into(),
             switcher_hotkey: crate::ui::switcher::DEFAULT_HOTKEY.into(),
             takeover: false,
-            takeover_quick_settings: true,
+            takeover_quick_settings: false,
             takeover_notification_center: false,
             win_key_spotlight: false,
             games: DEFAULT_GAMES.iter().map(|s| s.to_lowercase()).collect(),
@@ -618,6 +692,7 @@ impl Config {
         let mut saw_game = false;
         let mut widget_items = Vec::new();
         let mut saw_widget = false;
+        let mut saw_display = false;
         let mut version = 1;
         for line in text.lines() {
             // Stray BOMs / mis-decoded BOM bytes in front of a line (files edited by several tools).
@@ -635,6 +710,7 @@ impl Config {
                 "icon_size" => c.icon_size = f(c.icon_size, 24.0, 128.0),
                 "magnification" => c.magnification = f(c.magnification, 1.0, 2.5),
                 "squircle_icons" => c.squircle_icons = parse_bool(v).unwrap_or(c.squircle_icons),
+                "icon_style" => c.icon_style = WidgetStyle::ALL.into_iter().find(|w| w.key().eq_ignore_ascii_case(v.trim())).unwrap_or(c.icon_style),
                 "menubar" => c.menubar = parse_bool(v).unwrap_or(c.menubar),
                 "menubar_height" => c.menubar_height = f(c.menubar_height, 20.0, 48.0),
                 "menubar_glass" => c.menubar_glass = parse_bool(v).unwrap_or(c.menubar_glass),
@@ -652,12 +728,25 @@ impl Config {
                 "window_previews" => c.window_previews = parse_bool(v).unwrap_or(c.window_previews),
                 "dock_lens" => c.dock_lens = parse_bool(v).unwrap_or(c.dock_lens),
                 "liquid_glass" => c.liquid_glass = parse_bool(v).unwrap_or(c.liquid_glass),
-                "liquid_fps" => c.liquid_fps = v.trim().parse::<u32>().map(|x| x.clamp(15, 60)).unwrap_or(c.liquid_fps),
+                "glass_fps" => c.liquid_fps = v.trim().parse::<u32>().map(|x| x.clamp(15, 60)).unwrap_or(c.liquid_fps),
                 "screen_off_min" => c.screen_off_min = v.trim().parse::<u32>().map(|x| x.min(240)).unwrap_or(c.screen_off_min),
+                "game_other_display" => c.game_other_display = parse_bool(v).unwrap_or(c.game_other_display),
+                "game_stats" => c.game_stats = parse_bool(v).unwrap_or(c.game_stats),
+                "game_stats_at" => {
+                    let mut it = v.split(',').map(|n| n.trim().parse::<f32>());
+                    c.game_stats_at = match (it.next(), it.next()) {
+                        (Some(Ok(x)), Some(Ok(y))) if x.is_finite() && y.is_finite() => Some((x.clamp(0.0, 20000.0), y.clamp(0.0, 20000.0))),
+                        _ => None,
+                    };
+                }
                 "glass_tint" => c.glass_tint = f(c.glass_tint, 0.0, 1.0),
                 "widgets" => c.widgets = parse_bool(v).unwrap_or(c.widgets),
                 "desktop_icons" => c.desktop_icons = parse_bool(v).unwrap_or(c.desktop_icons),
                 "widget_style" => c.widget_style = WidgetStyle::ALL.into_iter().find(|w| w.key().eq_ignore_ascii_case(v.trim())).unwrap_or(c.widget_style),
+                "widgets_display" => {
+                    saw_display = true;
+                    c.widgets_display = WidgetsDisplay::parse(v);
+                }
                 "widget" => {
                     saw_widget = true;
                     // One of each kind (the first line wins).
@@ -686,6 +775,9 @@ impl Config {
                     }
                 }
                 "accent" => c.accent = Accent::parse(v),
+                "highlight" => c.highlight = Accent::parse(v),
+                "font" => c.font_inter = !v.trim().eq_ignore_ascii_case("segoe"),
+                "tray_monochrome" => c.tray_monochrome = parse_bool(v).unwrap_or(c.tray_monochrome),
                 "look_theme" => {
                     c.look_theme = match v.to_ascii_lowercase().as_str() {
                         "light" => LookTheme::Light,
@@ -697,6 +789,10 @@ impl Config {
                 "look_cursors" => c.look_cursors = parse_bool(v).unwrap_or(c.look_cursors),
                 "look_wallpaper" => c.look_wallpaper = parse_bool(v).unwrap_or(c.look_wallpaper),
                 "window_style" => c.window_style = parse_bool(v).unwrap_or(c.window_style),
+                "traffic_lights" => c.traffic_lights = parse_bool(v).unwrap_or(c.traffic_lights),
+                // Retired (the macOS title bar plate over native captions): ignored.
+        "traffic_titlebar" => {}
+                "traffic_lights_selfdrawn" => c.traffic_lights_selfdrawn = parse_bool(v).unwrap_or(c.traffic_lights_selfdrawn),
                 "window_corners" => c.window_corners = parse_bool(v).unwrap_or(c.window_corners),
                 "window_titlebars" => c.window_titlebars = parse_bool(v).unwrap_or(c.window_titlebars),
                 "window_border" => {
@@ -750,6 +846,14 @@ impl Config {
         if saw_widget {
             c.widget_items = widget_items;
         }
+        // A file from before `widgets_display`: the widgets move to the main display once (their
+        // cells kept where they fit), as macOS shows them.
+        let widgets_moved = !saw_display && c.widget_items.iter().any(|w| w.mon != 0);
+        if !saw_display {
+            for w in &mut c.widget_items {
+                w.mon = 0;
+            }
+        }
         if version < 4 {
             // Upgrade: add games that joined DEFAULT_GAMES since (user additions are kept).
             c.games.extend(DEFAULT_GAMES.iter().map(|g| g.to_lowercase()));
@@ -774,7 +878,7 @@ impl Config {
             c.magnification = d.magnification;
             c.menubar_height = d.menubar_height;
         }
-        (c, version < CONFIG_VERSION)
+        (c, version < CONFIG_VERSION || widgets_moved)
     }
 
     pub fn save(&self) {
@@ -812,6 +916,8 @@ impl Config {
             self.magnification,
             b(self.squircle_icons)
         ));
+        s.push_str("# App icon style on their tiles (Dock, Spotlight, switcher): default | dark | clear | tinted\r\n");
+        s.push_str(&format!("icon_style={}\r\n\r\n", self.icon_style.key()));
         s.push_str("# Liquid Glass: 0.0 = ultra clear ... 1.0 = fully tinted\r\n");
         s.push_str(&format!("glass_tint={}\r\n", self.glass_tint));
         s.push_str("# theme = auto | dark | light\r\n");
@@ -819,6 +925,10 @@ impl Config {
         s.push_str("# Accent colour: auto = the Windows accent (macOS blue unless you picked one) | system |\r\n");
         s.push_str("# blue | purple | pink | red | orange | yellow | green | graphite\r\n");
         s.push_str(&format!("accent={}\r\n", self.accent.name()));
+        s.push_str("# Highlight colour (selected text): auto = from the accent colour | blue | purple | pink | red | orange | yellow | green | graphite\r\n");
+        s.push_str(&format!("highlight={}\r\n", self.highlight.name()));
+        s.push_str("# Font for Aroot's own text: inter (bundled, like SF Pro) | segoe (Segoe UI Variable)\r\n");
+        s.push_str(&format!("font={}\r\n", if self.font_inter { "inter" } else { "segoe" }));
         let rm = match self.reduce_motion {
             Tri::Auto => "auto",
             Tri::On => "on",
@@ -850,6 +960,8 @@ impl Config {
             self.window_border.key(),
             self.window_backdrop.key()
         ));
+        s.push_str("# Traffic lights (close / minimize / zoom): macOS lights in place of each window's own\r\n# caption buttons (top right), drawn by Aroot on a patch coloured like the window's title bar;\r\n# never on games or full-screen apps. traffic_lights_selfdrawn: also on apps that draw their\r\n# own title bar (browsers, Explorer, Terminal).\r\n");
+        s.push_str(&format!("traffic_lights={}\r\ntraffic_lights_selfdrawn={}\r\n\r\n", b(self.traffic_lights), b(self.traffic_lights_selfdrawn)));
         s.push_str("# Top menu bar (transparent like macOS; menubar_glass=true for a glass background;\r\n# menubar_match=true: takes the colour of a maximized or snapped window that meets it)\r\n");
         s.push_str(&format!(
             "menubar={}\r\nmenubar_height={}\r\nmenubar_glass={}\r\nmenubar_match={}\r\nbattery_percent={}\r\n",
@@ -886,6 +998,8 @@ impl Config {
         s.push_str("# tray_pin = shown in the menu bar (in order), tray_hide = kept in the overflow menu\r\n");
         s.push_str(&format!("tray_host={}\r\n", b(self.tray_host)));
         s.push_str(&format!("tray_banners={}\r\n", b(self.tray_banners)));
+        s.push_str("# Tray icons as single-colour template images in the menu bar's text colour (macOS look)\r\n");
+        s.push_str(&format!("tray_monochrome={}\r\n", b(self.tray_monochrome)));
         s.push_str("# Every app's notifications as Aroot banners, Windows' own banners off (aroot --notify-takeover on|off)\r\n");
         s.push_str(&format!("notify_takeover={}\r\n", b(self.notify_takeover)));
         for p in &self.tray_pins {
@@ -913,10 +1027,16 @@ impl Config {
         s.push_str(&format!("dock_lens={}\r\n", b(self.dock_lens)));
         s.push_str("# Liquid Glass: the glass refracts a live copy of what is behind it (off = DWM blur)\r\n");
         s.push_str(&format!("liquid_glass={}\r\n", b(self.liquid_glass)));
-        s.push_str("# Most frames per second the liquid glass follows moving content behind it (15-60)\r\n");
-        s.push_str(&format!("liquid_fps={}\r\n\r\n", self.liquid_fps));
+        s.push_str("# Most frames per second the liquid glass follows moving content behind it (15-60, never more than the display's refresh)\r\n");
+        s.push_str(&format!("glass_fps={}\r\n\r\n", self.liquid_fps));
         s.push_str("# Minutes a second screen (not the primary) may go unused before it turns black; 0 = never\r\n");
         s.push_str(&format!("screen_off_min={}\r\n\r\n", self.screen_off_min));
+        s.push_str("# A game filling one display: the menu bar and the Dock move to another display while it runs\r\n");
+        s.push_str(&format!("game_other_display={}\r\n", b(self.game_other_display)));
+        s.push_str("# The game stats panel there: FPS, CPU and GPU load and temperature\r\n");
+        s.push_str(&format!("game_stats={}\r\n", b(self.game_stats)));
+        s.push_str("# Where the panel was dragged: x,y from the display's top left (pt); empty = under the menu bar\r\n");
+        s.push_str(&format!("game_stats_at={}\r\n\r\n", self.game_stats_at.map(|(x, y)| format!("{x:.0},{y:.0}")).unwrap_or_default()));
         s.push_str("# Desktop widgets (small, like macOS): on the desktop, under every window.\r\n");
         s.push_str("# widget = clock | calendar | month | batteries, then monitor (0 = primary), column from the\r\n");
         s.push_str("# right edge, row from the top, and \"medium\" for a medium one (batteries, calendar). Drag a\r\n");
@@ -924,6 +1044,9 @@ impl Config {
         s.push_str(&format!("widgets={}\r\n", b(self.widgets)));
         s.push_str("# Look on the desktop: default | dark | clear | tinted (behind apps they all dim)\r\n");
         s.push_str(&format!("widget_style={}\r\n", self.widget_style.key()));
+        s.push_str("# Where: main (the main display, like macOS) | all (each widget's monitor number) | a display's\r\n");
+        s.push_str("# device name such as DISPLAY2 (missing = the main display)\r\n");
+        s.push_str(&format!("widgets_display={}\r\n", self.widgets_display.key()));
         for w in &self.widget_items {
             s.push_str(&format!("widget={}\r\n", w.render()));
         }
@@ -931,7 +1054,7 @@ impl Config {
             // An empty list stays empty (without any widget= line the defaults would come back).
             s.push_str("widget=\r\n");
         }
-        s.push_str("# Shell mode only: the items of your Desktop folders on Aroot's desktop\r\n");
+        s.push_str("# The items of your Desktop folders on Aroot's desktop, under the widgets (Explorer's icons stay hidden)\r\n");
         s.push_str(&format!("desktop_icons={}\r\n", b(self.desktop_icons)));
         s.push_str("\r\n");
         s.push_str("# Animation FPS cap (only while something moves; idle = 0 FPS). 0 = the display's refresh rate\r\n");
@@ -1036,6 +1159,42 @@ mod tests {
     }
 
     #[test]
+    fn game_stats_position_round_trip() {
+        let c = Config { game_stats_at: Some((640.4, 88.0)), ..Config::default() };
+        assert_eq!(Config::parse(&c.render()).0.game_stats_at, Some((640.0, 88.0)));
+        // Unset (and garbage) = the default place under the menu bar.
+        assert_eq!(Config::parse(&Config::default().render()).0.game_stats_at, None);
+        assert_eq!(Config::parse("game_stats_at=x,3\r\n").0.game_stats_at, None);
+    }
+
+    #[test]
+    fn widgets_display_and_migration() {
+        let small = DeskSize::Small;
+        // Before `widgets_display`: widgets on another display move to the main one once, cells kept.
+        let old = "widget=clock,1,0,0\r\nwidget=calendar,1,1,0\r\nwidget=batteries,1,0,1,medium\r\n";
+        let (c, migrated) = Config::parse(&format!("version={CONFIG_VERSION}\r\n{old}"));
+        assert!(migrated);
+        assert_eq!(c.widgets_display, WidgetsDisplay::Main);
+        assert_eq!(c.widget_items.iter().map(|w| (w.mon, w.col, w.row)).collect::<Vec<_>>(), vec![(0, 0, 0), (0, 1, 0), (0, 0, 1)]);
+        assert_eq!(c.widget_items[2].size, DeskSize::Medium);
+        // Saved with the key: not moved again.
+        let (back, migrated) = Config::parse(&c.render());
+        assert!(!migrated);
+        assert_eq!(back.widget_items, c.widget_items);
+        // Already on the main display: nothing to save.
+        assert!(!Config::parse(&format!("version={CONFIG_VERSION}\r\nwidget=clock,0,0,0\r\n")).1);
+        // `all` keeps each widget's monitor; ids round-trip, upper case, without the \\.\ prefix.
+        let (c, _) = Config::parse("widgets_display=all\r\nwidget=clock,1,0,0\r\n");
+        assert_eq!(c.widget_items, vec![DeskItem { kind: DeskKind::Clock, mon: 1, col: 0, row: 0, size: small }]);
+        assert_eq!(Config::parse(&c.render()).0.widgets_display, WidgetsDisplay::All);
+        assert_eq!(WidgetsDisplay::parse(r"\\.\display2"), WidgetsDisplay::Id("DISPLAY2".into()));
+        assert_eq!(WidgetsDisplay::parse("Primary"), WidgetsDisplay::Main);
+        assert_eq!(WidgetsDisplay::parse(""), WidgetsDisplay::Main);
+        let c = Config { widgets_display: WidgetsDisplay::Id("DISPLAY2".into()), ..Config::default() };
+        assert_eq!(Config::parse(&c.render()).0.widgets_display, c.widgets_display);
+    }
+
+    #[test]
     fn widgets_round_trip_and_defaults() {
         // A file from before the widgets: on, with the default column.
         let (c, _) = Config::parse(&format!("version={CONFIG_VERSION}\r\nicon_size=50\r\n"));
@@ -1044,7 +1203,7 @@ mod tests {
         // Removed widgets stay removed; a moved one keeps its cell; a kind counts once.
         let c = Config { widget_items: Vec::new(), ..Config::default() };
         assert!(Config::parse(&c.render()).0.widget_items.is_empty());
-        let (c, _) = Config::parse("widgets=off\r\nwidget=month, 1, 2, 3\r\nwidget=month,0,0,0\r\nwidget=nonsense\r\nwidget=clock\r\n");
+        let (c, _) = Config::parse("widgets=off\r\nwidgets_display=all\r\nwidget=month, 1, 2, 3\r\nwidget=month,0,0,0\r\nwidget=nonsense\r\nwidget=clock\r\n");
         assert!(!c.widgets);
         let small = DeskSize::Small;
         assert_eq!(c.widget_items, vec![DeskItem { kind: DeskKind::Month, mon: 1, col: 2, row: 3, size: small }, DeskItem { kind: DeskKind::Clock, mon: 0, col: 0, row: 0, size: small }]);
@@ -1099,7 +1258,19 @@ mod tests {
         assert!(!back.takeover_quick_settings && back.takeover_notification_center);
         let d = Config::parse(&format!("version={CONFIG_VERSION}\r\n")).0;
         assert!(!d.takeover && !d.win_key_spotlight, "Take over Windows and the lone Win key stay off unless chosen");
-        assert!(d.takeover_quick_settings && !d.takeover_notification_center);
+        assert!(!d.takeover_quick_settings && !d.takeover_notification_center);
+    }
+
+    #[test]
+    fn traffic_lights_default_on_and_round_trip() {
+        let d = Config::default();
+        assert!(d.traffic_lights && d.traffic_lights_selfdrawn);
+        let c = Config { traffic_lights: false, traffic_lights_selfdrawn: false, ..Config::default() };
+        let back = Config::parse(&c.render()).0;
+        assert_eq!((back.traffic_lights, back.traffic_lights_selfdrawn), (false, false));
+        assert!(!c.render().contains("traffic_titlebar"), "retired");
+        assert!(Config::parse("traffic_titlebar=on\r\n").0.traffic_lights, "an old file still reads");
+        assert!(!Config::parse("traffic_lights=off\r\n").0.traffic_lights);
     }
 
     #[test]

@@ -14,7 +14,7 @@ This note applies Apple's HIG (crawl from Dec 2026) to Aroot's look: materials, 
 
 ### Materials (Liquid Glass)
 1. **Two layers.** Glass is only for the control layer: menu bar, dock, menus, panels and dock labels. Content inside a panel uses a lighter "standard material" (`draw_card`), never glass on glass. *(materials)*
-2. **Use glass sparingly.** Draw the full glass effect (sheen, lens edge, specular rim) only on top-level surfaces. Cards, rows and segment thumbs stay flat fills. *(materials)*
+2. **Use glass sparingly.** Draw the full glass effect (sheen, lens edge, specular rim) only on top-level surfaces. Cards, rows and segment thumbs stay flat fills. *(materials)* Exception: Control Center modules and Notification Center cards are glass platters (Design Guidelines › Decided adaptations, wave 12).
 3. **Regular glass for text-heavy surfaces.** Menus, Wi‑Fi/Battery/Calendar panels, Control Center, Spotlight, widgets and dialogs use the *regular* variant: blur plus a luminosity tint opaque enough for text. Use the clear variant only for the dock, which floats over rich wallpaper and holds icons rather than text. *(materials, color › Liquid Glass color)*
    **`glass_tint` (Clear ↔ Tinted) drives every glass** (macOS 27, [[Design Guidelines]] row "Glass on text surfaces"), with a floor for text. DWM fill over the regular face (`backdrop::surface_fill`): Clear 0 → **0.35**, default 0.25 → Apple's **0.40**, Tinted 1 → **0.60**, linear in between; bigger surfaces +0.06. 0.35 is the lowest fill at which primary labels keep ≥ 4.5:1 over black, white, grey and fully saturated backdrops in both themes (worst: dark glass over pure green **4.60:1**; light glass over black 7.8:1; test `backdrop::tests::clear_end_keeps_text_contrast`). The software tint of the no-effect fallback (`menu_glass`) moves by the same amount (dark 0.65–0.90, light 0.69–0.94). Dock 0.55·t, glass bar 0.30 + 0.30·t as before. Secondary labels reach 4.5:1 over typical backdrops, not over pure saturated colours (worst at Clear: dark over green 2.8:1, unchanged order of magnitude from the default 3.1:1). Settings > Appearance shows a live preview card drawn with the same recipe (`ui/glasscard.rs`).
 4. **Clear glass over bright content.** If clear glass carries foreground content over a bright backdrop, add a black dimming layer at 35%. If the backdrop is already dark, add none. *(materials)*
@@ -128,9 +128,73 @@ This note applies Apple's HIG (crawl from Dec 2026) to Aroot's look: materials, 
   - Rows ≈22 pt (≈24 pt in Tahoe with icons). Separator rows ≈10–11 pt.
   - Highlight inset ≈5–6 pt, filled with the accent, with white text.
   - Minimum width ≈200 pt. Corner radius ≈12–13 pt in Tahoe.
-- **Status menus** (Wi‑Fi, Battery) are menus: same radius and row grammar as other menus. Control Center has a larger radius (≈24–26 pt), with modules at ≈14 pt radius.
-- **Dock:** running dot ≈4 pt across. Separator is 1 pt and about 60% of the dock height.
+- **Status menus** (Wi‑Fi, Battery) use menu row grammar but, in macOS 27, a popover radius (≈17 pt measured, see Corner radii below). Control Center has a larger radius (≈24–26 pt), with modules at ≈14 pt radius.
+- **Dock:** running dot ≈4 pt across. Separator is 1 pt and about 72% of the dock height (measured, wave 12).
 - **Selection:** accent fill with white text. Apple's own blue with white text is only ≈3.5–4:1. Keep it for fidelity, and in High Contrast use `COLOR_HIGHLIGHT` / `COLOR_HIGHLIGHTTEXT`.
+
+### Corner radii (2026-12-13)
+Source of truth: `src/ui/radii.rs` (DIP at scale 1; 1 DIP ≈ 1 pt). Change a radius there, not at the call site.
+
+**How the macOS 27 values were measured.** Reference frames in `vault/Research/Videos/img/macos27-*.jpg` (local).
+Each corner was traced per row and column (edge = midpoint between backdrop and plate luminance) and fitted with a
+circle tangent to both edges; the 45° inset gives a second estimate. Scale comes from a known size in the same frame.
+
+| Surface (macOS 27) | Frame | Measured | Scale | Radius | Note |
+|---|---|---|---|---|---|
+| Battery status menu | `best10-1` (1280 px) | r = 25.2 px (fit rms 0.24, 45° inset gives 25.3) | 24 pt bar highlight = 36 px → 1.5 px/pt | **≈ 16.8 pt** | Ten Best note: ≈ 17.4 pt at 2.3 px/pt (another frame) |
+| Small widgets (Clock, Batteries) | `tour-1` (1080 px, almost face-on) | r = 29–41 px over 4 corners (median ≈ 31) | widget 164 pt = 242–250 px → 1.5 px/pt | **≈ 20–22 pt** (r / side ≈ 0.13) | The Clock's rim glow reads high |
+| Medium widget (Weather) | `tour-1` | r = 30–34 px | same 1.5 px/pt | **≈ 20–22 pt** | Same radius as small: does not scale with size |
+| App window (System Settings) | `tour-1` | r = 18.5–19.8 px | traffic-light pitch 31 px = 20 pt → 1.55 px/pt; widget scale 1.5 | **≈ 12.5–13 pt** | First Look note: ≈ 15 pt (22–27 px at 1.58 px/pt) |
+| Spotlight result plate | `tour-3` (320 px tiles) | r ≈ 10–13 px, blurred | field 521×86 pt = 187×33 px → 0.36 px/pt | **≈ 28–34 pt** (upper bound, blur widens it) | Field above it is a full capsule |
+| Spotlight field | Ten Best note | 521×86 pt | — | capsule (h/2) | |
+| Menu bar open-menu highlight | Ten Best note | 24 pt in a 37 pt bar | — | capsule | |
+
+Apple's published rules (no radius numbers are published for macOS windows):
+- **Concentric shapes**: an inner shape's radius = the container's radius − the padding between them; capsules =
+  half the height; fixed shapes keep a constant radius; give concentric shapes a minimum/fallback radius (WWDC25
+  "Get to know the new design system", SwiftUI `ConcentricRectangle`, `concentric(minimum:)`).
+- **Window radius history** (reports, not Apple): ≈10 pt before Tahoe, 26 pt in Tahoe with toolbars rounder than
+  title-bar-only windows and varying by app (Macworld, Michael Tsai's blog); macOS 27 makes it one radius in every app
+  (Ten Best and First Look videos). A MacRumors forum post says "20 is used for Golden Gate" (a `defaults` value,
+  unverified); our measurement reads lower (13–15 pt), so Aroot takes 14.
+
+**Tokens** (`src/ui/radii.rs`) and where they are used:
+
+| Token | Value | Basis | Used at |
+|---|---|---|---|
+| `WINDOW` | 14 | measured 12.5–15 pt | `dialog/mod.rs` `WIN_R` (About, Force Quit window; `chrome.rs:196`, `force_quit.rs:307`) — was 16 |
+| `ALERT` | 26 | Tahoe alert (not re-measured on 27) | `dialog/mod.rs` `ALERT_R` (`alert.rs:149`, `chrome.rs:361`, `force_quit.rs:316`) |
+| `POPOVER` | 17 | measured 16.8–17.4 pt | `panel/mod.rs` `PANEL_RADIUS` (Calendar, Bluetooth…) — was 18; Wi‑Fi and Battery via `panel_radius` — were `MENU_RADIUS` 12; `preview.rs` `RADIUS` (Dock window previews) — was 16 |
+| `POPOVER_ROW` | 8 | fixed (rows sit 6 in, mostly away from the corners) | `panel/draw.rs` row highlight (was 6 for 12-radius status menus, 8 otherwise) |
+| `MENU` | 12 | Tahoe ≈ 12–13 (HIG note) | `menu.rs` `MENU_RADIUS` |
+| `MENU_ITEM` | 6 = 12 − 6 | concentric | `menu.rs:729` highlight |
+| `CARD` | 14 | macOS ≈ 14 | `panel/draw.rs:217` CC modules, Notification Center cards and their hover |
+| `CONTROL_CENTER` | 26 = 14 + 12 | concentric | `panel/mod.rs` `panel_radius(Control)` |
+| `BANNER` | 22 = 14 + 8 | concentric | `notify/banner.rs` `RADIUS`, `panel_radius(Notifications)` |
+| `WIDGET` | 22 | measured 20–22 pt, same small/medium | `desk/mod.rs` `RADIUS` — was 28 |
+| `SPOTLIGHT_PANEL` | 26 | measured ≤ 28–34 (blurred) | `spotlight/mod.rs` `PANEL_R` — was 20 |
+| `SWITCHER` / `SWITCHER_ITEM` | 18 / 12 | not measured (kept) | `switcher/model.rs` `PANEL_R` / `HL_R` |
+| `DOCK_PLATE` | 0.32 × height | concentric with the icon tiles at macOS 27 paddings (plate 1.55× tile, pad ≈0.28 tile; First Look 0:07.8; wave 12) | `dock.rs` `configure` |
+| `ICON` (`icon(side)`) | 0.225 × side | Apple icon grid | `apptile.rs` `CORNER`, `dock.rs:1367`, `switcher/draw.rs:150`, `dialog/alert.rs:125`, `settings/mod.rs:839`, `notify/mod.rs:507` |
+| `SETTINGS_GROUP` | 10 | kept | `settings/mod.rs` `CARD_RADIUS` |
+| `FIELD` | 6 | kept | `panel/wifi/mod.rs:1171` (password field) |
+| `SEGMENT` | 7 | kept | `widgets/segmented.rs` `INSET_RADIUS` |
+| `SELECTION_ICON` / `SELECTION_LABEL` | 6 / 4 | kept | `desktop/draw.rs` `ICON_RADIUS` / `PLATE_RADIUS` |
+| `DWM_WINDOW` | 8 | Windows 11 | `mission/mod.rs` `WIN_RADIUS` (thumbnails of other apps' windows); `traffic.rs:481` `CORNER` 8 / `CORNER_SMALL` 4 match it (not changed here) |
+
+Not tokenised on purpose (shape, not a corner choice): capsules (`h / 2`: buttons, switches, sliders, Spotlight field,
+bar highlight, Dock name labels), circles (`CLOSE_R`, `DISMISS_R`), proportional glyph corners (`bar.rs`, `about.rs`
+artwork, `dialog/chrome.rs:294`), and the glass internals (`liquid.rs`, `lens.rs`, `gfx.rs`, `backdrop.rs`,
+`genie_gpu.rs`), which take the radius they are given. Still literal, to fold in later: Spotlight rows
+(`spotlight/view.rs:1010` 12, `:1064` 16, `:1103` 10, icon `:966` 0.22), Settings sidebar 14 (`settings/mod.rs:1108`,
+inset 8 in an 8 px window) and Liquid Glass card 14 (`:1196`), menu search field 7 (`menu.rs:835`), PIN field 7
+(`panel/draw.rs:379`), Calendar art 8 (`:219`), Force Quit list 8 (`force_quit.rs:231`).
+
+**Windows we cannot reshape.** Other apps' windows are drawn by DWM: `DWMWA_WINDOW_CORNER_PREFERENCE` offers only
+round (8 px), round-small (4 px) or square, so their corners cannot match macOS 27's larger radius without injecting
+into the other process (ruled out, [[Game and Anti-cheat Safety]]). Aroot's own layered/glass windows (dialogs,
+panels, menus, widgets, banners, Spotlight) draw their own corners and use the tokens above. System Settings is a
+normal top-level window, so its frame keeps DWM's 8 px.
 
 ## (b) Not applicable or adapted
 

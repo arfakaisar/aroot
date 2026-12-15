@@ -57,6 +57,23 @@ pub fn render_cc_shots(dir: &std::path::Path) -> String {
             p.sample(dark);
             p.shot(&g, &pal, v, 1.5, &dir.join(format!("cc-{name}-{theme}.png")), &mut log);
         }
+        // The Battery menu (the bar's battery item): on battery, and plugged in not charging.
+        for (k, (ac, charging)) in [(false, false), (true, false)].into_iter().enumerate() {
+            let Ok(mut p) = Panel::offscreen(&g, dark) else { continue };
+            p.batt = Some(crate::system::controls::BatteryInfo { percent: 76, ac, charging, secs_left: (!ac).then_some(4 * 3600 + 12 * 60), saver: false });
+            p.mode = Some(Some(1));
+            p.shot_kind(&g, &pal, PanelKind::Battery, 1.5, &dir.join(format!("battery-{k}-{theme}.png")), &mut log);
+        }
+        // The Calendar (the clock): this month with sample dates.
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            let today = crate::features::today::today_number();
+            let ev = |d: i64, what: &str| {
+                let (_, m, dd) = crate::features::today::civil_from_days(today + d);
+                crate::features::CalEvent { day: today + d, label: format!("{dd} {}", &MONTH_NAMES[(m - 1) as usize][..3]), what: what.into(), days: d, approx: false }
+            };
+            p.set_calendar_events(vec![ev(0, "Team review"), ev(1, "Dentist"), ev(4, "Release 1.1"), ev(8, "Winter break begins")]);
+            p.shot_kind(&g, &pal, PanelKind::Calendar, 1.5, &dir.join(format!("calendar-{theme}.png")), &mut log);
+        }
         // Edge states: nothing playing / Bluetooth off / switch failures.
         if let Ok(mut p) = Panel::offscreen(&g, dark) {
             p.sample(dark);
@@ -293,6 +310,23 @@ impl Panel {
                 self.bt_scan = Instant::now().checked_sub(std::time::Duration::from_secs(12));
             }
         }
+    }
+
+    /// A status panel other than Control Center (`--cc-render`), on the same plain backdrop.
+    fn shot_kind(&mut self, g: &Gfx, pal: &Palette, kind: PanelKind, s: f32, path: &std::path::Path, log: &mut String) {
+        self.kind = Some(kind);
+        self.s = s;
+        self.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
+        self.anchor_right = 3000;
+        self.top = 40;
+        self.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });
+        set_sim_backdrop(self.shot_bg);
+        self.relayout(g, pal);
+        match self.surf.save_png(path) {
+            Ok(()) => log.push_str(&format!("wrote {} ({}x{} px)\n", path.display(), self.surf.w, self.surf.h)),
+            Err(e) => log.push_str(&format!("failed {}: {e}\n", path.display())),
+        }
+        set_sim_backdrop(None);
     }
 
     pub(super) fn shot(&mut self, g: &Gfx, pal: &Palette, v: CcView, s: f32, path: &std::path::Path, log: &mut String) {

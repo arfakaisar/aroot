@@ -18,6 +18,7 @@ and never conflict with games or anti-cheat.
   - [[Flyout Repositioning]] — moving native Windows flyouts to the top
   - [[System Controls]] — Wi-Fi, Bluetooth, audio, brightness, power mode
   - [[Notification Takeover]] — every app's toasts as Aroot banners (package identity, helper exe)
+   - [[Native Title Bars]] — other apps' own switch for the system title bar (Terminal, VS Code, Firefox), exact backup
 - **Principles**
   - [[Game and Anti-cheat Safety]] (always wins)
 - **Design** (Apple HIG): [[Design Guidelines]] → [[HIG Visual System]] · [[HIG Menu Bar and Menus]] ·

@@ -34,6 +34,29 @@ pub struct ProcInfo {
     queried: bool,
 }
 
+/// The processes of the games seen filling a monitor right now (own fullscreen detection, by
+/// window: an unlisted game too). Nothing of Aroot opens them, sends them keys or reads their
+/// menus while they run (ADR-026). Set by game mode, read wherever a process or its windows
+/// would be touched.
+static GAME_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// The pids of the games running now (see `GAME_PIDS`).
+pub fn set_game_pids(pids: Vec<u32>) {
+    if let Ok(mut g) = GAME_PIDS.lock() {
+        *g = pids;
+    }
+}
+
+/// `pid` is a game's that runs now (never opened, see `GAME_PIDS`).
+pub fn is_game_pid(pid: u32) -> bool {
+    pid != 0 && GAME_PIDS.lock().map(|g| g.contains(&pid)).unwrap_or(true)
+}
+
+/// `h` belongs to a game that runs now.
+pub fn is_game_window(h: HWND) -> bool {
+    !h.is_invalid() && is_game_pid(window_pid(h))
+}
+
 /// A snapshot this young is trusted before opening a not-yet-queried pid (PID reuse check).
 const SNAP_FRESH: Duration = Duration::from_millis(250);
 /// Cached names are never served from a snapshot older than this.
@@ -103,7 +126,7 @@ impl ProcCache {
         let Some(p) = self.map.get_mut(&pid) else { return ProcInfo::default() };
         if !p.queried && confirmed {
             p.queried = true;
-            if !is_game(&p.name.to_lowercase()) {
+            if !is_game(&p.name.to_lowercase()) && !is_game_pid(pid) {
                 unsafe {
                     if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                         let mut buf = [0u16; 1024];

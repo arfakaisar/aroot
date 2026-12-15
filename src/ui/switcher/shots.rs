@@ -62,7 +62,7 @@ pub fn render_png(dir: &std::path::Path) {
             let px = geo.icon as i32;
             let mut bitmaps: HashMap<(String, i32), Option<draw::Icon>> = HashMap::new();
             for (_, src) in apps {
-                let b = icons::load(src, px).and_then(|p| draw::Icon::new(&rt, &p));
+                let b = icons::load(src, px).and_then(|p| draw::Icon::new(&g, &rt, &pal, &p, px as f32));
                 bitmaps.insert((src.to_string(), px), b);
             }
             let wall: Vec<u32> = crate::system::look::wallpaper::render(w as usize, h as usize, dark).into_iter().map(|p| p | 0xFF00_0000).collect();

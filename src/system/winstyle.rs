@@ -531,6 +531,13 @@ pub fn forget(protect: &dyn Fn(&str) -> bool) {
     with(|s| s.forget(protect));
 }
 
+/// The value Window style keeps for `attr` on `h` (DWM's default colour when it set none): what
+/// the traffic lights' title bar plate (ADR-024) puts back (caption, caption text) when it goes.
+pub fn value_of(h: HWND, attr: u32) -> u32 {
+    let key = h.0 as isize;
+    with(|s| s.recs.iter().find(|r| r.hwnd == key).and_then(|r| r.changes.iter().find(|c| c.attr == attr).map(|c| c.ours))).unwrap_or(COLOR_DEFAULT)
+}
+
 /// Panic / crash: put back what we set if the record is free right now (never waits: the
 /// crashing thread may hold it). Otherwise the file is undone at the next start.
 pub fn emergency_revert() {

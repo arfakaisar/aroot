@@ -25,6 +25,9 @@ pub enum Seg {
     /// Title `i` of `Bar::titles` (the front app's menus).
     Menu(u8),
     Battery,
+    /// The Focus symbol, only while a Windows Focus session is on (macOS shows the active
+    /// Focus left of the status items). Click: Control Center's Focus view.
+    Focus,
     Wifi,
     Search,
     Control,
@@ -77,6 +80,8 @@ pub struct Bar {
     /// What reaches the internet: Ethernet draws the wired glyph instead of the Wi‑Fi arcs.
     pub link: crate::system::netlink::Kind,
     pub show_percent: bool,
+    /// A Windows Focus session is on: the moon shows left of the status items.
+    pub focus: bool,
     pub glass: bool,
     /// Workflow items shown left of the status icons (src/features).
     pub extras: Vec<crate::features::Extra>,
@@ -95,7 +100,11 @@ pub struct Bar {
     /// What the expanded overflow holds at the last layout, nearest the chevron first: icons that
     /// didn't fit in the bar, then the hidden ones (`Seg::TrayHidden` indexes it).
     tray_inline: Vec<BarTray>,
-    tray_bmps: std::collections::HashMap<u64, (u64, ID2D1Bitmap)>,
+    /// Drawn tray icons by id: (generation, template?, bitmap). A template is a mask drawn in the
+    /// bar's text colour (`icons::template`).
+    tray_bmps: std::collections::HashMap<u64, (u64, bool, ID2D1Bitmap)>,
+    /// `tray_monochrome`: every tray icon as a template image (else only single-colour ones).
+    pub tray_mono: bool,
     /// Dot before the clock: Some(true) = a vault date within 2 days (orange), Some(false) =
     /// one coming up soon (quiet, text colour). See `features::Workflow::clock_dot`.
     pub clock_dot: Option<bool>,
@@ -180,6 +189,7 @@ impl Bar {
             net_level: 0,
             link: Default::default(),
             show_percent: true,
+            focus: false,
             glass: false,
             extras: Vec::new(),
             tray: Vec::new(),
@@ -190,6 +200,7 @@ impl Bar {
             tray_t: Spring::at(0.0),
             tray_inline: Vec::new(),
             tray_bmps: std::collections::HashMap::new(),
+            tray_mono: true,
             clock_dot: None,
             light_text: true,
             tone_key: String::new(),
@@ -475,7 +486,10 @@ impl Bar {
         let clock_x = r - clock_w - clock_dot_w - hpad * 2.0;
         segs.push((Seg::Clock, clock_x, r));
         r = clock_x;
-        let icon_w = 18.0 * s + hpad * 2.0;
+        // Status items (macOS 27): ~16 DIP symbols of one weight on an even pitch, tray icons
+        // on the same pitch (`STATUS_SLOT`); the glyphs are drawn in an 18 DIP box.
+        let icon_w = STATUS_SLOT * s;
+        let gpad = (STATUS_SLOT - 18.0) / 2.0 * s;
         let cc_x = r - icon_w;
         segs.push((Seg::Control, cc_x, r));
         r = cc_x;
@@ -489,19 +503,27 @@ impl Bar {
         let pct_w = if self.battery.is_some() && self.show_percent { g.measure(&self.fmt, &pct) + 6.0 * s } else { 0.0 };
         let batt_x = if self.battery.is_some() {
             // The glyph (23.5 DIP body + nub) and a little air before the next item.
-            let bx = r - (BATTERY_SLOT * s + pct_w + hpad * 2.0);
+            let bx = r - (BATTERY_SLOT * s + pct_w + gpad * 2.0);
             segs.push((Seg::Battery, bx, r));
             bx
         } else {
             r
         };
+        // Focus: leftmost of the system status items.
+        let focus_x = if self.focus {
+            segs.push((Seg::Focus, batt_x - icon_w, batt_x));
+            Some(batt_x - icon_w)
+        } else {
+            None
+        };
+        let status_left = focus_x.unwrap_or(batt_x);
 
         // ---- tray icons (menu bar extras of other apps, ADR-009): right to left before the
         // status icons. They give way first when space is short (into the overflow menu).
-        let tpad = 6.0 * s;
-        let tray_w = 16.0 * s + tpad * 2.0;
+        let tpad = (STATUS_SLOT - TRAY_ICON) / 2.0 * s;
+        let tray_w = STATUS_SLOT * s;
         let mut tray_pos: Vec<(usize, f32)> = Vec::new();
-        let mut tx = batt_x;
+        let mut tx = status_left;
         // Icons that don't fit wait behind the chevron with the hidden ones (nearest it first).
         let mut inline: Vec<BarTray> = Vec::new();
         for (i, t) in self.tray.iter().enumerate().rev() {
@@ -738,9 +760,10 @@ impl Bar {
                 } else if tone_for(self.hl_x0.x, self.hl_x1.x).light {
                     col(1.0, 1.0, 1.0, 0.24)
                 } else {
-                    // Light bar: a neutral grey that darkens and desaturates what is under it
-                    // (macOS 27: luma −14 %, saturation down), not a black wash.
-                    col(0.40, 0.40, 0.40, 0.30)
+                    // Light bar: a neutral grey that darkens and desaturates what is under it,
+                    // not a black wash (macOS 27 over #FDCA82: pill #D1B086, luma −13 %,
+                    // saturation 0.49 → 0.36; this grey gives #D2B286).
+                    col(0.55, 0.55, 0.55, 0.38)
                 };
                 c.a *= ha;
                 brush.SetColor(&c);
@@ -765,6 +788,7 @@ impl Bar {
             if let Some(bmp) = &self.logo_bmp {
                 rt.DrawBitmap(bmp, Some(&rf(logo_x, ly, logo_x + logo, ly + logo)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             } else {
+                // Aroot's mark: four rounded squares (Arfa's choice, 2026-12-15).
                 let q = logo * 0.40;
                 let gap = logo * 0.12;
                 let o = (logo - q * 2.0 - gap) / 2.0;
@@ -807,28 +831,34 @@ impl Bar {
             let pair = |tn: &Tone| [(0.6 * s, tn.sh), (0.0, tn.fg)];
             for (sh, c) in pair(&tone_for(cc_x, clock_x)) {
                 brush.SetColor(&c);
-                draw_control_center(rt, &brush, cc_x + hpad, cy + sh, s);
+                draw_control_center(rt, &brush, cc_x + gpad, cy + sh, s);
             }
             for (sh, c) in pair(&tone_for(search_x, cc_x)) {
                 brush.SetColor(&c);
-                draw_search(rt, &brush, g, search_x + hpad, cy + sh, s);
+                draw_search(rt, &brush, g, search_x + gpad, cy + sh, s);
             }
             for (sh, c) in pair(&tone_for(wifi_x, search_x)) {
                 brush.SetColor(&c);
                 let online = crate::system::netlink::online(self.net_level);
                 if self.link == crate::system::netlink::Kind::Wired {
-                    draw_ethernet(rt, &brush, g, wifi_x + hpad + 9.0 * s, cy + sh, s, online, c);
+                    draw_ethernet(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, online, c);
                 } else {
-                    draw_wifi(rt, &brush, g, wifi_x + hpad + 9.0 * s, cy + sh, s, if self.net_level == 1 { 0 } else if online { 3 } else { 1 }, c);
+                    draw_wifi(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, if self.net_level == 1 { 0 } else if online { 3 } else { 1 }, c);
                 }
             }
 
+            if let Some(fx) = focus_x {
+                for (sh, c) in pair(&tone_for(fx, batt_x)) {
+                    brush.SetColor(&c);
+                    draw_moon(rt, &brush, g, fx + icon_w / 2.0, cy + sh, s);
+                }
+            }
             if let Some((p, power)) = self.battery {
                 let tn = tone_for(batt_x, wifi_x);
                 if self.show_percent {
-                    text(&brush, &pct, &self.fmt, batt_x + hpad, &tn);
+                    text(&brush, &pct, &self.fmt, batt_x + gpad, &tn);
                 }
-                let bx = batt_x + hpad + pct_w;
+                let bx = batt_x + gpad + pct_w;
                 let st = status(&tn);
                 for (sh, c) in pair(&tn) {
                     brush.SetColor(&c);
@@ -836,40 +866,45 @@ impl Bar {
                 }
             }
 
-            // Tray icons in their own colours (B11), dimmed a touch while pressed.
-            for (i, x0) in &tray_pos {
-                let t = &self.tray[*i];
-                let fresh = self.tray_bmps.get(&t.id).map(|(g, _)| *g == t.gen).unwrap_or(false);
+            // Tray icons: template images in the text colour (macOS menu bar extras; with
+            // `tray_monochrome` off only the single-colour ones), else in their own colours (B11).
+            // Dimmed a touch while pressed.
+            let mono = self.tray_mono;
+            let mut tray_icon = |t: &BarTray, x0: f32, op: f32, tn: &Tone| {
+                let fresh = self.tray_bmps.get(&t.id).map(|(g, m, _)| *g == t.gen && (*m || !mono)).unwrap_or(false);
                 if !fresh {
-                    if let Some(b) = icons::to_bitmap(rt, &t.px) {
-                        self.tray_bmps.insert(t.id, (t.gen, b));
+                    let tmpl = mono || icons::is_single_colour(&t.px);
+                    let b = if tmpl { icons::to_bitmap(rt, &icons::template(&t.px)) } else { icons::to_bitmap(rt, &t.px) };
+                    if let Some(b) = b {
+                        self.tray_bmps.insert(t.id, (t.gen, tmpl, b));
                     }
                 }
-                if let Some((_, b)) = self.tray_bmps.get(&t.id) {
-                    let sz = 16.0 * s;
-                    let (l, tp) = ((x0 + tpad).round(), (cy - sz / 2.0).round());
-                    let op = if self.pressed == Some(Seg::Tray(*i as u8)) { 0.6 } else { 1.0 };
+                let Some((_, tmpl, b)) = self.tray_bmps.get(&t.id) else { return };
+                let sz = TRAY_ICON * s;
+                let (l, tp) = ((x0 + tpad).round(), (cy - sz / 2.0).round());
+                if *tmpl {
+                    // A mask needs aliased drawing (D2D); the icon's own edges stay smooth.
+                    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    for (sh, c) in pair(tn) {
+                        brush.SetColor(&with_a(c, c.a * op));
+                        rt.FillOpacityMask(b, &brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&rf(l, tp + sh, l + sz, tp + sz + sh)), None);
+                    }
+                    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                } else {
                     rt.DrawBitmap(b, Some(&rf(l, tp, l + sz, tp + sz)), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
+            };
+            for (i, x0) in &tray_pos {
+                let op = if self.pressed == Some(Seg::Tray(*i as u8)) { 0.6 } else { 1.0 };
+                tray_icon(&self.tray[*i], *x0, op, &tone_for(*x0, x0 + tray_w));
             }
             if let Some(mx) = more_x {
                 // The expanded overflow, cut at the chevron's middle: the icons go into it.
                 if !inline_pos.is_empty() {
                     rt.PushAxisAlignedClip(&rf(0.0, 0.0, mx + tray_w / 2.0, h), D2D1_ANTIALIAS_MODE_ALIASED);
                     for (k, x0) in &inline_pos {
-                        let t = &self.tray_inline[*k];
-                        let fresh = self.tray_bmps.get(&t.id).map(|(g, _)| *g == t.gen).unwrap_or(false);
-                        if !fresh {
-                            if let Some(b) = icons::to_bitmap(rt, &t.px) {
-                                self.tray_bmps.insert(t.id, (t.gen, b));
-                            }
-                        }
-                        if let Some((_, b)) = self.tray_bmps.get(&t.id) {
-                            let sz = 16.0 * s;
-                            let (l, tp) = ((x0 + tpad).round(), (cy - sz / 2.0).round());
-                            let op = if self.pressed == Some(Seg::TrayHidden(*k as u8)) { 0.6 } else { 1.0 };
-                            rt.DrawBitmap(b, Some(&rf(l, tp, l + sz, tp + sz)), op * fade, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
-                        }
+                        let op = if self.pressed == Some(Seg::TrayHidden(*k as u8)) { 0.6 } else { 1.0 };
+                        tray_icon(&self.tray_inline[*k], *x0, op * fade, &tone_for(*x0, x0 + tray_w));
                     }
                     rt.PopAxisAlignedClip();
                 }
@@ -996,6 +1031,10 @@ pub fn render_png(dir: &std::path::Path) {
             bar.battery = Some((45, Power::Charging));
             shot(&mut bar, "bar-menu-charging");
             bar.active = None;
+            bar.focus = true;
+            shot(&mut bar, "bar-focus");
+            bar.focus = false;
+            bar.active = None;
         }
         // The battery glyph large (4x): 100 % plugged, 45 % charging, 76 %, 15 % on battery.
         let s4 = 4.0;
@@ -1050,6 +1089,14 @@ pub enum Power {
 
 /// Width the battery glyph takes in the bar (DIP): the 23.5 DIP body, its nub and a little air.
 const BATTERY_SLOT: f32 = 28.0;
+
+/// The pitch of the menu bar's status items and tray icons (DIP): one even rhythm, like the
+/// macOS 27 menu bar extras.
+const STATUS_SLOT: f32 = 30.0;
+/// A tray icon's size in the bar (DIP), the same optical size as Aroot's own symbols.
+const TRAY_ICON: f32 = 16.0;
+/// Line weight of every status symbol (DIP): SF Symbols *regular* at the bar's symbol size.
+const GLYPH_STROKE: f32 = 1.6;
 
 /// Battery glyph (macOS 27): a 23.5 × 12 DIP body, solid where charged and a translucent track
 /// where empty, a nub on the right. On the adapter a bolt is cut out of the charge (and drawn
@@ -1135,8 +1182,8 @@ unsafe fn draw_chevrons(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g:
     for k in [-0.5f32, 0.5] {
         let tip = cx + k * gap + dir * hw / 2.0;
         let back = tip - dir * hw;
-        rt.DrawLine(pt(back, cy - hh), pt(tip, cy), brush, 1.6 * s, &g.round);
-        rt.DrawLine(pt(tip, cy), pt(back, cy + hh), brush, 1.6 * s, &g.round);
+        rt.DrawLine(pt(back, cy - hh), pt(tip, cy), brush, GLYPH_STROKE * s, &g.round);
+        rt.DrawLine(pt(tip, cy), pt(back, cy + hh), brush, GLYPH_STROKE * s, &g.round);
     }
 }
 
@@ -1154,7 +1201,8 @@ pub unsafe fn draw_wifi(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g:
     rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, base - d * 0.4), radiusX: d, radiusY: d }, brush);
     for (k, r) in [4.6f32, 8.2, 11.8].iter().enumerate() {
         brush.SetColor(if (k as u8) < bars { &c } else { &dim });
-        arc(g, rt, brush, cx, base, r * s, 2.0 * s);
+        // Wi‑Fi's arcs run a touch heavier than the outlines (as in SF Symbols' `wifi`).
+        arc(g, rt, brush, cx, base, r * s, (GLYPH_STROKE + 0.3) * s);
     }
 }
 
@@ -1163,7 +1211,7 @@ pub unsafe fn draw_wifi(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g:
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_ethernet(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32, online: bool, c: D2D1_COLOR_F) {
     let (w, h) = (3.6 * s, 4.6 * s);
-    let sw = 1.9 * s;
+    let sw = GLYPH_STROKE * s;
     for side in [-1.0f32, 1.0] {
         let tip = cx + side * 9.2 * s;
         let back = tip - side * w;
@@ -1182,9 +1230,28 @@ pub unsafe fn draw_ethernet(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush
 unsafe fn draw_search(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, x: f32, cy: f32, s: f32) {
     let r = 5.2 * s;
     let (cx, ccy) = (x + 7.6 * s, cy - 1.2 * s);
-    rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, ccy), radiusX: r, radiusY: r }, brush, 1.7 * s, None);
+    rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, ccy), radiusX: r, radiusY: r }, brush, GLYPH_STROKE * s, None);
     let k = std::f32::consts::FRAC_1_SQRT_2;
-    rt.DrawLine(pt(cx + r * k, ccy + r * k), pt(cx + r * k + 4.4 * s, ccy + r * k + 4.4 * s), brush, 2.0 * s, &g.round);
+    rt.DrawLine(pt(cx + r * k, ccy + r * k), pt(cx + r * k + 4.4 * s, ccy + r * k + 4.4 * s), brush, (GLYPH_STROKE + 0.3) * s, &g.round);
+}
+
+/// The Focus symbol (SF `moon.fill`): a crescent, its opening to the upper right.
+unsafe fn draw_moon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32) {
+    let r = 7.0 * s;
+    let disc = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r };
+    let bite = D2D1_ELLIPSE { point: pt(cx + 4.6 * s, cy - 3.4 * s), radiusX: 5.9 * s, radiusY: 5.9 * s };
+    let shape: Option<ID2D1PathGeometry> = (|| {
+        let a = g.d2d.CreateEllipseGeometry(&disc).ok()?;
+        let b = g.d2d.CreateEllipseGeometry(&bite).ok()?;
+        let out = g.d2d.CreatePathGeometry().ok()?;
+        let sink = out.Open().ok()?;
+        a.CombineWithGeometry(&b, D2D1_COMBINE_MODE_EXCLUDE, None, 0.05, &sink).ok()?;
+        sink.Close().ok()?;
+        Some(out)
+    })();
+    if let Some(m) = shape {
+        rt.FillGeometry(&m, brush, None);
+    }
 }
 
 unsafe fn draw_control_center(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, cy: f32, s: f32) {
@@ -1193,11 +1260,14 @@ unsafe fn draw_control_center(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBru
     let gap = 1.8 * s;
     let t1 = cy - gap / 2.0 - h;
     let t2 = cy + gap / 2.0;
-    let sw = (1.1 * s).max(1.0);
-    rt.DrawRoundedRectangle(&rr(x + 0.5, t1 + 0.5, x + w - 0.5, t1 + h - 0.5, h / 2.0), brush, sw, None);
-    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x + h / 2.0, t1 + h / 2.0), radiusX: h / 2.0 - 1.3 * s, radiusY: h / 2.0 - 1.3 * s }, brush);
-    rt.DrawRoundedRectangle(&rr(x + 0.5, t2 + 0.5, x + w - 0.5, t2 + h - 0.5, h / 2.0), brush, sw, None);
-    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x + w - h / 2.0, t2 + h / 2.0), radiusX: h / 2.0 - 1.3 * s, radiusY: h / 2.0 - 1.3 * s }, brush);
+    // Outlines a little lighter than the other symbols: two capsules this small would close up.
+    let sw = ((GLYPH_STROKE - 0.3) * s).max(1.0);
+    let o = sw / 2.0;
+    let k = h / 2.0 - sw - 0.9 * s;
+    rt.DrawRoundedRectangle(&rr(x + o, t1 + o, x + w - o, t1 + h - o, h / 2.0 - o), brush, sw, None);
+    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x + h / 2.0, t1 + h / 2.0), radiusX: k, radiusY: k }, brush);
+    rt.DrawRoundedRectangle(&rr(x + o, t2 + o, x + w - o, t2 + h - o, h / 2.0 - o), brush, sw, None);
+    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x + w - h / 2.0, t2 + h / 2.0), radiusX: k, radiusY: k }, brush);
 }
 
 /// A ±45° arc above the point (cx, cy).

@@ -87,6 +87,9 @@ pub(super) unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Res
         sync_queued: false,
         snap_gen: 0,
         ask_seq: 0,
+        shake: None,
+        anim_ms: 0,
+        pending_edit: None,
     })
 }
 
@@ -105,18 +108,41 @@ impl Spot {
                 let e = ease_out(t);
                 (1.0 - e, if reduce { 1.0 } else { 1.0 - 0.02 * e }, t < 1.0)
             }
+            Fade::Launch(t0) => {
+                let t = t0.elapsed().as_secs_f32() / LAUNCH_OUT;
+                let e = ease_out(t);
+                (1.0 - e * e, if reduce { 1.0 } else { 1.0 + LAUNCH_GROW * e }, t < 1.0)
+            }
         }
     }
 
-    pub(super) fn animating(&self) -> bool {
+    /// Something moves at full frame rate.
+    pub(super) fn moving(&self) -> bool {
         let v = &self.view;
-        self.fade != Fade::None || self.h_t0.is_some() || v.slide.is_some() || v.glide.is_some() || v.fresh_t0.is_some() || v.card.as_ref().is_some_and(|c| c.moving())
+        self.fade != Fade::None || self.h_t0.is_some() || self.shake.is_some() || v.slide.is_some() || v.glide.is_some() || v.fresh_t0.is_some() || v.plate_t0.is_some() || v.card.as_ref().is_some_and(|c| c.moving())
     }
 
-    /// Start the frame timer (if anything moves); a frame is drawn on the next tick.
+    /// Only a spinner turns (the pill waits, or a file search runs): frames at its step.
+    pub(super) fn spinning(&self) -> bool {
+        let v = &self.view;
+        self.open && (v.card.as_ref().is_some_and(|c| c.spinning()) || v.searching.is_some())
+    }
+
+    pub(super) fn animating(&self) -> bool {
+        self.moving() || self.spinning()
+    }
+
+    /// Start the frame timer (if anything moves), fast while things move and slow while only
+    /// a spinner turns; a frame is drawn on the next tick. Re-armed only when the interval
+    /// changes (re-arming pushes the first tick back).
     pub(super) fn ensure_timer(&mut self) {
-        if self.animating() && !self.anim_timer {
-            self.anim_timer = unsafe { SetTimer(Some(self.fg), TIMER_ANIM, 8, None) } != 0;
+        if !self.animating() {
+            return;
+        }
+        let ms = if self.moving() { 8 } else { SPIN_STEP_MS };
+        if !self.anim_timer || ms != self.anim_ms {
+            self.anim_timer = unsafe { SetTimer(Some(self.fg), TIMER_ANIM, ms, None) } != 0;
+            self.anim_ms = ms;
         }
     }
 
@@ -125,10 +151,13 @@ impl Spot {
         if !self.shown {
             return;
         }
-        if self.animating() {
+        if self.moving() {
             self.ensure_timer();
         } else {
+            // Only a spinner turns (slow frames) or nothing: draw now, so typing never waits
+            // for the spinner's next step.
             self.draw();
+            self.ensure_timer();
         }
     }
 
@@ -145,12 +174,11 @@ impl Spot {
         }
     }
 
-    /// The glass hosts' appearance: the field always dark; the panel follows the theme, dark
-    /// under the answer card.
+    /// The glass hosts' appearance: the field (and the pill / card in its place) always dark;
+    /// the panel follows the theme.
     pub(super) fn set_hosts_dark(&mut self) {
-        let card = self.view.card.is_some() && !self.view.pal.hc;
         self.host.set_dark(self.view.fpal.dark);
-        self.host2.set_dark(self.view.pal.dark || card);
+        self.host2.set_dark(self.view.pal.dark);
     }
 
     /// Centre the content on the display, the field's top at 30% (24% for the grid), and size
@@ -216,19 +244,34 @@ impl Spot {
 
     /// Move the answer card towards the size its content needs.
     pub(super) fn retarget_card(&mut self) {
-        let to = self.view.card_target(self.max_list);
+        // The card starts at the field's top: the panel's room and the field's own height.
+        let to = self.view.card_target(self.max_list + self.view.panel_top());
         let snap = crate::ui::appearance::reduce_motion() || !self.shown;
         let max_scroll = self.view.card_max_scroll();
+        let field = (self.view.field_w(), self.view.field_h());
+        let pill_h = self.view.pill_h();
         let Some(c) = &mut self.view.card else { return };
         if (to.0 - c.to.0).abs() < 0.5 && (to.1 - c.to.1).abs() < 0.5 && c.w > 0.0 {
             return;
         }
-        if c.w <= 0.0 || snap {
-            // A new card starts as the pill (no growth from nothing).
+        if snap {
             c.w = to.0;
             c.h = to.1;
             c.t0 = None;
+            if c.closing {
+                self.view.card = None;
+                self.set_hosts_dark();
+                self.retarget(false, true);
+                self.refresh();
+                return;
+            }
         } else {
+            // A new card starts as the field and collapses into the pill.
+            if c.w <= 0.0 {
+                (c.w, c.h) = field;
+            }
+            // A longer status widens the pill (ease-out); everything else runs on the springs.
+            c.widen = !c.closing && (to.1 - pill_h).abs() < 0.5 && (c.h - pill_h).abs() < 0.5;
             c.from = (c.w, c.h);
             c.t0 = Some(Instant::now());
         }
@@ -247,7 +290,7 @@ impl Spot {
             tall = tall.max(self.h_from.max(self.h_to));
         }
         if let Some(c) = &v.card {
-            tall = tall.max(c.to.1);
+            tall = tall.max(c.to.1).max(c.from.1);
         }
         let _ = v.surf.resize((v.w + 2.0 * m) as i32, (v.total_h(tall) + 2.0 * m).ceil() as i32);
         v.fit_scroll();
@@ -263,8 +306,9 @@ impl Spot {
         };
         // Surface pixels -> screen: the surface's top-left is the content origin minus the margin.
         let (ox, oy) = (self.gx as f32 - m, self.gy as f32 - m);
-        let under = match v.card_rect() {
-            Some(r) => Some((r, (PANEL_R * v.s).min((r.bottom - r.top) / 2.0))),
+        let card = v.card_rect().map(|r| (r, v.card_radius()));
+        let under = match card {
+            Some(_) => None,
             None if v.h > 0.5 => {
                 let (px, pt_) = (v.panel_x(), m + v.panel_top());
                 Some((rf(px, pt_, px + v.panel_w(), pt_ + v.h), (PANEL_R * v.s).min(v.h / 2.0)))
@@ -273,7 +317,11 @@ impl Spot {
         };
         let fx = v.field_x();
         let (fw, fh) = (v.field_w(), v.field_h());
-        let field = map(ox + fx, oy + m, ox + fx + fw, oy + m + fh);
+        // The field's glass follows the pill / card while it stands in for the field.
+        let (field, field_r) = match card {
+            Some((r, radius)) => (map(ox + r.left, oy + r.top, ox + r.right, oy + r.bottom), radius),
+            None => (map(ox + fx, oy + m, ox + fx + fw, oy + m + fh), fh / 2.0),
+        };
         match under {
             Some((r, radius)) => {
                 let (x, y, w, h) = map(ox + r.left, oy + r.top, ox + r.right, oy + r.bottom);
@@ -295,18 +343,27 @@ impl Spot {
                 }
             }
         }
-        self.host.place(field.0, field.1, field.2, field.3, fh / 2.0 * k, true);
+        self.host.place(field.0, field.1, field.2, field.3, field_r * k, true);
         // `place` raises the blur windows to the top of the topmost band: put the glass content
         // back above them, or the blur covers everything (seen live: an empty blurred pill).
         unsafe {
             let _ = SetWindowPos(self.fg, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
         self.host.set_opacity(a);
-        self.host2.set_opacity(a);
+        self.host2.set_opacity(a * self.view.plate_a());
     }
 
     /// Animation tick.
     pub(super) fn frame(&mut self) -> FrameEnd {
+        if let Some(t0) = self.shake {
+            let t = t0.elapsed().as_secs_f32() / SHAKE;
+            if t >= 1.0 {
+                self.shake = None;
+                self.view.shake_dx = 0.0;
+            } else {
+                self.view.shake_dx = SHAKE_DX * self.view.s * (1.0 - t) * (t * SHAKE_CYCLES * std::f32::consts::TAU).sin();
+            }
+        }
         if let Some(t0) = self.h_t0 {
             let t = t0.elapsed().as_secs_f32();
             let p = spring(t);
@@ -317,21 +374,43 @@ impl Spot {
             }
             self.view.scroll = clampf(self.view.scroll, 0.0, self.view.max_scroll());
         }
+        let mut card_gone = false;
         if let Some(c) = &mut self.view.card {
             if let Some(t0) = c.t0 {
                 let t = t0.elapsed().as_secs_f32();
-                c.w = c.from.0 + (c.to.0 - c.from.0) * spring_at(CARD_SPRING_W, t);
-                c.h = c.from.1 + (c.to.1 - c.from.1) * spring_at(CARD_SPRING_H, t);
-                if t > 0.45 || ((c.to.0 - c.w).abs() < 0.4 && (c.to.1 - c.h).abs() < 0.4) {
+                // Shrinking into the pill (or back into the field): one spring for both
+                // sides; growing into the card: the width leads the height.
+                let (pw, ph) = if c.widen {
+                    let e = ease_out(t / WIDEN);
+                    (e, e)
+                } else if c.to.1 <= c.from.1 + 0.5 || c.closing {
+                    let p = spring_at(COLLAPSE_W, t);
+                    (p, p)
+                } else {
+                    (spring_at(CARD_SPRING_W, t), spring_at(CARD_SPRING_H, t))
+                };
+                c.w = c.from.0 + (c.to.0 - c.from.0) * pw;
+                c.h = c.from.1 + (c.to.1 - c.from.1) * ph;
+                if t > 0.45 || (c.widen && t >= WIDEN) || ((c.to.0 - c.w).abs() < 0.4 && (c.to.1 - c.h).abs() < 0.4) {
                     c.t0 = None;
                     (c.w, c.h) = c.to;
+                    card_gone = c.closing;
                 }
             }
-            if c.swap.as_ref().is_some_and(|(_, t0)| t0.elapsed().as_secs_f32() >= SWAP_DELAY + SWAP_IN) {
+            if c.swap.as_ref().is_some_and(|(_, t0)| t0.elapsed().as_secs_f32() >= SWAP_DELAY + view::words_dur(View::card_status(c))) {
                 c.swap = None;
             }
         }
+        if card_gone {
+            // Back in the field's shape: the field takes over (and the results under it).
+            self.view.card = None;
+            self.set_hosts_dark();
+            self.retarget(false, true);
+        }
         let v = &mut self.view;
+        if v.plate_t0.is_some_and(|t0| t0.elapsed().as_secs_f32() >= PLATE_FADE) {
+            v.plate_t0 = None;
+        }
         if v.slide.is_some_and(|(t0, _)| t0.elapsed().as_secs_f32() >= SLIDE) {
             v.slide = None;
         }
@@ -348,7 +427,7 @@ impl Spot {
         let (_, _, running) = self.alpha_scale();
         if !running {
             match self.fade {
-                Fade::Out(_) => {
+                Fade::Out(_) | Fade::Launch(_) => {
                     self.fade = Fade::None;
                     return FrameEnd::Hide;
                 }
@@ -358,6 +437,7 @@ impl Spot {
         }
         self.draw();
         if self.animating() {
+            self.ensure_timer();
             FrameEnd::More
         } else {
             // The caller kills the timer.
@@ -370,21 +450,22 @@ impl Spot {
     pub(super) fn place_edit(&self) {
         let s = self.view.s;
         let eh = (30.0 * s).round();
+        // In the card's reply field while it holds the EDIT (where the card will be).
+        let reply = self.view.reply.as_ref().and_then(|_| {
+            let c = self.view.card.as_ref()?;
+            let cx = self.view.field_x() + self.view.field_w() / 2.0;
+            let (rp, rh) = (REPLY_PAD * s, REPLY_H * s);
+            let bottom = self.view.margin + c.to.1 - rp;
+            Some(((cx - c.to.0 / 2.0 + rp + 14.0 * s) as i32, (bottom - (rh + eh) / 2.0) as i32, (c.to.0 - 2.0 * rp - 28.0 * s) as i32))
+        });
+        let (x, y, w) = reply.unwrap_or((self.view.text_x() as i32, (self.view.margin + (self.view.field_h() - eh) / 2.0) as i32, self.view.text_w() as i32));
         unsafe {
-            let _ = SetWindowPos(
-                self.edit,
-                None,
-                self.view.text_x() as i32,
-                (self.view.margin + (self.view.field_h() - eh) / 2.0) as i32,
-                self.view.text_w() as i32,
-                eh as i32,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let _ = SetWindowPos(self.edit, None, x, y, w, eh as i32, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
     pub(super) fn prepare_open(&mut self, pal: &Palette, mon: RECT, s: f32, windows: Vec<WinEntry>) -> bool {
-        let reopen = self.shown && matches!(self.fade, Fade::Out(_));
+        let reopen = self.shown && matches!(self.fade, Fade::Out(_) | Fade::Launch(_));
         if self.open && !reopen {
             return false;
         }
@@ -410,12 +491,20 @@ impl Spot {
         self.view.slide = None;
         self.view.glide = None;
         self.h_t0 = None;
-        // The empty field's categories right away (a remembered query asks again below).
-        if self.view.text.trim().is_empty() && self.view.filter == Filter::All {
+        // The empty field's categories come late (macOS 27: nothing under the field at first,
+        // then the plate fades in); a remembered query asks again below.
+        self.view.plate_t0 = None;
+        self.view.plate_wait = false;
+        let empty = self.view.text.trim().is_empty() && self.view.filter == Filter::All;
+        if empty {
             self.view.set_sections(Vec::new());
             self.view.selected = None;
+            self.view.plate_wait = true;
+            unsafe {
+                SetTimer(Some(self.fg), TIMER_PLATE, PLATE_DELAY_MS, None);
+            }
         }
-        self.h_to = self.view.target_h(self.max_list);
+        self.h_to = if empty { 0.0 } else { self.view.target_h(self.max_list) };
         self.view.h = self.h_to;
         self.view.focused = true;
         self.restart_caret();
@@ -466,12 +555,18 @@ impl Spot {
         self.view.glide = None;
         self.view.fresh_t0 = None;
         self.view.fresh.clear();
-        // An answer still coming has nowhere to go.
+        // An answer still coming has nowhere to go; the field gets its text back from the reply.
         self.view.card = None;
+        self.leave_reply();
+        self.view.card_hot = 0;
+        self.view.plate_t0 = None;
+        self.view.plate_wait = false;
+        self.view.searching = None;
         self.engine.idle();
         unsafe {
             let _ = KillTimer(Some(self.fg), TIMER_ANIM);
             let _ = KillTimer(Some(self.fg), TIMER_CARET);
+            let _ = KillTimer(Some(self.fg), TIMER_PLATE);
         }
         self.anim_timer = false;
         // Give the memory back while hidden: the pixels (prepare_open draws, and so resizes,
@@ -495,6 +590,7 @@ impl Spot {
 
     pub(super) fn query(&mut self) {
         self.gen += 1;
+        self.view.plate_wait = false;
         let v = &mut self.view;
         if v.text.trim().is_empty() && v.filter == Filter::All {
             let was_grid = v.grid;
@@ -573,6 +669,12 @@ impl Spot {
                 self.view.fresh_t0 = Some(Instant::now());
             }
         }
+        // The index part is still coming: the field spinner shows if it takes a while.
+        if r.complete {
+            self.view.searching = None;
+        } else if self.view.searching.is_none() {
+            self.view.searching = Some(Instant::now());
+        }
         self.after_rows(was_grid, !r.complete && !snap, snap);
         self.view.reveal_selected();
         self.request_icons();
@@ -613,7 +715,7 @@ impl Spot {
             if !self.pending_icons.remove(&key) {
                 continue;
             }
-            let bmp = p.and_then(|p| icons::to_bitmap(&rt, &p));
+            let bmp = p.and_then(|p| self.view.icon_bitmap(&rt, &r.req, &p, size));
             self.view.bitmaps.insert(key, bmp);
         }
         self.refresh();
@@ -655,6 +757,12 @@ impl Spot {
         if self.view.card.is_some() {
             return;
         }
+        // Return with nothing selected: the asker answers (nothing matched, or a question).
+        if action == Some(Action::Primary) && self.view.return_asks() {
+            let q = self.view.text.clone();
+            self.ask(&q);
+            return;
+        }
         // A category row picks its filter.
         if self.view.acts.is_none() {
             if let Some(Line::Category(f)) = self.view.selected.and_then(|i| self.view.rows.get(i)).map(|r| &r.line) {
@@ -663,7 +771,13 @@ impl Spot {
                 return;
             }
         }
-        let Some(h) = self.selected_hit() else { return };
+        let Some(h) = self.selected_hit() else {
+            // Nothing to open and nobody to ask: a short shake, never a browser.
+            if action == Some(Action::Primary) && self.view.acts.is_none() && !self.view.text.trim().is_empty() {
+                self.shake();
+            }
+            return;
+        };
         let action = match (action, &self.view.acts) {
             (Some(a), _) => a,
             (None, Some((_, rows, i))) => match rows.get(*i) {
@@ -689,14 +803,9 @@ impl Spot {
                 self.begin_close();
                 return;
             }
-            (Action::Primary, Act::Ask(q)) => {
-                let q = q.clone();
-                self.ask(&q);
-                return;
-            }
             _ => {}
         }
-        if action == Action::Primary && !matches!(h.kind, Kind::Web | Kind::Explorer | Kind::Calc | Kind::Convert | Kind::Dev | Kind::Window) {
+        if action == Action::Primary && !matches!(h.kind, Kind::Web | Kind::Calc | Kind::Convert | Kind::Dev | Kind::Window) {
             self.engine.used(&h.key);
         }
         self.launch = Some((h, action));
@@ -704,6 +813,18 @@ impl Spot {
             let _ = PostMessageW(Some(self.fg), WM_SPOT_LAUNCH, WPARAM(0), LPARAM(0));
         }
         self.begin_close();
+        if matches!(self.fade, Fade::Out(_)) {
+            self.fade = Fade::Launch(Instant::now());
+        }
+    }
+
+    /// The field's "nothing to do" shake (none with Reduce Motion).
+    fn shake(&mut self) {
+        if crate::ui::appearance::reduce_motion() {
+            return;
+        }
+        self.shake = Some(Instant::now());
+        self.refresh();
     }
 
     /// Hand `q` to the extension's asker; the answer card opens as a pill.
@@ -735,7 +856,7 @@ impl Spot {
         if !a.status.is_empty() && a.status != c.status {
             let old = std::mem::replace(&mut c.status, a.status);
             // The first status replaces the query line the same way.
-            let old = if old.is_empty() { c.query.clone() } else { old };
+            let old = if old.is_empty() { view::WORKING.to_string() } else { old };
             if shown && !reduce {
                 c.swap = Some((old, Instant::now()));
             }
@@ -743,11 +864,71 @@ impl Spot {
         c.body = a.body;
         c.done = a.done;
         self.retarget_card();
+        // Grown into the card: typing goes into its reply field.
+        let card = self.view.card.as_ref().is_some_and(|c| c.id != STATUS_ID && c.to.1 > self.view.pill_h() + 0.5);
+        if card && self.view.reply.is_none() {
+            self.view.reply = Some(String::new());
+            self.set_edit(String::new());
+        }
+        self.refresh();
+    }
+
+    /// The latest `status()` / `status_done()` (posted by `post_status`). A status opens the
+    /// pill (or swaps the words of the one up); done grows a `status()` pill back into the
+    /// field. An asker's card keeps going: its answers finish it.
+    pub(super) fn take_status(&mut self) {
+        let Some(v) = STATUS.lock().ok().and_then(|mut g| g.take()) else { return };
+        if !self.open {
+            return;
+        }
+        match v {
+            Some(text) => {
+                let text = text.trim().to_string();
+                if self.view.card.is_none() {
+                    self.view.acts = None;
+                    self.view.slide = None;
+                    self.view.glide = None;
+                    let mut c = Card::new(STATUS_ID, &self.view.text);
+                    c.status = text;
+                    self.view.card = Some(c);
+                } else {
+                    let shown = self.shown && !crate::ui::appearance::reduce_motion();
+                    let Some(c) = self.view.card.as_mut() else { return };
+                    c.closing = false;
+                    if text != c.status {
+                        let old = std::mem::replace(&mut c.status, text);
+                        if shown && !old.is_empty() {
+                            c.swap = Some((old, Instant::now()));
+                        }
+                    }
+                }
+            }
+            None => match self.view.card.as_mut() {
+                Some(c) if c.id == STATUS_ID => {
+                    c.closing = true;
+                    c.done = true;
+                }
+                _ => return,
+            },
+        }
+        self.set_hosts_dark();
+        self.retarget_card();
         self.refresh();
     }
 
     /// Esc on the card: back to the results.
     pub(super) fn close_card(&mut self) -> bool {
+        self.leave_reply();
+        if self.shown && !crate::ui::appearance::reduce_motion() {
+            // Grow back into the field (`frame` hands over once it gets there).
+            let Some(c) = self.view.card.as_mut() else { return false };
+            c.closing = true;
+            c.done = true;
+            c.swap = None;
+            self.retarget_card();
+            self.refresh();
+            return true;
+        }
         if self.view.card.take().is_none() {
             return false;
         }
@@ -755,6 +936,80 @@ impl Spot {
         self.retarget(false, true);
         self.refresh();
         true
+    }
+
+    /// Put `text` into the EDIT once the state borrow is over (`WM_SPOT_EDIT`); syncs wait
+    /// for it.
+    pub(super) fn set_edit(&mut self, text: String) {
+        self.pending_edit = Some(text);
+        unsafe {
+            let _ = PostMessageW(Some(self.fg), WM_SPOT_EDIT, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// The reply field gives the EDIT back to the field (its text again).
+    pub(super) fn leave_reply(&mut self) {
+        if self.view.reply.take().is_some() {
+            let t = self.view.text.clone();
+            self.set_edit(t);
+        }
+    }
+
+    /// Return in the reply field: the text goes to the asker as a new question. The card
+    /// shrinks into the pill for it (no field in between), and the field holds the question.
+    pub(super) fn ask_reply(&mut self) {
+        let q = self.view.reply.as_deref().unwrap_or_default().trim().to_string();
+        let Some(old) = self.view.card.as_ref() else { return };
+        if q.is_empty() || self.view.ask_label.is_none() || old.closing {
+            return;
+        }
+        let (w, h) = (old.w, old.h);
+        let id = self.ask_seq + 1;
+        if !crate::features::ext::ask(id, &q) {
+            return;
+        }
+        self.ask_seq = id;
+        self.view.reply = None;
+        self.view.text = q.clone();
+        self.set_edit(q.clone());
+        let mut c = Card::new(id, &q);
+        c.from_card = true;
+        (c.w, c.h) = (w, h);
+        self.view.card = Some(c);
+        self.view.card_hot = 0;
+        // The results under the field follow the new question (seen when the card closes).
+        self.query();
+        self.retarget_card();
+        self.refresh();
+    }
+
+    /// The card's expand button: the field's width and the room down to the Dock, or back.
+    pub(super) fn toggle_expand(&mut self) {
+        let Some(c) = self.view.card.as_mut() else { return };
+        c.expanded = !c.expanded;
+        // The lines wrap anew: they show at once instead of fading in again.
+        let past = Instant::now().checked_sub(std::time::Duration::from_secs(1)).unwrap_or_else(Instant::now);
+        c.lines.replace(vec![past; 4096.min(c.lines.borrow().len() + 64)]);
+        self.retarget_card();
+        self.refresh();
+    }
+
+    /// The empty field's category plate, late after opening (`TIMER_PLATE`): fades in if the
+    /// field is still empty and nothing else stands under it.
+    pub(super) fn show_plate(&mut self) {
+        if !self.view.plate_wait || !self.open {
+            return;
+        }
+        self.view.plate_wait = false;
+        if !self.view.text.trim().is_empty() || self.view.filter != Filter::All || self.view.card.is_some() {
+            return;
+        }
+        self.h_to = self.view.target_h(self.max_list);
+        self.view.h = self.h_to;
+        self.h_t0 = None;
+        // A fade, no motion: kept with Reduce Motion.
+        self.view.plate_t0 = Some(Instant::now());
+        self.refresh();
     }
 
     /// Tab: a path entry browses into it; otherwise the inline top hit's title goes into the
@@ -769,7 +1024,7 @@ impl Spot {
         }
         let named = matches!(h.kind, Kind::App | Kind::Window | Kind::Setting | Kind::Command | Kind::Project) || h.kind.is_file();
         let typed = self.view.text.trim();
-        (named && !matches!(h.act, Act::Ask(_)) && !typed.is_empty() && !h.name.eq_ignore_ascii_case(typed) && self.view.inline_hint().is_some()).then(|| h.name.clone())
+        (named && !typed.is_empty() && !h.name.eq_ignore_ascii_case(typed) && self.view.inline_hint().is_some()).then(|| h.name.clone())
     }
 }
 
@@ -819,6 +1074,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
             return LRESULT(0);
         }
+        WM_SPOT_STATUS => {
+            if with(|sp| sp.take_status()).is_none() {
+                let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+            }
+            return LRESULT(0);
+        }
         WM_SPOT_ANSWER => {
             if with(|sp| sp.take_answer()).is_none() {
                 let _ = PostMessageW(Some(hwnd), msg, wp, lp);
@@ -827,6 +1088,25 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WM_SPOT_HIDE => {
             with(|sp| sp.begin_close());
+            return LRESULT(0);
+        }
+        WM_SPOT_EDIT => {
+            // Outside the borrow: the EDIT's change notification comes back to us.
+            if let Some(Some(t)) = with(|sp| sp.pending_edit.clone()) {
+                if let Some((_, _, edit)) = wins() {
+                    tf::set_text_end(edit, &t);
+                }
+                with(|sp| {
+                    sp.pending_edit = None;
+                    sp.place_edit();
+                });
+                sync_from_edit();
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_PLATE => {
+            let _ = KillTimer(Some(hwnd), TIMER_PLATE);
+            with(|sp| sp.show_plate());
             return LRESULT(0);
         }
         WM_SPOT_LAUNCH => {
@@ -866,6 +1146,9 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 // Surface pixels (the surface starts a margin before the content).
                 let m = sp.view.margin;
                 let (x, y) = ((p.x - sp.gx) as f32 + m, (p.y - sp.gy) as f32 + m);
+                if sp.view.card.is_some() {
+                    return sp.view.card_parts().is_some_and(|p| view::hit_rect(&p.reply, x, y) && !(sp.view.reply.as_ref().is_some_and(|r| !r.trim().is_empty()) && view::hit_rect(&p.send, x, y)));
+                }
                 let fx = sp.view.field_x();
                 x >= sp.view.text_x() - 4.0 && x < fx + sp.view.field_w() && y >= m && y < m + sp.view.field_h()
             })
@@ -919,6 +1202,27 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 if !v.inside(fx, fy) {
                     return Hitp::Close;
                 }
+                // The answer card: ×, expand, send, the reply field; the rest of it is inert.
+                if v.card.is_some() {
+                    let Some(p) = v.card_parts() else { return Hitp::None };
+                    if view::hit_rect(&p.close, fx, fy) {
+                        return Hitp::Close;
+                    }
+                    if view::hit_rect(&p.expand, fx, fy) {
+                        sp.toggle_expand();
+                        return Hitp::None;
+                    }
+                    let typed = v.reply.as_ref().is_some_and(|r| !r.trim().is_empty());
+                    if typed && view::hit_rect(&p.send, fx, fy) {
+                        sp.ask_reply();
+                        return Hitp::None;
+                    }
+                    if v.reply.is_some() && view::hit_rect(&p.reply, fx, fy) {
+                        let i = v.reply_index_at(fx);
+                        return if msg == WM_LBUTTONDBLCLK { Hitp::Word(i) } else { Hitp::Caret(i, key_down(VK_SHIFT)) };
+                    }
+                    return Hitp::None;
+                }
                 if fy < m + v.field_h() {
                     if v.chip_rect().is_some_and(|c| fx >= c.left && fx < c.right) {
                         return Hitp::Chip;
@@ -969,7 +1273,26 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let edit = wins().map(|w| w.2).unwrap_or_default();
             let drag = with(|sp| {
                 if let Some(anchor) = sp.drag_anchor {
-                    return Some((anchor, sp.view.index_at(x as f32)));
+                    let i = if sp.view.reply.is_some() { sp.view.reply_index_at(x as f32) } else { sp.view.index_at(x as f32) };
+                    return Some((anchor, i));
+                }
+                // The card's buttons light up under the pointer.
+                if let Some(p) = sp.view.card_parts() {
+                    let (fx, fy) = (x as f32, y as f32);
+                    let typed = sp.view.reply.as_ref().is_some_and(|r| !r.trim().is_empty());
+                    let hot = if view::hit_rect(&p.close, fx, fy) {
+                        1
+                    } else if view::hit_rect(&p.expand, fx, fy) {
+                        2
+                    } else if typed && view::hit_rect(&p.send, fx, fy) {
+                        3
+                    } else {
+                        0
+                    };
+                    if hot != sp.view.card_hot {
+                        sp.view.card_hot = hot;
+                        sp.refresh();
+                    }
                 }
                 // Hover selects, but only when the pointer itself moved (not the list under it).
                 if (x, y) != sp.last_mouse {

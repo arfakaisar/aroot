@@ -303,6 +303,10 @@ unsafe fn create(pal: &Palette, s: f32) -> Result<Sw> {
 impl Sw {
     #[allow(clippy::too_many_arguments)]
     fn prepare(&mut self, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, apps: Vec<AppInfo>, reverse: bool, ctrl: HWND, prev: HWND, mods: HOT_KEY_MODIFIERS, vk: u32) -> Option<HWND> {
+        if crate::ui::apptile::Look::new(pal).key() != crate::ui::apptile::Look::new(&self.pal).key() {
+            // The tiles follow the theme and the icon style.
+            self.bitmaps.clear();
+        }
         self.pal = *pal;
         if (s - self.s).abs() > 0.001 {
             if let Ok(f) = draw::Fonts::new(&self.gfx, s) {
@@ -484,7 +488,7 @@ impl Sw {
         for r in loader.drain() {
             for (sz, px) in r.px {
                 self.pending.retain(|p| !(p.0 == r.req && p.1 == sz));
-                let b = px.and_then(|p| draw::Icon::new(&rt, &p));
+                let b = px.and_then(|p| draw::Icon::new(&self.gfx, &rt, &self.pal, &p, sz as f32));
                 self.bitmaps.insert((r.req.clone(), sz), b);
                 got = true;
             }

@@ -15,9 +15,7 @@ impl App {
     pub(super) fn activate(&mut self, h: HWND) {
         if self.fg_protected() {
             unsafe {
-                if IsIconic(h).as_bool() {
-                    let _ = ShowWindowAsync(h, SW_RESTORE);
-                }
+                shell::restore_window(h);
                 let _ = SetForegroundWindow(h);
             }
         } else {
@@ -35,6 +33,10 @@ impl App {
         if fg.is_invalid() || self.is_own(fg) {
             return false;
         }
+        // A game on another display (ADR-026).
+        if sysinfo::is_game_window(fg) {
+            return true;
+        }
         if self.cfg.is_unreadable() {
             return true;
         }
@@ -49,6 +51,10 @@ impl App {
     }
 
     pub(super) fn open_preview(&mut self, i: usize) {
+        // No window thumbnails while a game runs (the Dock on another display: ADR-025).
+        if self.game_mode || self.staged() {
+            return;
+        }
         let it = &self.dock.items[i];
         if !self.cfg.window_previews || it.windows.is_empty() || self.menu.is_open() || self.dock.wants_hidden() {
             return;
@@ -558,7 +564,8 @@ impl App {
         }
         // A pinned folder is a stack: its newest files fan out as a list (macOS Downloads).
         if let (Kind::Pinned, Launch::Path(p)) = (self.dock.items[i].kind, self.dock.items[i].launch.clone()) {
-            if !new_instance && self.is_folder(i) {
+            // (During a game no menu: the folder just opens.)
+            if !new_instance && !self.game_mode && self.is_folder(i) {
                 self.stack_menu(i, &p);
                 return;
             }

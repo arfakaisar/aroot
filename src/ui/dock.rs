@@ -17,6 +17,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::system::sysinfo;
+use crate::ui::apptile;
 use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 use crate::ui::icons::{self, IconLoader, Pixels};
@@ -28,6 +29,21 @@ pub const WM_APP_ICONS: u32 = WM_APP + 30;
 
 /// Empty space on each side of an icon (fraction of the slot size), like the macOS icon grid.
 const ICON_INSET: f32 = 0.075;
+
+// The plate around the icons, as shares of the icon slot (`base`). Measured on macOS 27
+// (First Look 0:07.8, face-on): the plate is ≈ 1.55× the visible tile tall, the tile sits
+// ≈ 0.28–0.30 of its side from the plate's edges and ≈ 0.25 from its neighbour, the gap
+// around the separator is ≈ 2.7 ordinary gaps. (A tile is 0.85 of the slot: `ICON_INSET`.)
+/// Room above the slot (the tile's own inset comes on top).
+const PAD_TOP: f32 = 0.155;
+/// Room below the slot; the running dot sits in it.
+const PAD_BOTTOM: f32 = 0.165;
+/// Room left of the first and right of the last slot.
+const PAD_X: f32 = 0.155;
+/// Space between two slots.
+const SPACING: f32 = 0.06;
+/// Extra space for the separator before the Trash.
+const SEP: f32 = 0.36;
 
 /// One bounce hop (s); bounces always end after whole hops (back on the ground).
 const BOUNCE_PERIOD: f32 = 0.62;
@@ -53,7 +69,7 @@ pub enum Launch {
 }
 
 /// Shadow margin around a baked tile (fraction of the tile size).
-const TILE_MARGIN: f32 = 0.16;
+const TILE_MARGIN: f32 = apptile::MARGIN;
 
 /// One icon size the loader delivered (None: the app has no icon at that size).
 type SizedPixels = (i32, Option<Pixels>);
@@ -192,7 +208,8 @@ pub fn z_sorted(wins: &[HWND]) -> Vec<HWND> {
 /// May window commands (minimize, zoom, close, ...) be sent to `h`? Never to the desktop or
 /// taskbar (WM_CLOSE to Progman opens the Shut Down dialog).
 pub fn is_command_target(h: HWND) -> bool {
-    !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() } && !sysinfo::is_shell_window(h)
+    // Never a running game's window (no keys, menus or close sent to it: ADR-026).
+    !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() } && !sysinfo::is_shell_window(h) && !sysinfo::is_game_window(h)
 }
 
 pub struct RunWin {
@@ -318,6 +335,8 @@ pub struct Dock {
     lens_clip: Option<([u32; 5], ID2D1Geometry)>,
     /// Liquid edge: refraction band baked from the wallpaper, under the glass.
     pub lens: Lens,
+    /// Off-screen renders only (`--dock-render`): the flat colour painted under the dock.
+    pub shot_bg: Option<D2D1_COLOR_F>,
 }
 
 /// Showing: a cubic ease-out with no overshoot, as measured on macOS 27 (≈170–200 ms, three
@@ -351,6 +370,7 @@ impl Dock {
             label_fmt: g.text_format(13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             letter_fmt: g.text_format(20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             squircle: true,
+            shot_bg: None,
             hide_from: 0.0,
             hide_to: 0.0,
             hide_start: None,
@@ -550,9 +570,9 @@ impl Dock {
         let n = self.items.iter().filter(|i| !i.leaving).count().max(1) as f32;
         let sep = self.items.len() > 1 && self.items.iter().any(|i| i.kind == Kind::Trash);
         // Too many icons for the screen: shrink them (like macOS) instead of running off the edges.
-        // Width at rest = base * (2*0.10 padding + n icons + (n-1)*0.035 spacing + 0.28 separator).
+        // Width at rest = base * (2*PAD_X padding + n icons + (n-1)*SPACING + SEP separator).
         let avail = (mon_w - 2.0 * (8.0 * s).round()).max(32.0);
-        let per = 0.20 + n + (n - 1.0) * 0.035 + if sep { 0.28 } else { 0.0 };
+        let per = 2.0 * PAD_X + n + (n - 1.0) * SPACING + if sep { SEP } else { 0.0 };
         let want = (icon_size * s).round().max(8.0);
         let fit = (avail / (per * 1.02)).floor();
         let base = want.min(fit).max(want.min((16.0 * s).round()));
@@ -560,17 +580,19 @@ impl Dock {
             s,
             base,
             mag: mag.max(1.0),
-            spacing: (base * 0.035).round(),
-            padx: (base * 0.10).round(),
-            pad_top: (base * 0.075).round(),
-            pad_bottom: (base * 0.10).round(),
-            sep_w: (base * 0.28).round(),
+            spacing: (base * SPACING).round(),
+            padx: (base * PAD_X).round(),
+            pad_top: (base * PAD_TOP).round(),
+            pad_bottom: (base * PAD_BOTTOM).round(),
+            sep_w: (base * SEP).round(),
             margin: (6.0 * s).round(),
             mon_w,
             ..Default::default()
         };
         geo.bg_h = base + geo.pad_top + geo.pad_bottom;
-        geo.radius = (geo.bg_h * 0.34).round();
+        // Concentric with the icon tiles (HIG): at these paddings `DOCK_PLATE` is the tile's
+        // corner plus the room between tile and plate edge (test `plate_concentric`).
+        geo.radius = (geo.bg_h * crate::ui::radii::DOCK_PLATE).round();
         let normal_w = geo.padx * 2.0 + n * (base + geo.spacing) + geo.sep_w;
         // Magnified icons widen the dock by ~2.6 icons x (mag - 1): keep that on the screen too.
         let room = (avail - normal_w).max(0.0);
@@ -626,7 +648,8 @@ impl Dock {
         // entry for this target would keep it alive and never be hit again).
         let s = self.geo.s;
         let h = self.geo.bg_h;
-        let pad = (18.0 * s).ceil();
+        // Room for the depth shadow (`plate_light`).
+        let pad = (26.0 * s).ceil();
         let cap = (glass_corner(self.geo.radius, f32::MAX, h) + 3.0 * s).ceil();
         let w0 = cap * 2.0 + 16.0;
         unsafe {
@@ -640,7 +663,13 @@ impl Dock {
             };
             brt.BeginDraw();
             brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            draw_glass_uncached(Glass::Clear, g, &brt, rf(pad, pad, pad + w0, pad + h), self.geo.radius, s, pal, pal.glass, true);
+            let rect = rf(pad, pad, pad + w0, pad + h);
+            // The face, contour and click fill as every clear glass; the Dock's own shadow and
+            // specular edge instead of the generic ones (`plate_light`).
+            let mut face = *pal;
+            face.rim = 0.0;
+            draw_glass_uncached(Glass::Clear, g, &brt, rect, self.geo.radius, s, &face, pal.glass, false);
+            plate_light(g, &brt, rect, self.geo.radius, s, pal);
             if brt.EndDraw(None, None).is_ok() {
                 if let Ok(b) = brt.GetBitmap() {
                     self.bg_cache = Some((b, pad, cap, key));
@@ -1328,7 +1357,13 @@ impl Dock {
 
     // ------------------------------------------------------------ icon -> tile
 
-    fn bake(&self, g: &Gfx, pal: &Palette, px: &Pixels, tile: f32) -> Option<ID2D1Bitmap> {
+    /// `tiled`: an app icon in uniform mode; the Trash, folders and documents keep their own
+    /// shape (macOS 26/27 puts only app icons on the squircle).
+    fn bake(&self, g: &Gfx, pal: &Palette, px: &Pixels, tile: f32, tiled: bool) -> Option<ID2D1Bitmap> {
+        if tiled {
+            // Uniform: every app icon on the same squircle tile (macOS 26/27).
+            return apptile::bake(g, &self.surf.rt, &apptile::Look::new(pal), px, tile);
+        }
         let m = (tile * TILE_MARGIN).ceil();
         let canvas = tile + m * 2.0;
         unsafe {
@@ -1337,7 +1372,9 @@ impl Dock {
                 .rt
                 .CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: canvas, height: canvas }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)
                 .ok()?;
-            let icon = icons::to_bitmap(&brt, px)?;
+            // Uniform mode: the Trash and folders follow the icon style too (Clear, Tinted).
+            let styled = if self.squircle { apptile::restyle(px, &apptile::Look::new(pal)) } else { None };
+            let icon = icons::to_bitmap(&brt, styled.as_ref().unwrap_or(px))?;
             let (bx0, by0, bx1, by1) = px.bbox;
             let src = rf(bx0 as f32, by0 as f32, bx1 as f32, by1 as f32);
             let (bw, bh) = ((bx1 - bx0) as f32, (by1 - by0) as f32);
@@ -1351,7 +1388,7 @@ impl Dock {
             if px.full {
                 // Filled square icon: clip it into a squircle (the macOS icon shape).
                 let (l, t, r, b) = (cx - vis / 2.0, cy - vis / 2.0, cx + vis / 2.0, cy + vis / 2.0);
-                let radius = vis * 0.225;
+                let radius = crate::ui::radii::icon(vis);
                 soft_shadow(&brt, &brush, rf(l + vis * 0.03, t + vis * 0.05, r - vis * 0.03, b), radius, px1 * 0.8, 0.55 * pal.shadow, vis * 0.02);
                 let geom = g.squircle(l, t, r, b, if self.squircle { radius } else { vis * 0.04 })?;
                 with_clip(&brt, &geom, || {
@@ -1419,6 +1456,7 @@ impl Dock {
         for i in 0..self.items.len() {
             let load = load_sig(self.items[i].request_src(), &sizes);
             let want = format!("{load}|{}|{}", tile_look(pal), self.squircle);
+            let tiled = self.squircle && self.items[i].kind != Kind::Trash && apptile::is_app(&self.items[i].icon_src);
             if let Some((sig, px)) = self.items[i].px.take() {
                 let first = self.items[i].tile_small.is_none() && self.items[i].tile_big.is_none();
                 let mut small = None;
@@ -1426,15 +1464,15 @@ impl Dock {
                 for (sz, p) in &px {
                     let Some(p) = p else { continue };
                     if *sz as f32 >= big - 0.5 && self.geo.mag > 1.05 && sizes.len() > 1 {
-                        large = self.bake(g, pal, p, big);
+                        large = self.bake(g, pal, p, big, tiled);
                     } else {
-                        small = self.bake(g, pal, p, base);
+                        small = self.bake(g, pal, p, base, tiled);
                     }
                 }
                 if small.is_none() {
                     // Only the big image came back: use it for the small tile too.
                     if let Some(p) = px.iter().rev().find_map(|(_, p)| p.as_ref()) {
-                        small = self.bake(g, pal, p, base);
+                        small = self.bake(g, pal, p, base, tiled);
                     }
                 }
                 let it = &mut self.items[i];
@@ -1548,7 +1586,7 @@ impl Dock {
         let rt: &ID2D1RenderTarget = &self.surf.rt;
         unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            rt.Clear(Some(&self.shot_bg.unwrap_or(col(0.0, 0.0, 0.0, 0.0))));
             let Ok(brush) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None) else {
                 let _ = rt.EndDraw(None, None);
                 return;
@@ -1623,8 +1661,15 @@ impl Dock {
             self.draw_bg(rt, bg_left, bt, bg_left + total, bb);
 
             if let Some(sx) = sep {
-                brush.SetColor(&pal.separator);
-                let h = geo.bg_h * 0.58;
+                // macOS 27: ≈ 0.72 of the plate tall, a clearly drawn 1 pt line (First Look 0:07.8).
+                brush.SetColor(&if pal.hc {
+                    pal.separator
+                } else if pal.dark {
+                    col(1.0, 1.0, 1.0, 0.22)
+                } else {
+                    col(0.0, 0.0, 0.0, 0.20)
+                });
+                let h = geo.bg_h * 0.72;
                 rt.DrawLine(pt(sx, bt + (geo.bg_h - h) / 2.0), pt(sx, bt + (geo.bg_h + h) / 2.0), &brush, s.max(1.0), None);
             }
 
@@ -1737,6 +1782,50 @@ impl Dock {
             self.host.place(geo.ov_x + bg_left as i32, geo.ov_y + geo.ov_h - 1, total as i32, 1, 0.0, false);
         }
         self.surf.present(self.fg, geo.ov_x, geo.ov_y, 255);
+    }
+}
+
+/// The plate's own light (baked once, see `Dock::ensure_bg`), as measured on macOS 27 (First
+/// Look 0:07.8): the specular edge runs along the whole top and bottom (about +35–40 luma over
+/// the face, both edges alike) and fades out on the short ends, i.e. it follows the vertical
+/// part of the edge's normal, not the diagonal light of menus; a soft glow just inside it; and
+/// a two-part depth shadow (a tight contact shadow and a wide soft one). No specular edge on an
+/// opaque plate (Reduce Transparency), nothing but the plain plate in a contrast theme.
+unsafe fn plate_light(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, pal: &Palette) {
+    if pal.hc {
+        return;
+    }
+    let Ok(brush) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None) else { return };
+    if let Some(out) = g.outside(rect, radius, 60.0 * s) {
+        let k = pal.glass_shadow;
+        let room = 26.0 * s;
+        with_clip(rt, &out, || {
+            glass_shadow(rt, &brush, rect, radius, k * 0.45, 2.0 * s, 1.0 * s, room);
+            glass_shadow(rt, &brush, rect, radius, k * 0.55, 8.0 * s, 3.0 * s, room);
+        });
+    }
+    if pal.opaque.is_some() {
+        return;
+    }
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let ext = glass_corner(radius, w, h).max(1.0);
+    let u = (ext / h).min(0.5);
+    let (top, bottom) = if pal.dark { (0.46, 0.36) } else { (0.72, 0.60) };
+    // Edge light ~ |n.y|: full along the long edges, a faint floor on the round ends.
+    let side = 0.10;
+    let edge = |k: f32| {
+        [
+            (0.0, col(1.0, 1.0, 1.0, top * k)),
+            (u, col(1.0, 1.0, 1.0, top * side * k)),
+            (1.0 - u, col(1.0, 1.0, 1.0, bottom * side * k)),
+            (1.0, col(1.0, 1.0, 1.0, bottom * k)),
+        ]
+    };
+    let bw = (1.1 * s).max(1.0);
+    for (a, b, k) in [(0.0, -bw, 1.0), (-bw, -3.5 * s, 0.16)] {
+        if let (Some(ring), Some(grad)) = (g.glass_ring(rect, radius, a, b), linear(rt, pt(0.0, rect.top), pt(0.0, rect.bottom), &edge(k))) {
+            rt.FillGeometry(&ring, &grad, None);
+        }
     }
 }
 
@@ -1908,8 +1997,8 @@ pub fn bake_label(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, fmt: &IDWriteT
 
 /// The part of the palette a baked icon tile shows (its shadow strength): a light / dark or
 /// accent change keeps the tiles (and never reloads icons from disk).
-fn tile_look(pal: &Palette) -> u32 {
-    pal.shadow.to_bits()
+fn tile_look(pal: &Palette) -> u64 {
+    apptile::Look::new(pal).key()
 }
 
 /// Load signature: what was asked of the icon loader.
@@ -2004,4 +2093,104 @@ pub fn bench() -> String {
         worst * 1000.0
     ));
     log
+}
+
+#[cfg(aroot_dev)]
+/// `aroot --dock-render <dir> [--size N] [--tint T] [--scale S]`: the Dock with real app icons over a dark
+/// and a light wallpaper sample, in light and dark mode, at rest and magnified, plus every icon
+/// style on the dark sample. The glass face (DWM in the app) is simulated over the flat colour.
+/// No window is shown, no running instance is touched.
+pub fn render_png(dir: &std::path::Path, size: f32, tint: f32, scale: f32) -> String {
+    use crate::config::WidgetStyle;
+    let _ = std::fs::create_dir_all(dir);
+    let mut log = String::new();
+    let Ok(g) = Gfx::new() else { return "Direct2D failed\n".into() };
+    let sys = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
+    let apps: Vec<(String, String)> = vec![
+        ("Finder".into(), format!("{sys}\\explorer.exe")),
+        ("Edge".into(), format!("{pf86}\\Microsoft\\Edge\\Application\\msedge.exe")),
+        ("Terminal".into(), "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into()),
+        ("Settings".into(), "shell:AppsFolder\\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into()),
+        ("Notepad".into(), format!("{sys}\\notepad.exe")),
+        ("Calculator".into(), format!("{sys}\\System32\\calc.exe")),
+        ("Paint".into(), format!("{sys}\\System32\\mspaint.exe")),
+        ("Command Prompt".into(), format!("{sys}\\System32\\cmd.exe")),
+        ("Task Manager".into(), format!("{sys}\\System32\\taskmgr.exe")),
+        ("Snipping Tool".into(), format!("{sys}\\System32\\snippingtool.exe")),
+    ];
+    // "midwall": the brown of the macOS 27 reference frame the plate was measured on.
+    let walls = [("darkwall", col(0.07, 0.09, 0.14, 1.0)), ("lightwall", col(0.84, 0.81, 0.76, 1.0)), ("midwall", col(0.255, 0.184, 0.149, 1.0))];
+    let mut shots: Vec<(bool, usize, WidgetStyle, bool)> = Vec::new();
+    for dark in [false, true] {
+        for w in 0..walls.len() {
+            shots.push((dark, w, WidgetStyle::Default, false));
+        }
+    }
+    shots.push((true, 0, WidgetStyle::Default, true));
+    shots.push((false, 1, WidgetStyle::Default, true));
+    for st in [WidgetStyle::Dark, WidgetStyle::Clear, WidgetStyle::Tinted] {
+        shots.push((true, 0, st, false));
+        shots.push((false, 1, st, false));
+    }
+    for (dark, w, st, mag) in shots {
+        let (wname, bg) = walls[w];
+        crate::ui::apptile::set_style(st);
+        set_sim_backdrop(Some(bg));
+        let pal = Palette::new(dark, tint, crate::config::Accent::Blue);
+        let Ok(mut d) = Dock::new(&g, GlassHost::new(None, HWND::default(), true), HWND::default()) else { return "dock failed\n".into() };
+        for (i, (name, src)) in apps.iter().enumerate() {
+            d.items.push(Item::new(Kind::Pinned, format!("k{i}"), name.clone(), Launch::Path(src.clone()), src.clone()));
+        }
+        d.items.push(Item::new(Kind::Trash, "trash".into(), "Trash".into(), Launch::None, icons::TRASH_EMPTY.into()));
+        d.shot_bg = Some(bg);
+        let s = scale;
+        d.configure(&g, RECT { left: 0, top: 0, right: 1400, bottom: 420 }, s, size, 1.75);
+        let t0 = Instant::now();
+        while t0.elapsed().as_secs_f32() < 6.0 {
+            d.render(&g, &pal);
+            if d.items.iter().all(|it| (it.tile_small.is_some() && it.tile_sig == it.want_sig) || it.icon_failed.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if mag {
+            let scales: Vec<f32> = d.items.iter().map(|i| i.scale).collect();
+            let (lefts, _, _, _) = d.layout(&scales);
+            let x = lefts.get(3).copied().unwrap_or(0.0) + d.geo.base * 0.6;
+            let y = d.geo.ov_h as f32 - d.geo.pad_bottom - d.geo.base * 0.5;
+            d.reset_clock();
+            for _ in 0..90 {
+                d.on_move(x, y);
+                d.tick();
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
+        for it in d.items.iter_mut() {
+            it.icon_fade = None;
+        }
+        d.render(&g, &pal);
+        let name = format!("dock-{}-{wname}-{}{}.png", if dark { "dark" } else { "light" }, st.key(), if mag { "-mag" } else { "" });
+        let ok = d.surf.save_png(&dir.join(&name)).is_ok();
+        let baked = d.items.iter().filter(|it| it.tile_small.is_some()).count();
+        log.push_str(&format!("{name}: {ok} baked {baked}/{} full {:?}\n", d.items.len(), d.items.iter().map(|it| it.name.as_str()).collect::<Vec<_>>()));
+    }
+    set_sim_backdrop(None);
+    crate::ui::apptile::set_style(WidgetStyle::Default);
+    let _ = std::fs::write(dir.join("dock-render.txt"), &log);
+    log
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plate_concentric() {
+        // In slot units: the tile's corner plus the room from the tile to the plate's top edge
+        // equals the plate's corner (HIG concentric shapes).
+        let tile = 1.0 - 2.0 * ICON_INSET;
+        let want = crate::ui::radii::icon(tile) + PAD_TOP + ICON_INSET;
+        let got = (1.0 + PAD_TOP + PAD_BOTTOM) * crate::ui::radii::DOCK_PLATE;
+        assert!((want - got).abs() < 0.01, "plate corner {got} vs concentric {want}");
+    }
 }

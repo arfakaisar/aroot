@@ -16,9 +16,12 @@ pub enum Act {
     Win(&'static str),
     /// General > Windows integration (placeholders, see `App::windows_integration`).
     Integration(u8),
+    /// Appearance: 0 = Light, 1 = Dark, 2 = Auto (the pictures' order).
     Theme(u8),
     /// An Appearance swatch (index in `Accent::SWATCHES`).
     Accent(u8),
+    /// Highlight colour (index in `Accent::SWATCHES`; 0 = from the accent).
+    Highlight(u8),
     Glass(f32),
     /// macOS look (ADR-020): Windows' appearance (0 keep, 1 light, 2 dark), the three switches,
     /// and the two buttons.
@@ -31,6 +34,12 @@ pub enum Act {
     /// Window style (ADR-021): on/off, rounded corners, title bars, the border (index in
     /// `WinBorder::ALL`) and the backdrop (index in `WinBackdrop::ALL`).
     WinStyle,
+    /// Traffic lights on the front window's title bar (ADR-024).
+    TrafficLights,
+    /// Native title bars: one app's own switch (its index in `apptitle::CATALOG`).
+    AppTitle(u8),
+    /// The lights over the caption buttons of self-drawn title bars (ADR-024).
+    TrafficSelfdrawn,
     WinCorners,
     WinTitlebars,
     WinBorder(u8),
@@ -40,6 +49,10 @@ pub enum Act {
     HideTaskbar,
     TrayHost,
     TrayBanners,
+    /// Tray icons as template images in the menu bar (`tray_monochrome`).
+    TrayMono,
+    /// Aroot's font: 0 = Inter, 1 = Segoe UI Variable (restarts Aroot).
+    Font(u8),
     IconSize(f32),
     MagOn,
     Mag(f32),
@@ -47,6 +60,10 @@ pub enum Act {
     Reveal(f32),
     Minimize(u8),
     Previews,
+    /// Games: the menu bar and Dock move to a free display while a game fills one (ADR-026).
+    GameOtherDisplay,
+    /// Games: the game stats panel there.
+    GameStats,
     /// The Mission Control shortcut on (default) or off.
     Mission,
     /// The app switcher's shortcut: 0 = Alt+Tab (auto: Alt+` when Windows keeps Alt+Tab),
@@ -65,8 +82,12 @@ pub enum Act {
     Widget(u8),
     /// The widgets' style (its index in `WidgetStyle::ALL`).
     WidgetStyle(u8),
-    /// Shell mode: the Desktop folders' items on the desktop.
+    /// App icon style (its index in `WidgetStyle::ALL`).
+    IconStyle(u8),
+    /// The Desktop folders' items on Aroot's desktop.
     DesktopIcons,
+    /// Where the widgets are: 0 = main display, 1 = all displays, 2.. = another display.
+    WidgetsDisplay(u8),
     RemoveGame(usize),
     AddGame,
     EditConfig,
@@ -134,13 +155,17 @@ impl Act {
     pub fn with_index(self, k: u8) -> Act {
         match self {
             Act::Theme(_) => Act::Theme(k),
+            Act::Font(_) => Act::Font(k),
             Act::Accent(_) => Act::Accent(k),
+            Act::Highlight(_) => Act::Highlight(k),
             Act::ReduceMotion(_) => Act::ReduceMotion(k),
             Act::DockMode(_) => Act::DockMode(k),
             Act::Minimize(_) => Act::Minimize(k),
             Act::BarSize(_) => Act::BarSize(k),
             Act::Squircle(_) => Act::Squircle(k),
             Act::WidgetStyle(_) => Act::WidgetStyle(k),
+            Act::IconStyle(_) => Act::IconStyle(k),
+            Act::WidgetsDisplay(_) => Act::WidgetsDisplay(k),
             Act::LookTheme(_) => Act::LookTheme(k),
             Act::WinBorder(_) => Act::WinBorder(k),
             Act::WinBackdrop(_) => Act::WinBackdrop(k),
@@ -185,6 +210,7 @@ impl Act {
                 (Act::VpnConnect(a), Act::VpnConnect(b)) => a == b,
                 (Act::Integration(a), Act::Integration(b)) | (Act::Tune(a), Act::Tune(b)) => a == b,
                 (Act::LoginItem(a), Act::LoginItem(b)) => a == b,
+                (Act::AppTitle(a), Act::AppTitle(b)) => a == b,
                 _ => true,
             }
     }
@@ -215,6 +241,9 @@ pub enum Ctl {
     Buttons(Vec<(String, bool, bool, Act)>),
     /// The accent swatches: the selected index.
     Swatches(usize),
+    /// A row of small pictures to pick from (Appearance's Light / Dark / Auto, the icon
+    /// styles), each with its name under it: the selected index.
+    Pictures(Pics, usize),
     /// A row of a list that can be chosen: a checkmark when it is the current one.
     Check(bool),
     /// Used / total as a capacity bar under the label (Storage).
@@ -223,6 +252,24 @@ pub enum Ctl {
     Busy(String),
     /// The inline password field (the text lives in the window).
     Field(&'static str),
+}
+
+/// What a `Ctl::Pictures` row shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pics {
+    /// Light, Dark, Auto (a desktop with a window in each appearance).
+    Appearance,
+    /// Default, Dark, Clear, Tinted (an app icon in each style).
+    IconStyle,
+}
+
+impl Pics {
+    pub fn labels(self) -> &'static [&'static str] {
+        match self {
+            Pics::Appearance => &["Light", "Dark", "Auto"],
+            Pics::IconStyle => &["Default", "Dark", "Clear", "Tinted"],
+        }
+    }
 }
 
 /// A row: label (+ note) on the left, a control on the right, optional symbol in front.

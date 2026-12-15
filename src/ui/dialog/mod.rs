@@ -86,8 +86,8 @@ const TIMER_HUNG: usize = 3;
 const SHADOW: f32 = 44.0;
 const COUNTDOWN: u64 = 60;
 const ALERT_W: f32 = 260.0;
-const ALERT_R: f32 = 26.0;
-const WIN_R: f32 = 16.0;
+const ALERT_R: f32 = crate::ui::radii::ALERT;
+const WIN_R: f32 = crate::ui::radii::WINDOW;
 const ABOUT_W: f32 = 320.0;
 /// About: labels end at this x, values start 8 DIP after it.
 const ABOUT_GUTTER: f32 = 118.0;

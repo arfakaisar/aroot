@@ -57,11 +57,17 @@ pub unsafe fn draw_capsule(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush,
     }
 }
 
-/// Corner radius of the inset control (DIP).
-pub const INSET_RADIUS: f32 = 7.0;
+/// The smallest corner radius of the inset control (DIP).
+pub const INSET_RADIUS: f32 = crate::ui::radii::SEGMENT;
 
-/// A form's segmented control (`control` = the form's control colour, `raised` = the
-/// selection's, `line` = divider colour).
+/// Corner radius of the inset control in `r` (px): macOS 26 draws it as a capsule.
+pub fn inset_radius(r: &D2D_RECT_F) -> f32 {
+    (r.bottom - r.top) / 2.0
+}
+
+/// A form's segmented control (macOS 26: a capsule track, the selection a raised white capsule
+/// with a soft shadow; `control` = the form's control colour, `raised` = the selection's,
+/// `line` = divider colour).
 ///
 /// # Safety
 /// `rt` must be between `BeginDraw` and `EndDraw`.
@@ -69,17 +75,22 @@ pub const INSET_RADIUS: f32 = 7.0;
 pub unsafe fn draw_inset(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D_RECT_F, labels: &[&str], sel: usize, colors: (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F), label: &dyn Fn(&str, &D2D_RECT_F), s: f32) {
     let (control, raised, line) = colors;
     let h = r.bottom - r.top;
+    let rad = inset_radius(r).max(INSET_RADIUS * s);
     brush.SetColor(&control);
-    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, INSET_RADIUS * s), brush);
+    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
     let n = labels.len();
+    let i = 2.0 * s;
     for (k, l) in labels.iter().enumerate() {
         let seg = segment_rect(r, n, k as f32);
         let (x0, x1) = (seg.left, seg.right);
         if k == sel {
-            brush.SetColor(&col(0.0, 0.0, 0.0, 0.12));
-            rt.FillRoundedRectangle(&rr(x0 + 2.0 * s, r.top + 2.5 * s, x1 - 2.0 * s, r.bottom - 1.5 * s, 5.5 * s), brush);
+            let kr = (rad - i).max(1.0);
+            brush.SetColor(&col(0.0, 0.0, 0.0, 0.06));
+            rt.FillRoundedRectangle(&rr(x0 + i - 0.5 * s, r.top + i, x1 - i + 0.5 * s, r.bottom - i + 1.2 * s, kr + 0.5 * s), brush);
+            brush.SetColor(&col(0.0, 0.0, 0.0, 0.08));
+            rt.FillRoundedRectangle(&rr(x0 + i, r.top + i + 0.5 * s, x1 - i, r.bottom - i + 0.6 * s, kr), brush);
             brush.SetColor(&raised);
-            rt.FillRoundedRectangle(&rr(x0 + 2.0 * s, r.top + 2.0 * s, x1 - 2.0 * s, r.bottom - 2.0 * s, 5.5 * s), brush);
+            rt.FillRoundedRectangle(&rr(x0 + i, r.top + i, x1 - i, r.bottom - i, kr), brush);
         } else if k > 0 && k != sel + 1 {
             brush.SetColor(&line);
             rt.FillRectangle(&rf(x0, r.top + h * 0.28, x0 + s.max(1.0), r.bottom - h * 0.28), brush);

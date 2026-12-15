@@ -259,9 +259,10 @@ unsafe extern "system" fn anim_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 
-/// `--liquid-bench <dir>`: the cost of the liquid glass while something animates (1) under the
-/// glass, (2) away from it, (3) nowhere. ~13 s near the bottom-left corner; only after 5 s
-/// without input, stops early on input. Report: frames, renders and CPU per phase.
+/// `--liquid-bench <dir>`: the cost of the liquid glass (a Dock-like plate and a desktop
+/// widget's glass) while something animates at 60 fps (1) under them, smooth motion, (2) the
+/// same in saver, (3) away from them, (4) nowhere. ~23 s near the bottom-left corner; only after
+/// 5 s without input, stops early on input. Report: frames, renders and CPU per phase.
 pub fn bench(dir: &std::path::Path) -> String {
     let _ = std::fs::create_dir_all(dir);
     let idle = unsafe { GetTickCount() }.wrapping_sub(last_input());
@@ -284,50 +285,75 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
     let wc2 = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(anim_proc), hInstance: hinst.into(), lpszClassName: ac, ..Default::default() };
     RegisterClassExW(&wc2);
     let bd = Backdrop::new()?;
-    let ok = crate::ui::liquid::start(&bd.compositor(), 30, false);
-    log.push_str(&format!("liquid: {ok}\n"));
+    crate::ui::liquid::set_motion(true);
+    let ok = crate::ui::liquid::start(&bd.compositor(), 60, false);
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    log.push_str(&format!("liquid: {ok}, {cores} logical cores, pid {}\n", std::process::id()));
     let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(mon, &mut mi);
-    let (bx, by) = (mi.rcMonitor.left + 80, mi.rcMonitor.bottom - 420);
+    let (bx, by) = (mi.rcMonitor.left + 80, mi.rcMonitor.bottom - 460);
     let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-    let anim = CreateWindowExW(ex, ac, w!("liquid bench anim"), WS_POPUP, bx, by, 420, 160, None, None, Some(hinst.into()), None)?;
+    // An animated gradient with a moving bar (60 fps), and over it a Dock-like plate and a
+    // desktop widget's glass (`new_under`: the widget path, throttled in saver).
+    let anim = CreateWindowExW(ex, ac, w!("liquid bench anim"), WS_POPUP, bx, by, 640, 260, None, None, Some(hinst.into()), None)?;
     let bg = CreateWindowExW(ex | backdrop::EX_STYLE, CLASS, w!("liquid bench glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
+    let wg = CreateWindowExW(ex | backdrop::EX_STYLE, CLASS, w!("liquid bench widget"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
     let mut host = GlassHost::new(Some(&bd), bg, true);
     host.set_look(Look::Dock);
+    let mut widget = GlassHost::new_under(Some(&bd), wg, true);
+    widget.set_look(Look::Dock);
     let _ = ShowWindow(anim, SW_SHOWNOACTIVATE);
     let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
-    host.place(bx + 40, by + 40, 340, 80, 24.0, true);
+    let _ = ShowWindow(wg, SW_SHOWNOACTIVATE);
+    host.place(bx + 30, by + 150, 340, 80, 24.0, true);
+    widget.place(bx + 420, by + 30, 170, 170, 22.0, true);
     let before = last_input();
-    let phase = |name: &str, ms: u64, log: &mut String| -> bool {
+    let epoch = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let phase = |name: &str, ms: u64, animate: bool, log: &mut String| -> bool {
         let _ = crate::ui::liquid::take_stats();
-        let c0 = cpu_ms();
+        let (c0, t0) = (cpu_ms(), epoch());
         let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         while std::time::Instant::now() < end {
-            if name != "3 still" {
+            if animate {
                 let _ = InvalidateRect(Some(anim), None, false);
             }
             pump(16);
         }
         let (f, r) = crate::ui::liquid::take_stats();
         let p = PAINTS.swap(0, std::sync::atomic::Ordering::Relaxed);
-        log.push_str(&format!("{name}: {ms} ms, {p} paints, {f} frames, {r} renders, cpu {:.0} ms\n", cpu_ms() - c0));
+        let cpu = cpu_ms() - c0;
+        let pct = cpu / ms as f64 * 100.0;
+        log.push_str(&format!(
+            "{name}: {ms} ms [{t0}..{}], {p} paints, {f} frames, {r} renders, cpu {cpu:.0} ms = {pct:.1} % of a core = {:.2} % of the machine\n",
+            epoch(),
+            pct / cores as f64
+        ));
         last_input() == before
     };
-    pump(300);
-    let mut ok = phase("1 under glass", 5000, log);
+    pump(400);
+    let mut ok = phase("1 smooth, animating under both glasses", 6000, true, log);
     if ok {
-        let _ = SetWindowPos(anim, None, bx + 900, by, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        ok = phase("2 away from glass", 5000, log);
+        crate::ui::liquid::set_motion(false);
+        pump(300);
+        ok = phase("2 saver, animating under both glasses", 6000, true, log);
+        crate::ui::liquid::set_motion(true);
     }
     if ok {
-        ok = phase("3 still", 3000, log);
+        let _ = SetWindowPos(anim, None, bx + 1000, by, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        pump(300);
+        ok = phase("3 smooth, animating away from the glass", 6000, true, log);
+    }
+    if ok {
+        ok = phase("4 smooth, still", 4000, false, log);
     }
     if !ok {
         log.push_str("input arrived: stopped\n");
     }
     let _ = DestroyWindow(anim);
     drop(host);
+    drop(widget);
     let _ = DestroyWindow(bg);
+    let _ = DestroyWindow(wg);
     Ok(())
 }

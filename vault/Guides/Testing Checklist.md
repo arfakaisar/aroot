@@ -45,7 +45,16 @@ URIs over simulated keys.
 - [ ] Spotlight (macOS 27 layout): dark field in light mode too, panel 14 DIP below it; the empty field lists the four
       categories (click / Return picks one, switch is instant); the inline top hit + its icon in the field, Tab takes it;
       Ctrl+1 grid: arrows in 2D, Return opens, the field jumps up and back in one frame; a contrast theme and Reduce
-      Motion. With an asker (local build): the "Ask …" row, Shift+Return, the card grows from a pill, Esc back.
+      Motion. Typing: only real matches below the field, no "Search the web" / "Search in File Explorer" rows; a
+      query without a match shows no panel at all, and with no asker Return shakes the field (never a browser;
+      Reduce Motion: no shake). With an asker (local build): no "Ask …" row; the hint reads " — Ask …" when
+      Return would ask (no match, text ending in "?", or a question word + 3 words such as "kenapa bintang
+      bersinar"), ↓ still reaches the results and ↑ from the first goes back to the Ask hint; Tab on the hint and
+      Shift+Return ask too; "kenapa bin" with a match still opens the match. The field collapses into a status pill
+      (spinner, "Working", words blur in, widens for a longer status), grows down into the card; a long answer
+      scrolls (wheel), Ctrl+C copies it, Esc grows it back into the field, typing a new question + Return asks
+      again; Reduce Motion snaps. A slow file search shows a spinner at the field's right end. Return on a
+      result: the field and panel grow a little as they fade. Idle with the pill up: Spotlight's CPU stays near 0.
 - [ ] Control Center: Bluetooth label / right-click opens the device list; connect + disconnect headphones;
       Sound output button switches the output; Focus, Hotspot, Screen Mirroring; Esc goes back, then closes.
 - [ ] App menus: Chrome/Opera, File Explorer (Go menu), Terminal, VS Code, Discord items reach the app;
@@ -215,6 +224,14 @@ URIs over simulated keys.
 - [x] `aroot --screenshot` of the live dock: no self-capture (icons not doubled) (2026-12-02)
 - [x] `--liquid-bench <dir>`: a still screen costs 0; animation away from the glass gives 4 frames/s (2026-12-02)
 - [ ] Wallpaper Engine animating behind the visible dock: DWM 3D and Aroot CPU over 10 s
+- [x] `--liquid-bench <dir>` (2026-12-13): animation under the Dock plate and a widget's glass → both render every
+  capture frame (~52/s), 0.20 % machine CPU; saver comparison 0.13 %; still → no renders of our own
+- [ ] Animated wallpaper (Wallpaper Engine) behind the widgets and the Dock: the refracted copy moves as smoothly as
+  the wallpaper beside it (60 Hz panel: 60; AOC 75 Hz: 60); a still wallpaper: Aroot at 0 % CPU
+- [ ] Click an app (widgets dim): every widget stays glass (wallpaper detail and the lensed rim visible through the
+  tint), the fade is glass throughout, no pop at its end; a window over half a widget: the other half stays live
+- [ ] Dock and widgets side by side over a dark and a light wallpaper: same rim (bright line top-left, weaker
+  bottom-right), same lens band at the edge, flat centre (`--desk-liquid`, `--liquid-render`)
 - [ ] A video playing under the dock; dragging a window under an open menu
 - [ ] Menus, Control Center, Spotlight and dialogs live, light + dark
 - [ ] Game mode: no capture session, no `d3d11` device, exclusion cleared (Process Explorer); back to normal after
@@ -495,6 +512,113 @@ the id validator, the backup text and the catalog (no value in two tweaks, hive 
 - [ ] `gamedvr` on, then a listed game: no change in game behaviour; Game Bar capture says it is off.
 - [ ] Login Items: switch a HKCU item off → Task Manager › Startup apps shows it Disabled; on again → Enabled.
 - [ ] Idle CPU stays 0% with the Performance pane closed (nothing polls).
+
+## Native title bars ([[Native Title Bars]], built and unit-tested, not yet run live)
+Unit tests (temp copies only) cover JSONC insert / replace / remove round trips (comments, trailing commas, CRLF,
+one-line files), `user.js` lines, `profiles.ini`, the backup text, and apply → restore with the value present and
+missing, a running app left saved, Firefox's `prefs.js` copy put back and a created `user.js` removed.
+- [ ] `aroot --app-titlebars list` on this PC: installed apps match, `(running)` while Terminal is open.
+- [ ] Appearance pane with Terminal open: its row says `Quit Terminal first`; switching does nothing. Quit, click
+      again → on; `settings.json` diff is one added line; next launch has the system title bar and Aroot's lights
+      + macOS title bar over it.
+- [ ] Switch off → `settings.json` byte-identical to before (`fc /b` against a copy), backup file gone.
+- [ ] VS Code / Firefox (where installed): same; Firefox restore also leaves `prefs.js` without the pref.
+- [ ] `scripts\uninstall.ps1` with one applied and the app open: warning, backup kept; closed: restored.
+- [ ] Idle CPU stays 0% with the Appearance pane open (nothing polls).
+
+## Desktop in companion mode, widgets on the main display (2026-12-13, built, rendered and unit-tested, not yet seen live)
+- [ ] Start with the old config.ini (`widget=clock,1,0,0`, `widget=calendar,1,1,0`, `widget=batteries,1,0,1,medium`):
+  the widgets come up on the main (primary) display in the same cells; config.ini now has `widgets_display=main`
+  and `widget=…,0,…` lines; restarting does not move them again.
+- [ ] Settings > Desktop & Dock > Show widgets on: All Displays → a widget can be dragged to the laptop panel;
+  Display N → all widgets on that display; unplug it → they are on the main display; Main Display → back.
+- [ ] Desktop icons (`desktop_icons=true`, Explorer's `HideIcons=1`): the Desktop + Public Desktop items show on
+  the main display under the widgets, over Windows' wallpaper (no visible tint or seam, last row included).
+- [ ] Click an icon / rubber-band / double-click opens / drag moves (desktop.txt) / right-click → Aroot's menu
+  (Rename, New Folder, Get Info, Move to Trash); rename field shows over the icon and takes typing.
+- [ ] Nothing covers apps: open, maximize, snap windows; the desktop stays under all of them and under the widgets;
+  starting Aroot does not take focus from the front app.
+- [ ] Win+D: icons and widgets over the raised desktop; Win+D again or clicking an app → back under the windows.
+- [ ] A fullscreen game / video: the desktop windows hide with the widgets (game mode) and come back after.
+- [ ] Settings > Show desktop icons off: no `arootDesktop` window (Spy++), right-click on the desktop is
+  Explorer's again; on again → icons back.
+- [ ] Idle CPU 0% with the desktop shown (nothing polls; only clicks, folder changes and Show Desktop redraw).
+## Traffic lights (ADR-024)
+- [ ] `aroot --traffic-test`: `%APPDATA%\aroot\shots\traffic-{native,selfdrawn}-{active,inactive,hover,dark,
+      inactive-dark}.png` (title bar strip) and `…-zoom.png` (the top-right corner ×4), plus
+      `traffic-synth-{100,125,150,200}-{round,round-hover,maximised}.png` (a hand-drawn Windows 11 corner with the
+      patch, every scale). Look at them: the patch can't be told from the title bar (no seam, no colour step; the
+      gradient bar continues through it), the window's 1 px border and its rounded corner still show around it,
+      nothing of Windows' buttons (white glyphs in the test windows) peeks out, the lights 12 pt from the right edge,
+      centred on the buttons' line, grey when inactive (dark grey on a dark bar), glyphs × − ⤢ on hover, square when
+      maximised. `traffic-test.txt` ends `ALL PASS` (seam ≤ 3 per channel, zoom light 12 pt in, buttons covered,
+      owned, own thread, never activated, an older tint put back, follows a move at once without hiding,
+      suspended hides all, the thread ends with its window). Our own off-screen windows only.
+      Translucent stand-in (grainy gradient title bar drifting in colour, acrylic backdrop set on it):
+      `traffic-glass-{a,b,c}.png` + `…-zoom.png`: the patch carries the grain and the colours on (row mean ≤ 3,
+      grain ≥ half the strip's), follows a change reported as capture dirty rect, ≤ 15 Hz in a burst with the last
+      change shown; only that plate is watched. With two monitors of different scale: `traffic-glass-dpi-{a,b,back}`
+      (off-screen spots nearest each monitor): shown, buttons covered, zoom light 12 pt in at each scale.
+      **Motion test on the real screen** (skip with `--no-screen`): our own self-drawn window (always on top, never
+      activated) is moved 16 px per composition across the boundary of two monitors of different scale and back,
+      three times, child plate and owned plate, with and without a move loop; each frame captured. Lines
+      `child set|drag`, `owned set|drag`: blink frames 0, colour flashes 0, frames with Windows' glyphs showing 0,
+      child light error max ≤ 2 px (measured 0.0), at rest ≤ 1.5 px. `traffic-motion.csv` (per frame),
+      `traffic-motion-{child,owned}-rest-*.png`, `…-{set,drag}-{worst,end}.png`. The self-drawn test window's plate
+      is a **child** (line `selfdrawn: the plate is a child of its window`), the native one's owned.
+- [ ] Terminal's tab row: with traffic lights on, its `settings.json` has `"useAcrylicInTabRow": false` (an opaque tab
+      row; the patch matches it exactly over a moving wallpaper); switch traffic lights off → the old value back
+      (or the key gone if it wasn't there); `apptitle-backup.json` holds `terminal-tabrow` only while on.
+- [ ] Live: Windows Terminal (acrylic) over an animated Wallpaper Engine wallpaper with Liquid Glass on: the patch
+      shows the same grain and colour as the title bar left of it and changes with the wallpaper (no block); with
+      glass off it catches up on activation / move end. CPU with Terminal in front and the wallpaper still: 0%.
+- [ ] Live (ask Arfa first): Notepad / regedit / a Control Panel applet (native caption) and Chrome / Edge /
+      Discord / VS Code / Terminal / Explorer / Settings (self-drawn): lights at the top right where Windows'
+      buttons were, the app's own title as it draws it; patch colour = the title bar's, active and inactive
+      (activate / deactivate: it follows within ~130 ms), light and dark, after switching Windows' theme / accent.
+      Hover anywhere over the lights shows the glyphs; × closes, − minimizes (genie), ⤢ zooms ↔ restores.
+      Drag or click on the patch beside the lights: the window moves / zooms / shows its system menu.
+- [ ] Drag a window by its title bar, resize it from every edge: the lights stay on it the whole time (no fade, no
+      Windows button showing, no colour flash; Terminal / Chrome / VS Code (child plates): glued to the window, no
+      trailing at all; native captions: at most one frame of trailing). Drag fast back and forth between the two
+      monitors: the lights end in place every time (`AROOT_DEBUG=1`: `traffic: … plate child` / `owned` per window;
+      a child that is covered turns `owned from now on`). Maximize ↔ restore, Win+arrow snap, snap layouts,
+      minimize ↔ restore: away only during the animation, then in place; maximised / snapped: square corner;
+      floating: rounded like the window (8 pt; 4 pt for "round small" windows).
+- [ ] A window over the corner of another: the covered window's patch stays under it (owned window, z right).
+      A window covering the spot left of another's buttons: that patch keeps its last colour.
+- [ ] Move a window to the other monitor (different dpi), by dragging and by Win+Shift+arrow, both ways (laptop
+      panel ↔ AOC), native and self-drawn (Terminal, Chrome): the lights never go away and Windows' buttons never
+      show, mid-drag included; re-sized, still 12 pt in, colour read again.
+- [ ] Click a menu of Aroot's menu bar while a window has lights: they turn grey; back to the app: coloured.
+- [ ] Mission Control, `--ui-hide`, a full-screen video (F11): no lights. A listed game: never any lights, nothing
+      sent to it (log); game mode hides them before anything else.
+- [ ] Settings > Appearance > Windows: switch "Show window buttons as traffic lights" off → gone at once (Windows'
+      own buttons back); on → back. `traffic_lights_selfdrawn=false` → self-drawn apps keep their own buttons.
+- [ ] After an older Aroot crashed with tinted captions: `aroot --restore-shell` (or a plate starting on that
+      window) puts the colours back.
+- [ ] Idle CPU stays 0% with lights shown (nothing polls; `AROOT_MSGSTATS=1` shows no traffic wakeups at rest).
+
+## macOS 27 reference pass, other surfaces (2026-12-13)
+- [ ] `aroot --notify` three times quickly: each banner springs in from the right edge, passes its place by about
+  an eighth of the way and settles in ≈ 400 ms with one small rebound; stacked 6.5 DIP apart. Reduce Motion: a fade.
+- [ ] Notification Center: pointer on a card shows a small × on its top-left corner; it clears that one
+  notification (a toast leaves Windows' center too); a click elsewhere on the card still opens it.
+- [ ] Battery menu: 318 DIP wide, nothing cut off (long "Plugged in, not charging" line, Power Mode segment).
+- [ ] Drag a desktop widget (Liquid Glass on): the wallpaper under its rim bends while it follows the pointer; the
+  other widgets under it show through (opacity 0.75) but don't bend. Liquid Glass off: DWM's glass, as before.
+
+## Desktop widgets as Liquid Glass (2026-12-13, built and rendered with `--desk-liquid`, not yet seen live)
+- [ ] Every style (Default / Dark / Clear / Tinted, small and medium) over a light, a dark and a photo wallpaper:
+  clear glass with the wallpaper bent at the rounded rim and a bevel light; content legible; Tinted takes the
+  wallpaper's hue; dimmed (an app in front) as before.
+- [ ] Still wallpaper, nothing moving: `AROOT_DEBUG=1` liquid stats 0 renders; idle CPU 0.000 s / 10 s.
+- [ ] Wallpaper Engine animating: widgets follow at ≤ 10 fps (liquid stats ≤ 50 renders / 5 s per widget), the
+  capture at its slow rate after 1.5 s; Aroot CPU stays near the dock's figure.
+- [ ] A maximised app over the widgets (dock hidden or on another monitor): liquid stats 0 frames (capture given
+  back); restore / move the window away → the widgets render at once (no stale or blank glass).
+- [ ] A video playing in a window over a widget: no widget renders while covered; partly covered: last picture kept.
+- [ ] Game mode / full screen: widgets hidden, renderer off; back after.
 
 ## Idle CPU hunts (tools)
 - `AROOT_MSGSTATS=1`: every 10 s the log lists the messages the UI thread woke for at rest (window class, message,

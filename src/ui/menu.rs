@@ -32,7 +32,7 @@ use crate::ui::widgets::fade::{self, Fade as Anim};
 use crate::ui::widgets::outside::OutsideWatch;
 
 /// Menu corner radius (DIP), shared by the glass and the blur.
-pub const MENU_RADIUS: f32 = 12.0;
+pub const MENU_RADIUS: f32 = crate::ui::radii::MENU;
 
 /// Posted to the menu window when the fallback watcher decides the menu must close.
 pub const WM_APP_MENU_WATCH: u32 = WM_APP + 32;
@@ -725,8 +725,8 @@ impl Popup {
                 let hot = self.hover == Some(i) && !self.blink_off;
                 if hot {
                     brush.SetColor(&pal.accent);
-                    // Concentric with the menu: 12 − 5 inset ≈ 6 (HIG corner concentricity).
-                    rt.FillRoundedRectangle(&rr(mx + pad, t, mx + self.mw - pad, bt, 6.0 * s), &brush);
+                    // Concentric with the menu (HIG corner concentricity).
+                    rt.FillRoundedRectangle(&rr(mx + pad, t, mx + self.mw - pad, bt, crate::ui::radii::MENU_ITEM * s), &brush);
                 }
                 // HIG label hierarchy: selected = white on the accent, disabled = tertiary.
                 let usable = it.enabled || base.has_sub();

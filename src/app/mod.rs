@@ -73,6 +73,7 @@ mod settings_glue;
 mod shell_glue;
 mod smart_dock;
 mod switcher_glue;
+mod traffic_glue;
 mod tray_glue;
 mod unibody;
 mod view;
@@ -86,7 +87,7 @@ use commands::global_command;
 use drop::{DockDrop, OpenWith};
 use flyouts::visible_flyout_candidates;
 use game_mode::covers_monitor;
-use hooks::{addr_cb, loc_event, moving, net_cb, netif_cb, route_cb, win_event, CTRL_HWND, FILL_PENDING, GAME, LOC_PENDING, MIN_EVENT_TICK, MOVING, RESCAN_PENDING};
+use hooks::{addr_cb, loc_event, moving, net_cb, netif_cb, route_cb, win_event, CTRL_HWND, FILL_PENDING, GAME, LOC_PENDING, MIN_EVENT_TICK, MOVING, PLATES_PENDING, RESCAN_PENDING};
 #[cfg(aroot_dev)]
 use menus::{app_menu, window_menu};
 
@@ -125,6 +126,9 @@ const WM_APP_FULLSCREEN: u32 = WM_APP + 150;
 const WM_APP_FLYOUT: u32 = WM_APP + 5;
 /// The foreground window moved/resized (coalesced: at most one in the queue).
 const WM_APP_LOCATION: u32 = WM_APP + 6;
+/// Traffic light plates (ADR-024): a top-level window was shown / hidden, or a plate's window
+/// went (coalesced): the plates are synced a moment later.
+const WM_APP_PLATES: u32 = WM_APP + 153;
 /// wParam 1 = minimize started, 0 = restored; lParam = window.
 const WM_APP_MINIMIZE: u32 = WM_APP + 7;
 /// A window was dropped after a move/resize drag (lParam = window).
@@ -148,6 +152,8 @@ pub const WM_APP_SHOT: u32 = WM_APP + 14;
 const WM_APP_PANEL_ASYNC: u32 = crate::system::controls::WM_APP_PANEL_ASYNC;
 /// The status panel couldn't be activated: watch for outside clicks / focus changes while open.
 const TIMER_PANEL_WATCH: usize = 40;
+/// Traffic light plates: sync once a burst of window events settled (one shot).
+const TIMER_PLATES: usize = 41;
 
 const TIMER_RESCAN: usize = 2;
 const TIMER_RESCAN_LATE: usize = 3;
@@ -535,6 +541,12 @@ unsafe fn create(ex: WINDOW_EX_STYLE, owner: Option<HWND>, role: isize, activata
     Ok(hwnd)
 }
 
+/// Where the menu bar and the Dock live: the primary, or the free display while a game fills
+/// the primary (ADR-026).
+fn home_monitor() -> (RECT, f32) {
+    game_mode::stage_home().filter(|h| dock_visit::monitor_exists(h.0)).unwrap_or_else(primary_monitor)
+}
+
 fn primary_monitor() -> (RECT, f32) {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -557,10 +569,13 @@ fn want_dark(cfg: &Config) -> bool {
 impl App {
     unsafe fn new() -> Result<App> {
         let cfg = Config::load();
+        // A frame-rate trace session left by a crash (ADR-026): stopped (nothing without one).
+        crate::system::perf::etw::stop_stale();
         if cfg.eco_mode {
             shell::enable_eco_mode();
         }
         register_class();
+        crate::ui::gfx::set_font(cfg.font_inter);
         let gfx = Gfx::new()?;
         let (mon, scale) = primary_monitor();
         crate::ui::appearance::set_motion_override(cfg.reduce_motion);
@@ -568,6 +583,9 @@ impl App {
         shell::set_menu_theme(pal.dark);
         crate::features::capture::set_dark(pal.dark);
         backdrop::set_tint(cfg.glass_tint);
+        crate::ui::apptile::set_style(cfg.icon_style);
+        crate::ui::apptile::set_uniform(cfg.squircle_icons);
+        crate::ui::appearance::set_highlight(cfg.highlight);
 
         // Composition blur (antialiased rounded corners). On failure -> DWM accent fallback.
         let bd = match Backdrop::new() {
@@ -577,10 +595,8 @@ impl App {
                 None
             }
         };
-        // Liquid Glass: live refraction of what is behind the glass (before any host attaches).
-        if let (Some(b), true) = (&bd, cfg.liquid_glass) {
-            crate::ui::liquid::start(&b.compositor(), cfg.liquid_fps, false);
-        }
+        // Liquid Glass (screen capture + GPU) starts only after the first game-mode evaluation,
+        // below: never while a game runs (safety rule 5). The hosts start on DWM glass.
         let glass_ex = if bd.is_some() { backdrop::EX_STYLE } else { WINDOW_EX_STYLE(0) };
         let glass = |role: isize| -> Result<GlassHost> {
             let h = create(glass_ex, None, role, false)?;
@@ -591,6 +607,7 @@ impl App {
         dock_host.set_look(backdrop::Look::Dock);
         let dock_fg = create(WS_EX_LAYERED, Some(dock_host.hwnd), ROLE_DOCK_FG, false)?;
         CTRL_HWND.store(dock_fg.0 as isize, Ordering::Relaxed);
+        crate::ui::traffic_plate::set_notify(dock_fg, WM_APP_PLATES);
         let _ = SetWindowTextW(dock_fg, CTRL_TITLE);
         let mut dock = Dock::new(&gfx, dock_host, dock_fg)?;
         dock.squircle = cfg.squircle_icons;
@@ -747,7 +764,9 @@ impl App {
         app.sync_tray_host();
         // Registering the AppBars can make Explorer show its taskbars again (two monitors).
         app.one_shot(TIMER_RESCAN_LATE, 1500);
-        app.dock.lens.set_enabled(app.lens_wanted());
+        // (Not baked first when Liquid Glass is about to take over the edge.)
+        let liquid_soon = app.cfg.liquid_glass && app._backdrop.is_some();
+        app.dock.lens.set_enabled(!liquid_soon && app.lens_wanted());
         app.sync_folders();
         app.layout_all();
         app.update_wallpaper_tone();
@@ -779,6 +798,7 @@ impl App {
 
         if let Some(bar) = &mut app.bar {
             bar.show_percent = app.cfg.battery_percent;
+            bar.tray_mono = app.cfg.tray_monochrome;
             bar.update_battery();
             for guid in [&GUID_BATTERY_PERCENTAGE_REMAINING, &GUID_ACDC_POWER_SOURCE] {
                 if let Ok(h) = RegisterPowerSettingNotification(HANDLE(bar.fg.0), guid, DEVICE_NOTIFY_WINDOW_HANDLE) {
@@ -798,11 +818,21 @@ impl App {
             let _ = NotifyUnicastIpAddressChange(af, Some(addr_cb), None, false, &mut hs[2]);
             app.sys.netif_handles = hs.into_iter().filter(|h| !h.is_invalid()).collect();
             app.update_link();
+            // The Focus item: shown while a Windows Focus session is on.
+            crate::system::devices::focus_watch_bar(true);
         }
 
         app.arm_clock();
         app.register_hotkeys(true);
         app.on_foreground();
+        // Liquid Glass now that game mode is decided: with a game in front or on another display
+        // it waits (`pend.liquid`) until the game is gone; else the hosts move onto it.
+        if liquid_soon {
+            app.start_liquid();
+            if crate::ui::liquid::active() && app.recover_glass() {
+                app.retarget_location_hook();
+            }
+        }
         // Windows flyouts that were already open before aroot started.
         for h in visible_flyout_candidates() {
             app.check_flyout_hwnd(h);
@@ -862,6 +892,13 @@ impl App {
             return;
         }
         self.cleaned_up = true;
+        crate::ui::traffic_plate::destroy_all();
+        // The game stats panel and its frame-rate trace session (ADR-026): stopped now, not
+        // left running with the process gone.
+        if crate::ui::perf::is_shown() {
+            crate::ui::perf::hide();
+            crate::system::perf::etw::stop_stale();
+        }
         // Quit, log-off, restart: the last changes reach config.ini.
         self.flush_cfg();
         self.pending_setting = None;
@@ -1050,7 +1087,9 @@ pub fn run() {
         let mut next = Instant::now();
         'outer: loop {
             if ANIM.with(|a| a.get()) {
-                crate::ui::motion::high_qos(true);
+                // Not while a game runs (the Dock visiting another display, ADR-025): no HighQoS,
+                // no compositor clock boost.
+                crate::ui::motion::high_qos(!game_mode());
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
                         break 'outer;

@@ -7,15 +7,21 @@
 //! a spring:
 //!  - Empty field: the panel lists the four categories with their shortcuts (Ctrl+1…4 =
 //!    Applications / Files / Actions / Clipboard, a chip in the field); a click picks one.
-//!  - Typing: results grouped under small headers; the selected hit completes inline in the
-//!    field (" — Title" in the secondary colour, its icon at the field's right end); Tab
-//!    accepts it.
+//!  - Typing: only real matches, grouped under small headers, in the panel; no match = no
+//!    panel (no "search the web" filler). The selected hit completes inline in the field
+//!    (" — Title" in the secondary colour, its icon at the field's right end); Tab accepts it.
 //!  - Applications (Ctrl+1): an icon grid, 7 per row, arrows move in 2D; the field moves up to
 //!    24%. Category switches are instant (no glide, no fade).
 //!  - Ctrl+K (or → at the end of the text, or a right-click) shows the selected result's
 //!    actions with their shortcuts; the shortcuts also work straight from the results.
-//!  - With an asker registered by an extension (`features::ext::Asker`), one more row "Ask …"
-//!    ends the results, and its answers show in a card that grows below the field.
+//!  - With an asker registered by an extension (`features::ext::Asker`), Return asks it when
+//!    nothing matched or the text reads as a question (ends with "?", or starts with a question
+//!    word); the inline hint then reads " — Ask <label>". Shift+Return always asks; Tab accepts
+//!    the Ask hint. The field collapses into a compact status pill (spinner, status words that
+//!    blur in, widening for longer text), which grows down into the answer card once there is an
+//!    answer. Without an asker, Return with nothing to open shakes the field (no browser).
+//!  - Long-running actions use the same pill: `status(text)` / `status_done()` (any thread);
+//!    a file search that is still running shows a spinner at the field's right end.
 //!  - The selection glides between rows; new rows fade in; nothing moves while idle.
 //!
 //! Windows, like the menus: two glass hosts (`GlassHost`, DWM blur: the field and the panel)
@@ -76,7 +82,7 @@ const FIELD_W: f32 = 480.0;
 const FIELD_H: f32 = 80.0;
 /// Field to panel.
 const GAP: f32 = 14.0;
-const PANEL_R: f32 = 20.0;
+const PANEL_R: f32 = crate::ui::radii::SPOTLIGHT_PANEL;
 /// Result rows (62 pt at the reference field), the empty field's category rows, action rows.
 const ROW_H: f32 = 56.0;
 const CAT_H: f32 = 44.0;
@@ -103,11 +109,24 @@ const MAX_ROWS: f32 = 7.5;
 const TOP_SHARE: f32 = 0.30;
 const TOP_SHARE_GRID: f32 = 0.24;
 const SHADOW: f32 = 32.0;
-/// Answer card: a pill (share of the field width x height) while it waits, then up to the
-/// field width and this height.
-const CARD_PILL: (f32, f32) = (0.5, 44.0);
-const CARD_MAX_H: f32 = 440.0;
+/// Status pill: share of the field's width (at least) and height (macOS 27: 0.27 x 0.66).
+const PILL_W: f32 = 0.27;
+const PILL_H: f32 = 0.66;
+/// Answer card (macOS 27: a portrait card ≈0.72× the field's width, × at its top left, expand
+/// at its top right, a scroll bar and a reply field at the bottom): share of the field width
+/// (expanded: the whole width), height limits, the top bar, the buttons, the reply field.
+const CARD_W: f32 = 0.72;
+const CARD_MIN_H: f32 = 200.0;
+const CARD_MAX_H: f32 = 520.0;
 const CARD_PAD: f32 = 20.0;
+const CARD_TOP: f32 = 46.0;
+const CARD_BTN: f32 = 26.0;
+const REPLY_H: f32 = 36.0;
+const REPLY_PAD: f32 = 10.0;
+/// The answer's lines fade in one after another once the card has its size (macOS 27: about a
+/// line per frame at 30 fps, each sharp after ≈100 ms).
+const LINE_STAGGER: f32 = 0.035;
+const LINE_FADE: f32 = 0.12;
 
 // Motion (s).
 const FADE_IN: f32 = 0.09;
@@ -117,14 +136,43 @@ const SPRING_W: f32 = 26.0;
 /// Answer card: width at 95% after ~0.17 s, height after ~0.27 s (all in ~0.33 s, no overshoot).
 const CARD_SPRING_W: f32 = 28.0;
 const CARD_SPRING_H: f32 = 18.0;
+/// Field -> pill collapse (and back): critically damped, settled in ~0.2 s.
+const COLLAPSE_W: f32 = 28.0;
+/// The pill widens for a longer status: ease-out.
+const WIDEN: f32 = 0.17;
+/// Collapse timeline: the field text blurs out, a dot, the spinner, then the status blurs in.
+const PILL_TEXT_OUT: f32 = 0.067;
+const PILL_SPIN_AT: f32 = 0.167;
+const PILL_WORDS_AT: f32 = 0.20;
+/// Spinner: 8 dots, one step per frame of this length (the only motion while a pill waits,
+/// so the frame timer slows to it).
+const SPIN_STEP_MS: u32 = 83;
+/// A file search still running after this long shows the field spinner.
+const SEARCH_SPIN_AFTER: f32 = 0.25;
+/// Launch: the field and panel grow 3% while they fade (macOS: ~133 ms).
+const LAUNCH_OUT: f32 = 0.133;
+const LAUNCH_GROW: f32 = 0.03;
 /// Status text swap: the old words blur out, the new ones blur in a little later.
 const SWAP_OUT: f32 = 0.10;
 const SWAP_IN: f32 = 0.20;
 const SWAP_DELAY: f32 = 0.06;
+/// Status words blur in one at a time (macOS 27: ≈130–170 ms apart), the whole line in at most
+/// `WORDS_MAX` + `SWAP_IN`.
+const WORD_STAGGER: f32 = 0.15;
+const WORDS_MAX: f32 = 0.45;
+/// The empty field's category plate comes late (macOS 27: nothing under the field for the
+/// first ≈0.4–0.8 s), then fades in (≈67 ms).
+const PLATE_DELAY_MS: u32 = 600;
+const PLATE_FADE: f32 = 0.067;
 const GLIDE: f32 = 0.11;
 const ROW_FADE: f32 = 0.14;
 const ROW_STAGGER: f32 = 0.012;
 const SLIDE: f32 = 0.16;
+/// The field's "nothing to do" shake (Return with no match and no asker), like a refused
+/// password field: seconds, sideways amplitude (DIP), back-and-forth cycles, fading out.
+const SHAKE: f32 = 0.36;
+const SHAKE_DX: f32 = 9.0;
+const SHAKE_CYCLES: f32 = 3.0;
 
 const WM_SPOT_RESULTS: u32 = WM_APP + 60;
 const WM_SPOT_ICONS: u32 = WM_APP + 61;
@@ -132,8 +180,12 @@ const WM_SPOT_LAUNCH: u32 = WM_APP + 62;
 const WM_SPOT_HIDE: u32 = WM_APP + 64;
 const WM_SPOT_SYNC: u32 = WM_APP + 65;
 const WM_SPOT_ANSWER: u32 = WM_APP + 66;
+const WM_SPOT_STATUS: u32 = WM_APP + 67;
+/// Put `Spot::pending_edit` into the EDIT (outside the state borrow).
+const WM_SPOT_EDIT: u32 = WM_APP + 68;
 const TIMER_ANIM: usize = 1;
 const TIMER_CARET: usize = 2;
+const TIMER_PLATE: usize = 3;
 
 use crate::ui::widgets::text_field::{self as tf, EM_LIMITTEXT, EM_REPLACESEL, EM_SETSEL, EN_CHANGE};
 
@@ -196,9 +248,23 @@ struct Row {
     more: OnceCell<bool>,
 }
 
-/// The answer card (`features::ext::Asker`): status line, body, and its size on two springs.
+/// The status pill and answer card (`features::ext::Asker`, or `status()`): status line, body,
+/// and its size (springs, or an ease-out widen).
 struct Card {
     id: u64,
+    /// Since the field collapsed into it (the dot -> spinner -> words timeline).
+    born: Instant,
+    /// A follow-up asked from the reply field: it shrank from the card, not from the field
+    /// (no field text to blur out).
+    from_card: bool,
+    /// The expand button: the field's whole width and the room down to the Dock.
+    expanded: bool,
+    /// When each line of the body started fading in (the lines come one after another).
+    lines: RefCell<Vec<Instant>>,
+    /// Shrinking back into the field (`status_done`): gone once it gets there.
+    closing: bool,
+    /// The running size change is a widen (ease-out over `WIDEN`), not the springs.
+    widen: bool,
     query: String,
     status: String,
     /// The status it replaced, blurring out since then.
@@ -236,6 +302,8 @@ struct View {
     f_cell: IDWriteTextFormat,
     f_body: IDWriteTextFormat,
     f_status: IDWriteTextFormat,
+    /// The answer card's reply field (one line).
+    f_reply: IDWriteTextFormat,
     /// Field text and selection (UTF-16 indices; `caret` is the moving end).
     text: String,
     sel: (u32, u32),
@@ -251,6 +319,17 @@ struct View {
     grid: bool,
     /// The asker's label (read when Spotlight opens): the "Ask …" row and the placeholder.
     ask_label: Option<String>,
+    /// The field's sideways offset while it shakes (Return with nothing to open or ask).
+    shake_dx: f32,
+    /// The answer card's reply field holds the EDIT (Some = its text): typing goes there and
+    /// Return asks it as a new question.
+    reply: Option<String>,
+    /// The card button under the pointer (1 = close, 2 = expand, 3 = send).
+    card_hot: u8,
+    /// The empty field's category plate fading in since then (it comes late after opening).
+    plate_t0: Option<Instant>,
+    /// The plate is waiting for `TIMER_PLATE` (nothing under the field yet).
+    plate_wait: bool,
     rows: Vec<Row>,
     content_h: f32,
     scroll: f32,
@@ -267,6 +346,8 @@ struct View {
     /// Icons by `icon_key` (source and pixel size: rows and grid cells differ).
     bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
     card: Option<Card>,
+    /// Results arrived without the file index part yet, since then (the field spinner).
+    searching: Option<Instant>,
     /// Content width in pixels (the wider of field and panel); panel height (animates; 0 =
     /// no panel).
     w: f32,
@@ -281,6 +362,8 @@ enum Fade {
     None,
     In(Instant),
     Out(Instant),
+    /// Out after a launch: grows a little instead of shrinking.
+    Launch(Instant),
 }
 
 struct Spot {
@@ -328,6 +411,13 @@ struct Spot {
     snap_gen: u64,
     /// Last ask request id.
     ask_seq: u64,
+    /// The field shakes since then (Return found nothing to open and no asker).
+    shake: Option<Instant>,
+    /// TIMER_ANIM's interval (ms): fast while things move, slow while only a spinner turns.
+    anim_ms: u32,
+    /// Text for the EDIT, set by `WM_SPOT_EDIT` outside the state borrow (entering or leaving
+    /// the reply field); syncs wait until it is in.
+    pending_edit: Option<String>,
 }
 
 thread_local! {
@@ -342,6 +432,10 @@ thread_local! {
 /// for the UI thread.
 static FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ANSWER: std::sync::Mutex<Option<SpotlightAnswer>> = std::sync::Mutex::new(None);
+/// The latest `status()` / `status_done()` call waiting for the UI thread (None inside = done).
+static STATUS: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+/// The card id of a `status()` pill (asker requests count up from 1).
+const STATUS_ID: u64 = u64::MAX;
 
 pub fn is_open() -> bool {
     with(|sp| sp.open).unwrap_or(false)
@@ -368,6 +462,34 @@ pub fn post_answer(a: SpotlightAnswer) {
     if fg != 0 {
         unsafe {
             let _ = PostMessageW(Some(HWND(fg as *mut _)), WM_SPOT_ANSWER, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// A long-running action's status (any thread; ignored while Spotlight is closed): the field
+/// collapses into a compact pill with a spinner and `text`; a newer text blurs in and the pill
+/// widens. Used by the local extension's assistant hook and anything else that keeps Spotlight
+/// waiting.
+#[allow(dead_code)] // driven by machine-local extensions (`features::ext`)
+pub fn status(text: &str) {
+    post_status(Some(text.to_string()));
+}
+
+/// The action behind `status()` finished: the pill grows back into the field.
+#[allow(dead_code)] // driven by machine-local extensions (`features::ext`)
+pub fn status_done() {
+    post_status(None);
+}
+
+#[allow(dead_code)]
+fn post_status(v: Option<String>) {
+    if let Ok(mut g) = STATUS.lock() {
+        *g = Some(v);
+    }
+    let fg = FG.load(std::sync::atomic::Ordering::Relaxed);
+    if fg != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(fg as *mut _)), WM_SPOT_STATUS, WPARAM(0), LPARAM(0));
         }
     }
 }

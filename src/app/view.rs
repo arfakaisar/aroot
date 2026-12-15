@@ -44,6 +44,8 @@ impl App {
             || crate::ui::dialog::owns(h)
             || crate::ui::notify::owns(h)
             || crate::ui::desktop::owns(h)
+            || crate::ui::traffic_plate::owns(h)
+            || crate::ui::perf::owns(h)
     }
 
     pub(super) fn register_appbars(&self) {
@@ -76,7 +78,8 @@ impl App {
 
     /// Monitor, scale, dock and bar geometry, AppBar positions (no unibody pass).
     pub(super) fn layout(&mut self) {
-        let (mon, scale) = primary_monitor();
+        // A game filling the primary: the free display (ADR-026).
+        let (mon, scale) = home_monitor();
         let moved = mon != self.mon || scale != self.scale;
         self.mon = mon;
         self.scale = scale;
@@ -136,7 +139,8 @@ impl App {
         if show && self.ui_hidden {
             return;
         }
-        crate::ui::desk::show(show);
+        // (The desktop widgets rest while a game runs on another display, ADR-026.)
+        crate::ui::desk::show(show && !self.staged());
         crate::ui::desktop::show(show);
         self.show_edges(show);
         for h in self.shell_windows() {
@@ -182,7 +186,8 @@ impl App {
 
     // Nothing renders in game mode: leaving it redraws everything (set_game_mode).
     pub(super) fn render_dock(&mut self) {
-        if self.game_mode {
+        // (The Dock visiting a free display during a game draws: ADR-025.)
+        if self.game_mode && !self.guest_dock() {
             return;
         }
         self.dock.render(&self.gfx, &self.pal);
@@ -216,7 +221,7 @@ impl App {
     }
 
     pub(super) fn start_anim(&mut self) {
-        if !self.game_mode && !ANIM.with(|a| a.get()) {
+        if (!self.game_mode || self.guest_dock()) && !ANIM.with(|a| a.get()) {
             self.dock.reset_clock();
             ANIM.with(|a| a.set(true));
         }
@@ -224,7 +229,7 @@ impl App {
 
     /// One animation frame. false = animation finished.
     pub(super) fn frame(&mut self) -> bool {
-        if self.game_mode {
+        if self.game_mode && !self.guest_dock() {
             return false;
         }
         // A Settings slider drag: its latest value, once per frame (not per mouse move).
@@ -293,18 +298,19 @@ impl App {
     /// display or device reset, game mode). `liquid::start` keeps its parameters for that
     /// (`start_liquid` sets new ones).
     pub(super) fn restart_liquid(&mut self) {
-        if self.cfg.liquid_glass && !self.game_mode {
+        // (No capture while a game runs on another display either, ADR-026.)
+        if self.cfg.liquid_glass && !self.game_mode && !self.staged() {
             crate::ui::liquid::restart();
         } else {
             crate::ui::liquid::shutdown();
         }
     }
 
-    /// Reload Aroot changed `liquid_glass` / `liquid_fps`: a new renderer with them (or none).
+    /// Reload Aroot changed `liquid_glass` / `glass_fps`: a new renderer with them (or none).
     /// In game mode nothing starts (no GPU): leaving it does this.
     pub(super) fn start_liquid(&mut self) {
         crate::ui::liquid::shutdown();
-        if self.game_mode {
+        if self.game_mode || self.staged() {
             self.pend.liquid = true;
             return;
         }
@@ -337,6 +343,7 @@ impl App {
         crate::ui::dialog::recover(bd);
         crate::ui::desk::recover(bd);
         crate::ui::notify::recover(bd);
+        crate::ui::perf::recover(bd);
         self.genie.recover_glass(bd);
         let on = self.lens_wanted();
         self.dock.lens.set_enabled(on)
@@ -374,6 +381,9 @@ impl App {
         // File icons may differ between light and dark.
         self.stack.icons.clear();
         backdrop::set_tint(self.cfg.glass_tint);
+        crate::ui::apptile::set_style(self.cfg.icon_style);
+        crate::ui::apptile::set_uniform(self.cfg.squircle_icons);
+        crate::ui::appearance::set_highlight(self.cfg.highlight);
         shell::set_menu_theme(self.pal.dark);
         crate::features::capture::set_dark(self.pal.dark);
         // Glass fallbacks (accent tint / solid fill when transparency is off) follow the theme.
@@ -390,6 +400,7 @@ impl App {
         crate::ui::dialog::set_palette(&self.pal);
         crate::ui::desk::set_palette(&self.pal);
         crate::ui::desktop::set_palette(&self.pal);
+        crate::ui::perf::set_palette(&self.pal);
         self.notify_palette();
         let on = self.lens_wanted();
         self.dock.lens.set_enabled(on)
@@ -403,6 +414,7 @@ impl App {
             return;
         }
         self.ui_hidden = true;
+        crate::ui::traffic_plate::suspend_all();
         self.close_menu(false);
         self.close_panel(false);
         self.fold_tray(true);

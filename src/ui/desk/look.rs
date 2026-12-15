@@ -10,17 +10,25 @@ use crate::config::WidgetStyle;
 use crate::ui::backdrop::{self, Look as GlassLook};
 use crate::ui::gfx::{col, with_a, Palette};
 
-/// The plate under full colour (Default; Dark everywhere): nearly solid, macOS widgets are
-/// opaque while the desktop is in front.
+/// The plate under full colour (Default, Dark) lies over clear Liquid Glass (macOS 27: the
+/// wallpaper shows through, the rim bends it): this little of it where the content reads anyway,
+/// up to `PLATE_A` where the wallpaper fights the content (`legible`).
+const PLATE_MIN: f32 = 0.0;
 const PLATE_A: f32 = 0.62;
-/// The wallpaper-coloured plate (Tinted, dimmed). Strong, as in macOS 27; the clear glass under
-/// it shows through a little.
-const TINT_A: f32 = 0.85;
+/// Primary text over the plate and glass at least this (WCAG AA, HIG: legibility).
+const LEGIBLE: f32 = 4.5;
+/// The wallpaper-coloured plate (Tinted; dimmed with transparency off) is a tint on the glass,
+/// not a cover (the wallpaper's detail and the lensed edge show through): at least `TINT_MIN`,
+/// more only where white content needs it, at most `TINT_MAX`.
+const TINT_MIN: f32 = 0.42;
+const TINT_MAX: f32 = 0.88;
 /// The wallpaper-coloured plate is at most this light (relative luminance): white content on it
 /// stays at 4.5:1 or more (WCAG AA, HIG: legibility).
 const TINT_LUM_MAX: f32 = 0.14;
 /// Clear: the most the see-through veil covers (a white wallpaper); a dark wallpaper needs none.
 const VEIL_MAX: f32 = 0.6;
+/// Dimmed: the most the veil covers (light glass over a white wallpaper).
+const DIM_VEIL_MAX: f32 = 0.75;
 /// Clear: what lies behind white content is at most this light (4.5:1 against white, also a
 /// step back when dimmed).
 const CLEAR_LUM_MAX: f32 = 0.145;
@@ -161,16 +169,17 @@ impl Glass {
     }
 }
 
-/// The glass for a style, full colour or `dimmed`. Its window switches only when a fade ends
-/// at the dimmed look or starts from it (its strong plate covers the change).
-pub(super) fn glass(pal: &Palette, style: WidgetStyle, dimmed: bool) -> Glass {
+/// The glass for a style. The same in full colour, dimmed, dragged and every frame of the fade
+/// between them (macOS 27: an unfocused widget is still glass, only its tint and content
+/// change), so the window never switches glass while a fade runs.
+pub(super) fn glass(pal: &Palette, style: WidgetStyle) -> Glass {
     if pal.hc || pal.opaque.is_some() {
         return Glass { clear: false, dark: pal.dark };
     }
-    match (style, dimmed) {
-        (_, true) | (WidgetStyle::Clear | WidgetStyle::Tinted, _) => Glass { clear: true, dark: true },
-        (WidgetStyle::Dark, false) => Glass { clear: false, dark: true },
-        (WidgetStyle::Default, false) => Glass { clear: false, dark: pal.dark },
+    // Every style is clear Liquid Glass (macOS 27): the plate over it makes the difference.
+    match style {
+        WidgetStyle::Clear | WidgetStyle::Tinted | WidgetStyle::Dark => Glass { clear: true, dark: true },
+        WidgetStyle::Default => Glass { clear: true, dark: pal.dark },
     }
 }
 
@@ -189,7 +198,6 @@ pub(super) fn lum(c: Rgb) -> f32 {
 }
 
 /// WCAG contrast ratio of two luminances.
-#[cfg_attr(not(any(test, aroot_dev)), allow(dead_code))] // legibility checks
 pub(super) fn contrast(a: f32, b: f32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -247,12 +255,79 @@ fn lightness_for(h: f32, s: f32, target: f32) -> f32 {
     (lo + hi) / 2.0
 }
 
-/// What the clear dark glass shows over `wall` (DWM's colour matrix and fill, as the
-/// off-screen simulation draws it).
+/// What the clear dark glass shows over `wall` (the colour matrix and fill Liquid Glass and
+/// DWM's glass apply, as the off-screen simulation draws it).
 fn clear_glass(wall: Rgb) -> Rgb {
-    let fx = backdrop::face(GlassLook::Dock, true);
+    glass_over(Glass { clear: true, dark: true }, wall)
+}
+
+/// The wallpaper-tinted plate over glass `g` in front of `wall`: the least alpha in
+/// `TINT_MIN..=TINT_MAX` whose plate (solved so the average lands on `target`) keeps `text`
+/// at `LEGIBLE`. A dark wallpaper keeps the most of its detail; a bright one gets more tint.
+fn tint_plate(target: Rgb, text: D2D1_COLOR_F, g: Glass, wall: Rgb) -> D2D1_COLOR_F {
+    let under = glass_over(g, wall);
+    let at = |a: f32| plate_for(target, under, a);
+    // A plate that would need a colour past black or white can't reach the target (its hue
+    // would shift): more tint instead.
+    let reach = |a: f32| (0..3).all(|i| (-0.002..=1.002).contains(&((target[i] - under[i] * (1.0 - a)) / a)));
+    let reads = |a: f32| {
+        if !reach(a) {
+            return false;
+        }
+        let p = at(a);
+        let bg = over(rgb(p), p.a, under);
+        contrast(lum(over(rgb(text), text.a, bg)), lum(bg)) >= LEGIBLE
+    };
+    if reads(TINT_MIN) {
+        return at(TINT_MIN);
+    }
+    if !reads(TINT_MAX) {
+        return at(TINT_MAX);
+    }
+    let (mut lo, mut hi) = (TINT_MIN, TINT_MAX);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if reads(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    at(hi)
+}
+
+/// What glass `g` shows over `wall`.
+fn glass_over(g: Glass, wall: Rgb) -> Rgb {
+    let fx = backdrop::face(g.look(), g.dark);
     let face = backdrop::apply_matrix(&fx.face, color(wall, 1.0));
     over(rgb(fx.fill), fx.fill.a, rgb(face))
+}
+
+/// The least plate `plate` (at `PLATE_MIN`..`PLATE_A`) over glass `g` in front of `wall` on
+/// which `text` reads at `LEGIBLE`: the glass stays as clear as the wallpaper allows.
+fn legible(plate: Rgb, text: D2D1_COLOR_F, g: Glass, wall: Rgb) -> D2D1_COLOR_F {
+    let under = glass_over(g, wall);
+    let reads = |a: f32| {
+        let bg = over(plate, a, under);
+        contrast(lum(over(rgb(text), text.a, bg)), lum(bg)) >= LEGIBLE
+    };
+    let a = if reads(PLATE_MIN) {
+        PLATE_MIN
+    } else if !reads(PLATE_A) {
+        PLATE_A
+    } else {
+        let (mut lo, mut hi) = (PLATE_MIN, PLATE_A);
+        for _ in 0..16 {
+            let mid = (lo + hi) / 2.0;
+            if reads(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    };
+    color(plate, a)
 }
 
 /// The wallpaper's hue and how colourful it is (chroma, not HSL saturation: a nearly white
@@ -280,16 +355,26 @@ fn plate_for(target: Rgb, under: Rgb, a: f32) -> D2D1_COLOR_F {
 /// Clear: the veil that keeps white content legible over `wall` (a deep shade of the
 /// wallpaper's own hue, so the glass keeps its colour), and how much of it (none over a dark one).
 pub(super) fn veil(wall: Rgb) -> D2D1_COLOR_F {
+    veil_over(wall, clear_glass(wall), VEIL_MAX)
+}
+
+/// `veil` over what glass `g` shows in front of `wall` (the dimmed look of every style: the
+/// style's own glass stays, only as much shade as white content needs lies on it; light glass
+/// over a white wallpaper needs more than Clear's dark glass: up to `DIM_VEIL_MAX`).
+fn veil_on(wall: Rgb, g: Glass) -> D2D1_COLOR_F {
+    veil_over(wall, glass_over(g, wall), DIM_VEIL_MAX)
+}
+
+fn veil_over(wall: Rgb, g: Rgb, max: f32) -> D2D1_COLOR_F {
     let (h, chroma) = hue(wall);
     let shade = from_hsl(h, (chroma * 2.0).min(0.7), 0.08);
-    let g = clear_glass(wall);
     let at = |a: f32| lum(over(shade, a, g));
     let a = if at(0.0) <= CLEAR_LUM_MAX {
         0.0
-    } else if at(VEIL_MAX) > CLEAR_LUM_MAX {
-        VEIL_MAX
+    } else if at(max) > CLEAR_LUM_MAX {
+        max
     } else {
-        let (mut lo, mut hi) = (0.0f32, VEIL_MAX);
+        let (mut lo, mut hi) = (0.0f32, max);
         for _ in 0..20 {
             let mid = (lo + hi) / 2.0;
             if at(mid) > CLEAR_LUM_MAX {
@@ -318,14 +403,9 @@ fn tinted_ink_colour(plate: Rgb) -> Rgb {
 /// What lies behind the content, as seen (for the legibility checks): the plate over its glass.
 #[cfg(any(test, aroot_dev))]
 pub(super) fn behind(lk: &Look, wall: Rgb, pal: &Palette) -> Rgb {
-    let g = match (pal.opaque, lk.glass.clear) {
-        (Some(o), _) => rgb(o),
-        (None, true) => clear_glass(wall),
-        (None, false) => {
-            let fx = backdrop::face(GlassLook::Regular, lk.glass.dark);
-            let face = backdrop::apply_matrix(&fx.face, color(wall, 1.0));
-            over(rgb(fx.fill), fx.fill.a, rgb(face))
-        }
+    let g = match pal.opaque {
+        Some(o) => rgb(o),
+        None => glass_over(lk.glass, wall),
     };
     over(rgb(lk.plate), lk.plate.a, g)
 }
@@ -341,25 +421,35 @@ pub(super) fn look(pal: &Palette, dark: &Palette, style: WidgetStyle, tone: f32,
         return Look { plate: CLEAR_C, ink: Ink::contrast(pal), shadow: 0.0, glass: glass_now };
     }
     let opaque = pal.opaque.map(rgb);
-    // The wallpaper-coloured plate, solved against the clear glass it ends up on.
+    // The wallpaper-coloured plate, solved against the glass it lies on (the same glass full
+    // colour and dimmed) for white content a step back, the strictest content it carries.
     let target = tint_target(wall);
+    let full_glass = glass(pal, style);
     let tint_plate = match opaque {
         Some(_) => color(target, 1.0),
-        None => plate_for(target, clear_glass(wall), TINT_A),
+        None => tint_plate(target, col(1.0, 1.0, 1.0, DIM_K), full_glass, wall),
     };
     let white = [1.0; 3];
     let mark = color(target, 1.0);
+    // Full colour over clear glass: a light (dark) veil, as much as the content needs.
     let (full_plate, full_ink, full_shadow) = match style {
-        WidgetStyle::Default => (if pal.opaque.is_some() { CLEAR_C } else if pal.dark { col(0.11, 0.11, 0.12, PLATE_A) } else { col(1.0, 1.0, 1.0, PLATE_A) }, Ink::full(pal), 0.0),
-        WidgetStyle::Dark => (col(0.11, 0.11, 0.12, if opaque.is_some() { 1.0 } else { PLATE_A }), Ink::full(dark), 0.0),
+        WidgetStyle::Default if pal.opaque.is_some() => (CLEAR_C, Ink::full(pal), 0.0),
+        WidgetStyle::Default => (legible(if pal.dark { [0.11, 0.11, 0.12] } else { [1.0; 3] }, pal.text, full_glass, wall), Ink::full(pal), 0.0),
+        WidgetStyle::Dark if opaque.is_some() => (col(0.11, 0.11, 0.12, 1.0), Ink::full(dark), 0.0),
+        WidgetStyle::Dark => (legible([0.11, 0.11, 0.12], dark.text, full_glass, wall), Ink::full(dark), 0.0),
         // Transparency off: nothing to see through, the Default look.
         WidgetStyle::Clear if opaque.is_some() => (CLEAR_C, Ink::full(pal), 0.0),
         WidgetStyle::Clear => (veil(wall), Ink::mono(white, 1.0, col(0.0, 0.0, 0.0, 0.78)), 1.0),
         WidgetStyle::Tinted => (tint_plate, Ink::mono(tinted_ink_colour(target), 1.0, mark), 0.5),
     };
-    // Dimmed: the wallpaper's colour and white content (Clear stays see-through), a step back.
+    // Dimmed (an app in front): still the style's clear Liquid Glass, as see-through as Clear.
+    // Only a veil in a deep shade of the wallpaper's hue, as much as white content needs (none
+    // over a dark wallpaper), and white content a step back with its soft shadow. A plate as
+    // strong as Tinted's (0.42..0.88) covered the lens and the rim: a flat card, not glass
+    // (Arfa, 2026-12-14). Transparency off: the wallpaper-coloured plate, solid.
     let (dim_plate, dim_ink, dim_shadow) = match style {
         WidgetStyle::Clear if opaque.is_none() => (full_plate, Ink::mono(white, DIM_K, col(0.0, 0.0, 0.0, 0.78)), 1.0),
+        _ if opaque.is_none() => (veil_on(wall, full_glass), Ink::mono(white, DIM_K, mark), 1.0),
         _ => (tint_plate, Ink::mono(white, DIM_K, mark), 0.5),
     };
     let mut plate = mix(full_plate, dim_plate, tone);
@@ -417,14 +507,14 @@ mod tests {
                 return; // this machine's settings: the plain looks are tested elsewhere
             }
             for wall in WALLS {
-                for style in [WidgetStyle::Clear, WidgetStyle::Tinted] {
-                    let lk = look(&pal, &dp, style, 0.0, wall, glass(&pal, style, false), false);
+                for style in WidgetStyle::ALL {
+                    let lk = look(&pal, &dp, style, 0.0, wall, glass(&pal, style), false);
                     let c = primary(&lk, wall, &pal);
                     assert!(c >= 4.5, "{style:?} over {wall:?} (dark {dark}): {c:.2}");
                 }
                 for style in WidgetStyle::ALL {
                     // Dimmed: a step back, still 4.5:1.
-                    let lk = look(&pal, &dp, style, 1.0, wall, glass(&pal, style, true), false);
+                    let lk = look(&pal, &dp, style, 1.0, wall, glass(&pal, style), false);
                     let c = primary(&lk, wall, &pal);
                     assert!(c >= 4.5, "dimmed {style:?} over {wall:?}: {c:.2}");
                 }

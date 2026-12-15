@@ -10,12 +10,15 @@ on *Aroot Settings…*).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `icon_size` | 48 | dock icon size (DIP), 24–128 |
+| `icon_size` | 54 | dock icon size (DIP), 24–128 (was 48; an existing config.ini keeps its value) |
 | `magnification` | 1.75 | hover magnification, 1.0 = off |
-| `squircle_icons` | true | clip filled square icons into squircles |
+| `squircle_icons` | true | uniform icons: every app icon on the same squircle tile (a filled square icon is clipped to it, any other icon sits at 78 % on a neutral tile); false = icons as Windows draws them |
+| `icon_style` | default | app icon style on the tiles (Dock, Spotlight, app switcher): `default` (white tile; dark tile in Dark mode), `dark` (dark tile, icon dimmed), `clear` (glass tile, grey icon), `tinted` (icon in the accent colour on dark glass). Settings > Appearance > Icon style |
 | `glass_tint` | 0.25 | Liquid Glass, Clear 0 … Tinted 1: every glass follows it (text surfaces between fill 0.35 and 0.60, [[HIG Visual System]] rule 3) |
 | `theme` | auto | `auto` / `dark` / `light` |
 | `accent` | auto | Settings > Appearance swatches: `auto` (Multicolour) = the Windows accent, macOS blue while Windows still has its factory blue / `system` / `blue` / `purple` / `pink` / `red` / `orange` / `yellow` / `green` / `graphite`. Light swatches are drawn a little darker where white text sits on them (≥ 4.5:1) |
+| `highlight` | auto | Settings > Appearance > Highlight colour: the colour behind selected text in Aroot's fields. `auto` (Automatic) = the accent colour, or `blue` / `purple` / `pink` / `red` / `orange` / `yellow` / `green` / `graphite` |
+| `font` | inter | Aroot's own text: `inter` = the bundled Inter (SIL OFL 1.1), the open stand-in for SF Pro, at its Text optical size below 20 DIP and Display from 20; glyphs it lacks come from Segoe UI Variable, then Windows' font fallback (CJK, emoji) / `segoe` = Segoe UI Variable (Small/Text/Display). Loaded from memory, never installed. Settings › Appearance › *Font* (restarts Aroot) |
 | `look_theme` | keep | macOS look ([[ADR-020 Windows-wide macOS look]]), used only when Apply is pressed: Windows' own `keep` / `light` / `dark` (also turns Windows transparency effects on) |
 | `look_accent` | true | Apply sets Windows' accent to the Aroot swatch (Multicolour = macOS blue #007AFF) and turns accent on title bars, Start and taskbar off |
 | `look_cursors` | true | Apply sets Aroot's own pointer set (`%APPDATA%\aroot\cursors\`, scheme "Aroot") |
@@ -25,6 +28,10 @@ on *Aroot Settings…*).
 | `window_titlebars` | true | title bars follow Windows' app mode: dark flag in Dark mode; without a backdrop also neutral caption colours (light #F6F6F6 / text #1D1D1F, dark #202020 / text #E5E5E7), never the accent |
 | `window_border` | hairline | `hairline` (#C6C6C8 light / #4A4A4D dark) / `none` (no border line) / `default` (Windows' own, not touched) |
 | `window_backdrop` | off | `off` (not touched) / `mica` / `acrylic`; an app's own backdrop is kept. Shows only where the app's background lets it through |
+| `traffic_lights` | true | traffic lights (close / minimize / zoom) on every eligible window (≤ 32) **in place of Windows' caption buttons, at the top right**: each on a patch of Aroot's on its own thread (a child of the window when its title bar is client area, else owned), shaped like the window's corner and coloured like its title bar (read from the screen), zoom light 12 pt from the right edge; active window coloured, others grey; the app's own title stays as it draws it, no colour of the window is changed. Never on listed games, full-screen windows, in game mode or Mission Control ([[ADR-024 Traffic lights overlay]]) |
+| `traffic_lights_selfdrawn` | true | windows that draw their own title bar (Chrome, Edge, Electron, Discord, WinUI, Explorer, Terminal) get the same lights over their own min / max / close (found by `WM_NCHITTEST`). false = such windows keep their own buttons ([[ADR-024 Traffic lights overlay]]) |
+| (with `traffic_lights`) | — | Windows Terminal's tab row is made opaque while traffic lights are on: root `"useAcrylicInTabRow": false` in its `settings.json`, backed up in `apptitle-backup.json` (id `terminal-tabrow`) and put back when traffic lights go off or by `--restore-shell` ([[Native Title Bars]]) |
+| `traffic_titlebar` | — | retired (the macOS title bar plate over native captions); ignored when read |
 | `reduce_motion` | auto | `auto` follows Windows "Animation effects" / `on` / `off` (no genie, intro, bounce) |
 | `menubar` | true | show the top menu bar |
 | `menubar_height` | 24 | DIP (Apple HIG; config v5 moves an old 26 to 24) |
@@ -42,14 +49,16 @@ on *Aroot Settings…*).
 | `widgets` | true | desktop widgets (small, like macOS: [[HIG Widgets]]): on the desktop under every window, full colour while the desktop is in front, dimmed behind apps; hidden in game mode |
 | `widget` | `clock,0,0,0` · `calendar,0,0,1` · `batteries,0,0,2` | one line per widget: kind (`clock`, `calendar`, `month`, `batteries`), monitor (0 = primary), column from the right edge, row from the top, then `medium` for a medium Calendar or Batteries (right-click a widget for its size). Dragging a widget rewrites its line; Settings > Widgets adds and removes. A single empty `widget=` means none |
 | `widget_style` | default | how the widgets look on the desktop: `default` (full colour, light plate; dark in Dark mode), `dark` (dark plate in Light mode too), `clear` (see-through, white content), `tinted` (a plate in the wallpaper's colour). Behind apps they all dim to the wallpaper-tinted look. Settings > Widgets > Widget style |
-| `desktop_icons` | true | shell mode only ([[Shell Mode]] › Desktop): the items of the user's and the Public Desktop folders on Aroot's desktop. Settings > Widgets > Desktop > Show desktop icons. Positions live in `%APPDATA%\aroot\desktop.txt` (one `column<TAB>row<TAB>path` line per item, columns from the right edge; dragging an icon rewrites it; *Clean Up* in the desktop's menu clears it) |
-| `liquid_fps` | 30 | most frames per second the liquid glass follows moving content behind it (15–60). With no change under the glass it drops to 4/s by itself |
+| `widgets_display` | main | which display the widgets are on: `main` (the main display, like macOS), `all` (each `widget=` line's monitor number: 0 = main, then the others), or a display's device name such as `DISPLAY2` (not connected = the main display). Settings > Desktop & Dock > Show widgets on. A config.ini without this key (from before it) moves its widgets to the main display once, keeping their cells where they fit |
+| `desktop_icons` | false (Arfa: a clean desktop, widgets only) | the items of the user's and the Public Desktop folders on Aroot's desktop, in shell mode ([[Shell Mode]] › Desktop, with the wallpaper) and in companion mode ([[One Aroot]]: see-through windows right above Explorer's desktop, which keeps the wallpaper; off = no Aroot desktop window, Explorer's desktop as it is). Settings > Desktop & Dock > Show desktop icons. Positions live in `%APPDATA%\aroot\desktop.txt` (one `column<TAB>row<TAB>path` line per item, columns from the right edge; dragging an icon rewrites it; *Clean Up* in the desktop's menu clears it) |
+| `glass_fps` | 60 | most frames per second the liquid glass follows moving content behind it (15–60), never more than the display's refresh: by default the glass, desktop widgets included, follows an animated wallpaper at the display's rate. Only while what is under a visible glass changes; with no change under it it drops to 4/s by itself, a still screen costs nothing, a widget wholly under a window renders nothing ([[ADR-012 Live refraction via screen capture]], motion amendment). Replaces `liquid_fps` (default 30), which is ignored |
 | `dock_lens` | true | liquid edge: the dock's rim refracts the wallpaper (a band baked once per wallpaper / dock size / scale on the CPU, [[Liquid Glass Analysis]] item 7). Shown only while nothing but the wallpaper is under the dock: it fades out when a window overlaps the dock, while it slides, with a live wallpaper (Wallpaper Engine, Lively), a solid-colour background, Reduce Transparency, battery saver, a contrast theme or a game. Costs nothing at idle |
 | `max_fps` | 0 | animation frame cap; 0 = the display refresh rate. Others (30–360) become an even divisor of the refresh rate. 120 (the old default) reads as 0 |
 | `eco_mode` | true | EcoQoS + low memory priority |
 | `game=` | list | one per line; exe names treated as games |
 | `pin=` | list | one per line; `.exe` path, `.lnk`, `aumid:<AppUserModelID>`, or a **folder** (shown as a stack: a click lists its newest files). |
 | `tray_host` | true | show tray icons (notification area) in the menu bar while the taskbar is hidden ([[ADR-009 Tray host]]) |
+| `tray_monochrome` | true | tray icons in the menu bar as single-colour template images in the bar's text colour (follows light/dark under it, like macOS menu bar extras); a filled icon keeps its inner mark as a cut-out. `false`: only icons that are single-colour already, colourful ones keep their colours. Settings › Control Center › *Single-colour icons* |
 | `tray_banners` | false | show tray apps' balloon notifications as Aroot banners (top right, under the menu bar) instead of Windows' toasts; needs `tray_host`. Shell mode always does this (nothing else shows them). Settings › General › *Show tray notifications as banners* ([[Shell Mode]] › Notifications) |
 | `notify_takeover` | false | every app's notifications (toasts) as Aroot banners and in Aroot's Notification Center, Windows' own banners off per app ([[Notification Takeover]], [[ADR-023 One Aroot over a hidden Explorer]]). Turning it on registers Aroot's package identity (one UAC prompt the first time), asks Windows for notification access (its consent prompt) and writes `ShowBanner=0` per app with a backup in `%APPDATA%\aroot\notify-backup.json`; off restores every value. Use `aroot --notify-takeover on\|off`, not a hand edit |
 | `tray_pin=` | list | tray icons shown in the menu bar, in order (`exe#uid` or `exe#{guid}`); set from the tray chevron's right-click menu → *Show in Menu Bar* |
@@ -58,7 +67,7 @@ on *Aroot Settings…*).
 | `mission_hotkey=` | text | Mission Control shortcut, default `ctrl+up` (like macOS; it is taken from every app while Aroot runs, editors use Ctrl+↑ too); `off` = none. Also a switch in Settings › Dock. Window › Mission Control and `aroot --mission` always open it ([[ADR-019 Mission Control overlay]]) |
 | `switcher_hotkey=` | text | App switcher (macOS Command-Tab), default `auto`: Alt+Tab where Windows lets Aroot register it, else Alt+\` (the key above Tab). While Explorer runs it keeps Alt+Tab for itself (`RegisterHotKey` refused, tested 2026-12-13), so companion mode gets Alt+\`; with Aroot as the shell Alt+Tab is free and "auto" takes it. Or a chord (`alt+tab`, ``alt+` ``, `ctrl+alt+s`, ...); `off` = none. The outcome is logged and shown in Settings › General › App switcher (Alt+Tab / Alt+\` / Off). Keys while it is open: hold the modifier; Tab or the trigger again / Shift+… / ←→ / Home End move; the key above Tab picks the app's next window (not when it is the trigger); Q quits the app (the Dock's Quit), H hides it, Esc cancels, Return or a click picks; letting go switches. A quick tap switches to the previous app without showing the panel |
 | `takeover=` | bool | **Take over Windows** ([[ADR-023 One Aroot over a hidden Explorer]]), default `false`. On: Explorer leaves Win+S, D, A, N, Q, T to Aroot (HKCU `DisabledHotkeys`, backed up first); needs one sign-out each way. See *Take over Windows* below |
-| `takeover_quick_settings=` | bool | Part of *Take over Windows*, default `true`: while `takeover=true`, HKCU policy `Software\Policies\Microsoft\Windows\Explorer` `DisableControlCenter=1` (backed up first) removes Windows' Quick Settings so Win+A opens Aroot's Control Center. Sign-out to take effect |
+| `takeover_quick_settings=` | bool | Part of *Take over Windows*, default `false`: while `takeover=true`, HKCU policy `Software\Policies\Microsoft\Windows\Explorer` `DisableControlCenter=1` (backed up first; written through `--admin explorer-policy`, one UAC) removes Windows' Quick Settings. On build 26300 Explorer still holds Win+A afterwards, so the key does nothing: keep it off |
 | `takeover_notification_center=` | bool | Part of *Take over Windows*, default `false`: `DisableNotificationCenter=1` (same key, backed up) removes Windows' Notification Center and calendar flyout so Win+N opens Aroot's. **Never written while `notify_takeover=true`** (logged): Windows may stop keeping the toasts the notification takeover reads |
 | `win_key_spotlight=` | bool | Experimental, default `false`: the Win key alone opens Spotlight next to Explorer (`RegisterHotKey(MOD_WIN, VK_LWIN/VK_RWIN)`, acted on when Win comes up with no other key). Whether Start still opens as well is being tested |
 
@@ -99,7 +108,7 @@ Companion mode only. config.ini `takeover=true`, `aroot --takeover on` or (soon)
    each one Explorer still holds is left to it and logged once (`take over: …`). The fallback shortcuts
    (`spotlight_hotkey`, `mission_hotkey`, `switcher_hotkey`) stay either way. Game mode releases them all.
 4. Parts: Win+A and Win+N are not in the taskbar's hotkey list, so `DisabledHotkeys` alone leaves them to Windows.
-   `takeover_quick_settings` (default on) writes `DisableControlCenter=1`, `takeover_notification_center` (default
+   `takeover_quick_settings` (default off; on build 26300 it frees nothing) writes `DisableControlCenter=1`, `takeover_notification_center` (default
    off, refused while `notify_takeover` is on) `DisableNotificationCenter=1`, both DWORD under HKCU
    `Software\Policies\Microsoft\Windows\Explorer`, each old value (or "missing", and whether Aroot created the key)
    in the same backup first. `aroot --takeover status` lists each part: off / written, pending sign-out / live.
@@ -164,7 +173,15 @@ Optimize Windows ([[Windows Tuning]], Settings › Performance), in every build:
 - `aroot --tune restore [ids…]`: put back exactly what was saved (all when no ids). Not elevated: machine tweaks
   stay saved and are listed (`needs administrator:`), exit 1. `--restore-shell` and the uninstaller run it.
 
-Everything below except `--screenshot`, `--record`, `--panel`, `--mission`, `--restore-look`, `--restore-window-style`, `--restore-shell`, `--takeover`, `--takeover-probe`, `--admin` and `--tune` is developer tooling: it exists in builds from
+Native title bars ([[Native Title Bars]], Settings › Appearance), in every build:
+- `aroot --app-titlebars list`: id, `on`/`off`/`not-installed`, name, `(saved)` when Aroot holds the original,
+  `(running)` when the app has a window open.
+- `aroot --app-titlebars apply <ids…>`: refused while the app runs (`Quit <App> first`). Backup first:
+  `%APPDATA%\aroot\apptitle-backup.json`.
+- `aroot --app-titlebars restore [ids…]`: the original value back (removed when it was missing); running apps stay
+  saved and are listed, exit 1. `--restore-shell` and the uninstaller run it.
+
+Everything below except `--screenshot`, `--record`, `--panel`, `--mission`, `--restore-look`, `--restore-window-style`, `--restore-shell`, `--takeover`, `--takeover-probe`, `--admin`, `--tune` and `--app-titlebars` is developer tooling: it exists in builds from
 source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] › Builds).
 
 - `aroot --menu logo|app|file|edit|view|window|help|menu<N>|dock|item<N>|extra0|extra1|tray [row] [--alt]` opens a
@@ -173,18 +190,28 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
   sub.png, layout.txt) **without showing anything** on screen; `--menu settings<0-5> --shot` (4 = Widgets, 5 = Appearance) renders a Settings
   pane to `settings.png`.
 - Stand-alone renders (no running instance needed, nothing shown, config not touched):
-  `--cc-render [dir]` (Control Center main + detail views, sample and real data),
+  `--liquid-render <dir> <image…> [--tint T] [--scale S]` (the real Liquid Glass shader off-screen over each image: Dock,
+  a menu, a panel, Spotlight and a glass bar, light + dark, `liquid-<image>-light|dark.png` + `liquid-render.txt`; a one-off
+  D3D11 device, no capture),
+  `--cc-render [dir]` (Control Center main + detail views, sample and real data, and the Battery menu
+  `battery-0|1-*.png`),
   `--spotlight-render <dir> [query…]` (Spotlight, real search, light + dark: always the empty field with its
-  categories, the Applications grid, a question with a sample "Ask" row, the answer card waiting and answered; then
+  categories, the Applications grid, a question with a sample "Ask" row, the status pill and answer card waiting and
+  answered, the field → pill collapse at 0–300 ms (`spotlight-morph-<ms>ms-*`); then
   each query with its inline top hit; prefixes `apps:` `files:` `actions:` `clip:` = Ctrl+1…4, suffix ` #actions` =
   the action list), `--menus-render <dir> <exe|desktop|mirror-sample> [dark]`
   (bar titles + every app menu of a profile),
   `--desk-render [dir]` (desktop widgets: full colour, dimmed, other states, light + dark, every widget style over
   four stand-in wallpapers, a widget being dragged with its outline, a contrast table, and Settings > Widgets),
+  `--desk-liquid [dir] [image...]` (the widgets through the real Liquid Glass shader over still pictures, no
+  capture, no window: a light and a dark stand-in wallpaper and each image given, default a Windows wallpaper
+  photo; every style, dimmed and a drag, light + dark: `desk-liquid-<theme>-<bg>-<style|dimmed|drag>.png`),
   `--desktop-render [dir]` (the shell-mode desktop: this PC's Desktop items over its current wallpaper, the wave
   wallpaper when there is none, at 2560×1600 @150 % and 1920×1080 @100 %, light and dark: a selection with a rubber
   band, the same selection with an app in front, an item's and the desktop's right-click menu, two icons being
-  dragged, with the menu bar over it; `desktop-render.txt` names the wallpaper used),
+  dragged, with the menu bar over it; `-companion-layer.png` = the companion-mode see-through layer alone and
+  `-companion.png` = it over the wallpaper with Clock, Calendar and a medium Batteries where the live widgets go;
+  `desktop-render.txt` names the wallpaper used),
   `--bar-render [dir]` (the menu bar at 2x on light, warm and dark backgrounds with sample tray icons: the overflow
   folded, open, folding and unfolding, a crowded bar, an open menu's highlight, the battery states, Dock name labels),
   `--mission-render [dir]` (Mission Control's layout: sample window sets at 2560×1440 @150 % and 1080p, the enter
@@ -211,6 +238,9 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
 - `--winstyle-test [dir]` (test only) styles a **hidden** window of a helper process (never shown, no other window
   touched), reads the values back, checks revert, recovery from the record file and the game bar, and writes
   `winstyle-test.txt` (PASS/FAIL per check).
+- `--dock-render [dir] [--size N] [--tint T] [--scale S]` (dev build) draws the Dock with real app icons, no window: light and
+  dark mode over a dark and a light wallpaper sample, magnified, and every icon style (glass face simulated over
+  the flat colour); PNGs `dock-<mode>-<wall>-<style>[-mag].png` plus `dock-render.txt`. `--scale` = display scale (default 1.5).
 - `--lens-render [dir]` bakes the dock's liquid edge from this PC's wallpaper at scale 1.0 / 1.25 / 1.5 (+ the
   real scale) and writes PNGs per scale (`1-wallpaper`, `2-band`, `3-band-over-blur`, `4-glass`, `5-nolens`,
   `6-calib`) plus `lens-report.txt` (wallpaper, mapping, bake times).
@@ -234,8 +264,8 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
   Notification Center (grouped by `--app`, else under Aroot). Nothing shows in game mode or while Focus is on;
   it is only listed.
 - `--notify-render [dir]` (stand-alone, nothing shown) renders the banners (one, three stacked, long text and the
-  close button, light + dark, 1x + 2x) and the Notification Center (dates and three apps, companion mode with the
-  Windows link, empty) to PNGs plus `notify-render.txt`.
+  close button, light + dark, 1x + 2x) and the Notification Center (dates and three apps, the first card under the
+  pointer with its × (`nc-hover`), companion mode with the Windows link, empty) to PNGs plus `notify-render.txt`.
 - `--mission` opens Mission Control in the running instance, or closes it when it is open (ignored in game mode).
 
 The dock mode, genie and previews can also be switched from the dock's right-click menu (on the dock background).

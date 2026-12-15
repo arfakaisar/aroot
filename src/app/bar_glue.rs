@@ -6,7 +6,8 @@ pub(super) fn panel_kind(seg: Seg) -> Option<PanelKind> {
     match seg {
         Seg::Battery => Some(PanelKind::Battery),
         Seg::Wifi => Some(PanelKind::Wifi),
-        Seg::Control => Some(PanelKind::Control),
+        // The Focus item opens the Control Center on its Focus view (`open_panel_as`).
+        Seg::Control | Seg::Focus => Some(PanelKind::Control),
         // aroot's own calendar (dates from the vault); Windows notifications are linked from it.
         Seg::Clock => Some(PanelKind::Calendar),
         _ => None,
@@ -182,6 +183,9 @@ impl App {
             self.kill(TIMER_PANEL_REFRESH);
         }
         self.panel_seg = Some(seg);
+        if seg == Seg::Focus {
+            self.panel.focus_view(&self.gfx, &self.pal);
+        }
         self.panel.show(&self.gfx, &self.pal, kind, right, top, self.mon, self.scale);
         // (A Wi‑Fi attempt that came along from the previous panel keeps its timeout.)
         if let Some(ms) = self.panel.want_refresh.take() {

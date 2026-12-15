@@ -574,17 +574,26 @@ fn accessibility(pg: &mut Page, c: &Ctx) {
 
 fn appearance(pg: &mut Page, c: &Ctx) {
     let cfg = c.cfg;
+    // macOS order: Light, Dark, Auto (the `Act::Theme` index).
     let th = match cfg.theme {
-        Theme::Auto => 0,
-        Theme::Light => 1,
-        Theme::Dark => 2,
+        Theme::Light => 0,
+        Theme::Dark => 1,
+        Theme::Auto => 2,
     };
     let sel = Accent::SWATCHES.iter().position(|a| *a == cfg.accent).unwrap_or(0);
+    let hl = Accent::SWATCHES.iter().position(|a| *a == cfg.highlight).unwrap_or(0);
+    let ist = crate::config::WidgetStyle::ALL.iter().position(|x| *x == cfg.icon_style).unwrap_or(0);
+    let hl_names: Vec<String> = Accent::SWATCHES.iter().map(|a| if *a == Accent::Auto { "Automatic".to_string() } else { swatch_name(*a).to_string() }).collect();
     pg.group(
         None,
         vec![
-            Row::new("Appearance", Ctl::Seg(vec!["Auto", "Light", "Dark"], th, 180.0), Act::Theme(0)).keys("dark mode light mode theme"),
-            Row::new("Accent colour", Ctl::Swatches(sel), Act::Accent(0)).note(swatch_name(cfg.accent)).keys("color highlight"),
+            Row::new("Appearance", Ctl::Pictures(Pics::Appearance, th), Act::Theme(0)).keys("dark mode light mode theme auto"),
+            Row::new("Accent colour", Ctl::Swatches(sel), Act::Accent(0)).note(swatch_name(cfg.accent)).keys("color"),
+            Row::new("Highlight colour", Ctl::Popup(hl_names, hl, true), Act::Highlight(0)).note("Selected text").keys("color highlight selection"),
+            Row::new("Icon style", Ctl::Pictures(Pics::IconStyle, ist), Act::IconStyle(0)).note("Dock, Spotlight, app switcher").keys("icons dark clear tinted app icons in the dock spotlight switcher"),
+            Row::new("Font", Ctl::Popup(vec!["Inter".into(), "Segoe UI".into()], usize::from(!cfg.font_inter), true), Act::Font(0))
+                .note("Aroot’s own text; changing it restarts Aroot")
+                .keys("font typeface text inter segoe sf pro"),
         ],
     );
     pg.push(Block::Glass(cfg.glass_tint));
@@ -613,6 +622,8 @@ fn appearance(pg: &mut Page, c: &Ctx) {
         Some("Windows"),
         vec![
             Row::new("Window style", Ctl::Switch(on, true), Act::WinStyle).note("Other apps’ windows, through Windows’ own window settings"),
+            Row::new("Show window buttons as traffic lights", Ctl::Switch(cfg.traffic_lights, true), Act::TrafficLights).note("Close, minimize and zoom as Mac lights, in place of Windows’ buttons").keys("traffic lights close minimize zoom window buttons caption title bar"),
+            Row::new("Traffic lights on apps with their own title bar", Ctl::Switch(cfg.traffic_lights_selfdrawn, cfg.traffic_lights), Act::TrafficSelfdrawn).note("Browsers, Explorer, Terminal: the lights cover their own window buttons").keys("traffic lights browser chrome edge explorer terminal own title bar"),
             Row::new("Rounded corners", Ctl::Switch(cfg.window_corners, on), Act::WinCorners),
             Row::new("Title bars follow appearance", Ctl::Switch(cfg.window_titlebars, on), Act::WinTitlebars).note("Neutral, dark in Dark mode; never the accent"),
             Row::new("Border", Ctl::Popup(vec!["Hairline".into(), "None".into(), "Default".into()], border, on), Act::WinBorder(0)),
@@ -620,6 +631,19 @@ fn appearance(pg: &mut Page, c: &Ctx) {
         ],
         "Games and full-screen windows are never touched; everything goes back when this is off or Aroot quits.",
     );
+    // Native title bars: apps with their own switch for the system title bar (installed ones).
+    let apps: Vec<Row> = c
+        .live
+        .apptitle
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.installed)
+        .map(|(i, a)| {
+            let note = if a.running { format!("Quit {} first, then turn this on or off", a.name) } else { String::new() };
+            Row::new(a.name, Ctl::Switch(a.on, true), Act::AppTitle(i as u8)).note(note).keys("native title bar titlebar caption tabs app")
+        })
+        .collect();
+    pg.group_foot(Some("Native title bars"), apps, "Lets Aroot draw the macOS title bar. Quit the app first; it takes effect next launch.");
 }
 
 /// What the selected swatch is called (the accent row's note).
@@ -646,7 +670,10 @@ fn control_center(pg: &mut Page, c: &Ctx) {
         Some("Menu Bar Extras"),
         vec![Row::new("Tray icons in the menu bar", Ctl::Switch(cfg.tray_host, cfg.hide_taskbar && cfg.menubar), Act::TrayHost)
             .note(if cfg.hide_taskbar { "Apps’ notification-area icons" } else { "Needs the Windows taskbar hidden (General)" })
-            .keys("tray notification area icons")],
+            .keys("tray notification area icons"),
+            Row::new("Single-colour icons", Ctl::Switch(cfg.tray_monochrome, cfg.tray_host), Act::TrayMono)
+                .note("Tray icons in the menu bar’s text colour, like macOS")
+                .keys("tray monochrome template icons colour color")],
         "Choose which icons show from the « chevron next to them in the menu bar.",
     );
     pg.group(None, vec![Row::link("Windows Quick Settings", "ms-settings:taskbar").keys("taskbar corner icons")]);
@@ -682,7 +709,8 @@ fn desktop(pg: &mut Page, c: &Ctx) {
         Some("Desktop & Widgets"),
         vec![
             Row::go("Widgets", if any { "On" } else { "Off" }, Pane::Widgets).keys("desktop widgets"),
-            Row::new("Show desktop icons", Ctl::Switch(cfg.desktop_icons, true), Act::DesktopIcons).note("Shell mode: the items of your Desktop folder"),
+            widgets_display_row(cfg, any),
+            Row::new("Show desktop icons", Ctl::Switch(cfg.desktop_icons, true), Act::DesktopIcons).note("The items of your Desktop folder"),
         ],
     );
     let sw = cfg.switcher_hotkey.trim().to_lowercase();
@@ -993,6 +1021,28 @@ fn games(pg: &mut Page, c: &Ctx) {
     pg.hero(Pane::Games, "While a listed game is in front, Aroot hides completely and never opens its process. Other full-screen games are detected on their own.");
     pg.push(Block::Chips(c.cfg.games.clone()));
     pg.group(None, vec![Row::link("Game Mode", "ms-settings:gaming-gamemode").keys("performance"), Row::link("Game Bar and captures", "ms-settings:gaming-gamebar").keys("xbox")]);
+    // A game filling one display (ADR-026): the bar and Dock on another, with the stats panel.
+    let cfg = c.cfg;
+    let on = cfg.game_other_display;
+    use crate::system::perf::etw::Permission;
+    let fps = match crate::system::perf::etw::permission() {
+        Permission::Granted => Row::new("Show FPS", Ctl::Value("On".into()), Act::None),
+        Permission::AfterSignOut => Row::new("Show FPS", Ctl::Value("After signing out".into()), Act::None).note("Allowed. Sign out and in again for the frame rate to show."),
+        Permission::Missing => padlock(
+            c.live,
+            Key::PerfUsers,
+            Row::new("Show FPS", Ctl::Button("Allow…".into(), on && cfg.game_stats), Act::Admin(Key::PerfUsers, true)).note("Needs a one-time permission: your account joins Performance Log Users. Works after you sign out and in again."),
+        ),
+    };
+    pg.group_foot(
+        Some("Game on Another Display"),
+        vec![
+            Row::new("Move the menu bar and Dock to a free display", Ctl::Switch(on, true), Act::GameOtherDisplay).keys("second monitor laptop fullscreen game"),
+            Row::new("Show game stats", Ctl::Switch(cfg.game_stats, on), Act::GameStats).note("FPS, CPU and GPU load and temperature").keys("fps performance overlay temperature frame rate"),
+            fps.keys("fps frame rate permission performance log users etw"),
+        ],
+        "Nothing of Aroot appears on the game’s display, and the game’s process is never opened.",
+    );
 }
 
 fn keyboard(pg: &mut Page, c: &Ctx) {
@@ -1099,4 +1149,34 @@ fn trackpad(pg: &mut Page) {
 fn printers(pg: &mut Page) {
     pg.hero(Pane::Printers, "Printers and scanners this PC can use.");
     pg.group(None, vec![Row::link("Printers & scanners", "ms-settings:printers").keys("add printer default"), Row::link("Add a printer…", "ms-settings:printers").keys("add")]);
+}
+
+/// Desktop & Dock: "Show widgets on" (macOS: the main display): Main Display, All Displays, then
+/// each other display by its device name.
+fn widgets_display_row(cfg: &Config, any: bool) -> Row {
+    use crate::config::WidgetsDisplay;
+    let others: Vec<String> = crate::system::shell::monitor_names().into_iter().filter(|m| !m.2).map(|m| m.1).collect();
+    let mut labels = vec!["Main Display".to_string(), "All Displays".to_string()];
+    labels.extend(others.iter().map(|id| display_label(id)));
+    let sel = match &cfg.widgets_display {
+        WidgetsDisplay::Main => 0,
+        WidgetsDisplay::All => 1,
+        WidgetsDisplay::Id(id) => match others.iter().position(|o| o.eq_ignore_ascii_case(id)) {
+            Some(i) => i + 2,
+            None => {
+                // Not connected now: shown as it is (the widgets are on the main display meanwhile).
+                labels.push(display_label(id));
+                labels.len() - 1
+            }
+        },
+    };
+    Row::new("Show widgets on", Ctl::Popup(labels, sel, any), Act::WidgetsDisplay(0)).keys("widgets display monitor")
+}
+
+/// "DISPLAY2" as "Display 2".
+fn display_label(id: &str) -> String {
+    match id.strip_prefix("DISPLAY") {
+        Some(n) if !n.is_empty() => format!("Display {n}"),
+        _ => id.to_string(),
+    }
 }

@@ -10,7 +10,7 @@ pub(super) fn runnable(path: &str) -> bool {
 pub(super) fn primary_label(h: &Hit) -> (String, char) {
     match &h.act {
         Act::Open(_) if h.kind == Kind::Folder => ("Open".into(), '\u{E838}'),
-        Act::Open(_) if matches!(h.kind, Kind::Web | Kind::Explorer) => ("Open".into(), '\u{E774}'),
+        Act::Open(_) if h.kind == Kind::Web => ("Open".into(), '\u{E774}'),
         Act::Open(_) => ("Open".into(), '\u{E8A7}'),
         Act::Copy(_) => ("Copy Result".into(), '\u{E8C8}'),
         Act::Window(_) => ("Switch To".into(), '\u{E8A7}'),
@@ -18,7 +18,6 @@ pub(super) fn primary_label(h: &Hit) -> (String, char) {
         Act::System(_) => (h.name.clone(), '\u{E768}'),
         Act::Clip(_) => ("Copy Again".into(), '\u{E8C8}'),
         Act::Shell(_) => ("Run in Terminal".into(), '\u{E756}'),
-        Act::Ask(_) => (h.name.clone(), view::ASK_GLYPH),
     }
 }
 
@@ -148,8 +147,8 @@ pub(super) fn perform(h: &Hit, action: Action) {
                     Sys::EmptyTrash => shell::empty_recycle_bin(HWND(CTRL.with(|c| c.get()) as *mut _)),
                 }
             }
-            // Handled on the search worker (it holds the history items); asks by `Spot::ask`.
-            Act::Clip(_) | Act::Ask(_) => {}
+            // Handled on the search worker (it holds the history items).
+            Act::Clip(_) => {}
             Act::Shell(cmd) => {
                 let c = cmd.trim();
                 if c.to_lowercase().starts_with("shell:") {

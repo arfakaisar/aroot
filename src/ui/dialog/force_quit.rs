@@ -126,7 +126,7 @@ pub(super) fn terminate(row: &FqRow, guard: &Guard) -> usize {
     let mut n = 0;
     for (pid, lname) in &row.pids {
         let now = procs.name(*pid).map(|s| s.to_lowercase());
-        if now.as_deref() != Some(lname.as_str()) || guard.protect(lname) || SYSTEM_EXES.contains(&lname.as_str()) {
+        if now.as_deref() != Some(lname.as_str()) || guard.protect(lname) || SYSTEM_EXES.contains(&lname.as_str()) || crate::system::sysinfo::is_game_pid(*pid) {
             log(&format!("force quit: skipped pid {pid} ({lname}): no longer the same process"));
             continue;
         }

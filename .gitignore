@@ -18,3 +18,6 @@ vault/.trash/
 /vault/Audits/
 /vault/Inbox/
 /vault/Guides/Workflow Features.md
+
+# Off-screen render output
+/--out/

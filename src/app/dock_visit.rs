@@ -62,7 +62,8 @@ impl App {
         if self.ui_hidden {
             return;
         }
-        for (mon, s) in other_monitors(self.mon) {
+        // Not on a display a game covers (ADR-026).
+        for (mon, s) in other_monitors(self.mon).into_iter().filter(|m| !super::game_mode::stage_game_display(&m.0)) {
             let Ok(h) = (unsafe { create(WS_EX_LAYERED, None, ROLE_DOCK_EDGE, false) }) else { continue };
             let r = strip(mon, s);
             unsafe {
@@ -117,10 +118,15 @@ impl App {
 
     /// Bring the Dock up on the monitor of trigger `i`.
     fn visit(&mut self, i: usize) {
-        if self.game_mode || self.ui_hidden {
+        if self.ui_hidden {
             return;
         }
         let Some((mon, s)) = self.edges.get(i).map(|e| (e.mon, e.s)) else { return };
+        // During a game only on a display the game doesn't cover, and only while the game isn't
+        // in front (ADR-025).
+        if self.game_mode && !self.guest_display(&mon) {
+            return;
+        }
         if self.dock_away.map(|a| a.0) != Some(mon) {
             self.close_preview();
             if matches!(self.menu_ctx, Some(MenuCtx::Item(_)) | Some(MenuCtx::DockBg)) {
@@ -135,6 +141,16 @@ impl App {
         }
         self.revealed = true;
         self.update_dock_visibility();
+        if self.game_mode {
+            // Game mode hid the Dock's windows: up on this display only.
+            self.render_dock();
+            unsafe {
+                let _ = ShowWindow(self.dock.fg, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(self.dock.bg, SW_SHOWNOACTIVATE);
+            }
+            self.dock_bg_visible = true;
+            self.start_anim();
+        }
         self.arm_conceal(900);
     }
 
@@ -146,6 +162,14 @@ impl App {
         self.kill(TIMER_VISIT);
         self.visit_wait = None;
         self.dock.hide_now();
+        if self.game_mode {
+            // Home is where the game may be: its windows stay hidden there (ADR-025).
+            unsafe {
+                let _ = ShowWindow(self.dock.fg, SW_HIDE);
+                let _ = ShowWindow(self.dock.bg, SW_HIDE);
+            }
+            self.dock_bg_visible = false;
+        }
         self.dock.configure(&self.gfx, self.mon, self.scale, self.cfg.icon_size, self.cfg.magnification);
         if self.game_mode {
             return;

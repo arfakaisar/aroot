@@ -23,7 +23,7 @@ shortcuts and notifications through settings Explorer itself honours. No injecti
 | Win+N (Notification Center, calendar flyout) | Takeover part `takeover_notification_center` (default **off**): same key, `DisableNotificationCenter=1`. Refused while `notify_takeover` is on (Windows may stop keeping the toasts the listener reads) until proven safe | Aroot's Notification Center (to test live) |
 | Win+Tab, Win+Ctrl+arrows, Snap | twinui's; probably not freed | Windows' own (Mission Control on Ctrl+↑) |
 | Alt+Tab | Explorer's; no setting frees it on 24H2+ | Windows' switcher stays; Aroot's on Alt+\` |
-| Desktop | `HideIcons=1` (already set here) + Aroot's own desktop layer (icons) as bottom-most windows, like the widgets | Finder-like desktop, wallpaper still Windows' |
+| Desktop | `HideIcons=1` (already set here) + Aroot's own desktop (`src/ui/desktop/`) in companion mode when `desktop_icons=true`: one layered see-through window per display (alpha 1/255 so clicks land on it), `HWND_BOTTOM` = right above Explorer's desktop and under the widgets, z-order kept in `WM_WINDOWPOSCHANGING` (no polling); Show Desktop raises it under the widgets; hidden in game mode / fullscreen like the widgets; off = no window at all (Explorer's desktop and right-click as they are) | **Built 2026-12-13** (rendered, unit-tested, not yet seen live): Finder-like icons, Aroot's right-click menu, drag/rename/double-click; wallpaper still Windows' (not decoded or drawn in companion) |
 | Notifications | Package identity for aroot.exe (sparse package, `AllowExternalContent`) → `UserNotificationListener` reads every toast; per-app `ShowBanner=0` keeps Windows' banners away while toasts stay in the list | every app's notification as an Aroot banner + Aroot Notification Center; a toast's own buttons can't be pressed from ours (click opens the app) |
 | Search, Widgets | Aroot's panels replace them; policies (`DisableSearch`, `AllowNewsAndInterests`) only after testing | Windows' versions never shown |
 | Settings app | can't be themed (own process) and `ms-settings:` is reserved | **Aroot System Settings** (below); Windows Settings only for what has no API |
@@ -121,7 +121,7 @@ Built and running on Arfa's PC; what is proven live and what still needs a live 
 | Part | Live state | Still to test |
 |---|---|---|
 | Take over Windows (letters) | On; Win+S/D/Q/T answered by Aroot after sign-out | – |
-| Quick Settings part (`DisableControlCenter`) | Written through `--admin explorer-policy` (one UAC); pending sign-out | Win+A opens Aroot's Control Center, Windows' flyout gone |
+| Quick Settings part (`DisableControlCenter`) | **Tested, rejected on build 26300:** after a restart the policy removed Quick Settings but Explorer kept Win+A registered, so Win+A did nothing. Default now off; the policy was removed again | – (Win+A stays Windows'; Aroot's Control Center opens from the menu bar) |
 | Notification Center part | Off (refused while the notification takeover is on) | Whether the listener survives `DisableNotificationCenter` |
 | Notification takeover | Live: background task in the package, toasts arrive as Aroot banners | Banner click opens the app for several apps |
 | Liquid Glass full-screen-dirty skip | Live: 0.000–0.016 s / 10 s with a busy terminal (was ≈ 0.4) | Glass follows a window dragged under it |

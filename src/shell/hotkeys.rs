@@ -35,6 +35,11 @@ pub enum WinKey {
     Settings,
     /// Win+T: keyboard focus in the Dock (the taskbar's focus key).
     Dock,
+    /// Win+Shift+S: Windows' screen snip (`ms-screenclip:`, the Snipping Tool). A letter in
+    /// `DisabledHotkeys` takes every Win+ chord with it from Explorer, so freeing S for Spotlight
+    /// also took the snip key; Aroot answers it with Windows' own snip. Shell mode too (no
+    /// Explorer to answer it).
+    Snip,
 }
 
 const BASE: i32 = 0xA310;
@@ -56,9 +61,12 @@ const KEYS: [(i32, VIRTUAL_KEY, WinKey); 13] = [
     (BASE + 12, VK_T, WinKey::Dock),
 ];
 
+/// Win+Shift+S (registered with `MOD_WIN | MOD_SHIFT`), wanted with S's letter.
+const SNIP: (i32, VIRTUAL_KEY, WinKey) = (BASE + 13, VK_S, WinKey::Snip);
+
 /// The action of a hotkey id (None: not one of ours).
 pub fn action(id: i32) -> Option<WinKey> {
-    KEYS.iter().find(|(k, _, _)| *k == id).map(|(_, _, a)| *a)
+    KEYS.iter().chain(std::iter::once(&SNIP)).find(|(k, _, _)| *k == id).map(|(_, _, a)| *a)
 }
 
 /// The keys and what they do (for `--shell-dry`).
@@ -66,7 +74,16 @@ pub fn action(id: i32) -> Option<WinKey> {
 pub fn list() -> Vec<(String, WinKey)> {
     KEYS.iter()
         .map(|(_, vk, a)| (chord_name(*vk), *a))
+        .chain(std::iter::once(("Win+Shift+S".to_string(), SNIP.2)))
         .collect()
+}
+
+/// Release, then (`on`) register Win+Shift+S on `hwnd`. true = registered.
+fn register_snip(hwnd: HWND, on: bool) -> bool {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), SNIP.0);
+        on && RegisterHotKey(Some(hwnd), SNIP.0, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, SNIP.1.0 as u32).is_ok()
+    }
 }
 
 fn chord_name(vk: VIRTUAL_KEY) -> String {
@@ -93,6 +110,9 @@ pub fn register(hwnd: HWND, on: bool) {
                 log(&format!("shell mode: Win+ key {:#x} is taken by another program", vk.0));
             }
         }
+    }
+    if !register_snip(hwnd, on) && on {
+        log("shell mode: Win+Shift+S is taken by another program");
     }
 }
 
@@ -130,6 +150,13 @@ pub fn register_companion(hwnd: HWND, on: bool, letters: bool, lone: bool) {
         } else {
             refused.push(chord_name(vk));
         }
+    }
+    // Explorer gave up Win+Shift+S with S: answer it, or the Snipping Tool's key does nothing.
+    let snip = on && letters && super::takeover::frees(SNIP.1);
+    if register_snip(hwnd, snip) {
+        got.push("Win+Shift+S (screen snip)".into());
+    } else if snip {
+        refused.push("Win+Shift+S".into());
     }
     super::takeover::set_held(&held);
     if !on {
@@ -177,6 +204,15 @@ mod tests {
         assert_eq!(ids.len(), KEYS.len());
         assert_eq!(action(BASE + 4), Some(WinKey::Mission));
         assert_eq!(action(0xA203), None, "Spotlight's own hotkey id is not ours");
+        assert!(!KEYS.iter().any(|k| k.0 == SNIP.0), "Win+Shift+S has its own id");
+        assert_eq!(action(SNIP.0), Some(WinKey::Snip));
+    }
+
+    #[test]
+    fn freeing_s_keeps_the_snip_key_answered() {
+        // A freed S takes Win+Shift+S from Explorer: Aroot must answer it.
+        assert!(super::super::takeover::frees(SNIP.1));
+        assert!(list().iter().any(|(n, a)| n == "Win+Shift+S" && *a == WinKey::Snip));
     }
 
     #[test]

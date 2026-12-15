@@ -2,9 +2,11 @@
 //! lie on the desktop under every window, like macOS desktop widgets: full colour while the
 //! desktop is in front, one colour and dimmed while an app is.
 //!
-//! Each widget is the usual pair: a glass host (DWM's glass, never the live refraction: see
-//! `GlassHost::new_static`) and a layered content window, neither topmost nor activatable, kept
-//! at the bottom of the window order (above the desktop itself, which Windows keeps last).
+//! Each widget is the usual pair: a glass host (Liquid Glass, live refraction of the wallpaper
+//! behind it: see `GlassHost::new_under`; DWM's glass where Liquid Glass doesn't run) and a
+//! layered content window, neither
+//! topmost nor activatable, kept at the bottom of the window order (above the desktop itself,
+//! which Windows keeps last).
 //!
 //! Safety (vault: Game and Anti-cheat Safety): nothing here polls. A widget is drawn when its
 //! own content changed, on events the app already has: the clock's minute tick, the power
@@ -45,7 +47,7 @@ mod shots; // off-screen renders (--desk-render)
 
 use draw::Fonts;
 #[cfg(aroot_dev)]
-pub use shots::render_png;
+pub use shots::{draw_layout, render_liquid, render_png};
 
 /// Posted to the app's control window: wParam = `DESK_*`, lParam = the widget's kind (its
 /// index in `DeskKind::ALL`).
@@ -63,7 +65,7 @@ const CLASS: PCWSTR = w!("arootDesk");
 pub(crate) const SIZE: f32 = 164.0;
 const GAP: f32 = 16.0;
 /// Continuous corner of a widget under Liquid Glass.
-const RADIUS: f32 = 28.0;
+const RADIUS: f32 = crate::ui::radii::WIDGET;
 /// Room around the body for the glass shadow.
 const MARGIN: f32 = 30.0;
 const TIMER_ANIM: usize = 1;
@@ -306,6 +308,24 @@ fn resolve(wants: &[DeskItem], mons: &[Mon]) -> Vec<Cell> {
     out.into_iter().map(|(c, _)| c).collect()
 }
 
+/// Where each widget's body is on screen (its monitor's index and rect), as the live widgets
+/// are laid out: the off-screen desktop render places them with it.
+#[cfg_attr(not(aroot_dev), allow(dead_code))]
+pub fn layout(items: &[DeskItem], mons: &[Mon]) -> Vec<(usize, RECT)> {
+    if mons.is_empty() {
+        return Vec::new();
+    }
+    resolve(items, mons)
+        .into_iter()
+        .zip(items)
+        .map(|((m, col, row), w)| {
+            let span = w.size.span();
+            let (x, y) = place(&mons[m], col, row, span);
+            (m, RECT { left: x, top: y, right: x + width(mons[m].s, span), bottom: y + unit(mons[m].s).0 })
+        })
+        .collect()
+}
+
 /// Where a small widget added now would go on the primary monitor: (column, row).
 pub fn free_cell(items: &[DeskItem], mons: &[Mon]) -> (u16, u16) {
     if mons.is_empty() {
@@ -430,7 +450,7 @@ unsafe fn create(gfx: &Gfx, pal: &Palette, bd: Option<&Backdrop>, want: DeskItem
     // Still there while Windows peeks at the desktop.
     shell::exclude_from_peek(bg);
     shell::exclude_from_peek(fg);
-    let host = GlassHost::new_static(bd, bg, pal.dark);
+    let host = GlassHost::new_under(bd, bg, pal.dark);
     Ok(Widget { kind: want.kind, size: want.size, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, slide: None, wall: WALL_UNKNOWN, glass: None })
 }
 
@@ -585,8 +605,9 @@ impl Desk {
         let Desk { gfx, pal, dark_pal, style, data, items, tone, .. } = self;
         let w = &mut items[i];
         let drag = w.dragged();
-        // The wallpaper's colour only matters to the looks that take it.
-        let wall = if matches!(style, WidgetStyle::Clear | WidgetStyle::Tinted) || *tone > 0.0 { w.wall } else { WALL_UNKNOWN };
+        // The wallpaper's colour: every look over clear glass takes it (the plate keeps the
+        // content legible over it); an opaque surface (transparency off, contrast) doesn't.
+        let wall = if pal.opaque.is_none() && !pal.hc { w.wall } else { WALL_UNKNOWN };
         let look = pal.look_key() ^ ((tone.to_bits() as u64) << 32) ^ w.s.to_bits() as u64 ^ look::key(*style, wall, glass, drag).rotate_left(13) ^ (w.span() as u64) << 61;
         let key = sig(w.kind, data, look);
         if w.sig == Some(key) {
@@ -610,7 +631,20 @@ impl Desk {
             // The chrome (rim, contour, shadow) of the glass the window shows.
             let gp = if glass.dark && !pal.dark { &*dark_pal } else { &*pal };
             let (kind, tint) = if glass.clear { (Glass::Clear, gp.glass) } else { (Glass::Regular, gp.menu_glass) };
+            // The face is the glass window behind: the plate goes under the rim (it never
+            // covers the glass's edge). An opaque surface is drawn here: the plate over it.
+            let under = pal.opaque.is_none() && backdrop::dwm_face();
+            if under {
+                draw::plate(gfx, &rt, &lk, s, body);
+            }
             draw_glass_as(kind, gfx, &rt, body, RADIUS * s, s, gp, tint, true);
+            if glass.clear {
+                // The clear material's specular edge, the Dock's own.
+                crate::ui::gfx::clear_rim(gfx, &rt, body, RADIUS * s, s, gp);
+            }
+            if !under {
+                draw::plate(gfx, &rt, &lk, s, body);
+            }
             draw::widget(gfx, &rt, &w.fonts, pal, s, w.kind, w.size, data, &lk, body);
             let _ = rt.EndDraw(None, None);
         }
@@ -622,6 +656,11 @@ impl Desk {
     fn refresh(&mut self) {
         if !self.visible {
             return;
+        }
+        // A widget the front window no longer covers: its Liquid Glass captures and renders
+        // again (it keeps none while covered; cheap when nothing changed).
+        for w in &self.items {
+            w.host.shown();
         }
         let cover = self.cover();
         for i in 0..self.items.len() {
@@ -658,8 +697,6 @@ impl Desk {
             if t >= 1.0 {
                 self.tone = to;
                 self.fade = None;
-                // Arrived at the dimmed look: its glass.
-                self.sync_glass();
             } else {
                 more = true;
             }
@@ -697,14 +734,12 @@ impl Desk {
             self.fade = Some((self.tone, Instant::now()));
             self.animate();
         }
-        // Leaving the dimmed look (or jumping to it): the glass of where it goes.
-        self.sync_glass();
     }
 
-    /// The glass the widgets' windows should show now: the dimmed look's once a fade has
-    /// arrived there, the style's otherwise (switched while the strong plate covers it).
+    /// The glass the widgets' windows show: the style's, the same full colour, dimmed and
+    /// through the fade (only the plate and the content change: it stays Liquid Glass).
     fn glass_now(&self) -> look::Glass {
-        look::glass(&self.pal, self.style, self.tone >= 1.0 && self.fade.is_none())
+        look::glass(&self.pal, self.style)
     }
 
     /// Give every widget's window the glass `glass_now` asks for (only where it changed).
@@ -809,6 +844,11 @@ impl Desk {
                         let _ = SetWindowPos(w.host.hwnd, Some(after), 0, 0, 0, 0, flags);
                     }
                 }
+                // Companion mode: Aroot's desktop right under them, over Explorer's raised one
+                // (the first widget is the lowest: each went right under `after`).
+                if let Some(w) = self.items.first() {
+                    crate::ui::desktop::raise(w.host.hwnd);
+                }
             } else {
                 for w in &self.items {
                     if self.raised {
@@ -851,6 +891,8 @@ impl Desk {
                     let _ = ShowWindow(w.host.hwnd, SW_SHOWNOACTIVATE);
                     let _ = ShowWindow(w.fg, SW_SHOWNOACTIVATE);
                 }
+                // Liquid Glass captures again (none was kept while they were hidden).
+                w.host.shown();
             }
         } else {
             // Nothing keeps running while hidden: the fade and the slides end where they lead.
@@ -985,6 +1027,7 @@ impl Desk {
 
     /// A drag began: the widget turns see-through and goes above the other widgets.
     fn lift(&mut self, i: usize) {
+        // Its glass (live, the wallpaper under its rim bends while it moves) goes see-through.
         self.items[i].host.set_opacity(DRAG_OPACITY);
         self.draw(i, None);
         if !self.raised {
@@ -1400,6 +1443,22 @@ mod tests {
         // A new widget goes under the last one of the first column.
         assert_eq!(free_cell(&wants[..2], &mons), (0, 2));
         assert_eq!(free_cell(&[], &mons), (0, 0));
+    }
+
+    #[test]
+    fn widgets_from_another_display_land_on_the_main_one() {
+        // The widgets of a config that had them on display 1, after the move to the main display
+        // (config.ini sets `mon` 0): their cells kept, nothing shared, all on the main display.
+        let main = [mon(1920, 1080, 1.0)];
+        let it = |kind, col, row, size| DeskItem { kind, mon: 0, col, row, size };
+        let wants = [it(DeskKind::Clock, 0, 0, DeskSize::Small), it(DeskKind::Calendar, 1, 0, DeskSize::Small), it(DeskKind::Batteries, 0, 1, DeskSize::Medium)];
+        assert_eq!(resolve(&wants, &main), vec![(0, 0, 0), (0, 1, 0), (0, 0, 1)]);
+        let rects = layout(&wants, &main);
+        assert!(rects.iter().all(|(m, r)| *m == 0 && r.right <= 1920 && r.left >= 0 && r.bottom <= 1080));
+        assert_eq!(rects[2].1.right - rects[2].1.left, width(1.0, 2));
+        // Only the main display handed over (widgets_display=main): a stale index lands there too.
+        let stale = [DeskItem { mon: 1, ..wants[0] }];
+        assert_eq!(resolve(&stale, &main), vec![(0, 0, 0)]);
     }
 
     #[test]

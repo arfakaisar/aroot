@@ -8,9 +8,9 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 pub(super) const CATEGORIES: [(Filter, char, &str); 4] =
     [(Filter::Apps, '\u{ECA5}', "Ctrl+1"), (Filter::Files, '\u{E8B7}', "Ctrl+2"), (Filter::Actions, '\u{E945}', "Ctrl+3"), (Filter::Clipboard, '\u{E77F}', "Ctrl+4")];
 
-/// The "Ask …" row's glyph and tile colour.
-pub(super) const ASK_GLYPH: char = '\u{E8F2}';
-const ASK_TILE: (u8, u8, u8) = (175, 82, 222);
+/// The pill's words until the action says something.
+pub(super) const WORKING: &str = "Working";
+
 
 impl Row {
     pub(super) fn new(line: Line, top: f32, bottom: f32, left: f32, right: f32) -> Row {
@@ -22,6 +22,12 @@ impl Card {
     pub(super) fn new(id: u64, query: &str) -> Card {
         Card {
             id,
+            born: Instant::now(),
+            from_card: false,
+            expanded: false,
+            lines: RefCell::new(Vec::new()),
+            closing: false,
+            widen: false,
             query: query.to_string(),
             status: String::new(),
             swap: None,
@@ -37,9 +43,35 @@ impl Card {
         }
     }
 
-    /// The springs or the status swap still move.
+    /// The springs, the widen, the status words or the body lines still move (not the spinner).
     pub(super) fn moving(&self) -> bool {
-        self.t0.is_some() || self.swap.is_some()
+        self.t0.is_some() || self.swap.is_some() || self.born.elapsed().as_secs_f32() < PILL_WORDS_AT + words_dur(View::card_status(self)) || self.lines_fading()
+    }
+
+    /// A line of the body is still fading in.
+    pub(super) fn lines_fading(&self) -> bool {
+        let now = Instant::now();
+        self.lines.borrow().last().is_some_and(|t| now.saturating_duration_since(*t).as_secs_f32() < LINE_FADE)
+    }
+
+    /// The spinner turns (the card waits for its action).
+    pub(super) fn spinning(&self) -> bool {
+        !self.done && !self.closing
+    }
+}
+
+/// The 8-dot spinner centred at (`cx`, `cy`), radius `r`: the lead dot is solid, the ones
+/// behind it fade (one step per `SPIN_STEP_MS`).
+pub(super) unsafe fn draw_spinner(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, cx: f32, cy: f32, r: f32, c: D2D1_COLOR_F, t0: Instant) {
+    let step = (t0.elapsed().as_millis() / SPIN_STEP_MS as u128) as usize;
+    let dot = (r * 0.22).max(1.0);
+    for k in 0..8 {
+        let ang = k as f32 * std::f32::consts::TAU / 8.0 - std::f32::consts::FRAC_PI_2;
+        let age = (step + 8 - k) % 8;
+        let da = 1.0 - age as f32 / 8.0 * 0.85;
+        brush.SetColor(&with_a(c, c.a * da));
+        let (x, y) = (cx + (r - dot) * ang.cos(), cy + (r - dot) * ang.sin());
+        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x, y), radiusX: dot, radiusY: dot }, brush);
     }
 }
 
@@ -79,6 +111,62 @@ unsafe fn blur_text(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, text: 
     }
 }
 
+/// `blur_text` for a laid-out text (the card body's lines fading in).
+#[allow(clippy::too_many_arguments)]
+unsafe fn blur_layout(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, l: &IDWriteTextLayout, x: f32, y: f32, c: D2D1_COLOR_F, a: f32, radius: f32) {
+    let target: f32 = (c.a * a).clamp(0.0, 1.0);
+    if target <= 0.002 {
+        return;
+    }
+    if radius < 0.3 {
+        brush.SetColor(&with_a(c, target));
+        rt.DrawTextLayout(pt(x, y), l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+        return;
+    }
+    let n = 8;
+    let q = 1.0 - (1.0 - target).powf(1.0 / n as f32);
+    brush.SetColor(&with_a(c, q));
+    for k in 0..n {
+        let ang = k as f32 * std::f32::consts::TAU / n as f32;
+        rt.DrawTextLayout(pt(x + radius * ang.cos(), y + radius * ang.sin()), l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    }
+}
+
+/// The words of a status line, each with the spaces after it (they blur in one at a time).
+fn words(text: &str) -> Vec<&str> {
+    text.split_inclusive(' ').collect()
+}
+
+/// Time between two words blurring in: `WORD_STAGGER`, closer for a long line.
+fn word_stagger(n: usize) -> f32 {
+    if n > 1 {
+        WORD_STAGGER.min(WORDS_MAX / (n - 1) as f32)
+    } else {
+        0.0
+    }
+}
+
+/// How long a status line takes to blur in, word by word.
+pub(super) fn words_dur(text: &str) -> f32 {
+    let n = words(text).len().max(1);
+    (n - 1) as f32 * word_stagger(n) + SWAP_IN
+}
+
+/// The answer card's parts (surface pixels).
+pub(super) struct CardParts {
+    pub close: D2D_RECT_F,
+    pub expand: D2D_RECT_F,
+    pub reply: D2D_RECT_F,
+    /// The send button at the reply field's right end (shown with text in it).
+    pub send: D2D_RECT_F,
+    /// Where the body scrolls.
+    pub body: D2D_RECT_F,
+}
+
+pub(super) fn hit_rect(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
 impl View {
     pub(super) fn new(pal: Palette, s: f32) -> Result<View> {
         let gfx = crate::ui::dialog::shared_gfx()?;
@@ -100,6 +188,7 @@ impl View {
             f_small_glyph: f.clone(),
             f_cell: f.clone(),
             f_body: f.clone(),
+            f_reply: f.clone(),
             f_status: f,
             gfx,
             text: String::new(),
@@ -112,6 +201,11 @@ impl View {
             filter: Filter::All,
             grid: false,
             ask_label: None,
+            shake_dx: 0.0,
+            reply: None,
+            card_hot: 0,
+            plate_t0: None,
+            plate_wait: false,
             rows: Vec::new(),
             content_h: 0.0,
             scroll: 0.0,
@@ -123,6 +217,7 @@ impl View {
             fresh_t0: None,
             bitmaps: HashMap::new(),
             card: None,
+            searching: None,
             w: 0.0,
             h: 0.0,
             margin: 0.0,
@@ -134,6 +229,8 @@ impl View {
     pub(super) fn set_palette(&mut self, pal: Palette) {
         self.pal = pal;
         self.fpal = field_palette(&pal);
+        // App tiles follow the theme and the icon style: bake them again.
+        self.bitmaps.clear();
     }
 
     pub(super) fn set_scale(&mut self, s: f32) -> Result<()> {
@@ -151,6 +248,7 @@ impl View {
         self.f_cell = g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?;
         self.f_body = g.text_format_scaled(14.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?;
         self.f_status = g.text_format_scaled(14.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?;
+        self.f_reply = g.text_format_scaled(14.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?;
         self.f_glyph = g.icon_format((22.0 * s).round())?;
         self.f_tile = g.icon_format((22.0 * s).round())?;
         self.f_small_glyph = g.icon_format((16.0 * s).round())?;
@@ -159,6 +257,8 @@ impl View {
             let _ = self.f_cell.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = self.f_body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             let _ = self.f_body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = self.f_reply.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = self.f_reply.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         }
         self.s = s;
         self.margin = (SHADOW * s).ceil();
@@ -212,7 +312,7 @@ impl View {
 
     /// Field left edge (surface x).
     pub(super) fn field_x(&self) -> f32 {
-        self.margin + ((self.w - self.field_w()) / 2.0).round()
+        self.margin + ((self.w - self.field_w()) / 2.0).round() + self.shake_dx.round()
     }
 
     /// Panel left edge (surface x).
@@ -233,27 +333,110 @@ impl View {
         }
     }
 
-    /// Content height for a given height under the field.
+    /// Content height for a given height under the field (with a card: the card's height, it
+    /// takes the field's place).
     pub(super) fn total_h(&self, under: f32) -> f32 {
-        if under > 0.5 {
+        if self.card.is_some() {
+            under.max(self.field_h())
+        } else if under > 0.5 {
             self.panel_top() + under
         } else {
             self.field_h()
         }
     }
 
-    /// The answer card's rect (surface pixels) at its current size.
+    /// The pill / card rect (surface pixels) at its current size: where the field was, top
+    /// edge and horizontal centre fixed.
     pub(super) fn card_rect(&self) -> Option<D2D_RECT_F> {
         let c = self.card.as_ref()?;
         let cx = self.field_x() + self.field_w() / 2.0;
-        let top = self.margin + self.panel_top();
+        let top = self.margin;
         Some(rf((cx - c.w / 2.0).round(), top, (cx + c.w / 2.0).round(), top + c.h.round()))
+    }
+
+    /// The status pill's height.
+    pub(super) fn pill_h(&self) -> f32 {
+        (self.field_h() * PILL_H).round()
+    }
+
+    /// The pill / card corner radius: a capsule while it is the field or the pill, the pill's
+    /// radius once it grows into the card (continuous at the pill's height).
+    pub(super) fn card_radius(&self) -> f32 {
+        let Some(c) = &self.card else { return 0.0 };
+        if c.to.1 > self.field_h() + 0.5 {
+            (c.h / 2.0).min(self.pill_h() / 2.0)
+        } else {
+            c.h / 2.0
+        }
+    }
+
+    /// The answer card's width (a share of the field's; expanded: all of it).
+    pub(super) fn card_w(&self) -> f32 {
+        let wide = self.card.as_ref().is_some_and(|c| c.expanded);
+        (self.field_w() * if wide { 1.0 } else { CARD_W }).round()
+    }
+
+    /// The body's text width in the card.
+    pub(super) fn body_w(&self) -> f32 {
+        self.card_w() - 2.0 * CARD_PAD * self.s
+    }
+
+    /// The card's top bar, reply field and the gaps around them (pixels).
+    pub(super) fn card_chrome_h(&self) -> f32 {
+        (CARD_TOP + 8.0 + REPLY_H + 2.0 * REPLY_PAD) * self.s
+    }
+
+    /// The card's buttons, reply field and body (only once it is a card, not a pill, and not
+    /// on its way back into the field).
+    pub(super) fn card_parts(&self) -> Option<CardParts> {
+        let c = self.card.as_ref()?;
+        if c.closing || c.to.1 <= self.pill_h() + 0.5 {
+            return None;
+        }
+        let r = self.card_rect()?;
+        let s = self.s;
+        let b = (CARD_BTN * s).round();
+        let inset = ((CARD_TOP * s - b) / 2.0).round();
+        let close = rf(r.left + inset, r.top + inset, r.left + inset + b, r.top + inset + b);
+        let expand = rf(r.right - inset - b, r.top + inset, r.right - inset, r.top + inset + b);
+        let (rp, rh) = ((REPLY_PAD * s).round(), (REPLY_H * s).round());
+        let reply = rf(r.left + rp, r.bottom - rp - rh, r.right - rp, r.bottom - rp);
+        let sb = rh - 8.0 * s;
+        let send = rf(reply.right - 4.0 * s - sb, reply.top + 4.0 * s, reply.right - 4.0 * s, reply.bottom - 4.0 * s);
+        let pad = CARD_PAD * s;
+        let body = rf(r.left + pad, r.top + CARD_TOP * s, r.right - pad, reply.top - 8.0 * s);
+        Some(CardParts { close, expand, reply, send, body })
+    }
+
+    /// The reply field's text laid out (one line), its top inside the field, and where the text
+    /// starts.
+    pub(super) fn reply_layout(&self, reply: &D2D_RECT_F) -> Option<(IDWriteTextLayout, f32, f32)> {
+        let t: Vec<u16> = self.reply.as_deref().unwrap_or_default().encode_utf16().collect();
+        let l = unsafe { self.gfx.dw.CreateTextLayout(&t, &self.f_reply, 100_000.0, 100.0).ok()? };
+        let mut tm = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut tm);
+        }
+        let top = (reply.top + (reply.bottom - reply.top - tm.height) / 2.0).round();
+        let x0 = reply.left + 14.0 * self.s;
+        // Long text scrolls so the caret stays in view (left of the send button).
+        let avail = (reply.right - reply.left) - 14.0 * self.s - (REPLY_H - 4.0) * self.s;
+        let (cx, _, _) = tf::caret_pos(&l, self.caret);
+        let shift = (cx - avail).max(0.0);
+        Some((l, top, x0 - shift))
+    }
+
+    /// Text position in the reply field under x (surface pixels).
+    pub(super) fn reply_index_at(&self, x: f32) -> u32 {
+        let Some(p) = self.card_parts() else { return 0 };
+        let Some((l, _, x0)) = self.reply_layout(&p.reply) else { return 0 };
+        tf::index_at(&l, x - x0, 1.0)
     }
 
     // ------------------------------------------------------------ rows
 
     /// Lay out the rows: the Applications grid, the empty field's categories, or the results
-    /// (with the "Ask …" row last when an asker is registered).
+    /// (only real matches: no filler rows, so a query without a match has no panel).
     pub(super) fn set_sections(&mut self, sections: Vec<Section>) {
         let s = self.s;
         self.grid = self.filter == Filter::Apps;
@@ -293,23 +476,6 @@ impl View {
                     y += rh;
                 }
             }
-            if let Some(label) = self.ask_label.as_ref().filter(|_| !q.is_empty() && self.filter == Filter::All) {
-                let h = Hit {
-                    kind: Kind::Command,
-                    name: format!("Ask {label}: {q}"),
-                    sub: String::new(),
-                    act: Act::Ask(q.clone()),
-                    path: None,
-                    copy: q.clone(),
-                    complete: None,
-                    icon: Icon::Glyph(ASK_GLYPH, ASK_TILE),
-                    score: 0,
-                    key: "ask".into(),
-                };
-                let top = y + if self.rows.is_empty() { 0.0 } else { (6.0 * s).round() };
-                self.rows.push(Row::new(Line::Hit(h), top, top + rh, 0.0, pw));
-                y = top + rh;
-            }
         }
         self.content_h = y;
     }
@@ -330,18 +496,25 @@ impl View {
         (0..self.rows.len()).find(|&i| self.hit(i).is_some())
     }
 
-    /// The "Ask …" row.
-    pub(super) fn ask_row(&self) -> Option<usize> {
-        (0..self.rows.len()).rev().find(|&i| matches!(self.hit(i), Some(Hit { act: Act::Ask(_), .. })))
+    /// The text could go to the asker: one is registered, no filter, no card or action list,
+    /// and real text that isn't a `>` command.
+    pub(super) fn can_ask(&self) -> bool {
+        let q = self.text.trim();
+        self.ask_label.is_some() && self.filter == Filter::All && self.card.is_none() && self.acts.is_none() && !q.is_empty() && !q.starts_with('>')
     }
 
-    /// Where the selection starts for new results: a question selects the "Ask …" row,
-    /// otherwise the first result (the categories start unselected).
+    /// Return hands the text to the asker: nothing is selected (nothing matched, or the text
+    /// reads as a question) and it could go there.
+    pub(super) fn return_asks(&self) -> bool {
+        self.selected.is_none() && self.can_ask()
+    }
+
+    /// Where the selection starts for new results: the first result, but nothing for a
+    /// question when an asker is registered (Return asks; Down still reaches the results).
+    /// The categories start unselected.
     pub(super) fn default_sel(&self) -> Option<usize> {
-        if self.text.trim_end().ends_with('?') {
-            if let Some(i) = self.ask_row() {
-                return Some(i);
-            }
+        if self.can_ask() && is_question(&self.text) {
+            return None;
         }
         self.first_hit()
     }
@@ -456,6 +629,11 @@ impl View {
             return;
         }
         let pos = self.selected.and_then(|c| hits.iter().position(|&i| i == c));
+        // Up from the first result goes back to the field, where Return asks.
+        if pos == Some(0) && dir == -1 && self.can_ask() && !self.grid {
+            self.selected = None;
+            return;
+        }
         let n = hits.len() as i32;
         let next = match pos {
             None => {
@@ -524,13 +702,14 @@ impl View {
 
     /// A surface point is on the field, the panel or the card.
     pub(super) fn inside(&self, x: f32, y: f32) -> bool {
+        // The pill / card stands in for the field (it can be narrower).
+        if let Some(r) = self.card_rect() {
+            return hit_rect(&r, x, y);
+        }
         let m = self.margin;
         let (fx, fw, fh) = (self.field_x(), self.field_w(), self.field_h());
         if x >= fx && x < fx + fw && y >= m && y < m + fh {
             return true;
-        }
-        if let Some(r) = self.card_rect() {
-            return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         }
         let (px, pw, pt) = (self.panel_x(), self.panel_w(), m + self.panel_top());
         self.h > 0.5 && x >= px && x < px + pw && y >= pt && y < pt + self.h
@@ -544,7 +723,8 @@ impl View {
 
     /// A caret is drawn (and blinks): the field has the focus and nothing is selected.
     pub(super) fn caret_shown(&self) -> bool {
-        self.focused && (self.text.is_empty() || self.sel.0 == self.sel.1)
+        let empty = self.reply.as_ref().unwrap_or(&self.text).is_empty();
+        self.focused && (empty || self.sel.0 == self.sel.1)
     }
 
     pub(super) fn layout(&self) -> Option<IDWriteTextLayout> {
@@ -603,6 +783,10 @@ impl View {
 
     /// Keep the caret inside the field.
     pub(super) fn fit_scroll(&mut self) {
+        // The caret is in the reply field (it scrolls by itself).
+        if self.reply.is_some() {
+            return;
+        }
         let Some(l) = self.layout() else { return };
         let (cx, _, _) = Self::pos_x(&l, self.caret);
         let mut tm = DWRITE_TEXT_METRICS::default();
@@ -614,8 +798,8 @@ impl View {
     }
 
     /// The inline top hit: " — Title" after the typed text, and the hit for the icon at the
-    /// field's right end (None for the "Ask …" row). Only with the caret at the end of the text
-    /// and nothing selected.
+    /// field's right end; " — Ask <label>" (no icon) when Return would ask. Only with the caret
+    /// at the end of the text and no text selection.
     pub(super) fn inline_hint(&self) -> Option<(String, Option<&Hit>)> {
         if self.text.trim().is_empty() || self.acts.is_some() || self.card.is_some() {
             return None;
@@ -624,9 +808,11 @@ impl View {
         if self.sel.0 != self.sel.1 || self.caret != n {
             return None;
         }
+        if self.return_asks() {
+            return Some((format!(" \u{2014} Ask {}", self.ask_label.as_deref().unwrap_or_default()), None));
+        }
         let h = self.selected.and_then(|i| self.hit(i))?;
         match &h.act {
-            Act::Ask(_) => Some((format!(" \u{2014} Ask {}", self.ask_label.as_deref().unwrap_or_default()), None)),
             // A calculation reads "12*7 = 84".
             _ if h.name.starts_with('=') => Some((format!(" {}", h.name), Some(h))),
             _ => Some((format!(" \u{2014} {}", h.name), Some(h))),
@@ -685,38 +871,54 @@ impl View {
         Some((l, tm.height.ceil()))
     }
 
-    /// The card's status line (the query until the asker says something).
+    /// The card's status line ("Working" until the action says something).
     pub(super) fn card_status(c: &Card) -> &str {
         if c.status.is_empty() {
-            &c.query
+            WORKING
         } else {
             &c.status
         }
     }
 
-    /// The card's size for its content: a pill around the status while there is no body,
-    /// then the field's width and the body's height (at most `max_h`).
+    /// The card's size for its content: a pill around the status while there is no body, then
+    /// a portrait card (`CARD_W` of the field, the body plus the top bar and the reply field;
+    /// at least `CARD_MIN_H`, at most `CARD_MAX_H` and `max_h`, the room down to the Dock;
+    /// expanded: the field's width and all that room).
     pub(super) fn card_target(&self, max_h: f32) -> (f32, f32) {
         let Some(c) = &self.card else { return (0.0, 0.0) };
         let s = self.s;
         let fw = self.field_w();
-        let pill_h = (CARD_PILL.1 * s).round();
-        let pad = CARD_PAD * s;
-        match self.card_body(fw - 2.0 * pad) {
+        let pill_h = self.pill_h();
+        if c.closing {
+            return (fw, self.field_h());
+        }
+        match self.card_body(self.body_w()) {
             None => {
-                let tw = self.gfx.measure(&self.f_status, Self::card_status(c)) + 2.0 * pad + 18.0 * s;
-                ((fw * CARD_PILL.0).max(tw).min(fw).round(), pill_h)
+                // Spinner, gap, words; as much room on the right as on the left.
+                let tw = self.gfx.measure(&self.f_status, Self::card_status(c)) + pill_h * 0.9 + 0.5 * pill_h;
+                ((fw * PILL_W).max(tw).min(fw).round(), pill_h)
             }
-            Some((_, bh)) => (fw, (pill_h + bh + pad).min(max_h.max(pill_h * 2.0)).min(CARD_MAX_H * s).round()),
+            Some((_, bh)) => {
+                let min = CARD_MIN_H * s;
+                let max = if c.expanded { max_h } else { max_h.min(CARD_MAX_H * s) }.max(min);
+                let h = if c.expanded { max } else { (self.card_chrome_h() + bh).clamp(min, max) };
+                (self.card_w(), h.round())
+            }
+        }
+    }
+
+    /// The late category plate's opacity (1 = settled).
+    pub(super) fn plate_a(&self) -> f32 {
+        match self.plate_t0 {
+            Some(t0) => ease_out(t0.elapsed().as_secs_f32() / PLATE_FADE),
+            None => 1.0,
         }
     }
 
     pub(super) fn card_max_scroll(&self) -> f32 {
         let Some(c) = &self.card else { return 0.0 };
-        let s = self.s;
-        let pad = CARD_PAD * s;
-        let Some((_, bh)) = self.card_body(self.field_w() - 2.0 * pad) else { return 0.0 };
-        (bh - (c.h - (CARD_PILL.1 * s).round() - pad)).max(0.0)
+        let Some((_, bh)) = self.card_body(self.body_w()) else { return 0.0 };
+        (bh - (c.to.1 - self.card_chrome_h())).max(0.0)
     }
 
     // ------------------------------------------------------------ render
@@ -748,17 +950,35 @@ impl View {
                 let _ = rt.EndDraw(None, None);
                 return;
             };
-            // The field: its own dark capsule.
-            let fh = self.field_h();
-            let field = rf(self.field_x(), m, self.field_x() + self.field_w(), m + fh);
-            self.dark_material(&rt, field, fh / 2.0);
-            self.draw_field(&rt, &brush);
             if self.card.is_some() {
+                // The field has collapsed into the status pill / answer card.
                 self.draw_card(&rt, &brush);
-            } else if self.h > 0.5 {
+            } else {
+                // The field: its own dark capsule.
+                let fh = self.field_h();
+                let field = rf(self.field_x(), m, self.field_x() + self.field_w(), m + fh);
+                self.dark_material(&rt, field, fh / 2.0);
+                self.draw_field(&rt, &brush);
+            }
+            if self.card.is_none() && self.h > 0.5 {
                 // The panel: theme glass (a touch more tint than a menu: larger glass is more opaque).
                 let (px, pw, pt_) = (self.panel_x(), self.panel_w(), m + self.panel_top());
                 let panel = rf(px, pt_, px + pw, pt_ + self.h);
+                // The empty field's late category plate fades in.
+                let pa = self.plate_a();
+                let faded = pa < 0.999;
+                if faded {
+                    let params = D2D1_LAYER_PARAMETERS {
+                        contentBounds: rf(px - SHADOW * s, pt_ - SHADOW * s, px + pw + SHADOW * s, pt_ + self.h + SHADOW * s),
+                        geometricMask: std::mem::ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: pa,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    };
+                    rt.PushLayer(&params, None);
+                }
                 let tint = with_a(pal.menu_glass, (pal.menu_glass.a + 0.06).min(1.0));
                 draw_glass(&self.gfx, &rt, panel, (PANEL_R * s).min(self.h / 2.0), s, &pal, tint, true);
                 let lt = m + self.list_top();
@@ -777,6 +997,9 @@ impl View {
                     self.draw_actions(&rt, &brush, lt, vb, shift * (1.0 - sk), sk);
                 }
                 rt.PopAxisAlignedClip();
+                if faded {
+                    rt.PopLayer();
+                }
             }
             rt.SetTransform(&Matrix3x2::identity());
             let _ = rt.EndDraw(None, None);
@@ -858,8 +1081,12 @@ impl View {
             }
         }
         rt.PopAxisAlignedClip();
-        // The inline hit's icon at the field's right end.
-        if let Some((_, Some(h))) = self.inline_hint() {
+        // A file search still running: a spinner at the field's right end; otherwise the
+        // inline hit's icon there.
+        if let Some(t0) = self.searching.filter(|t| t.elapsed().as_secs_f32() >= SEARCH_SPIN_AFTER) {
+            let r = (HIT_ICON * s * 0.36).round();
+            draw_spinner(rt, brush, fx + fw - fh / 2.0, m + fh / 2.0, r, fp.text2, t0);
+        } else if let Some((_, Some(h))) = self.inline_hint() {
             let isz = (HIT_ICON * s).round();
             let cx = fx + fw - fh / 2.0;
             let r = rf((cx - isz / 2.0).round(), (m + (fh - isz) / 2.0).round(), (cx + isz / 2.0).round(), (m + (fh + isz) / 2.0).round());
@@ -878,13 +1105,25 @@ impl View {
         }
     }
 
+    /// The bitmap for a loaded icon: an app's on its uniform tile (the Dock's look), anything
+    /// else as Windows draws it.
+    pub(super) fn icon_bitmap(&self, rt: &ID2D1RenderTarget, src: &str, px: &crate::ui::icons::Pixels, size: i32) -> Option<ID2D1Bitmap> {
+        if crate::ui::apptile::uniform() && crate::ui::apptile::is_app(src) {
+            crate::ui::apptile::bake(&self.gfx, rt, &crate::ui::apptile::Look::new(&self.pal), px, size as f32)
+        } else {
+            crate::ui::icons::to_bitmap(rt, px)
+        }
+    }
+
     /// A result's icon in `r`: the loaded bitmap, or a glyph on a coloured squircle.
     pub(super) unsafe fn draw_icon(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, icon: &Icon, r: D2D_RECT_F, a: f32) {
         let s = self.s;
         match icon {
             Icon::Shell(src) => {
                 if let Some(Some(bmp)) = self.bitmaps.get(&Self::icon_key(src, self.icon_px())) {
-                    rt.DrawBitmap(bmp, Some(&r), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    // An app's icon is baked on its tile with shadow room around the cell.
+                    let d = if crate::ui::apptile::is_app(src) && crate::ui::apptile::uniform() { crate::ui::apptile::dest(r, self.icon_px() as f32) } else { r };
+                    rt.DrawBitmap(bmp, Some(&d), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 }
             }
             Icon::Glyph(ch, (cr, cg, cb)) => {
@@ -1086,8 +1325,11 @@ impl View {
         rt.DrawText(sv, &self.f_sub, &rf(tx, mid - 1.0 * s, tr, b - 6.0 * s), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     }
 
-    /// The answer card: dark glass like the field, the status line (blur-swapped when it
-    /// changes) and the body, which shows once the card has its width.
+    /// The status pill / answer card in the field's place: the field's dark glass. While it
+    /// collapses the field text blurs out, then a dot, the spinner, and the status words blur
+    /// in one at a time (swapped with a blur when they change). Grown into the card, the pill's
+    /// line goes; × (top left), expand (top right), the reply field and the scroll bar come in,
+    /// and once the card has its size the body's lines fade in one after another.
     pub(super) unsafe fn draw_card(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush) {
         let (Some(c), Some(r)) = (&self.card, self.card_rect()) else { return };
         if c.h < 1.0 {
@@ -1095,47 +1337,208 @@ impl View {
         }
         let s = self.s;
         let fp = &self.fpal;
-        let radius = (PANEL_R * s).min(c.h / 2.0);
-        self.dark_material(rt, r, radius);
+        self.dark_material(rt, r, self.card_radius());
         let pad = CARD_PAD * s;
-        let pill_h = (CARD_PILL.1 * s).round();
-        rt.PushAxisAlignedClip(&rf(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
-        // Status: a dot while waiting, then the line.
-        let mut tx = r.left + pad;
-        if !c.done {
-            let d = 3.0 * s;
-            let cy = r.top + pill_h / 2.0;
-            brush.SetColor(&fp.accent);
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(tx + d, cy), radiusX: d, radiusY: d }, brush);
-            tx += 4.0 * d;
-        }
-        let line = rf(tx, r.top, r.right - pad, r.top + pill_h);
-        let fit = |t: &str| -> Vec<u16> { fit_text(&self.gfx, &self.f_status, t, line.right - line.left).encode_utf16().collect() };
+        let pill_h = self.pill_h();
         let reduce = crate::ui::appearance::reduce_motion();
-        match &c.swap {
-            Some((old, t0)) if !reduce => {
-                let t = t0.elapsed().as_secs_f32();
-                let eo = ease_out(t / SWAP_OUT);
-                blur_text(rt, brush, &fit(old), &self.f_status, line, fp.text2, 1.0 - eo, 4.0 * s * eo);
-                let ei = ease_out((t - SWAP_DELAY) / SWAP_IN);
-                blur_text(rt, brush, &fit(Self::card_status(c)), &self.f_status, line, fp.text2, ei, 4.0 * s * (1.0 - ei));
-            }
-            _ => blur_text(rt, brush, &fit(Self::card_status(c)), &self.f_status, line, fp.text2, 1.0, 0.0),
+        let age = if reduce { 1.0 } else { c.born.elapsed().as_secs_f32() };
+        // 0 = the pill, 1 = grown into the card (the pill's line is gone).
+        let card_k = if c.closing { 0.0 } else { ((c.h - pill_h) / (40.0 * s)).clamp(0.0, 1.0) };
+        let pill_a = 1.0 - card_k;
+        rt.PushAxisAlignedClip(&rf(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
+        let line_h = pill_h.min(c.h);
+        // The field text blurring out as the collapse starts (not for a follow-up: it shrinks
+        // from the card).
+        if age < PILL_TEXT_OUT && !c.closing && !c.from_card {
+            let e = ease_out(age / PILL_TEXT_OUT);
+            let fh = self.field_h();
+            let q: Vec<u16> = c.query.encode_utf16().collect();
+            blur_text(rt, brush, &q, &self.f_field, rf(self.text_x(), r.top, r.right, r.top + fh), fp.text, 1.0 - e, 6.0 * s * e);
         }
-        // Body: in once the card is nearly at its width (the width leads the height).
-        let fw = self.field_w();
-        if let Some((l, _)) = self.card_body(fw - 2.0 * pad) {
-            let a = ((c.w - 0.85 * fw) / (0.15 * fw)).clamp(0.0, 1.0) * ((c.h - pill_h) / (32.0 * s)).clamp(0.0, 1.0);
-            if a > 0.0 {
-                let top = r.top + pill_h;
-                rt.PushAxisAlignedClip(&rf(r.left, top, r.right, r.bottom - 8.0 * s), D2D1_ANTIALIAS_MODE_ALIASED);
-                brush.SetColor(&with_a(fp.text, fp.text.a * a));
-                let cx = r.left + (r.right - r.left - (fw - 2.0 * pad)) / 2.0;
-                rt.DrawTextLayout(pt(cx, top - c.scroll), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                rt.PopAxisAlignedClip();
+        if pill_a > 0.0 {
+            // Spinner (a dot until it starts turning) at the left, words after it.
+            let sr = (pill_h * 0.22).round();
+            let scx = r.left + pill_h / 2.0;
+            let cy = r.top + line_h / 2.0;
+            let mut tx = r.left + pill_h * 0.9;
+            // The dot shows up halfway through the text fading (one frame in at 30 fps).
+            let dot_at = PILL_TEXT_OUT * 0.5;
+            let ink = with_a(fp.text, fp.text.a * pill_a);
+            if c.spinning() && age >= dot_at {
+                if age < PILL_SPIN_AT {
+                    let a = ease_out((age - dot_at) / 0.033);
+                    let d = sr * 0.3;
+                    brush.SetColor(&with_a(ink, ink.a * a));
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(scx, cy), radiusX: d, radiusY: d }, brush);
+                } else {
+                    draw_spinner(rt, brush, scx, cy, sr, ink, c.born);
+                }
+            } else if !c.spinning() {
+                tx = r.left + pad;
+            }
+            let line = rf(tx, r.top, r.right - pad.min(pill_h * 0.5), r.top + line_h);
+            let fit = |t: &str| fit_text(&self.gfx, &self.f_status, t, line.right - line.left);
+            match &c.swap {
+                Some((old, t0)) if !reduce => {
+                    let t = t0.elapsed().as_secs_f32();
+                    let eo = ease_out(t / SWAP_OUT);
+                    let old: Vec<u16> = fit(old).encode_utf16().collect();
+                    blur_text(rt, brush, &old, &self.f_status, line, ink, 1.0 - eo, 4.0 * s * eo);
+                    self.blur_words(rt, brush, &fit(Self::card_status(c)), line, ink, t - SWAP_DELAY);
+                }
+                _ if age >= PILL_WORDS_AT && !c.closing => self.blur_words(rt, brush, &fit(Self::card_status(c)), line, ink, if reduce { 10.0 } else { age - PILL_WORDS_AT }),
+                _ => {}
+            }
+        }
+        if let Some(p) = self.card_parts() {
+            // The chrome comes in while the card grows (macOS 27: half way through).
+            let ca = ((c.h - pill_h - 60.0 * s) / (60.0 * s)).clamp(0.0, 1.0);
+            if ca > 0.0 {
+                self.draw_card_chrome(rt, brush, &p, ca);
+            }
+            // The body, once the card has (nearly) its size: line after line.
+            if let Some((l, bh)) = self.card_body(self.body_w()) {
+                let ready = reduce || c.h >= c.to.1 * 0.97;
+                let mut n = 0u32;
+                let _ = l.GetLineMetrics(None, &mut n);
+                let mut lm = vec![DWRITE_LINE_METRICS::default(); n as usize];
+                let _ = l.GetLineMetrics(Some(&mut lm), &mut n);
+                if ready {
+                    let mut born = c.lines.borrow_mut();
+                    let now = Instant::now();
+                    let step = std::time::Duration::from_secs_f32(LINE_STAGGER);
+                    while born.len() < lm.len() {
+                        let t = if reduce { now.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(now) } else { born.last().map(|t| (*t + step).max(now)).unwrap_or(now) };
+                        born.push(t);
+                    }
+                }
+                let born = c.lines.borrow();
+                if !born.is_empty() {
+                    let (x, y0) = (p.body.left, p.body.top - c.scroll);
+                    rt.PushAxisAlignedClip(&p.body, D2D1_ANTIALIAS_MODE_ALIASED);
+                    let now = Instant::now();
+                    let settled = born.iter().all(|t| now.saturating_duration_since(*t).as_secs_f32() >= LINE_FADE);
+                    if settled && born.len() >= lm.len() {
+                        brush.SetColor(&fp.text);
+                        rt.DrawTextLayout(pt(x, y0), &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    } else {
+                        let mut y = y0;
+                        for (i, m) in lm.iter().enumerate() {
+                            let a = born.get(i).map(|t| ease_out(now.saturating_duration_since(*t).as_secs_f32() / LINE_FADE)).unwrap_or(0.0);
+                            let (top, bottom) = (y, y + m.height);
+                            y = bottom;
+                            if a <= 0.0 || bottom < p.body.top || top > p.body.bottom {
+                                continue;
+                            }
+                            rt.PushAxisAlignedClip(&rf(p.body.left - 6.0 * s, top.max(p.body.top), p.body.right + 6.0 * s, bottom.min(p.body.bottom)), D2D1_ANTIALIAS_MODE_ALIASED);
+                            blur_layout(rt, brush, &l, x, y0, fp.text, a, 3.0 * s * (1.0 - a));
+                            rt.PopAxisAlignedClip();
+                        }
+                    }
+                    rt.PopAxisAlignedClip();
+                    // The scroll bar (thin, light) while the body is longer than the card.
+                    let view = p.body.bottom - p.body.top;
+                    if bh > view + 0.5 && ca > 0.0 {
+                        let track = rf(r.right - 8.0 * s, p.body.top, r.right - 5.0 * s, p.body.bottom);
+                        let th = (view * view / bh).max(24.0 * s);
+                        let k = (c.scroll / (bh - view)).clamp(0.0, 1.0);
+                        let ty = track.top + (view - th) * k;
+                        brush.SetColor(&with_a(fp.text, 0.32 * ca));
+                        rt.FillRoundedRectangle(&rr(track.left, ty, track.right, ty + th, 1.5 * s), brush);
+                    }
+                }
             }
         }
         rt.PopAxisAlignedClip();
+    }
+
+    /// Status words blurring in one at a time, `t` seconds after the first one started.
+    unsafe fn blur_words(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, text: &str, line: D2D_RECT_F, c: D2D1_COLOR_F, t: f32) {
+        let ws = words(text);
+        let stagger = word_stagger(ws.len());
+        let mut x = line.left;
+        for (k, w) in ws.iter().enumerate() {
+            let e = ease_out((t - k as f32 * stagger) / SWAP_IN);
+            let ww = self.gfx.measure(&self.f_status, w);
+            if e > 0.0 {
+                let v: Vec<u16> = w.encode_utf16().collect();
+                blur_text(rt, brush, &v, &self.f_status, rf(x, line.top, x + ww + 8.0 * self.s, line.bottom), c, e, 4.0 * self.s * (1.0 - e));
+            }
+            x += ww;
+        }
+    }
+
+    /// × and expand in round glass buttons, and the reply field ("Ask …", the caret, a send
+    /// button once there is text), at opacity `a`.
+    unsafe fn draw_card_chrome(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, p: &CardParts, a: f32) {
+        let s = self.s;
+        let fp = &self.fpal;
+        let g = &self.gfx;
+        let ink = with_a(fp.text, fp.text.a * 0.85 * a);
+        let button = |r: &D2D_RECT_F, hot: bool| {
+            let d = (r.right - r.left) / 2.0;
+            brush.SetColor(&col(1.0, 1.0, 1.0, if hot { 0.20 } else { 0.11 } * a));
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(r.left + d, r.top + d), radiusX: d, radiusY: d }, brush);
+            brush.SetColor(&ink);
+            (r.left + d, r.top + d)
+        };
+        let w = 1.5 * s;
+        // ×
+        let (cx, cy) = button(&p.close, self.card_hot == 1);
+        let k = 4.0 * s;
+        rt.DrawLine(pt(cx - k, cy - k), pt(cx + k, cy + k), brush, w, &g.round);
+        rt.DrawLine(pt(cx - k, cy + k), pt(cx + k, cy - k), brush, w, &g.round);
+        // Expand (two arrows apart) / collapse (two arrows together).
+        let (cx, cy) = button(&p.expand, self.card_hot == 2);
+        let wide = self.card.as_ref().is_some_and(|c| c.expanded);
+        let (k, h) = (4.5 * s, 2.8 * s);
+        for sgn in [1.0f32, -1.0] {
+            // The arrow's tip and its tail along the diagonal (up-right for sgn = 1).
+            let (tip, tail) = if wide { ((cx + sgn * 1.0 * s, cy - sgn * 1.0 * s), (cx + sgn * k, cy - sgn * k)) } else { ((cx + sgn * k, cy - sgn * k), (cx + sgn * 1.0 * s, cy - sgn * 1.0 * s)) };
+            rt.DrawLine(pt(tail.0, tail.1), pt(tip.0, tip.1), brush, w, &g.round);
+            // The head: two short strokes back from the tip, along the axes.
+            let (dx, dy) = if (tip.0 - tail.0) > 0.0 { (-h, 0.0) } else { (h, 0.0) };
+            let (ex, ey) = if (tip.1 - tail.1) < 0.0 { (0.0, h) } else { (0.0, -h) };
+            rt.DrawLine(pt(tip.0, tip.1), pt(tip.0 + dx, tip.1 + dy), brush, w, &g.round);
+            rt.DrawLine(pt(tip.0, tip.1), pt(tip.0 + ex, tip.1 + ey), brush, w, &g.round);
+        }
+        // The reply field: a capsule inset in the card.
+        let r = p.reply;
+        let rad = (r.bottom - r.top) / 2.0;
+        brush.SetColor(&col(1.0, 1.0, 1.0, 0.08 * a));
+        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
+        brush.SetColor(&col(1.0, 1.0, 1.0, 0.12 * a));
+        rt.DrawRoundedRectangle(&rr(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, rad - 0.5), brush, 1.0, None);
+        let Some((l, top, x0)) = self.reply_layout(&r) else { return };
+        let text = self.reply.as_deref().unwrap_or_default();
+        rt.PushAxisAlignedClip(&rf(r.left + 10.0 * s, r.top, p.send.left - 4.0 * s, r.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+        let active = self.reply.is_some() && self.focused;
+        if text.is_empty() {
+            let ph = format!("Ask {}", self.ask_label.as_deref().unwrap_or_default());
+            let v: Vec<u16> = ph.trim_end().encode_utf16().collect();
+            brush.SetColor(&with_a(fp.text2, fp.text2.a * a));
+            rt.DrawText(&v, &self.f_reply, &rf(x0 + 2.0 * s, top, r.right, r.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        if self.reply.is_some() {
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            let _ = l.GetMetrics(&mut tm);
+            let look = tf::Look { sel: self.sel, caret: (active && self.caret_on).then_some(self.caret), focused: self.focused, caret_w: (1.5 * s).round().max(1.0), empty_line: (0.0, tm.height) };
+            tf::draw(rt, brush, &l, x0, top, &look, with_a(fp.text, fp.text.a * a), fp);
+        }
+        rt.PopAxisAlignedClip();
+        // Send (↑ on the accent) once there is something to ask.
+        if !text.trim().is_empty() {
+            let sb = p.send;
+            let d = (sb.right - sb.left) / 2.0;
+            let (cx, cy) = (sb.left + d, sb.top + d);
+            brush.SetColor(&with_a(fp.accent, if self.card_hot == 3 { 1.0 } else { 0.92 } * a));
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: d, radiusY: d }, brush);
+            brush.SetColor(&with_a(fp.on_accent, a));
+            let k = d * 0.45;
+            rt.DrawLine(pt(cx, cy + k), pt(cx, cy - k), brush, 1.6 * s, &g.round);
+            rt.DrawLine(pt(cx - k * 0.75, cy - k * 0.2), pt(cx, cy - k), brush, 1.6 * s, &g.round);
+            rt.DrawLine(pt(cx + k * 0.75, cy - k * 0.2), pt(cx, cy - k), brush, 1.6 * s, &g.round);
+        }
     }
 }
 
@@ -1161,4 +1564,43 @@ pub(super) fn middle_fit(g: &Gfx, fmt: &IDWriteTextFormat, text: &str, max_w: f3
         }
     }
     middle_ellipsis(text, lo)
+}
+
+/// Words a question starts with (English and Indonesian). With at least three words such a text
+/// is a question even without "?": Return asks instead of opening the top hit.
+const QUESTION_WORDS: &[&str] = &[
+    "what", "why", "how", "who", "whom", "whose", "when", "where", "which", "is", "are", "was", "were", "can", "could",
+    "should", "would", "will", "do", "does", "did", "explain", "tell", "apa", "apakah", "kenapa", "mengapa", "bagaimana",
+    "gimana", "siapa", "kapan", "dimana", "berapa", "bisakah", "jelaskan",
+];
+
+/// The text reads as a question: it ends with "?", or it starts with a question word and has
+/// at least three words ("why bin" is still a search; "why is the sky blue" is a question).
+pub(super) fn is_question(text: &str) -> bool {
+    let t = text.trim();
+    if t.ends_with('?') {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    let mut words = lower.split_whitespace();
+    let first = words.next().unwrap_or("");
+    words.count() >= 2 && QUESTION_WORDS.contains(&first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_question;
+
+    #[test]
+    fn questions() {
+        assert!(is_question("kenapa bintang bisa bersinar?"));
+        assert!(is_question("is it raining "));
+        assert!(is_question("How do I pin an app"));
+        assert!(is_question("kenapa bintang bersinar"));
+        assert!(!is_question("kenapa bin"));
+        assert!(!is_question("notepad"));
+        assert!(!is_question("what"));
+        assert!(!is_question("whatsapp desktop app"));
+        assert!(!is_question(""));
+    }
 }

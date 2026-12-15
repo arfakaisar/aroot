@@ -220,6 +220,10 @@ and start at [Home](vault/Home.md).
 
 Aroot is released under the [MIT License](LICENSE).
 
+Third-party: Aroot's interface font is [Inter](https://github.com/rsms/inter) by The Inter Project Authors
+(v4.1, `assets/fonts/InterVariable.ttf`), embedded in the exe under the
+[SIL Open Font License 1.1](assets/fonts/OFL.txt).
+
 <div align="center">
 <sub>Aroot is an independent project. It is not affiliated with Apple or Microsoft. macOS, Liquid Glass and Spotlight
 are trademarks of Apple Inc.; Windows is a trademark of Microsoft.</sub>

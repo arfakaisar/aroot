@@ -132,7 +132,26 @@ pub fn set_motion_override(t: Tri) {
     );
 }
 
-/// The highlight colour for menus, switches, selection and "today" (white text on top).
+/// Settings > Appearance > Highlight colour (`Accent::SWATCHES` index; 0 = from the accent).
+static HIGHLIGHT: AtomicU8 = AtomicU8::new(0);
+
+/// The highlight colour chosen in Settings (`highlight` in config.ini).
+pub fn set_highlight(mode: Accent) {
+    let k = Accent::SWATCHES.iter().position(|a| *a == mode).unwrap_or(0);
+    HIGHLIGHT.store(k as u8, Ordering::Relaxed);
+}
+
+/// The colour behind selected text (macOS "Highlight colour"): the accent, or the swatch
+/// picked for it.
+pub fn highlight(accent: D2D1_COLOR_F, dark: bool) -> D2D1_COLOR_F {
+    let mode = Accent::SWATCHES[(HIGHLIGHT.load(Ordering::Relaxed) as usize).min(Accent::SWATCHES.len() - 1)];
+    match swatch(mode, dark) {
+        Some((r, g, b)) => rgb(r, g, b),
+        None => accent,
+    }
+}
+
+/// The accent colour for menus, switches, selection and "today" (white text on top).
 pub fn accent(mode: Accent, dark: bool) -> D2D1_COLOR_F {
     let blue = if dark { rgb(0, 145, 255) } else { rgb(0, 136, 255) };
     if mode == Accent::Blue {

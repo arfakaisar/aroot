@@ -1168,7 +1168,7 @@ impl Panel {
             }
             WEl::Label { r, t } => text(t, Font::Body, Align::Right, r, pal.text),
             WEl::Field { r, idx, secret } => {
-                let rad = 6.0 * s;
+                let rad = crate::ui::radii::FIELD * s;
                 let id = W_FIELD + *idx as u32;
                 let fill = if pal.hc { pal.opaque.unwrap_or(pal.card) } else if pal.dark { col(1.0, 1.0, 1.0, 0.08) } else { col(1.0, 1.0, 1.0, 0.92) };
                 brush.SetColor(&fill);

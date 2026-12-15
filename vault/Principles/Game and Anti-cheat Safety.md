@@ -9,18 +9,29 @@ Hard rules. Any change that breaks one of these needs an ADR.
 2. **No global hooks.** No `SetWindowsHookEx`. WinEvents are `WINEVENT_OUTOFCONTEXT` only. Menus close via `WM_ACTIVATE`, not a mouse hook.
 3. **Never touch game processes.** Process names come from a Toolhelp snapshot. A handle
    (`PROCESS_QUERY_LIMITED_INFORMATION` only) is opened just for non-game processes that own a dock window, once per process.
+   A running game's pid (any window filling a display as a game) is never opened either, listed or not (ADR-026).
    One exception: Force Quit opens `PROCESS_TERMINATE` on a non-game dock app after the user confirms ([[ADR-010 Force Quit]]).
 4. **Disappear during games.** Game list match, a window covering the monitor (a maximized one only on the dock's
    monitor, without a caption), `ABN_FULLSCREENAPP`, or
    `QUNS_RUNNING_D3D_FULL_SCREEN` / presentation mode → every window hidden, rendering + flyout timers stopped.
-   The shell's report (`ABN_FULLSCREENAPP`) counts only while some window still fills a monitor: a report the shell
-   never takes back hides nothing ([[ADR-018 Fullscreen report needs a window]]).
+   The shell's report (`ABN_FULLSCREENAPP`) counts only while some game's window still fills a monitor: a report the
+   shell never takes back, or one about a fullscreen app, hides nothing ([[ADR-018 Fullscreen report needs a window]]).
    Exception: a window covering its monitor whose class is a desktop app's (browser, Electron, Store app, video
    player) and that is not listed is a fullscreen app, not a game: the bar hides and the Dock comes up from the
    bottom edge ([[ADR-017 Dock over fullscreen apps]]).
    Exception: the black cover of a second screen that is off (`screen_off_min`) stays; it is a still window with no
    work, and a game on that screen comes to the front there, which removes it. It never covers a whole monitor in
    one window (the last row is a second window), so the shell doesn't take it for a fullscreen app.
+   Exception: a game on another display. While the game is not in front, the window in front is on a display no game
+   covers, and the game is not D3D exclusive / presentation mode, Spotlight (its shortcut) and the Dock visiting that
+   display may come up there; game mode stays on otherwise (no Liquid Glass, no capture, no GPU, menu bar hidden), and
+   they go at once when the game comes back to the front ([[ADR-025 Game on another display]]).
+   Exception: with `game_other_display` on (default), a game filling one display while another is free (not
+   exclusive): game mode stays off and the menu bar and the Dock live on the free display while it runs, with the
+   game stats panel there. Nothing of ours on the game's display, no Liquid Glass, the genie on the CPU only (never
+   for the game's windows), no previews or Mission
+   Control, our shortcuts only while the game is not in front, and the game's pid is protected by window
+   ([[ADR-026 Menu bar and Dock beside a game]]).
 5. **No GPU.** Direct2D software rendering only ([[ADR-003 Software Direct2D]]). Two exceptions:
    - the genie animation, only while it runs;
    - Liquid Glass ([[ADR-012 Live refraction via screen capture]]). It captures the screen under visible glass and
@@ -28,7 +39,9 @@ Hard rules. Any change that breaks one of these needs an ADR.
      capture session are closed and the exclusion is cleared.
    - Not GPU work, listed for completeness: with monitors at mixed refresh rates, animation frames wait for the
      primary's vblank through a DXGI output (no device), only while frames run ([[ADR-016 Pace to the primary display]]).
-6. **No idle work.** Event-driven; 0 FPS when nothing moves ([[Event Model]]).
+6. **No idle work.** Event-driven; 0 FPS when nothing moves ([[Event Model]]). Exception: the game stats panel reads its numbers once a
+   second on a worker, only while it shows; the FPS comes from a passive ETW session of our own (no driver, opt-in
+   permission), also only while it shows ([[ADR-026 Menu bar and Dock beside a game]]).
 7. **Yield the CPU.** EcoQoS (E-cores) + low memory priority, unless `eco_mode=false`. Exception: while our own
    animation frames run, the UI thread is HighQoS; at rest and in game mode it follows the process again
    ([[ADR-013 Smooth motion]]).

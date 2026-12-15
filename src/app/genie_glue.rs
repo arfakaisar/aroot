@@ -15,8 +15,18 @@ impl App {
     }
 
     /// Everything the genie needs to know about where a window is (or comes back to).
+    /// None = no genie for `h` here. While a game runs on another display (ADR-026): never for
+    /// the game's own windows or a window on (or reaching onto) the game's display, and the
+    /// genie runs on the CPU only.
     pub(super) fn genie_place(&self, h: HWND) -> Option<crate::ui::genie::Place> {
         let (win, frame, frame_known) = self.window_rects(h)?;
+        if self.staged() {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if sysinfo::is_game_pid(pid) || super::game_mode::stage_touches_game(&win) {
+                return None;
+            }
+        }
         Some(crate::ui::genie::Place { win, frame, frame_known, radius: self.corner_radius(h, frame) })
     }
 
@@ -116,6 +126,7 @@ impl App {
         // each on this thread, no cancelled animation). They pour back out normally on restore.
         let burst = self.genie.note_minimize();
         let mut genie = self.genie_enabled() && !self.genie.animating(h);
+        self.genie.set_cpu_only(self.staged());
         if genie && burst {
             if crate::util::debug() {
                 log(&format!("genie: {:?} minimized in a burst: no genie", h.0));
@@ -167,6 +178,7 @@ impl App {
         if !self.genie_enabled() || self.game_mode || self.genie.animating(h) {
             return false;
         }
+        self.genie.set_cpu_only(self.staged());
         unsafe {
             if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() || sysinfo::is_cloaked(h) {
                 return false;
@@ -209,6 +221,7 @@ impl App {
         if !self.genie_enabled() || self.game_mode || unsafe { !IsIconic(h).as_bool() } {
             return false;
         }
+        self.genie.set_cpu_only(self.staged());
         let Some(place) = self.genie_place(h) else { return false };
         self.genie.prewarm();
         self.one_shot(TIMER_GPU_IDLE, 8000);
@@ -224,6 +237,7 @@ impl App {
     /// Genie minimize/restore is on and Reduce Motion is off (HIG: with Reduce Motion, windows
     /// minimize without the warp; the system minimize animation stays off as well).
     pub(super) fn genie_enabled(&self) -> bool {
+        // (While a game runs on another display: the CPU warp only, `genie_place`, ADR-026.)
         self.cfg.genie && !crate::ui::appearance::reduce_motion()
     }
 

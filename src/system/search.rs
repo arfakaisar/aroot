@@ -14,7 +14,8 @@
 //!  - Paths (`C:\`, `~\`, `%appdata%\`) are browsed directly; URLs open; `>` runs a command.
 //!  - Instant answers: calculator, unit conversion, developer helpers (`system::quick`).
 //!  - Clipboard history (Windows clipboard history, Ctrl+4).
-//!  - Always last: search the web / search in File Explorer.
+//!  - Nothing else: no filler rows ("search the web", "search in File Explorer"). A query
+//!    without a match has no results; Spotlight hands it to an asker if one is registered.
 //!
 //! The fast sources answer at once; the index is asked ~60 ms after the last keystroke, and an
 //! answer for an older query is dropped before it is sent. Idle threads block on a channel.
@@ -33,7 +34,6 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::system::quick;
-use crate::system::quick::url_encode_with as encode;
 use crate::util::log;
 
 // ---------------------------------------------------------------- results
@@ -57,7 +57,6 @@ pub enum Kind {
     Other,
     Clipboard,
     Web,
-    Explorer,
 }
 
 impl Kind {
@@ -78,7 +77,7 @@ impl Kind {
             Kind::Music => "Music",
             Kind::Other => "Other",
             Kind::Clipboard => "Clipboard",
-            Kind::Web | Kind::Explorer => "Search",
+            Kind::Web => "Websites",
         }
     }
 
@@ -171,8 +170,6 @@ pub enum Act {
     Clip(String),
     /// Run a command line in a terminal (`> …`).
     Shell(String),
-    /// Hand the text to the extension's asker (`features::ext::Asker`; Spotlight adds this row).
-    Ask(String),
 }
 
 #[derive(Clone, Debug)]
@@ -485,8 +482,6 @@ pub struct ProjEntry {
 pub struct Catalog {
     pub apps: Vec<AppEntry>,
     pub projects: Vec<ProjEntry>,
-    /// Default browser exe (icon of "Search the web").
-    browser: Option<String>,
     /// How long building it took.
     pub ms: f32,
 }
@@ -579,16 +574,6 @@ unsafe fn apps_folder() -> Vec<(String, String)> {
     v
 }
 
-fn default_browser() -> Option<String> {
-    unsafe {
-        let mut buf = [0u16; 520];
-        let mut len = buf.len() as u32;
-        let hr = AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, w!("http"), w!("open"), Some(PWSTR(buf.as_mut_ptr())), &mut len);
-        let s = crate::util::from_wide(&buf);
-        (hr.is_ok() && s.to_lowercase().ends_with(".exe") && std::path::Path::new(&s).exists()).then_some(s)
-    }
-}
-
 /// Build the catalog: apps + projects (COM must be initialized on this thread). ~100-300 ms.
 pub fn build_catalog() -> Catalog {
     let t0 = Instant::now();
@@ -617,8 +602,7 @@ pub fn build_catalog() -> Catalog {
         .into_iter()
         .map(|p| ProjEntry { lower: p.name.to_lowercase(), name: p.name, path: p.path, git: p.git, branch: p.branch, vault: p.vault })
         .collect();
-    let browser = default_browser();
-    Catalog { apps, projects, browser, ms: t0.elapsed().as_secs_f32() * 1000.0 }
+    Catalog { apps, projects, ms: t0.elapsed().as_secs_f32() * 1000.0 }
 }
 
 fn app_hits(q: &str, cat: &Catalog, usage: &Usage, all: bool, out: &mut Vec<Hit>) {
@@ -893,32 +877,6 @@ fn shell_hit(cmd: &str) -> Hit {
     h.copy = cmd.into();
     h.score = 2500;
     h
-}
-
-// ---------------------------------------------------------------- web / File Explorer
-
-fn search_hits(q: &str, cat: &Catalog) -> Vec<Hit> {
-    let q = q.trim();
-    let url = format!("https://www.google.com/search?q={}", encode(q, true));
-    let home = profile();
-    let ms = format!("search-ms:query={}&crumb=location:{}", encode(q, false), encode(&home, false));
-    let web_icon = match &cat.browser {
-        Some(b) => Icon::Shell(b.clone()),
-        None => Icon::Glyph('\u{E774}', BLUE),
-    };
-    let mut web = Hit::new(Kind::Web, format!("Search the web for \u{201C}{q}\u{201D}"), "Google, in your default browser", Act::Open(url.clone()), web_icon, "web");
-    web.copy = url;
-    let explorer = format!("{}\\explorer.exe", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()));
-    let mut ex = Hit::new(
-        Kind::Explorer,
-        "Search in File Explorer",
-        format!("Files and folders in your user folder matching \u{201C}{q}\u{201D}"),
-        Act::Open(ms),
-        Icon::Shell(explorer),
-        "explorer",
-    );
-    ex.copy = q.to_string();
-    vec![web, ex]
 }
 
 // ---------------------------------------------------------------- the Windows Search index
@@ -1237,11 +1195,9 @@ struct Pieces {
     extra: Vec<Hit>,
     /// A typed path: only its folder listing.
     path: Option<(String, Vec<Hit>)>,
-    /// Show "Search the web / in File Explorer".
-    search: bool,
 }
 
-fn assemble(q: &str, filter: Filter, mut p: Pieces, cat: &Catalog) -> Vec<Section> {
+fn assemble(q: &str, filter: Filter, mut p: Pieces) -> Vec<Section> {
     let mut sections = Vec::new();
     if let Some((title, hits)) = p.path.take() {
         let mut hits = hits;
@@ -1288,9 +1244,6 @@ fn assemble(q: &str, filter: Filter, mut p: Pieces, cat: &Catalog) -> Vec<Sectio
         if !v.is_empty() {
             sections.push(Section { title: k.group().into(), hits: v });
         }
-    }
-    if p.search && !filtered && !q.trim().is_empty() {
-        sections.push(Section { title: "Search".into(), hits: search_hits(q, cat) });
     }
     sections
 }
@@ -1346,7 +1299,6 @@ fn fast(q: &str, filter: Filter, cat: &Catalog, wins: &[WinEntry], usage: &Usage
         command_hits(&ql, usage, all, &mut p.hits);
         project_hits(&ql, cat, usage, all, &mut p.hits);
     }
-    p.search = true;
     let want_index = matches!(filter, Filter::All | Filter::Files) && ql.chars().count() >= 2 && p.top.is_none();
     (p, want_index)
 }
@@ -1433,7 +1385,7 @@ pub fn search_now(q: &str, filter: Filter, cat: &Catalog, wins: &[WinEntry]) -> 
         }
     }
     let n = p.hits.len();
-    (assemble(q, filter, p, cat), format!("query {q:?} [{filter:?}]: fast {fast_ms:.2} ms ({n} hits); {idx_line}{clip_line}"))
+    (assemble(q, filter, p), format!("query {q:?} [{filter:?}]: fast {fast_ms:.2} ms ({n} hits); {idx_line}{clip_line}"))
 }
 
 // ---------------------------------------------------------------- worker
@@ -1563,7 +1515,7 @@ impl Worker {
                     let stale = move || latest.load(Ordering::SeqCst) != gen;
                     let (pieces, want_index) = fast(&q, filter, &cat, &wins, &usage, clip.as_ref(), &stale);
                     let fast_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                    self.send(Results { gen, sections: assemble(&q, filter, pieces.clone(), &cat), complete: !want_index });
+                    self.send(Results { gen, sections: assemble(&q, filter, pieces.clone()), complete: !want_index });
                     if !want_index {
                         continue;
                     }
@@ -1646,7 +1598,7 @@ impl Worker {
                     if self.latest.load(Ordering::SeqCst) != gen {
                         continue;
                     }
-                    self.send(Results { gen, sections: assemble(&q, filter, all, &cat), complete: true });
+                    self.send(Results { gen, sections: assemble(&q, filter, all), complete: true });
                 }
                 Msg::Windows(w) => wins = w,
                 Msg::ClipPick(id) => pick(&clip, &id),

@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(select_parts(true, true, true), (Parts { quick_settings: true, notification_center: false }, Some(NC_REFUSED)));
         assert_eq!(select_parts(false, false, true), (Parts::default(), None));
         let d = crate::config::Config::default();
-        assert!(d.takeover_quick_settings && !d.takeover_notification_center, "Quick Settings on, Notification Center off by default");
+        assert!(!d.takeover_quick_settings && !d.takeover_notification_center, "both parts off by default (build 26300 keeps Win+A for Explorer)");
         for p in Part::ALL {
             assert!(LETTERS.contains(p.letter()), "{p:?}: its letter must be in DisabledHotkeys too");
         }

@@ -57,12 +57,16 @@ impl App {
             // The fullscreen app came out of full screen without a shell report, or the front app
             // went into it (F11, a game going borderless after its splash screen): own
             // fullscreen detection, needed where the shell sends no report (shell mode).
-            if self.full_app.is_some() || self.fullscreen_changed() {
+            // (A window moving on another display leaves that app in full screen.)
+            if self.full_app_on_front_display() || self.fullscreen_changed() {
                 self.evaluate_game_mode();
             }
             self.evaluate_cover();
             self.lens_check(false);
             self.bar_fill(false);
+            // Traffic light plates follow their windows themselves; whether one went in or out
+            // of full screen is looked at once the moves settle.
+            self.one_shot(TIMER_PLATES, 150);
         }
     }
 
@@ -102,7 +106,9 @@ impl App {
             if crate::util::debug() {
                 log(&format!("cover: fg {:?} in_dock={in_dock}", root.0));
             }
-            if self.genie_enabled() && !self.game_mode && in_dock && !moving() {
+            // (Staged: never the game's window or one on its display, `genie_place`.)
+            let beside_game = self.staged() && self.genie_place(root).is_none();
+            if self.genie_enabled() && !self.game_mode && in_dock && !moving() && !beside_game {
                 let radius = self.corner_radius(root, fr);
                 self.genie.prepare(root, wr, fr, radius);
             }
@@ -154,7 +160,8 @@ impl App {
             || self.dock.lens.enabled()
             || (self.bar.is_some() && self.cfg.menubar_match)
             || crate::ui::notify::shell_mode();
-        let pid = if self.game_mode || !wanted || fg.is_invalid() || self.is_own(fg) {
+        // Never on a game's process (game mode, or a game on another display: ADR-026).
+        let pid = if self.game_mode || !wanted || fg.is_invalid() || self.is_own(fg) || sysinfo::is_game_window(fg) {
             0
         } else {
             sysinfo::window_pid(fg)

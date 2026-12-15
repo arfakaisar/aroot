@@ -1,6 +1,7 @@
 //! Windows integration: system controls, shell, flyouts, and process/window info.
 
 pub mod about; // About This PC data: model, chip, graphics, memory, disk, serial, Windows version
+pub mod apptitle; // Native title bars: other apps' own switch for the system title bar, with exact backup
 pub mod admin; // the padlock: one fixed, validated operation run elevated (`aroot --admin`), and its launcher
 pub mod controls; // audio, brightness, Wi-Fi, radios, battery, power mode, dark mode
 pub mod btpair; // Control Center Bluetooth: nearby devices, pairing, forgetting
@@ -9,6 +10,7 @@ pub mod display; // Control Center: Night Shift, display mode (Win+P), HDR, wire
 pub mod quick; // Spotlight's instant answers: calculator, units, developer helpers
 pub mod search; // Spotlight sources: apps, System Settings, the Windows Search index, calculator
 pub mod netlink; // which link reaches the internet: Ethernet, Wi-Fi or other (menu bar icon)
+pub mod perf; // game stats panel numbers (ADR-026): CPU/GPU load and temperature, FPS from ETW presents
 pub mod prefs; // System Settings: keyboard/mouse/motion/screen saver (SPI), time zone, drives, adapters, displays, touchpad, security
 pub mod look; // macOS look for Windows (ADR-020): light/dark, accent, our pointers and wallpaper, Restore
 pub mod json; // small JSON reader (other apps' settings files, messages)

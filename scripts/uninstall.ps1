@@ -11,6 +11,7 @@ $notifyBackup = Join-Path $settings 'notify-backup.json'
 $styleRecord = Join-Path $settings 'window-style.txt'
 $takeoverBackup = Join-Path $settings 'takeover-backup.json'
 $tuneBackup = Join-Path $settings 'tune-backup.json'
+$appTitleBackup = Join-Path $settings 'apptitle-backup.json'
 $hadTakeover = Test-Path $takeoverBackup
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
@@ -44,6 +45,9 @@ if ($restorer -and (Test-Path $tuneBackup)) { & $restorer --tune restore | Out-H
 if ($restorer -and (Test-Path $tuneBackup)) {
     try { Start-Process -FilePath $restorer -ArgumentList '--tune', 'restore' -Verb RunAs -Wait } catch { Write-Warning "Administrator step skipped: $_" }
 }
+# Native title bars (Settings > Appearance): other apps' own settings as they were. --restore-shell
+# above did it for apps that were closed; this reports the ones still open.
+if ($restorer -and (Test-Path $appTitleBackup)) { & $restorer --app-titlebars restore | Out-Host }
 # Put Windows' own look back (Settings > Appearance > macOS look), if it was applied.
 if ($restorer -and (Test-Path $lookBackup)) { Start-Process -FilePath $restorer -ArgumentList '--restore-look' -Wait }
 # Other apps' windows as they were (Window style), if a session ended without putting them back.
@@ -60,9 +64,9 @@ if ($restorer) {
 Remove-ItemProperty $runKey -Name 'aroot' -ErrorAction SilentlyContinue
 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
 if ($Purge -and (Test-Path $settings)) {
-    if ((Test-Path $stateFile) -or (Test-Path $lookBackup) -or (Test-Path $takeoverBackup) -or (Test-Path $tuneBackup)) {
+    if ((Test-Path $stateFile) -or (Test-Path $lookBackup) -or (Test-Path $takeoverBackup) -or (Test-Path $tuneBackup) -or (Test-Path $appTitleBackup)) {
         # The original taskbar state / Windows look could not be restored yet: keep it so it is not lost.
-        Get-ChildItem $settings -Exclude 'taskbar_state.txt', 'look-backup.json', 'takeover-backup.json', 'tune-backup.json' | Remove-Item -Recurse -Force
+        Get-ChildItem $settings -Exclude 'taskbar_state.txt', 'look-backup.json', 'takeover-backup.json', 'tune-backup.json', 'apptitle-backup.json' | Remove-Item -Recurse -Force
         Write-Warning "Kept $stateFile (taskbar settings not restored yet). Turn taskbar auto-hide off in Settings > Personalization > Taskbar if needed."
     } else {
         Remove-Item -Recurse -Force $settings
@@ -76,6 +80,9 @@ if (Test-Path $lookBackup) {
 }
 if (Test-Path $tuneBackup) {
     Write-Warning "Some Windows settings changed in Performance could not be restored; $tuneBackup is kept (run aroot --tune restore as administrator)."
+}
+if (Test-Path $appTitleBackup) {
+    Write-Warning "Some apps' title bar settings could not be restored (quit them first); $appTitleBackup is kept (run aroot --app-titlebars restore)."
 }
 if (Test-Path $stateFile) {
     Write-Warning 'The Windows taskbar state could not be restored automatically (is Explorer running?).'

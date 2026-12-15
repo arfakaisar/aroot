@@ -112,6 +112,8 @@ pub struct Live {
     pub displays: Option<display::Displays>,
     pub screens: Vec<prefs::Screen>,
     pub wallpaper: String,
+    /// Native title bars (Appearance): each app's state, read when the pane opens or on a click.
+    pub apptitle: Vec<crate::system::apptitle::Status>,
     pub slow: Option<Slow>,
     /// The padlock action running now, and the last one's quiet note.
     pub admin_busy: Option<admin::Key>,
@@ -281,6 +283,11 @@ impl Live {
                 prefs::Screen { name: "Built-in Display".into(), width: 2560, height: 1600, hz: 165, primary: false },
             ],
             wallpaper: "Aroot Waves (Dark).png".into(),
+            apptitle: crate::system::apptitle::CATALOG
+                .iter()
+                .enumerate()
+                .map(|(i, a)| crate::system::apptitle::Status { id: a.id, name: a.name, installed: i != 2 && i != 3, on: i == 1, saved: i == 1, running: i == 5 })
+                .collect(),
             slow: Some(Slow {
                 about: about::Info {
                     model: "Legion 5 15IRX10".into(),

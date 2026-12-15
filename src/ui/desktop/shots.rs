@@ -1,7 +1,9 @@
 //! Off-screen renders of the desktop (`--desktop-render <dir>`): no window is shown, nothing of
 //! the running instance is touched. This PC's real Desktop items and its current wallpaper (the
 //! wave wallpaper when there is none), at 2560 x 1600 @ 150 % and 1920 x 1080 @ 100 %, light and
-//! dark: a selection, a rubber band, the right-click menus, the menu bar over it.
+//! dark: a selection, a rubber band, the right-click menus, the menu bar over it. Companion mode
+//! (One Aroot): the see-through layer alone, and over Explorer's wallpaper with the default
+//! widgets (Clock, Calendar, Batteries medium, `widgets_display=main`) where the live ones go.
 
 use super::*;
 use crate::ui::backdrop::GlassHost;
@@ -25,6 +27,8 @@ enum Shot {
     DesktopMenu,
     /// Two items being dragged.
     Drag,
+    /// Companion mode: the see-through windows over Explorer's wallpaper, with the widgets.
+    Companion,
 }
 
 pub fn render_png(dir: &std::path::Path) {
@@ -40,13 +44,14 @@ pub fn render_png(dir: &std::path::Path) {
             let pal = Palette::new(dark, 0.25, crate::config::Accent::Auto);
             let (pic, info) = wallpaper(mon, dark);
             report.push_str(&format!("{w}x{h} {tone}: {info}\r\n"));
-            for shot in [Shot::Band, Shot::Inactive, Shot::ItemMenu, Shot::DesktopMenu, Shot::Drag] {
+            for shot in [Shot::Band, Shot::Inactive, Shot::ItemMenu, Shot::DesktopMenu, Shot::Drag, Shot::Companion] {
                 let name = match shot {
                     Shot::Band => "band",
                     Shot::Inactive => "inactive",
                     Shot::ItemMenu => "item-menu",
                     Shot::DesktopMenu => "desktop-menu",
                     Shot::Drag => "drag",
+                    Shot::Companion => "companion",
                 };
                 let path = dir.join(format!("desktop-{w}x{h}-{tone}-{name}.png"));
                 match render(&g, &pal, mon, s, &pic, &list, shot, dir, &path) {
@@ -109,7 +114,22 @@ fn render(g: &Gfx, pal: &Palette, mon: RECT, s: f32, pic: &wall::Picture, list: 
     let grid = Grid { area, s };
     let keys: Vec<String> = list.iter().map(|i| i.key.clone()).collect();
     let mut saved = HashMap::new();
-    let (mut cells, _) = grid::place(&keys, &mut saved, grid.dims(), &[]);
+    // Companion: the widgets where the live ones go (the icons keep out of them).
+    let companion = shot == Shot::Companion;
+    let widgets: Vec<crate::config::DeskItem> = if companion {
+        // Clock and Calendar side by side, Batteries (medium) under them.
+        let mut v = crate::config::default_widgets();
+        v.truncate(2);
+        v.push(crate::config::DeskItem { kind: crate::config::DeskKind::Batteries, mon: 0, col: 0, row: 1, size: crate::config::DeskSize::Medium });
+        v[1].col = 1;
+        v[1].row = 0;
+        v
+    } else {
+        Vec::new()
+    };
+    let mons = [crate::ui::desk::Mon { area, s }];
+    let rects: Vec<RECT> = crate::ui::desk::layout(&widgets, &mons).into_iter().map(|(_, r)| r).collect();
+    let (mut cells, _) = grid::place(&keys, &mut saved, grid.dims(), &grid.blocked(&rects));
     let (fmt, _sign) = draw::label_format(g, s)?;
     let labels: Vec<Option<draw::Label>> = list.iter().map(|i| draw::label(g, &fmt, &i.name, s)).collect();
     let px = (grid::ICON * s).round() as i32;
@@ -142,7 +162,7 @@ fn render(g: &Gfx, pal: &Palette, mon: RECT, s: f32, pic: &wall::Picture, list: 
                 }
             }
         }
-        Shot::ItemMenu => {
+        Shot::ItemMenu | Shot::Companion => {
             if n > 0 {
                 sel[0] = true;
             }
@@ -174,11 +194,50 @@ fn render(g: &Gfx, pal: &Palette, mon: RECT, s: f32, pic: &wall::Picture, list: 
         editing: None,
         pal,
     };
-    let scene = draw::Scene { origin: (0, 0), wall: wall_bmp.as_ref(), bg: NO_WALL, icons: Some(icons) };
-    unsafe {
-        rt.BeginDraw();
-        draw::scene(rt, &scene);
-        rt.EndDraw(None, None)?;
+    if companion {
+        // The layer the see-through window shows, alone (its alpha is what the PNG keeps)...
+        let layer = Surface::new(g, w, h)?;
+        let lrt: &ID2D1RenderTarget = &layer.rt;
+        let mut lbitmaps = HashMap::new();
+        for it in list {
+            if let Some(p) = crate::ui::icons::load(&it.path, px) {
+                if let Some(b) = crate::ui::icons::to_bitmap(lrt, &p) {
+                    lbitmaps.insert(it.key.clone(), b);
+                }
+            }
+        }
+        let licons = draw::Icons { bitmaps: &lbitmaps, ..icons };
+        let scene = draw::Scene { origin: (0, 0), wall: None, bg: SEE_THROUGH, icons: Some(licons) };
+        unsafe {
+            lrt.BeginDraw();
+            draw::scene(lrt, &scene);
+            lrt.EndDraw(None, None)?;
+        }
+        let lp = path.with_file_name(format!("{}-layer.png", path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
+        layer.save_png(&lp)?;
+        // ...then over Explorer's wallpaper, the widgets above it.
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&NO_WALL));
+            if let Some(b) = &wall_bmp {
+                let sz = b.GetSize();
+                rt.DrawBitmap(b, Some(&rf(0.0, 0.0, sz.width, sz.height)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            }
+            rt.EndDraw(None, None)?;
+        }
+        overlay(rt, &lp, w, h, 0, 0);
+        unsafe {
+            rt.BeginDraw();
+            crate::ui::desk::draw_layout(g, rt, pal, &widgets, &mons, (0, 0), top_colour(pic, h / 3));
+            rt.EndDraw(None, None)?;
+        }
+    } else {
+        let scene = draw::Scene { origin: (0, 0), wall: wall_bmp.as_ref(), bg: NO_WALL, icons: Some(icons) };
+        unsafe {
+            rt.BeginDraw();
+            draw::scene(rt, &scene);
+            rt.EndDraw(None, None)?;
+        }
     }
     // The menu bar over it (glass simulated over the wallpaper's top colour), as the app draws it.
     set_sim_backdrop(Some(top_colour(pic, (BAR_H * s) as i32)));

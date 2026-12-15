@@ -176,7 +176,8 @@ pub unsafe fn draw(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, l: &IDW
     if a != b {
         let (xa, t, h) = caret_pos(l, a.min(b));
         let (xb, _, _) = caret_pos(l, a.max(b));
-        brush.SetColor(&with_a(pal.accent, if look.focused { 0.32 } else { 0.16 }));
+        let hl = crate::ui::appearance::highlight(pal.accent, pal.dark);
+        brush.SetColor(&with_a(hl, if look.focused { 0.32 } else { 0.16 }));
         rt.FillRectangle(&rf(x0 + xa, top + t, x0 + xb, top + t + h), brush);
     }
     brush.SetColor(&text);

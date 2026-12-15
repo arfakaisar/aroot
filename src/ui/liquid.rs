@@ -49,29 +49,110 @@ use crate::ui::backdrop::{self, Look};
 
 // ---------------------------------------------------------------- optics
 
-/// How one kind of glass bends and blurs (DIP). Apple (reverse-engineered, see the vault note):
-/// the edge zone is ~20 pt and the content up to ~60 pt outside the shape bends into it; the
-/// blur is a small mip-level blur, lighter on clear glass.
+/// How one kind of glass bends, blurs and catches light (DIP). Apple (reverse-engineered and
+/// measured on macOS 27, see the vault note): the centre stays nearly sharp (a light mip blur),
+/// all the bending happens in an edge band whose width follows the corner radius (`LENS_K`), and
+/// content just outside the shape (`LENS_PULL` x the band) bends into it; the light sits in the rim: a thin bright line (software, `gfx::glass_rim`)
+/// over a soft inner glow from the upper left, with a faint inner shade along the lower edge.
 #[derive(Clone, Copy)]
 struct Optics {
     /// Gaussian sigma of the backdrop blur.
     blur: f32,
-    /// Width of the refracting band inside the edge.
+    /// Fixed band width and pull (DIP) for glass without a lens (the bar); 0 = from the shape
+    /// (`LENS_K`, `LENS_PULL`): one lens for every glass with an edge.
     zone: f32,
-    /// How far outside the edge the outermost pixel of the band samples.
     amount: f32,
-    /// Bevel light: strength of the two diagonal lights inside the edge, and its falloff width.
-    light: f32,
-    light_w: f32,
+    /// Inner glow: strength of the key light (upper left; the opposite diagonal gets
+    /// `GLOW_FILL` of it), and its falloff width from the edge.
+    glow: f32,
+    glow_w: f32,
+    /// Inner shade along the lower edge (multiplies the face; 0 = none).
+    shade: f32,
 }
 
+/// One material (macOS 27 Liquid Glass): the Dock, widgets, menus, panels and Spotlight share
+/// the lens, the glow and the shade; only the blur differs (the clear variant keeps the backdrop
+/// sharp, regular glass that holds text frosts it a little).
 fn optics(look: Look) -> Optics {
+    let lit = Optics { blur: 3.0, zone: 0.0, amount: 0.0, glow: 0.26, glow_w: 4.0, shade: 0.05 };
     match look {
-        Look::Dock => Optics { blur: 1.5, zone: 18.0, amount: 44.0, light: 0.45, light_w: 2.5 },
-        Look::Large => Optics { blur: 8.0, zone: 20.0, amount: 54.0, light: 0.32, light_w: 2.5 },
-        Look::Bar => Optics { blur: 6.0, zone: 5.0, amount: 8.0, light: 0.0, light_w: 1.0 },
-        _ => Optics { blur: 6.0, zone: 16.0, amount: 44.0, light: 0.32, light_w: 2.0 },
+        Look::Dock => Optics { blur: 1.0, ..lit },
+        Look::Large => Optics { blur: 3.5, ..lit },
+        Look::Bar => Optics { blur: 3.5, zone: 4.0, amount: 6.0, glow: 0.0, glow_w: 1.0, shade: 0.0 },
+        _ => lit,
     }
+}
+
+/// The lens band is this share of the corner radius (macOS 27: a widget, r 22 pt, bends ~12 pt
+/// of its edge; the Dock and Spotlight about as much, a menu, r 12 pt, ~6 pt), within
+/// `LENS_MIN..=LENS_MAX` DIP and never more than 0.4 of the half size.
+const LENS_K: f32 = 0.55;
+const LENS_MIN: f32 = 4.0;
+const LENS_MAX: f32 = 16.0;
+/// The outermost pixel of the band samples this many band widths outside the edge: the
+/// backdrop bends outward near the rim (squeezed about 2x into the band), the centre stays flat.
+const LENS_PULL: f32 = 1.1;
+
+/// The opposite diagonal's light relative to the key light (Apple: a key and a fill light).
+const GLOW_FILL: f32 = 0.55;
+/// Dark glass: light gathers along the lower edge too (macOS 27 dark glass glows at the bottom).
+const GLOW_FILL_DARK: f32 = 0.9;
+/// Mip level whose texels average what lies under the content for the adaptive legibility
+/// (2^5 = 32 px squares: about one line of menu text plus its padding).
+const ADAPT_LEVEL: u32 = 5;
+
+/// Everything one glass render needs besides the source texture: the constant buffer (`dst.xy`
+/// and `src.xy` are filled in by the caller), the blur's mip level, the margin of backdrop
+/// around the glass it samples, and how many mip levels the source copy needs.
+struct Plan {
+    cb: Cb,
+    level: u32,
+    margin: i32,
+}
+
+/// The shader constants for a `w` x `h` px glass of `look` at DPI scale `s` (shared by the live
+/// render and `--liquid-render`, so the PNGs show exactly what the screen shows).
+fn plan(look: Look, dark: bool, w: u32, h: u32, radius: f32, s: f32) -> Plan {
+    let o = optics(look);
+    let half = w.min(h) as f32 / 2.0;
+    let radius = radius.clamp(0.0, half);
+    // The band follows the shape (its corner radius); a small shape gets a narrower band that
+    // bends as much relative to it (same profile).
+    let (zone, amount) = if o.zone > 0.0 {
+        let zone_px = o.zone * s;
+        let zone = zone_px.min(half * 0.85).max(1.0);
+        (zone, o.amount * s * zone / zone_px)
+    } else {
+        let zone = (radius * LENS_K).clamp(LENS_MIN * s, LENS_MAX * s).min(half * 0.4).max(1.0);
+        (zone, zone * LENS_PULL)
+    };
+    let sigma = o.blur * s;
+    let level: u32 = if sigma > 3.0 { ((sigma / 1.5).log2().floor() as u32).min(4) } else { 0 };
+    let margin = (amount + 3.0 * sigma + 2.0).ceil() as i32;
+    let fx = backdrop::liquid_face(look, dark);
+    let col = |c: usize| [fx.face[c], fx.face[4 + c], fx.face[8 + c], fx.face[16 + c]];
+    let glow = if dark { o.glow * 0.6 } else { o.glow };
+    let cb = Cb {
+        dst: [0.0, 0.0, w as f32, h as f32],
+        shape: [w as f32 / 2.0, h as f32 / 2.0, radius, (radius * 1.5).min(half)],
+        refr: [zone, amount, glow, o.glow_w * s],
+        src: [0.0; 4],
+        mr: col(0),
+        mg: col(1),
+        mb: col(2),
+        fill: [fx.fill.r, fx.fill.g, fx.fill.b, fx.fill.a],
+        blur: [0.0, 0.0, sigma / (1u32 << level) as f32, level as f32],
+        adapt: [ADAPT_LEVEL as f32, fx.target, if fx.darken { 1.0 } else { 0.0 }, fx.adapt],
+        lit: [if dark { o.shade * 0.5 } else { o.shade }, 2.0 * o.glow_w * s, if dark { GLOW_FILL_DARK } else { GLOW_FILL }, 0.0],
+    };
+    Plan { cb, level, margin }
+}
+
+/// Mip levels a `w` x `h` copy needs: the blur's level, the fingerprint's and the adaptive
+/// average's, never more than the texture can have.
+fn mip_count(level: u32, w: u32, h: u32) -> u32 {
+    let full = 32 - w.max(h).max(1).leading_zeros();
+    (level.max(print_level(w, h)).max(ADAPT_LEVEL) + 1).min(full)
 }
 
 // ---------------------------------------------------------------- shaders
@@ -83,11 +164,13 @@ const SHADER: &str = r#"
 cbuffer C : register(b0) {
     float4 dst;   // viewport x, y; glass w, h (px)
     float4 shape; // half w, half h, corner radius, gradient radius
-    float4 refr;  // zone, amount, light, light width (px)
+    float4 refr;  // zone, amount, glow, glow width (px)
     float4 src;   // glass origin in source texels; 1/source w, 1/source h
     float4 mr; float4 mg; float4 mb; // face matrix, one output channel each (w = offset)
     float4 fill;  // straight-alpha fill
     float4 blur;  // texel step (uv), sigma (texels), source mip level (glass: the blurred level)
+    float4 adapt; // mip of the local average, target luminance, 1 = darken / 0 = lighten, strength
+    float4 lit;   // inner shade, its width (px), fill light / key light, unused
 };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
@@ -127,6 +210,21 @@ float2 nrm(float2 q, float2 h, float r) {
     return n * float2(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0);
 }
 
+// The face: luma remap + saturation (one matrix), then the variant's fill.
+float3 face(float3 c) {
+    float3 o = saturate(float3(dot(c, mr.xyz) + mr.w, dot(c, mg.xyz) + mg.w, dot(c, mb.xyz) + mb.w));
+    return lerp(o, fill.rgb, fill.a);
+}
+
+// Adaptive legibility: the extra fill that brings a plate of colour o to the target luminance
+// (0 when it is already there). Luminance ~ sum(709 * c^2), its square root ~ perceived lightness.
+float need(float3 o) {
+    float l = sqrt(dot(o * o, float3(0.2126, 0.7152, 0.0722)));
+    float t = sqrt(adapt.y);
+    float a = adapt.z > 0.5 ? (l - t) / max(l, 1e-4) : (t - l) / max(1.0 - l, 1e-4);
+    return saturate(a) * adapt.w;
+}
+
 float4 glass(VO i) : SV_TARGET {
     float2 p = i.pos.xy - dst.xy;
     float2 q = p - dst.zw * 0.5;
@@ -136,11 +234,16 @@ float4 glass(VO i) : SV_TARGET {
     float t = saturate(1.0 - din / refr.x);
     float2 off = refr.y * (1.0 - sqrt(1.0 - t * t)) * n;
     float3 c = tex.SampleLevel(smp, (p + off + src.xy) * src.zw, blur.w).rgb;
-    float3 o = saturate(float3(dot(c, mr.xyz) + mr.w, dot(c, mg.xyz) + mg.w, dot(c, mb.xyz) + mb.w));
-    o = lerp(o, fill.rgb, fill.a);
-    // Bevel light: two lights on opposite diagonals (|n.L|), fading inward from the edge.
-    float l = refr.z * abs(dot(n, float2(-0.70710678, -0.70710678))) * exp(-max(din, 0.0) / refr.w);
+    float3 avg = tex.SampleLevel(smp, (p + src.xy) * src.zw, adapt.x).rgb;
+    float3 o = lerp(face(c), fill.rgb, need(face(avg)));
+    // Inner glow: a key light from the upper left and a weaker fill light on the opposite
+    // diagonal, strongest at the edge and fading inward (the thin rim line is drawn in software).
+    float d = dot(n, float2(-0.70710678, -0.70710678));
+    float e = max(din, 0.0);
+    float l = refr.z * (d > 0.0 ? d : -lit.z * d) * exp(-e / refr.w);
     o = 1.0 - (1.0 - o) * (1.0 - l);
+    // Inner shade: the lower edge turns away from the light.
+    o *= 1.0 - lit.x * saturate(n.y) * exp(-e / lit.y);
     return float4(o, 1.0);
 }
 "#;
@@ -157,6 +260,8 @@ struct Cb {
     mb: [f32; 4],
     fill: [f32; 4],
     blur: [f32; 4],
+    adapt: [f32; 4],
+    lit: [f32; 4],
 }
 
 /// FNV-1a 64 of a shader source: tells whether a precompiled blob was built from it.
@@ -347,12 +452,72 @@ struct Cap {
     slow: bool,
     /// The session's first frame (a full one: it says nothing about what changes).
     fresh: bool,
+    /// Desktop glass (`set_under`) saw changes lately (an animated wallpaper): the slow rate is
+    /// `UNDER_FRAME` instead of `SLOW`, and when that was.
+    under_busy: bool,
+    under_at: Instant,
+    /// Frame interval while glass here follows the screen (100 ns units): the monitor's own
+    /// refresh, at most `glass_fps` (`full_interval`).
+    full: i64,
 }
 
 const SLOW_AFTER: u32 = 8;
 const SLOW_QUIET: Duration = Duration::from_millis(1500);
 /// 4 frames per second while nothing under the glass changes (100 ns units).
 const SLOW: i64 = 2_500_000;
+/// Saver motion: desktop glass (widgets, `set_under`) renders at most this often for
+/// changes behind it (an animated wallpaper: Wallpaper Engine). Smooth: every frame that changes
+/// what it shows. A still wallpaper sends no changes, so no renders either way.
+const UNDER_FRAME: Duration = Duration::from_millis(100);
+/// The most a smooth glass follows the screen (Hz), whatever the monitor runs at.
+const SMOOTH_HZ: u32 = 60;
+/// Saver: the rate the glass followed the screen at before (wave 10), kept for measurements.
+const SAVER_HZ: u32 = 30;
+
+/// The capture interval (100 ns units) for a monitor at `hz`: smooth = its refresh, at most
+/// `fps` (config `glass_fps`, 15..=60); saver = at most `SAVER_HZ` too.
+fn full_interval(hz: u32, smooth: bool, fps: u32) -> i64 {
+    let hz = if hz > 1 { hz } else { SMOOTH_HZ };
+    let cap = fps.clamp(15, SMOOTH_HZ);
+    let rate = hz.min(if smooth { cap } else { cap.min(SAVER_HZ) });
+    10_000_000 / rate.max(1) as i64
+}
+
+/// The refresh rate of monitor `mon` (Hz; 0 if unknown).
+fn monitor_hz(mon: HMONITOR) -> u32 {
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            return 0;
+        }
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+            dm.dmDisplayFrequency
+        } else {
+            0
+        }
+    }
+}
+
+/// Motion: true (always, in the app) = the glass follows the screen at the display's refresh
+/// while what is under it changes; false = saver, the old rates (`SAVER_HZ`, desktop glass at
+/// most every `UNDER_FRAME`), for `--liquid-bench`'s comparison. Measured cost of smooth: ADR-012.
+static SMOOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set the motion for the running engine (and later starts). Running captures restart at the
+/// new rate; nothing happens if it didn't change.
+#[cfg(aroot_dev)] // `--liquid-bench` only
+pub fn set_motion(smooth: bool) {
+    if SMOOTH.swap(smooth, std::sync::atomic::Ordering::Relaxed) == smooth {
+        return;
+    }
+    with(|e| e.retime());
+}
+
+fn smooth() -> bool {
+    SMOOTH.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether the session should run at the slow rate after a frame: `any` (a glass rendered)
 /// goes back to full rate at once; else slow once `SLOW_AFTER` misses and `quiet` (since the
@@ -501,6 +666,14 @@ struct Surf {
     /// Fingerprint (`Engine::print`) of what the last render sampled, when that render came
     /// from a full-monitor dirty frame; any other render clears it.
     print: Option<u64>,
+    /// Desktop glass (`set_under`): it lies under other apps' windows, which the capture shows
+    /// in its place. It renders at most every `UNDER_FRAME`, never while another window covers
+    /// it (`covered`: the last picture stays), and its renders don't hold the capture at full rate.
+    under: bool,
+    covered: bool,
+    /// When it last rendered, and a change it has not rendered yet (`UNDER_FRAME` not over).
+    last_render: Option<Instant>,
+    pending: bool,
 }
 
 impl Surf {
@@ -528,8 +701,8 @@ struct Engine {
     cbuf: ID3D11Buffer,
     caps: Vec<Cap>,
     surfs: Vec<Surf>,
-    /// Minimum time between frames (100 ns units).
-    interval: i64,
+    /// Frame cap from config `glass_fps` (each monitor's refresh caps it too).
+    fps: u32,
     /// Test mode: one frame per monitor, then no capture and no exclusion (the screen can be
     /// grabbed with the glass on it).
     freeze: bool,
@@ -544,6 +717,9 @@ struct Engine {
     stats: Stats,
     /// CPU-readable texture for fingerprints (grows only; a few KB).
     probe: Option<(ID3D11Texture2D, u32, u32)>,
+    /// The one-shot thread timer that renders desktop glass whose change came within
+    /// `UNDER_FRAME` of its last render (0 = none set).
+    pend_timer: usize,
 }
 
 /// Capture frames, renders, full-monitor dirty frames and renders skipped there because the
@@ -799,6 +975,65 @@ pub fn shown(hwnd: HWND) {
     });
 }
 
+/// Mark `hwnd`'s glass as desktop glass (desktop widgets): see `Surf::under`. Call after
+/// `attach` succeeded (`GlassHost` does).
+pub fn set_under(hwnd: HWND, on: bool) {
+    with(|e| {
+        if let Some(i) = e.find(hwnd) {
+            e.surfs[i].under = on;
+        }
+    });
+}
+
+/// Does another app's window above `hwnd` in the window order hide all of `r` (screen pixels)?
+/// Only a window over the whole of it counts: a widget partly under a window still shows its
+/// glass beside it (and keeps it live). Our own windows don't count (they are excluded from
+/// capture), nor hidden, cloaked, minimised or click-through layered ones (overlays that draw
+/// nothing). Walks the windows above `hwnd` (desktop glass lies at the bottom: the whole list),
+/// only when a change reached it.
+fn covered(hwnd: HWND, r: (i32, i32, i32, i32)) -> bool {
+    let (x, y, w, h) = r;
+    let me = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+    let mut n = 0;
+    let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    while let Ok(c) = cur {
+        if c.is_invalid() || n > 4000 {
+            break;
+        }
+        n += 1;
+        cur = unsafe { GetWindow(c, GW_HWNDPREV) };
+        unsafe {
+            if !IsWindowVisible(c).as_bool() || IsIconic(c).as_bool() {
+                continue;
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(c, &mut wr).is_err() || wr.left > x || wr.top > y || wr.right < x + w || wr.bottom < y + h {
+                continue;
+            }
+            let ex = GetWindowLongW(c, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TRANSPARENT.0 != 0 {
+                continue;
+            }
+            if crate::system::sysinfo::window_pid(c) == me || crate::system::sysinfo::is_cloaked(c) {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// The pending-render timer fired (`Engine::pend_timer`).
+unsafe extern "system" fn pend_tick(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(None, id);
+    with(|e| {
+        if e.pend_timer == id {
+            e.pend_timer = 0;
+        }
+        e.flush_pending();
+    });
+}
+
 /// Exclude another of our windows from capture (genie overlays: they pass over the dock).
 pub fn exclude(hwnd: HWND) {
     EXTRA.with(|x| x.borrow_mut().push(hwnd));
@@ -866,15 +1101,29 @@ pub fn screenshot(path: &std::path::Path) -> Result<()> {
     }
 }
 
+/// Ask for borderless capture once per process, on its own MTA thread (see `Engine::new`).
+fn ask_borderless() {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let _ = std::thread::Builder::new().name("capture-access".into()).spawn(|| unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
+                let _ = op.join();
+            }
+        });
+    });
+}
+
 impl Engine {
     unsafe fn new(comp: &Compositor, fps: u32, freeze: bool) -> Result<Engine> {
         if !GraphicsCaptureSession::IsSupported()? {
             return Err(Error::new(E_NOTIMPL, "capture not supported"));
         }
-        // Borderless capture: allowed for desktop apps without a prompt; asked once.
-        if let Ok(op) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) {
-            let _ = op.join();
-        }
+        // Borderless capture: allowed for desktop apps without a prompt; asked once. Never
+        // waited on here: completing it can need this (STA) thread, so a wait deadlocked the
+        // whole UI at start (seen once the exe got its Windows 10 manifest). A background MTA
+        // thread asks; until it is answered the session may draw its border for a moment.
+        ask_borderless();
         let (mut device, mut ctx) = (None, None);
         D3D11CreateDevice(
             None,
@@ -942,7 +1191,7 @@ impl Engine {
             cbuf: some(cbuf)?,
             caps: Vec::new(),
             surfs: Vec::new(),
-            interval,
+            fps,
             freeze,
             excluded: Vec::new(),
             failed: false,
@@ -950,10 +1199,16 @@ impl Engine {
             recording: false,
             stats: Stats::default(),
             probe: None,
+            pend_timer: 0,
         })
     }
 
     fn close(mut self) {
+        if self.pend_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.pend_timer);
+            }
+        }
         for s in &self.surfs {
             let _ = s.sprite.SetBrush(None::<&CompositionBrush>);
         }
@@ -1009,6 +1264,10 @@ impl Engine {
                     view: None,
                     region: (0, 0),
                     print: None,
+                    under: false,
+                    covered: false,
+                    last_render: None,
+                    pending: false,
                 });
                 self.exclude(hwnd);
                 self.surfs.len() - 1
@@ -1138,11 +1397,22 @@ impl Engine {
     /// Capture runs only on monitors where some glass is visible.
     fn sync_caps(&mut self) {
         let mut wanted: Vec<HMONITOR> = Vec::new();
-        for s in &self.surfs {
-            if let Some(m) = s.mon {
+        // Desktop glass last: its cover test walks the window list, needed only where no other
+        // glass already wants the monitor.
+        for under in [false, true] {
+            for s in self.surfs.iter_mut().filter(|s| s.under == under) {
+                let Some(m) = s.mon else { continue };
+                if s.opacity <= 0.0 || wanted.contains(&m) {
+                    continue;
+                }
                 // A hidden host (the menu bar without its glass) needs no capture.
-                let shown = self.freeze || unsafe { IsWindowVisible(s.hwnd).as_bool() };
-                if s.opacity > 0.0 && shown && !wanted.contains(&m) {
+                let mut shown = self.freeze || unsafe { IsWindowVisible(s.hwnd).as_bool() };
+                // Desktop glass under an app's window (a maximised one, full screen): neither.
+                if shown && under && !self.freeze {
+                    s.covered = covered(s.hwnd, s.rect);
+                    shown = !s.covered;
+                }
+                if shown {
                     wanted.push(m);
                 }
             }
@@ -1185,6 +1455,22 @@ impl Engine {
         }
     }
 
+    /// The motion changed: every running capture restarts at its new rate.
+    #[cfg(aroot_dev)]
+    fn retime(&mut self) {
+        let smooth = smooth();
+        for ci in 0..self.caps.len() {
+            let c = &mut self.caps[ci];
+            c.full = full_interval(monitor_hz(c.mon), smooth, self.fps);
+            if c.session.is_some() && !self.freeze {
+                c.stop();
+                if let Err(e) = self.start_cap(ci) {
+                    crate::util::log(&format!("liquid glass: capture restart failed: {e:?}"));
+                }
+            }
+        }
+    }
+
     unsafe fn new_cap(&self, mon: HMONITOR) -> Result<Cap> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = interop.CreateForMonitor(mon)?;
@@ -1202,13 +1488,20 @@ impl Engine {
             last_hit: Instant::now(),
             slow: false,
             fresh: false,
+            under_busy: false,
+            under_at: Instant::now(),
+            full: full_interval(monitor_hz(mon), smooth(), self.fps),
         })
     }
 
     fn start_cap(&mut self, ci: usize) -> Result<()> {
         let c = &mut self.caps[ci];
         // The rate is fixed per session (changing it on a running session has no effect).
-        let interval = if c.slow { SLOW } else { self.interval };
+        let interval = match (c.slow, c.under_busy) {
+            (true, false) => SLOW,
+            (true, true) => (UNDER_FRAME.as_micros() as i64 * 10).max(c.full),
+            _ => c.full,
+        };
         c.size = c.item.Size()?;
         // A new pool each time (the old one may still hold the last frame, which stays valid).
         let pool = Direct3D11CaptureFramePool::Create(&self.wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, c.size)?;
@@ -1311,6 +1604,11 @@ impl Engine {
         // No rectangles, or (nearly) the whole monitor: the glass compares fingerprints.
         let size = self.caps[ci].size;
         let wide = full || wide(&dirty, size.Width, size.Height);
+        // Plates over translucent title bars read them again where the screen changed.
+        if WATCHING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            let screen: Vec<RECT> = dirty.iter().map(|d| RECT { left: d.left + ox, top: d.top + oy, right: d.right + ox, bottom: d.bottom + oy }).collect();
+            tell_watchers(&RECT { left: ox, top: oy, right: ox + size.Width, bottom: oy + size.Height }, &screen, full);
+        }
         self.stats.frames += 1;
         self.stats.wide += wide as u32;
         let now = std::time::Instant::now();
@@ -1340,7 +1638,9 @@ impl Engine {
             self.caps[ci].stop();
         }
         let mon = self.caps[ci].mon;
+        let smooth = smooth() || self.freeze;
         let mut any = false;
+        let mut under_hit = false;
         let mut visible = false;
         for i in 0..self.surfs.len() {
             let s = &self.surfs[i];
@@ -1349,6 +1649,17 @@ impl Engine {
             }
             let must = s.stale || first || s.surface.is_none();
             let hit = must || wide || dirty.iter().any(|d| d.left < s.need.right && d.right > s.need.left && d.top < s.need.bottom && d.bottom > s.need.top);
+            // Desktop glass: a change near it may be a window over it (the capture shows that
+            // window, not the wallpaper): looked at only then. Covered = not seen, no render, and
+            // it holds no capture; the next change there (the window leaving) looks again.
+            if s.under && !self.freeze && (hit || s.covered) && unsafe { IsWindowVisible(s.hwnd).as_bool() } {
+                let cov = covered(s.hwnd, s.rect);
+                self.surfs[i].covered = cov;
+                if cov {
+                    continue;
+                }
+            }
+            let s = &self.surfs[i];
             // A hidden window (menus, the panel and the preview hide at a small opacity) needs no
             // render and must not hold the capture at full rate: only marked, and rendered before
             // it is seen again.
@@ -1362,6 +1673,18 @@ impl Engine {
             if !hit {
                 continue;
             }
+            // Saver: desktop glass at most every `UNDER_FRAME`, and it doesn't hold the capture at
+            // full rate (an animated wallpaper would keep it there for good). Smooth: like any
+            // glass, every frame that changes what it shows, at the monitor's refresh.
+            let under = s.under && !smooth;
+            if under && !must {
+                if let Some(wait) = s.last_render.map(|t| UNDER_FRAME.saturating_sub(t.elapsed())).filter(|w| !w.is_zero()) {
+                    under_hit = true;
+                    self.surfs[i].pending = true;
+                    self.schedule(wait);
+                    continue;
+                }
+            }
             // Wide dirty: render only when the pixels this glass samples changed. A skip counts
             // as a miss below, so the slow rate still comes.
             let print = if wide && !self.freeze { unsafe { self.print(ci, i) } } else { None };
@@ -1369,7 +1692,11 @@ impl Engine {
                 self.stats.same += 1;
                 continue;
             }
-            any = true;
+            if under {
+                under_hit = true;
+            } else {
+                any = true;
+            }
             self.render(i);
             if self.surfs[i].fails == 0 {
                 self.surfs[i].print = print;
@@ -1393,15 +1720,48 @@ impl Engine {
         } else {
             c.misses = c.misses.saturating_add(1);
         }
+        if under_hit {
+            c.under_at = now;
+        }
+        // Desktop glass sees changes (or stopped seeing them for a while): the slow rate it needs.
+        let busy = now.duration_since(c.under_at) < SLOW_QUIET;
         // Once slow, slow until a change reaches glass (a new session resets `last_hit`).
         let slow = slow_next(any, c.slow, c.misses, now.duration_since(c.last_hit));
-        if slow != c.slow && !self.freeze && c.session.is_some() {
+        if (slow != c.slow || (slow && busy != c.under_busy)) && !self.freeze && c.session.is_some() {
             // A new session at the other rate (its first frame is a full one).
             c.slow = slow;
+            c.under_busy = busy;
             c.stop();
             if let Err(e) = self.start_cap(ci) {
                 crate::util::log(&format!("liquid glass: capture restart failed: {e:?}"));
             }
+        }
+    }
+
+    /// Render the pending desktop glass in `wait` (one thread timer; one already set stays).
+    fn schedule(&mut self, wait: Duration) {
+        if self.pend_timer == 0 {
+            self.pend_timer = unsafe { SetTimer(None, 0, (wait.as_millis() as u32).max(1), Some(pend_tick)) };
+        }
+    }
+
+    /// Desktop glass with a change not rendered yet: rendered now if still seen and not covered.
+    fn flush_pending(&mut self) {
+        for i in 0..self.surfs.len() {
+            let s = &self.surfs[i];
+            if !s.pending || s.opacity <= 0.0 {
+                continue;
+            }
+            if let Some(wait) = s.last_render.map(|t| UNDER_FRAME.saturating_sub(t.elapsed())).filter(|w| !w.is_zero()) {
+                self.schedule(wait);
+                continue;
+            }
+            let (hwnd, rect) = (s.hwnd, s.rect);
+            self.surfs[i].pending = false;
+            if unsafe { !IsWindowVisible(hwnd).as_bool() } || covered(hwnd, rect) {
+                continue;
+            }
+            self.render(i);
         }
     }
 
@@ -1415,6 +1775,8 @@ impl Engine {
         match crate::ui::motion::prof_phase(crate::ui::motion::PH_LIQUID, || unsafe { self.render_inner(i) }) {
             Ok(()) => {
                 let s = &mut self.surfs[i];
+                s.last_render = Some(Instant::now());
+                s.pending = false;
                 if s.fails > 0 {
                     crate::util::log(&format!("liquid glass: render works again after {} failures", s.fails));
                     s.fails = 0;
@@ -1522,16 +1884,7 @@ impl Engine {
         let (mw, mh) = ((self.caps[ci].size.Width.max(1) as u32).min(fd.Width).max(1), (self.caps[ci].size.Height.max(1) as u32).min(fd.Height).max(1));
         let (mx, my) = (x - self.caps[ci].origin.0, y - self.caps[ci].origin.1);
         let s = GetDpiForWindow(self.surfs[i].hwnd).max(96) as f32 / 96.0;
-        let o = optics(self.surfs[i].look);
-        let half = w.min(h) as f32 / 2.0;
-        let radius = self.surfs[i].radius.clamp(0.0, half);
-        // Small shapes: a narrower band that bends less (same profile).
-        let zone_px = o.zone * s;
-        let zone = zone_px.min(half * 0.85).max(1.0);
-        let amount = o.amount * s * zone / zone_px;
-        let sigma = o.blur * s;
-        let level: u32 = if sigma > 3.0 { ((sigma / 1.5).log2().floor() as u32).min(4) } else { 0 };
-        let margin = (amount + 3.0 * sigma + 2.0).ceil() as i32;
+        let Plan { mut cb, level, margin } = plan(self.surfs[i].look, self.surfs[i].dark, w, h, self.surfs[i].radius, s);
 
         // Region to copy: the glass plus the margin it samples, padded to a multiple of 64
         // and kept inside the monitor (every texel of the copy is real screen content).
@@ -1550,8 +1903,8 @@ impl Engine {
         let dev = self.device.clone();
         let ctx = self.ctx.clone();
         let surf = &mut self.surfs[i];
-        // Mips down to the fingerprint's level too (`print`; under 0.4% more memory).
-        let mips = level.max(print_level(cw, ch)) + 1;
+        // Mips down to the fingerprint's and the adaptive average's level too (under 0.4% more memory).
+        let mips = mip_count(level, cw, ch);
         // Error context, formatted only when something failed.
         fn at(what: &str) -> impl Fn(Error) -> Error + '_ {
             move |e: Error| Error::new(e.code(), format!("{what}: {}", e.message()))
@@ -1565,23 +1918,11 @@ impl Engine {
         let (src, t1) = (some(surf.src.as_ref())?, some(surf.tmp1.as_ref())?);
         let bx = D3D11_BOX { left: ox as u32, top: oy as u32, front: 0, right: ox as u32 + cw, bottom: oy as u32 + ch, back: 1 };
         ctx.CopySubresourceRegion(&src.tex, 0, 0, 0, 0, &ftex, 0, Some(&bx));
-        if level > 0 {
-            ctx.GenerateMips(&src.srv);
-        }
+        // Every level: the blur reads mip `level`, the adaptive legibility a coarse average.
+        ctx.GenerateMips(&src.srv);
 
-        let fx = backdrop::face(surf.look, surf.dark);
-        let col = |c: usize| [fx.face[c], fx.face[4 + c], fx.face[8 + c], fx.face[16 + c]];
-        let mut cb = Cb {
-            dst: [0.0, 0.0, w as f32, h as f32],
-            shape: [w as f32 / 2.0, h as f32 / 2.0, radius, (radius * 1.5).min(half)],
-            refr: [zone, amount, if surf.dark { o.light * 0.7 } else { o.light }, o.light_w * s],
-            src: [(mx - ox) as f32, (my - oy) as f32, 1.0 / cw as f32, 1.0 / ch as f32],
-            mr: col(0),
-            mg: col(1),
-            mb: col(2),
-            fill: [fx.fill.r, fx.fill.g, fx.fill.b, fx.fill.a],
-            blur: [1.0 / lw as f32, 0.0, sigma / (1u32 << level) as f32, level as f32],
-        };
+        cb.src = [(mx - ox) as f32, (my - oy) as f32, 1.0 / cw as f32, 1.0 / ch as f32];
+        cb.blur[0] = 1.0 / lw as f32;
 
         // The genie draws with this device too and leaves its own rasterizer state: default here.
         ctx.RSSetState(None);
@@ -1687,7 +2028,133 @@ impl Engine {
     }
 }
 
-// ---------------------------------------------------------------- developer tooling (--liquid-bench)
+// ---------------------------------------------------------------- watched screen areas
+
+/// The shortest gap between two re-reads one watcher is asked for (ms): at most 15 a second.
+pub const WATCH_GAP_MS: u32 = 67;
+
+/// One watcher's rate limit: the first change is posted at once, changes while it works are
+/// remembered and taken by its own timer (`tick`), so the last change is never lost and it is
+/// asked at most once per `WATCH_GAP_MS`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gate {
+    armed: bool,
+    pending: bool,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Gate { armed: true, pending: false }
+    }
+}
+
+impl Gate {
+    /// A change under the watched area: true = post now (the watcher then starts its timer).
+    pub fn hit(&mut self) -> bool {
+        if self.armed {
+            self.armed = false;
+            true
+        } else {
+            self.pending = true;
+            false
+        }
+    }
+
+    /// The watcher's timer ran out: true = something changed meanwhile, read again now (and
+    /// time again); false = quiet, the next change posts at once.
+    pub fn tick(&mut self) -> bool {
+        if self.pending {
+            self.pending = false;
+            true
+        } else {
+            self.armed = true;
+            false
+        }
+    }
+}
+
+/// Does any of `dirty` touch `r` (both screen px)?
+pub fn touches(dirty: &[RECT], r: &RECT) -> bool {
+    dirty.iter().any(|d| d.left < r.right && d.right > r.left && d.top < r.bottom && d.bottom > r.top)
+}
+
+struct Watch {
+    hwnd: isize,
+    msg: u32,
+    rect: RECT,
+    gate: Gate,
+}
+
+static WATCHES: std::sync::Mutex<Vec<Watch>> = std::sync::Mutex::new(Vec::new());
+static WATCHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A window of ours (a traffic light plate, on its own thread) wants `msg` posted when the
+/// screen under `rect` (screen px) changes, while the glass's capture runs; None = no more.
+/// Nothing extra is captured: the frames' changed rectangles are looked at as they arrive.
+pub fn watch(hwnd: HWND, rect: Option<RECT>, msg: u32) {
+    let Ok(mut w) = WATCHES.lock() else { return };
+    let key = hwnd.0 as isize;
+    match (w.iter().position(|x| x.hwnd == key), rect) {
+        (Some(i), Some(r)) => {
+            w[i].rect = r;
+            w[i].msg = msg;
+        }
+        (Some(i), None) => {
+            w.swap_remove(i);
+        }
+        (None, Some(r)) => w.push(Watch { hwnd: key, msg, rect: r, gate: Gate::default() }),
+        (None, None) => {}
+    }
+    WATCHING.store(w.len(), std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The watcher's rate timer ran out: true = read again now (see `Gate::tick`).
+pub fn watch_tick(hwnd: HWND) -> bool {
+    let Ok(mut w) = WATCHES.lock() else { return false };
+    w.iter_mut().find(|x| x.hwnd == hwnd.0 as isize).is_some_and(|x| x.gate.tick())
+}
+
+/// A frame of monitor `mon` (screen rect) changed `dirty` (screen px; `all` = unknown, the whole
+/// monitor): tell the watchers whose area it touched.
+fn tell_watchers(mon: &RECT, dirty: &[RECT], all: bool) {
+    if WATCHING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
+    let Ok(mut w) = WATCHES.lock() else { return };
+    for x in w.iter_mut() {
+        let hit = if all { touches(std::slice::from_ref(mon), &x.rect) } else { touches(dirty, &x.rect) };
+        if hit && x.gate.hit() {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(x.hwnd as *mut _)), x.msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// `--traffic-test`: the capture saw `dirty` (screen px) change.
+#[cfg(aroot_dev)]
+pub fn dev_dirty(dirty: &[RECT]) {
+    tell_watchers(&RECT::default(), dirty, false);
+}
+
+/// `--traffic-test`: is `hwnd` watching an area?
+#[cfg(aroot_dev)]
+pub fn dev_watched(hwnd: HWND) -> bool {
+    WATCHES.lock().is_ok_and(|w| w.iter().any(|x| x.hwnd == hwnd.0 as isize))
+}
+
+// ---------------------------------------------------------------- developer tooling (--liquid-render, --liquid-bench)
+
+#[cfg(aroot_dev)]
+#[path = "liquid_render.rs"]
+mod offline;
+#[cfg(aroot_dev)]
+pub use offline::render_png;
+
+#[cfg(aroot_dev)]
+mod still; // the shader over a still picture (--desk-liquid)
+#[cfg(aroot_dev)]
+pub use still::{render_still, StillGlass};
 
 #[cfg(aroot_dev)]
 /// Frames received and renders done since the last call.
@@ -1707,6 +2174,42 @@ mod tests {
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn watched_areas() {
+        let strip = r(100, 10, 116, 50);
+        assert!(touches(&[r(0, 0, 101, 11)], &strip), "one pixel of overlap");
+        assert!(!touches(&[r(0, 0, 100, 60)], &strip), "edge to edge is no overlap");
+        assert!(!touches(&[r(116, 10, 200, 50), r(100, 50, 116, 80)], &strip));
+        assert!(touches(&[r(500, 500, 600, 600), r(110, 0, 111, 1000)], &strip));
+        assert!(!touches(&[], &strip));
+    }
+
+    #[test]
+    fn watch_gate_limits_rate_and_keeps_the_last_change() {
+        let mut g = Gate::default();
+        assert!(g.hit(), "the first change posts at once");
+        // A burst while the watcher works: no more posts, but remembered.
+        for _ in 0..10 {
+            assert!(!g.hit());
+        }
+        assert!(g.tick(), "the timer takes the remembered change");
+        assert!(!g.tick(), "quiet: re-armed");
+        assert!(g.hit(), "armed again: posts at once");
+        assert!(!g.tick());
+        // Posts per tick period: never more than one.
+        let mut posts = 0;
+        let mut g = Gate::default();
+        for frame in 0..60 {
+            if g.hit() {
+                posts += 1;
+            }
+            if frame % 4 == 3 && g.tick() {
+                posts += 1;
+            }
+        }
+        assert!(posts <= 60 / 4 + 1, "{posts} posts for 15 timer periods");
     }
 
     #[test]
@@ -1738,6 +2241,20 @@ mod tests {
         // Never past the texture's last mip level.
         assert_eq!(print_level(3, 2), 1);
         assert_eq!(print_level(1, 1), 0);
+    }
+
+    #[test]
+    fn glass_follows_the_display() {
+        // Smooth: the monitor's refresh, at most `glass_fps` and 60 Hz.
+        assert_eq!(full_interval(60, true, 60), 10_000_000 / 60);
+        assert_eq!(full_interval(75, true, 60), 10_000_000 / 60);
+        assert_eq!(full_interval(165, true, 60), 10_000_000 / 60);
+        assert_eq!(full_interval(50, true, 60), 10_000_000 / 50);
+        assert_eq!(full_interval(144, true, 40), 10_000_000 / 40);
+        // Unknown refresh: 60. Saver: the old 30.
+        assert_eq!(full_interval(0, true, 60), 10_000_000 / 60);
+        assert_eq!(full_interval(75, false, 60), 10_000_000 / 30);
+        assert_eq!(full_interval(24, false, 60), 10_000_000 / 24);
     }
 
     #[test]

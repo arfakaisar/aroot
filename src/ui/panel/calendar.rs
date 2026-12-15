@@ -70,28 +70,7 @@ impl Panel {
             yy += 24.0 * s;
         }
         for (i, e) in events.iter().enumerate() {
-            let rh = 34.0 * s;
-            self.els.push(El::Row { r: rf(6.0 * s, yy, w * s - 6.0 * s, yy + rh), id: A_CAL_EVENT + i as u32 });
-            let soon = !e.approx && e.days <= 2;
-            // 72 DIP date column: fits "next month" / "in 11 days" at the 12/11 DIP caption sizes.
-            self.text(rf(p, yy + 2.0 * s, p + 72.0 * s, yy + 17.0 * s), e.label.clone(), Font::SmallBold, !soon, Align::Left);
-            let when = if e.approx {
-                // Month-only date: `day` is the 1st of that month.
-                match e.days {
-                    d if d <= 0 => "this month".to_string(),
-                    d if d < 32 => "next month".to_string(),
-                    d => format!("in {} months", (d + 15) / 30),
-                }
-            } else {
-                match e.days {
-                    0 => "today".into(),
-                    1 => "tomorrow".into(),
-                    n => format!("in {n} days"),
-                }
-            };
-            self.text(rf(p, yy + 17.0 * s, p + 72.0 * s, yy + 31.0 * s), when, Font::Tiny, true, Align::Left);
-            self.text(rf(p + 78.0 * s, yy, wr, yy + rh), e.what.clone(), Font::Body, false, Align::Left);
-            yy += rh;
+            yy = self.upcoming_row(rf(6.0 * s, yy, w * s - 6.0 * s, yy), p, wr, e, A_CAL_EVENT + i as u32);
         }
         yy += 4.0 * s;
         self.els.push(El::Sep(p, wr, yy));
@@ -99,5 +78,38 @@ impl Panel {
         yy = self.row(yy, w, G_BELL, "Notifications…", A_CAL_NOTIF);
         yy = self.row(yy, w, G_CLOCK, "Date & Time Settings…", A_CAL_SETTINGS);
         (w, yy + 8.0 * s)
+    }
+
+    /// One upcoming date, as macOS Calendar's "Up Next" list: a calendar-colour bar, the title,
+    /// and when it is under it ("Today", "Tomorrow", "Saturday, 19 Dec", "Mon 21 Dec · in 8
+    /// days"). `row` gives the hover row's left / right and the top; the content runs from `l`
+    /// to `r`. Returns the next row's top.
+    pub(super) fn upcoming_row(&mut self, row: D2D_RECT_F, l: f32, r: f32, e: &crate::features::CalEvent, id: u32) -> f32 {
+        const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+        let s = self.s;
+        let (y, rh) = (row.top, 38.0 * s);
+        self.els.push(El::Row { r: rf(row.left, y, row.right, y + rh), id });
+        self.els.push(El::Mark(rf(l, y + 6.0 * s, l + 3.0 * s, y + rh - 6.0 * s)));
+        let when = if e.approx {
+            // Month-only date: `day` is the 1st of that month.
+            match e.days {
+                d if d <= 0 => format!("{} · this month", e.label),
+                d if d < 32 => format!("{} · next month", e.label),
+                d => format!("{} · in {} months", e.label, (d + 15) / 30),
+            }
+        } else {
+            // 1970-01-01 was a Thursday; 0 = Monday.
+            let wd = DAYS[(e.day + 3).rem_euclid(7) as usize];
+            match e.days {
+                0 => "Today".to_string(),
+                1 => "Tomorrow".to_string(),
+                n if n < 7 => format!("{wd}, {}", e.label),
+                n => format!("{} {} · in {n} days", &wd[..3], e.label),
+            }
+        };
+        let tx = l + 11.0 * s;
+        self.text(rf(tx, y + 3.0 * s, r, y + 21.0 * s), e.what.clone(), Font::BodyBold, false, Align::Left);
+        self.text(rf(tx, y + 20.0 * s, r, y + 35.0 * s), when, Font::Tiny, true, Align::Left);
+        y + rh
     }
 }

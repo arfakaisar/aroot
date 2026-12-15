@@ -75,29 +75,35 @@ pub use imp::*;
 
 /// An extension that answers free-text questions typed into Spotlight.
 ///
-/// Nothing is registered in the published build, so Spotlight shows no "Ask" row there. An
-/// extension registers one with [`set_asker`] (e.g. from its `startup()`); from then on:
+/// Nothing is registered in the published build: there Return with no match only shakes the
+/// field. An extension registers one with [`set_asker`] (e.g. from its `startup()`); from then on:
 ///
 /// 1. When Spotlight opens it reads [`Asker::label`] once. With a label, the field's placeholder
-///    becomes "Search or Ask", and while text is typed (no filter) the results end with one row
-///    "Ask <label>: <query>". A query ending in `?` selects that row, and the field's inline
-///    hint reads "— Ask <label>".
-/// 2. Return on that row (or Shift+Return anywhere) calls [`Asker::ask`] on the UI thread with
-///    a fresh request id and the query. It must return at once (start the work elsewhere);
+///    becomes "Search or Ask". The results list only real matches (no "Ask" row): when nothing
+///    matched, or the text reads as a question (ends with `?`, or a question word and three or
+///    more words), nothing is selected and the field's inline hint reads "— Ask <label>".
+/// 2. Return then (or Tab on that hint, or Shift+Return anywhere) calls [`Asker::ask`] on the UI
+///    thread with a fresh request id and the query. It must return at once (start the work elsewhere);
 ///    `false` = not taken, nothing changes.
-/// 3. Spotlight then shows an answer card below the field: a small pill with the status line
-///    first; it grows to the full width and the body's height (about 330 ms, the width ahead
-///    of the height, no overshoot, the top edge fixed). Changed status text swaps with a short
-///    blur.
+/// 3. Spotlight's field then collapses into a compact status pill (about 200 ms, no overshoot)
+///    with a spinner and the status line ("Working" until the first status); a longer status
+///    widens it (about 170 ms, ease-out) and swaps with a short blur. With a body it grows down
+///    into the answer card at the field's width (about 330 ms, the width ahead of the height,
+///    the top edge fixed).
+///
+/// Any other long-running action can show the same pill without an asker:
+/// `crate::ui::spotlight::status(text)` (any thread, again for a new text) and
+/// `crate::ui::spotlight::status_done()` (the pill grows back into the field).
 /// 4. The extension delivers what it has, as often as it likes, with [`answer`] (any thread:
 ///    a worker, or `Ext::apply` handling its own `aroot --event <kind> …`). Each call replaces
 ///    the card's status and body; an answer for another id (an older request, or after
 ///    Spotlight closed) is dropped. `done` ends the waiting look.
 ///
-/// Esc goes back from the card to the results; Ctrl+C copies the body. In game mode Spotlight
+/// The card scrolls a long body; Esc grows it back into the field (the question still in it);
+/// Ctrl+C copies the body. A follow-up is a new question typed into the field. In game mode Spotlight
 /// is closed, so answers are dropped.
 pub trait Asker: Send {
-    /// The row's name ("Ask <label>"); None hides the row for now.
+    /// The name in the hint and placeholder ("Ask <label>"); None = not asking for now.
     fn label(&self) -> Option<String>;
     /// Start answering `query` (request `id`). UI thread; must not block, and must not call
     /// [`set_asker`], [`ask_label`] or [`ask`] (the asker is locked meanwhile; [`answer`] is fine).

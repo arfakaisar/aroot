@@ -23,6 +23,10 @@ impl App {
 
     pub(super) fn on_hotkey(&mut self, id: i32) {
         if self.game_mode {
+            // A game on another display (ADR-025): only Spotlight, registered only then.
+            if id == crate::ui::spotlight::HOTKEY_ID && self.game_guest() {
+                self.toggle_spotlight();
+            }
             return;
         }
         match id {
@@ -63,6 +67,8 @@ impl App {
         }
         let was_game = self.game_mode;
         self.evaluate_game_mode();
+        // Traffic lights (ADR-024): onto the new front window, or away (game mode too).
+        self.traffic_update(true);
         self.one_shot(TIMER_GAME1, 1000);
         self.one_shot(TIMER_GAME2, 3500);
         if self.game_mode {
@@ -70,6 +76,7 @@ impl App {
         }
         // Desktop widgets: full colour while the desktop is in front, dimmed under an app.
         crate::ui::desk::foreground();
+        crate::ui::desktop::foreground();
         if was_game {
             // Leaving game mode just did the full pass (tray, liquid edge, fill, app name).
             self.check_flyout();
@@ -95,6 +102,11 @@ impl App {
             // Game mode: no timers, one rescan once it ends.
             1 | 2 | 13 if self.game_mode => self.pend.rescan = true,
             1 | 2 | 13 => {
+                // The fullscreen app closed while a window on another display was in front
+                // (nothing else looks then): the menu bar comes back.
+                if code == 2 && self.full_app == Some(hwnd.0 as isize) {
+                    self.evaluate_game_mode();
+                }
                 self.one_shot(TIMER_RESCAN, 100);
                 self.one_shot(TIMER_RESCAN_LATE, 1500);
             }
@@ -188,6 +200,10 @@ impl App {
                 self.kill(id);
                 self.flush_cfg();
             }
+            TIMER_PLATES => {
+                self.kill(id);
+                self.traffic_update(false);
+            }
             TIMER_RESCAN | TIMER_RESCAN_LATE => {
                 self.kill(id);
                 if self.game_mode {
@@ -205,6 +221,8 @@ impl App {
                     shell::hide_taskbar();
                 }
                 self.rescan();
+                // Traffic light plates for the windows there are now (cloaked, restored, new).
+                self.traffic_update(false);
                 // Newly listed windows (just opened apps): get the capture view ready for them.
                 if self.cfg.genie {
                     self.evaluate_cover();
@@ -242,7 +260,8 @@ impl App {
             TIMER_KEYS => {
                 self.kill(id);
                 let keys = std::mem::take(&mut self.pending_keys);
-                if !keys.is_empty() && !self.game_mode {
+                // Never into a running game (ADR-026).
+                if !keys.is_empty() && !self.game_mode && !sysinfo::is_game_window(unsafe { GetForegroundWindow() }) {
                     // A chord ("Ctrl+K Ctrl+O") is several combos in a row.
                     for combo in keys.split(|&k| k == appmenus::KEY_SEP).filter(|c| !c.is_empty()) {
                         shell::send_combo(combo);
@@ -592,7 +611,16 @@ impl App {
                     self.on_location();
                 }
             }
-            WM_APP_MINIMIZE => self.on_minimize_event(wp.0 != 0, HWND(lp.0 as *mut _)),
+            WM_APP_PLATES => {
+                PLATES_PENDING.store(false, Ordering::Relaxed);
+                if !self.game_mode {
+                    self.one_shot(TIMER_PLATES, 120);
+                }
+            }
+            WM_APP_MINIMIZE => {
+                // Traffic light plates leave with their window on their own (owned windows).
+                self.on_minimize_event(wp.0 != 0, HWND(lp.0 as *mut _))
+            }
             WM_APP_MOVESIZE => {
                 // Windows may still snap the window (dropped at the top edge = maximize): decide
                 // a moment later, on what it really became.
@@ -602,6 +630,9 @@ impl App {
                 self.evaluate_cover();
                 // The window may have been dragged off a widget it covered.
                 crate::ui::desk::refresh();
+                // Traffic light plates follow on their own; a window dropped out of full screen
+                // may get one now.
+                self.one_shot(TIMER_PLATES, 150);
                 self.one_shot(TIMER_MOVE_END, 250);
             }
             WM_APP_VDSWITCH => {
@@ -654,6 +685,7 @@ impl App {
             // also in game mode, where nothing shows (they only go into the list).
             crate::system::tray::WM_APP_BALLOON => self.on_balloons(),
             crate::ui::notify::WM_APP_NOTIFY => self.on_notify_message(wp.0, lp.0),
+            crate::ui::perf::WM_APP_PERF => self.on_perf_message(wp.0),
             WM_APP_NET => self.update_link(),
             WM_APP_NETIF => self.one_shot(TIMER_NETIF, 400),
             _ => return None,
@@ -796,7 +828,7 @@ impl App {
                 // A window of ours that moved to a monitor of another scale (Settings, a genie
                 // overlay over another monitor's window, the Dock visiting the laptop) changes
                 // nothing else: lay out again only when the primary's scale changed.
-                if msg == WM_DPICHANGED && (primary_monitor().1 - self.scale).abs() < 0.01 {
+                if msg == WM_DPICHANGED && (home_monitor().1 - self.scale).abs() < 0.01 {
                     return Some(LRESULT(0));
                 }
                 // Exclusive-fullscreen games switch the resolution: lay out once they are gone.

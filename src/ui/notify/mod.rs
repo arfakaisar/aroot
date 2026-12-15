@@ -38,6 +38,7 @@ mod shots;
 
 #[cfg(aroot_dev)]
 pub use shots::render_png;
+pub(crate) use banner::draw_close;
 
 /// Posted to the app's control window: wParam = `NOTIFY_*`, lParam = a notification id.
 pub const WM_APP_NOTIFY: u32 = WM_APP + 152;
@@ -154,6 +155,8 @@ pub enum Request {
     ClearGroup(String),
     /// Open a notification (and take it out of the list).
     Open(u64),
+    /// Clear one notification (a card's close button).
+    Dismiss(u64),
 }
 
 struct State {
@@ -454,7 +457,8 @@ impl State {
 
     /// Each banner's slot: newest on top, the others below it (`jump` = no slide, a new place).
     fn restack(&mut self, jump: bool) {
-        let gap = (8.0 * self.place.s).round() as i32;
+        // 6.5 DIP between stacked banners (measured).
+        let gap = (6.5 * self.place.s).round() as i32;
         let mut y = self.place.top;
         for b in self.banners.iter_mut() {
             b.slot(y, jump, &self.place);
@@ -478,8 +482,36 @@ impl State {
 
 // ---------------------------------------------------------------- drawing shared with the panel
 
-/// Draw a notification's icon into `r` (an app icon as it is, a glyph on a rounded tile).
-/// `glyph_font` = an icon-font format of about half the tile's height (None: no glyph).
+/// Draw a notification's icon into `r`: an app's icon on its uniform tile (unless the user
+/// turned uniform icons off), a glyph on a rounded tile. `glyph_font` = an icon-font format of
+/// about half the tile's height (None: no glyph).
+///
+/// # Safety
+/// `rt` must be between `BeginDraw` and `EndDraw`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_icon_tiled(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, icon: &Icon, r: D2D_RECT_F, glyph_font: Option<&windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>) {
+    use crate::ui::apptile;
+    if let (Icon::Image(px), true) = (icon, apptile::uniform()) {
+        // macOS 26: an app's icon always sits on the uniform squircle (the Dock's tile, Design
+        // Guidelines › App icons). `r` is the visible tile; the baked cell keeps the icon grid's
+        // margin around it, so the cell is a little larger.
+        let side = (r.right - r.left).min(r.bottom - r.top);
+        let cell = (side / (1.0 - 2.0 * apptile::INSET)).round();
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        let c = rf(cx - cell / 2.0, cy - cell / 2.0, cx + cell / 2.0, cy + cell / 2.0);
+        if let Some(bmp) = apptile::bake(g, rt, &apptile::Look::new(pal), px, cell) {
+            rt.DrawBitmap(&bmp, Some(&apptile::dest(c, cell)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            return;
+        }
+    }
+    draw_icon(rt, brush, icon, r, glyph_font);
+}
+
+/// A notification's icon in `r`: the app's icon as Windows draws it, or a glyph on a coloured
+/// rounded square. Banners use `draw_icon_tiled`.
+///
+/// # Safety
+/// `rt` must be between `BeginDraw` and `EndDraw`.
 pub unsafe fn draw_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, icon: &Icon, r: D2D_RECT_F, glyph_font: Option<&windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>) {
     use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
     match icon {
@@ -500,7 +532,7 @@ pub unsafe fn draw_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, ic
         Icon::Glyph(ch, (cr, cg, cb)) => {
             let side = (r.right - r.left).min(r.bottom - r.top);
             brush.SetColor(&col(*cr, *cg, *cb, 1.0));
-            rt.FillRoundedRectangle(&rr(r.left, r.top, r.left + side, r.top + side, side * 0.225), brush);
+            rt.FillRoundedRectangle(&rr(r.left, r.top, r.left + side, r.top + side, crate::ui::radii::icon(side)), brush);
             if let Some(f) = glyph_font {
                 brush.SetColor(&col(1.0, 1.0, 1.0, 1.0));
                 let mut buf = [0u16; 2];

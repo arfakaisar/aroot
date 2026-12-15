@@ -396,6 +396,26 @@ pub fn monitor_rates() -> (u32, u32) {
     (primary, fastest)
 }
 
+/// Every monitor: its rect, its device name without the `\\.\` prefix (`DISPLAY2`, stable while
+/// the display stays on the same output) and whether it is the primary.
+pub fn monitor_names() -> Vec<(RECT, String, bool)> {
+    unsafe extern "system" fn add(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<(RECT, String, bool)>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+            let name = crate::util::from_wide(&mi.szDevice);
+            v.push((mi.monitorInfo.rcMonitor, name.trim_start_matches(r"\\.\").to_ascii_uppercase(), mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0));
+        }
+        TRUE
+    }
+    let mut v: Vec<(RECT, String, bool)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
 /// Refresh rate of the primary monitor (Hz).
 pub fn refresh_rate() -> u32 {
     unsafe {
@@ -409,11 +429,24 @@ pub fn refresh_rate() -> u32 {
 }
 
 
-pub fn activate_window(hwnd: HWND) {
+/// Bring a minimized window back the way the taskbar does: `WM_SYSCOMMAND` / `SC_RESTORE`
+/// (some apps, e.g. frameless Qt windows, ignore `ShowWindow(SW_RESTORE)` and stay minimized,
+/// so the Dock's genie played and nothing came back). A hung app can't read its queue: then the
+/// system restores it (`ShowWindowAsync` works on hung windows). Posted, never waited on.
+pub fn restore_window(hwnd: HWND) {
     unsafe {
-        if IsIconic(hwnd).as_bool() {
+        if !IsIconic(hwnd).as_bool() {
+            return;
+        }
+        if IsHungAppWindow(hwnd).as_bool() || PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0)).is_err() {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
+    }
+}
+
+pub fn activate_window(hwnd: HWND) {
+    unsafe {
+        restore_window(hwnd);
         if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
             return;
         }

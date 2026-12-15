@@ -33,13 +33,17 @@ pub(super) struct Icon {
     pub bmp: ID2D1Bitmap,
     pub src: D2D_RECT_F,
     pub full: bool,
+    /// The icon baked on its uniform tile (`apptile`) for a cell of `cell` pixels.
+    pub tile: Option<(ID2D1Bitmap, f32)>,
 }
 
 impl Icon {
-    pub fn new(rt: &ID2D1RenderTarget, px: &crate::ui::icons::Pixels) -> Option<Icon> {
+    /// `cell`: the icon cell in pixels (the tile is baked for it once).
+    pub fn new(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, px: &crate::ui::icons::Pixels, cell: f32) -> Option<Icon> {
         let bmp = crate::ui::icons::to_bitmap(rt, px)?;
         let (x0, y0, x1, y1) = px.bbox;
-        Some(Icon { bmp, src: rf(x0 as f32, y0 as f32, x1 as f32, y1 as f32), full: px.full })
+        let tile = crate::ui::apptile::bake(g, rt, &crate::ui::apptile::Look::new(pal), px, cell).map(|b| (b, cell));
+        Some(Icon { bmp, src: rf(x0 as f32, y0 as f32, x1 as f32, y1 as f32), full: px.full, tile })
     }
 }
 
@@ -129,6 +133,13 @@ pub(super) unsafe fn panel(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: 
 /// squircle with a soft shadow, a free-form icon with a faint shadow under its silhouette.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_icon(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, icon: &Icon, r: D2D_RECT_F, opacity: f32, squircle: bool) {
+    if squircle {
+        if let Some((tile, cell)) = &icon.tile {
+            // Uniform icons: the baked tile (the Dock's look), one blit.
+            rt.DrawBitmap(tile, Some(&crate::ui::apptile::dest(r, *cell)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            return;
+        }
+    }
     let tile = r.right - r.left;
     let vis = tile * (1.0 - 2.0 * ICON_INSET);
     let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
@@ -136,7 +147,7 @@ unsafe fn draw_icon(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrus
     let shadow = 0.55 * pal.shadow * opacity;
     if icon.full {
         let (l, t, rr_, b) = (cx - vis / 2.0, cy - vis / 2.0, cx + vis / 2.0, cy + vis / 2.0);
-        let radius = vis * 0.225;
+        let radius = crate::ui::radii::icon(vis);
         let px1 = (tile / 64.0).max(0.75);
         soft_shadow(rt, brush, rf(l + vis * 0.03, t + vis * 0.05, rr_ - vis * 0.03, b), radius, px1 * 0.8, shadow, vis * 0.02);
         if let Some(geom) = g.squircle(l, t, rr_, b, if squircle { radius } else { vis * 0.04 }) {

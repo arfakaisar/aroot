@@ -194,6 +194,10 @@ impl App {
             WinKey::Notifications => self.open_notification_center(),
             WinKey::Settings => self.open_settings(crate::ui::settings::Pane::General),
             WinKey::Dock => self.dock_keyboard(true),
+            // Windows' own screen snip (the Snipping Tool's overlay), as Explorer would.
+            WinKey::Snip => defer(|| {
+                shell::shell_open("ms-screenclip:", None);
+            }),
         }
         true
     }
@@ -328,9 +332,7 @@ impl App {
         let back: Vec<HWND> = back.into_iter().filter(|&h| unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }).collect();
         if !back.is_empty() {
             for &h in back.iter().rev() {
-                unsafe {
-                    let _ = ShowWindowAsync(h, SW_RESTORE);
-                }
+                crate::system::shell::restore_window(h);
             }
             return;
         }

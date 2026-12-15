@@ -13,6 +13,7 @@
 //! | `privacy` | `camera\|microphone\|location allow\|deny` | HKLM ConsentStore `Value` (whole PC) |
 //! | `natural-scroll` | `on\|off` | `FlipFlopWheel` of the HID mice that are present |
 //! | `update-install` | – | Windows Update Agent: search, download, install software updates |
+//! | `perf-users` | `<user SID>` | adds that account to Performance Log Users (FPS in the game stats panel, ADR-026) |
 //!
 //! The UI starts it with `ShellExecuteExW` verb `runas` (one UAC prompt per change) and waits for
 //! the exit code on a worker thread (`start`). Every run is logged.
@@ -74,6 +75,7 @@ pub enum Key {
     NaturalScroll,
     Update,
     ExplorerPolicy,
+    PerfUsers,
 }
 
 /// One validated operation.
@@ -90,6 +92,9 @@ pub enum Op {
     /// "Take over Windows" (ADR-023): one of Explorer's two per-user policies on (=1) or off
     /// (value deleted). HKCU `Software\Policies` is writable by administrators only.
     ExplorerPolicy(PolicyValue, bool),
+    /// The account (a user SID, `S-1-5-21-…`) into Performance Log Users: ETW present events
+    /// for the game stats panel's FPS (ADR-026).
+    PerfUsers(String),
 }
 
 /// The only policy values `explorer-policy` may touch (HKCU `Software\Policies\Microsoft\Windows\Explorer`).
@@ -220,6 +225,13 @@ pub fn parse(args: &[&str]) -> Result<Op, String> {
             };
             Ok(Op::ExplorerPolicy(v, on_off(rest[1])?))
         }
+        "perf-users" => {
+            want(1)?;
+            if !crate::system::perf::etw::valid_user_sid(rest[0]) {
+                return Err(format!("perf-users: not a user SID {:?}", rest[0]));
+            }
+            Ok(Op::PerfUsers(rest[0].to_string()))
+        }
         o => Err(format!("unknown verb {o:?}")),
     }
 }
@@ -240,6 +252,7 @@ impl Op {
             Op::NaturalScroll(b) => vec!["natural-scroll".into(), oo(*b)],
             Op::UpdateInstall => vec!["update-install".into()],
             Op::ExplorerPolicy(v, b) => vec!["explorer-policy".into(), v.arg().into(), oo(*b)],
+            Op::PerfUsers(sid) => vec!["perf-users".into(), sid.clone()],
         }
     }
 
@@ -253,6 +266,7 @@ impl Op {
             Op::NaturalScroll(_) => Key::NaturalScroll,
             Op::UpdateInstall => Key::Update,
             Op::ExplorerPolicy(..) => Key::ExplorerPolicy,
+            Op::PerfUsers(_) => Key::PerfUsers,
         }
     }
 }
@@ -336,6 +350,7 @@ fn run(op: &Op) -> Result<u32, String> {
             }
         }
         Op::UpdateInstall => install_updates(),
+        Op::PerfUsers(sid) => crate::system::perf::etw::add_to_group(sid).map(|_| EXIT_OK),
         Op::ExplorerPolicy(v, on) => {
             // The elevated process runs as the same user (an administrator account): HKCU is theirs.
             let e = crate::system::look::entry_for_policy(v.value(), *on);
@@ -613,6 +628,8 @@ mod tests {
         assert_eq!(p("natural-scroll off"), Ok(Op::NaturalScroll(false)));
         assert_eq!(p("explorer-policy control-center on"), Ok(Op::ExplorerPolicy(PolicyValue::ControlCenter, true)));
         assert_eq!(p("explorer-policy notification-center off"), Ok(Op::ExplorerPolicy(PolicyValue::NotificationCenter, false)));
+        assert_eq!(p("perf-users S-1-5-21-1-2-3-1001"), Ok(Op::PerfUsers("S-1-5-21-1-2-3-1001".into())));
+        assert!(p("perf-users S-1-5-32-544").is_err());
         assert!(p("explorer-policy NoWinKeys on").is_err());
         assert!(p("explorer-policy control-center 1").is_err());
         assert_eq!(p("privacy camera deny"), Ok(Op::Privacy(Device::Camera, false)));

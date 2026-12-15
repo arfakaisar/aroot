@@ -61,10 +61,15 @@ impl Gfx {
         }
     }
 
-    /// Segoe UI Variable in the optical size made for `size` (HIG: Small below ~12.5 DIP at
-    /// 1x, Display from 20). `size` is in pixels, so the DPI scale is taken out first.
+    /// Aroot's UI font in the optical size made for `size` (HIG: SF Pro Text below 20 pt,
+    /// Display from 20). Inter (bundled, `font = inter`): its `opsz` axis at Text (14) or
+    /// Display (32). Segoe UI Variable: Small below ~12.5 DIP, Display from 20. `size` is in
+    /// pixels, so the DPI scale is taken out first.
     pub fn text_format_scaled(&self, size: f32, s: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
         let dip = size / s.max(0.5);
+        if let Some(f) = self.inter_format(size, if dip >= 20.0 { 32.0 } else { 14.0 }, weight) {
+            return Ok(f);
+        }
         let family = if dip < 12.5 {
             w!("Segoe UI Variable Small")
         } else if dip >= 20.0 {
@@ -76,7 +81,31 @@ impl Gfx {
     }
 
     pub fn text_format(&self, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+        if let Some(f) = self.inter_format(size, 14.0, weight) {
+            return Ok(f);
+        }
         self.format(w!("Segoe UI Variable Text"), size, weight)
+    }
+
+    /// Inter at this optical size and weight (variable axes), with Segoe UI Variable and then
+    /// Windows' own fallback for what Inter lacks (CJK, emoji, symbols). None = `font = segoe`
+    /// or the font could not be loaded (then Segoe UI Variable, as before).
+    fn inter_format(&self, size: f32, opsz: f32, weight: DWRITE_FONT_WEIGHT) -> Option<IDWriteTextFormat> {
+        if !FONT_INTER.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let ui = ui_font(&self.dw)?;
+        unsafe {
+            let axes = [
+                DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT, value: weight.0 as f32 },
+                DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, value: opsz },
+            ];
+            let f = ui.factory.CreateTextFormat(PCWSTR(ui.family.as_ptr()), &ui.coll, &axes, size, w!("")).ok()?;
+            f.SetFontFallback(&ui.fallback).ok()?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).ok()?;
+            f.cast().ok()
+        }
     }
 
     pub fn icon_format(&self, size: f32) -> Result<IDWriteTextFormat> {
@@ -174,6 +203,77 @@ impl Gfx {
     /// A band between the glass outline moved by `a` and by `b` pixels (negative = inwards).
     pub fn glass_ring(&self, rect: D2D_RECT_F, radius: f32, a: f32, b: f32) -> Option<ID2D1PathGeometry> {
         path_from_points(&self.d2d, &[glass_offset(rect, radius, a), glass_offset(rect, radius, b)])
+    }
+}
+
+// ---------------------------------------------------------------- UI font (Inter)
+
+/// Inter (rsms/inter v4.1, SIL Open Font License 1.1, `assets/fonts/OFL.txt`): the closest
+/// open font to SF Pro, which is licensed for Apple platforms only. Variable (`wght`, `opsz`),
+/// loaded from memory: never installed into Windows, no file written.
+static INTER_TTF: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
+
+/// `font = inter` (default) or `segoe`: read by every new text format. Set once at startup
+/// (`set_font`); changing it in Settings restarts Aroot so every cached format follows.
+static FONT_INTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_font(inter: bool) {
+    FONT_INTER.store(inter, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The loaded UI font: a one-font collection and the fallback chain behind it.
+struct UiFont {
+    factory: IDWriteFactory6,
+    coll: IDWriteFontCollection,
+    family: Vec<u16>,
+    fallback: IDWriteFontFallback,
+}
+
+thread_local! {
+    /// Per thread (COM objects are not Send); built on the first text format, once.
+    static UI_FONT: std::cell::OnceCell<Option<std::rc::Rc<UiFont>>> = const { std::cell::OnceCell::new() };
+}
+
+fn ui_font(dw: &IDWriteFactory) -> Option<std::rc::Rc<UiFont>> {
+    UI_FONT.with(|c| c.get_or_init(|| load_ui_font(dw).map(std::rc::Rc::new)).clone())
+}
+
+fn load_ui_font(dw: &IDWriteFactory) -> Option<UiFont> {
+    unsafe {
+        let factory: IDWriteFactory6 = dw.cast().ok()?;
+        let loader = factory.CreateInMemoryFontFileLoader().ok()?;
+        factory.RegisterFontFileLoader(&loader).ok()?;
+        // Static bytes: no owner object needed, DirectWrite reads them in place.
+        let file = loader.CreateInMemoryFontFileReference(dw, INTER_TTF.as_ptr() as *const _, INTER_TTF.len() as u32, None).ok()?;
+        let builder = factory.CreateFontSetBuilder().ok()?;
+        // IDWriteFontSetBuilder1::AddFontFile (the font file object; v2 adds the path overload).
+        (*builder).AddFontFile(&file).ok()?;
+        let set = builder.CreateFontSet().ok()?;
+        let coll2 = factory.CreateFontCollectionFromFontSet(&set, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC).ok()?;
+        let coll: IDWriteFontCollection = coll2.cast().ok()?;
+        // The typographic family name (Inter v4's variable font calls itself "Inter Variable").
+        let family = ["Inter Variable", "Inter"].into_iter().find_map(|n| {
+            let w: Vec<u16> = n.encode_utf16().chain([0]).collect();
+            let (mut i, mut ok) = (0u32, BOOL(0));
+            (coll.FindFamilyName(PCWSTR(w.as_ptr()), &mut i, &mut ok).is_ok() && ok.as_bool()).then_some(w)
+        })?;
+        // What Inter lacks: Segoe UI Variable for the Latin/Greek/Cyrillic extras, punctuation,
+        // arrows and maths it has; then Windows' own chain (CJK, emoji, other scripts).
+        let fb = factory.CreateFontFallbackBuilder().ok()?;
+        let ranges = [
+            DWRITE_UNICODE_RANGE { first: 0x0000, last: 0x058F },
+            DWRITE_UNICODE_RANGE { first: 0x1D00, last: 0x1FFF },
+            DWRITE_UNICODE_RANGE { first: 0x2000, last: 0x22FF },
+            DWRITE_UNICODE_RANGE { first: 0x2C60, last: 0x2C7F },
+            DWRITE_UNICODE_RANGE { first: 0xA720, last: 0xA7FF },
+        ];
+        let segoe: Vec<u16> = "Segoe UI Variable Text".encode_utf16().chain([0]).collect();
+        let _ = fb.AddMapping(&ranges, &[segoe.as_ptr()], None, PCWSTR::null(), PCWSTR::null(), 1.0);
+        if let Ok(sys) = factory.GetSystemFontFallback() {
+            let _ = fb.AddMappings(&sys);
+        }
+        let fallback = fb.CreateFontFallback().ok()?;
+        Some(UiFont { factory, coll, family, fallback })
     }
 }
 
@@ -359,6 +459,32 @@ impl Surface {
             crate::ui::motion::prof_phase(crate::ui::motion::PH_PRESENT, || {
                 let _ = UpdateLayeredWindow(hwnd, None, Some(&dst), Some(&size), Some(self.hdc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
             });
+        }
+    }
+}
+
+impl Surface {
+    /// Push only `dirty` (surface pixels) of the DIB to the layered window at screen (x, y),
+    /// fully opaque as drawn (the window's first present must cover all of it).
+    pub fn present_dirty(&self, hwnd: HWND, x: i32, y: i32, dirty: RECT) {
+        unsafe {
+            let dst = POINT { x, y };
+            let size = SIZE { cx: self.w, cy: self.h };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                hdcDst: HDC::default(),
+                pptDst: &dst,
+                psize: &size,
+                hdcSrc: self.hdc,
+                pptSrc: &src,
+                crKey: COLORREF(0),
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: &dirty,
+            };
+            let _ = UpdateLayeredWindowIndirect(hwnd, &info);
         }
     }
 }
@@ -638,6 +764,15 @@ pub unsafe fn glass_shadow(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush,
         brush.SetColor(&col(0.0, 0.0, 0.0, alpha));
         let rad = (radius + e).max(0.0).min((rr_ - l) / 2.0).min((b - t) / 2.0);
         rt.FillRoundedRectangle(&rr(l, t, rr_, b, rad), brush);
+    }
+}
+
+/// The clear variant's specular edge (Dock plate and desktop widgets: one material), drawn
+/// over `draw_glass_as(Glass::Clear, ..)`: the rim once more, lit mostly from the upper left, so
+/// the plate reads as a plate on any wallpaper (macOS 27). Nothing on an opaque surface.
+pub(crate) unsafe fn clear_rim(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, pal: &Palette) {
+    if pal.opaque.is_none() && !pal.hc {
+        glass_rim(g, rt, rect, radius, s, if pal.dark { 0.30 } else { 0.45 }, 0.10);
     }
 }
 
@@ -980,6 +1115,12 @@ unsafe fn sim_face(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush
         _ if tint.a > pal.menu_glass.a + 0.03 => Look::Large,
         _ => Look::Regular,
     };
+    // Liquid Glass (the default): the shader's face over a flat backdrop, adaptive fill included.
+    if crate::config::Config::default().liquid_glass {
+        brush.SetColor(&backdrop::liquid_px(&backdrop::liquid_face(look, pal.dark), bg, bg));
+        rt.FillGeometry(geom, brush, None);
+        return;
+    }
     let fx = backdrop::face(look, pal.dark);
     let face = backdrop::apply_matrix(&fx.face, bg);
     let edge = backdrop::apply_matrix(&fx.edge, bg);

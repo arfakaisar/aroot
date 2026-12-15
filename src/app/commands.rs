@@ -57,7 +57,12 @@ impl App {
     /// `spotlight_hotkey`. Never in game mode.
     pub(super) fn open_spotlight(&mut self) {
         if self.game_mode {
-            return;
+            // A game on another display (ADR-025): looked at again first (the game may have
+            // come to the front a moment ago), then only on a display the game doesn't cover.
+            self.evaluate_game_mode();
+            if self.game_mode && !self.guest_display(&self.spotlight_space().0) {
+                return;
+            }
         }
         self.close_menu(false);
         self.close_panel(false);
@@ -77,6 +82,9 @@ impl App {
             .filter(|w| !w.title.trim().is_empty())
             .collect();
         let (mon, s) = self.spotlight_space();
+        if self.game_mode {
+            self.guest_spotlight_on(mon);
+        }
         crate::ui::spotlight::open(&self.pal, self._backdrop.as_ref(), mon, s, windows);
     }
 
@@ -90,7 +98,12 @@ impl App {
         if unsafe { GetCursorPos(&mut p) }.is_err() {
             return (self.mon, self.scale);
         }
-        self.space_at((p.x, p.y))
+        let sp = self.space_at((p.x, p.y));
+        // Never over a game (ADR-026): on the bar's display instead.
+        if super::game_mode::stage_game_display(&sp.0) {
+            return (self.mon, self.scale);
+        }
+        sp
     }
 
     /// The dock's running apps (Force Quit's list; the dialog filters out games and Windows).
@@ -118,7 +131,8 @@ impl App {
     /// --mission`. On the display in use, with the Dock's windows (listed games left out by
     /// name: no process is opened). Never in game mode.
     pub(super) fn open_mission(&mut self) {
-        if self.game_mode || crate::ui::mission::is_open() {
+        // (Nor while a game runs on another display: no thumbnails of it, ADR-026.)
+        if self.game_mode || self.staged() || crate::ui::mission::is_open() {
             return;
         }
         self.close_menu(false);
@@ -126,6 +140,7 @@ impl App {
         self.fold_tray(true);
         self.close_preview();
         crate::ui::spotlight::hide_now();
+        crate::ui::traffic_plate::suspend_all();
         let (mon, s) = self.spotlight_space();
         let cfg = &self.cfg;
         let procs = &mut self.procs;
@@ -278,6 +293,7 @@ impl App {
             // Help > Search…
             341 => self.open_spotlight(),
             CMD_MISSION => self.open_mission(),
+            super::game_mode::CMD_GAME_STATS => self.toggle_game_stats(false),
             CMD_LAUNCH => {
                 if let Some(i) = item {
                     self.launch(i);

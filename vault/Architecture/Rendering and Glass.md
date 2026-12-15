@@ -10,11 +10,13 @@ The face of every glass host (not `Look::Plain`) is rendered from a **live captu
    - A surface re-renders only when a changed rectangle touches its sampling area, or when it moves.
    - After 1.5 s (and at least 8 frames) with no change under glass, the capture slows to 4 frames/s.
    - Hidden glass is skipped; a monitor with no visible glass has no capture session (one still frame is kept).
-2. Region copy, then mips, then a separable Gaussian at mip L.
+2. Region copy, then mips, then a separable Gaussian at mip L (light: σ 3 DIP menus, 1 DIP Dock).
 3. One pixel-shader pass into the host's `CompositionDrawingSurface`:
-   - edge refraction (Kyant profile, 1.5× radius normal);
-   - Apple's face matrix and fill;
-   - two-diagonal bevel light.
+   - edge refraction (Kyant profile, 1.5× radius normal), only in a band along the rim;
+   - the face (`backdrop::liquid_face`): Apple's remap, a light fill that follows `glass_tint`, and an adaptive
+     extra fill from a 32 px local average so labels stay readable;
+   - inner glow (key light upper left, weaker fill light opposite) and a faint shade along the lower edge.
+   Measured against macOS 27: [[Liquid Glass Analysis]] §5. Off-screen check: `aroot --liquid-render`.
 4. The host's sprite keeps the squircle clip. `draw_glass_as` still draws the rim, the contour and the shadow.
 
 All glass hosts and their content windows are `WDA_EXCLUDEFROMCAPTURE`. `aroot --screenshot` saves the screen with

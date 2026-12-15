@@ -59,17 +59,22 @@ unsafe fn text(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, fmt: &IDWri
     rt.DrawText(&v, fmt, &r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 }
 
-/// The plate and the content of one widget over its glass. `rect` = the body in `rt`.
+/// The plate over a widget's glass (a full-colour one, the wallpaper's colour, a veil). Drawn
+/// before the glass chrome where the face is in the window behind (live Liquid Glass), so the
+/// specular rim stays on top of it as on the bare glass; after it where the chrome draws the
+/// face itself (an opaque surface, the flat simulation).
+pub(super) unsafe fn plate(g: &Gfx, rt: &ID2D1RenderTarget, lk: &Look, s: f32, rect: D2D_RECT_F) {
+    if lk.plate.a <= 0.002 {
+        return;
+    }
+    let (Ok(brush), Some(shape)) = (rt.CreateSolidColorBrush(&lk.plate, None), g.glass_shape(rect, RADIUS * s)) else { return };
+    rt.FillGeometry(&shape, &brush, None);
+}
+
+/// The content of one widget over its glass and plate (`plate`). `rect` = the body in `rt`.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Palette, s: f32, kind: DeskKind, size: DeskSize, data: &Data, lk: &Look, rect: D2D_RECT_F) {
     let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else { return };
-    // The plate (a full-colour one, the wallpaper's colour, Clear's veil) over the glass.
-    if lk.plate.a > 0.002 {
-        if let Some(shape) = g.glass_shape(rect, RADIUS * s) {
-            brush.SetColor(&lk.plate);
-            rt.FillGeometry(&shape, &brush, None);
-        }
-    }
     let mut old = Matrix3x2::identity();
     rt.GetTransform(&mut old);
     let content = |ink: &Ink, dx: f32, dy: f32| {
