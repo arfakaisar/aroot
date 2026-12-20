@@ -112,6 +112,24 @@ impl Shown {
     }
 }
 
+/// The headings the dates are listed under, in the note's order (a widget can show one of them).
+pub fn headings() -> Vec<String> {
+    SHOWN.with(|s| {
+        let mut v: Vec<String> = Vec::new();
+        for h in s.borrow().rows.iter().filter_map(|r| r.src.heading.as_ref()) {
+            if !v.contains(h) {
+                v.push(h.clone());
+            }
+        }
+        v
+    })
+}
+
+/// The heading a date is listed under in the note.
+pub fn heading_of(e: &CalEvent) -> Option<String> {
+    SHOWN.with(|s| s.borrow().row(e).and_then(|r| r.src.heading.clone()))
+}
+
 /// This date links to a place of its own (else a click can only open the note it is listed in).
 pub fn has_link(e: &CalEvent) -> bool {
     SHOWN.with(|s| s.borrow().link(e).is_some())
@@ -262,7 +280,7 @@ fn first_link(cell: &str) -> Option<Link> {
 }
 
 /// A cell as plain text: links show their text, no bold marks.
-fn plain(cell: &str) -> String {
+pub(super) fn plain(cell: &str) -> String {
     let mut out = String::new();
     let mut rest = cell;
     while let Some(a) = rest.find('[') {

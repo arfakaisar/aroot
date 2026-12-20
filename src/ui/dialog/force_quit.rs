@@ -192,6 +192,8 @@ pub(super) fn run_out(hwnd: HWND, out: Out) {
         Out::MoreInfo => {
             shell::shell_open("ms-settings:about", None);
         }
+        Out::CheckUpdates => start_check(hwnd),
+        Out::ReleasePage => shell::open_async(crate::system::update::RELEASE_PAGE, None),
     }
 }
 

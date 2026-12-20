@@ -4,3 +4,4 @@
 *.md   text eol=lf
 *.ps1  text eol=crlf
 *.ttf  binary
+*.ico  binary

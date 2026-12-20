@@ -45,6 +45,7 @@ struct Entry {
     close: D2D_RECT_F,
 }
 
+#[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
     Window(HWND),
     Close(HWND),
@@ -72,6 +73,8 @@ pub struct Preview {
     hover: Option<usize>,
     hover_close: bool,
     hover_more: bool,
+    /// What the button went down on (it shows darker, and the release has to be there too).
+    pressed: Option<Hit>,
     pub tracking: bool,
     fmt: IDWriteTextFormat,
     close_fmt: IDWriteTextFormat,
@@ -100,6 +103,7 @@ impl Preview {
             hover: None,
             hover_close: false,
             hover_more: false,
+            pressed: None,
             tracking: false,
             fmt: g.text_format(12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             close_fmt: g.icon_format(10.0)?,
@@ -126,12 +130,12 @@ impl Preview {
         self.wins == sorted_ids(windows)
     }
 
-    /// Show the card for `windows` above the dock: centered on `cx`, bottom edge at `bottom`.
+    /// Show the card for `windows` of the app `name` above the dock: centered on `cx`, bottom edge at `bottom`.
     /// Called again while it is open for the same app (a window opened or closed), the windows
     /// already there keep their order and the card stays under the pointer.
     /// Returns false when nothing could be previewed.
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, g: &Gfx, pal: &Palette, key: &str, windows: &[HWND], cx: i32, bottom: i32, mon: RECT, s: f32) -> bool {
+    pub fn show(&mut self, g: &Gfx, pal: &Palette, key: &str, name: &str, windows: &[HWND], cx: i32, bottom: i32, mon: RECT, s: f32) -> bool {
         let same = self.open && self.key == key;
         let before: Vec<HWND> = if same { self.entries.iter().map(|e| e.hwnd).collect() } else { Vec::new() };
         let mut p = POINT::default();
@@ -153,7 +157,7 @@ impl Preview {
                         let src = visible_source(h, sz);
                         let (cw, ch) = ((src.right - src.left) as f32, (src.bottom - src.top) as f32);
                         let k = (max_w / cw).min(max_h / ch);
-                        shots.push(Shot { hwnd: h, title: sysinfo::window_title(h), thumb: t, src, w: (cw * k).round(), h: (ch * k).round() });
+                        shots.push(Shot { hwnd: h, title: without_app(&sysinfo::window_title(h), name).to_string(), thumb: t, src, w: (cw * k).round(), h: (ch * k).round() });
                     }
                     _ => unsafe {
                         let _ = DwmUnregisterThumbnail(t);
@@ -269,6 +273,7 @@ impl Preview {
         self.wins.clear();
         self.key.clear();
         self.tracking = false;
+        self.pressed = None;
         if !self.open {
             return;
         }
@@ -331,9 +336,7 @@ impl Preview {
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         for e in &self.entries {
-            let c = e.close;
-            let pad = 4.0 * self.s;
-            if x >= c.left - pad && x <= c.right + pad && y >= c.top - pad && y <= c.bottom + pad {
+            if in_close(&e.close, x, y, self.s) {
                 return Some(Hit::Close(e.hwnd));
             }
             let r = e.cell;
@@ -348,26 +351,47 @@ impl Preview {
         self.more.as_ref().is_some_and(|(_, r)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
     }
 
-    pub fn on_move(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32) {
-        if self.hover_at(x, y) {
+    /// `down` = the left button is held.
+    pub fn on_move(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32, down: bool) {
+        // Released where we didn't see it: not held any more.
+        let let_go = !down && self.pressed.take().is_some();
+        if self.hover_at(x, y) || let_go {
             self.render(g, pal);
         }
     }
 
+    pub fn on_down(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32) {
+        self.hover_at(x, y);
+        self.pressed = self.hit(x, y);
+        self.render(g, pal);
+    }
+
+    /// The button came up: what was clicked (pressed and released on the same thing).
+    pub fn on_up(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32) -> Option<Hit> {
+        let p = self.pressed.take()?;
+        self.render(g, pal);
+        self.hit(x, y).filter(|h| *h == p)
+    }
+
+    /// Held, with the pointer still on it.
+    fn held(&self, h: Hit) -> bool {
+        self.pressed == Some(h)
+            && match h {
+                Hit::Window(w) => !self.hover_close && self.hover.and_then(|i| self.entries.get(i)).is_some_and(|e| e.hwnd == w),
+                Hit::Close(w) => self.hover_close && self.hover.and_then(|i| self.entries.get(i)).is_some_and(|e| e.hwnd == w),
+                Hit::More => self.hover_more,
+            }
+    }
+
     /// The hover state for a pointer at (x, y). true = it changed.
     fn hover_at(&mut self, x: f32, y: f32) -> bool {
-        let (mut hv, mut close) = (None, false);
-        for (i, e) in self.entries.iter().enumerate() {
-            let r = e.cell;
-            if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
-                hv = Some(i);
-                let c = e.close;
-                let pad = 4.0 * self.s;
-                close = x >= c.left - pad && x <= c.right + pad && y >= c.top - pad && y <= c.bottom + pad;
-            }
-        }
-        let more = hv.is_none() && self.in_more(x, y);
-        let new = (hv, close, more);
+        let at = |h: HWND| self.entries.iter().position(|e| e.hwnd == h);
+        let new = match self.hit(x, y) {
+            Some(Hit::Window(h)) => (at(h), false, false),
+            Some(Hit::Close(h)) => (at(h), true, false),
+            Some(Hit::More) => (None, false, true),
+            None => (None, false, false),
+        };
         let old = (self.hover, self.hover_close, self.hover_more);
         (self.hover, self.hover_close, self.hover_more) = new;
         new != old
@@ -375,6 +399,7 @@ impl Preview {
 
     pub fn on_leave(&mut self, g: &Gfx, pal: &Palette) {
         self.tracking = false;
+        self.pressed = None;
         if self.hover.is_some() || self.hover_more {
             self.hover = None;
             self.hover_close = false;
@@ -398,7 +423,9 @@ impl Preview {
             for (i, e) in self.entries.iter().enumerate() {
                 let hot = self.hover == Some(i);
                 if hot {
-                    brush.SetColor(&pal.hover);
+                    // Held: about twice the hover (as in the panels).
+                    let k = if self.held(Hit::Window(e.hwnd)) { 2.0 } else { 1.0 };
+                    brush.SetColor(&with_a(pal.hover, pal.hover.a * k));
                     let c = e.cell;
                     rt.FillRoundedRectangle(&rr(c.left, c.top, c.right, c.bottom, 10.0 * s), &brush);
                 }
@@ -416,7 +443,13 @@ impl Preview {
                     let c = e.close;
                     let (ccx, ccy) = ((c.left + c.right) / 2.0, (c.top + c.bottom) / 2.0);
                     let rad = (c.right - c.left) / 2.0;
-                    brush.SetColor(&if self.hover_close { col(1.0, 0.27, 0.23, 1.0) } else { pal.control });
+                    brush.SetColor(&if self.held(Hit::Close(e.hwnd)) {
+                        col(0.74, 0.17, 0.14, 1.0)
+                    } else if self.hover_close {
+                        col(1.0, 0.27, 0.23, 1.0)
+                    } else {
+                        pal.control
+                    });
                     rt.FillEllipse(&D2D1_ELLIPSE { point: pt(ccx, ccy), radiusX: rad, radiusY: rad }, &brush);
                     brush.SetColor(&if self.hover_close { col(1.0, 1.0, 1.0, 1.0) } else { pal.text2 });
                     let x: Vec<u16> = "\u{E8BB}".encode_utf16().collect();
@@ -428,7 +461,8 @@ impl Preview {
                 let h = 26.0 * s;
                 let cy = (r.top + r.bottom) / 2.0;
                 if self.hover_more {
-                    brush.SetColor(&pal.hover);
+                    let k = if self.held(Hit::More) { 2.0 } else { 1.0 };
+                    brush.SetColor(&with_a(pal.hover, pal.hover.a * k));
                     rt.FillRoundedRectangle(&rr(r.left, cy - h / 2.0, r.right, cy + h / 2.0, h / 2.0), &brush);
                 }
                 brush.SetColor(&if self.hover_more { pal.text } else { pal.text2 });
@@ -441,6 +475,31 @@ impl Preview {
         let (a, _) = fade_alpha(self.fade);
         self.surf.present(self.fg, self.sx, self.sy, (a * 255.0) as u8);
         self.place_thumbs(a);
+    }
+}
+
+/// The close button takes clicks this far around it (DIP): 28 x 28 and a little, for an 18 DIP
+/// circle (HIG: at least 28).
+const CLOSE_PAD: f32 = 5.5;
+
+fn in_close(c: &D2D_RECT_F, x: f32, y: f32, s: f32) -> bool {
+    let pad = CLOSE_PAD * s;
+    x >= c.left - pad && x <= c.right + pad && y >= c.top - pad && y <= c.bottom + pad
+}
+
+/// A window title without the app's name at its end ("Notes - Notepad"): the card hangs over the
+/// app's icon, so it only takes room. Kept when nothing else is in it.
+fn without_app<'a>(title: &'a str, app: &str) -> &'a str {
+    // (Edge writes its name with an invisible space; browsers name their maker or leave it out.)
+    let plain = |t: &str| {
+        let t = t.replace('\u{200b}', "").trim().to_lowercase();
+        ["google ", "microsoft ", "mozilla "].iter().find_map(|m| t.strip_prefix(m)).unwrap_or(&t).to_string()
+    };
+    let app = plain(app);
+    let cut = [" - ", " – ", " — "].iter().filter_map(|sep| title.rfind(sep).map(|i| (i, i + sep.len()))).max();
+    match cut {
+        Some((end, name)) if !app.is_empty() && plain(&title[name..]) == app && !title[..end].trim().is_empty() => title[..end].trim_end(),
+        _ => title,
     }
 }
 
@@ -474,16 +533,24 @@ pub fn render_png(g: &Gfx, dir: &std::path::Path, s: f32) {
     for dark in [false, true] {
         let pal = Palette::new(dark, 0.25, crate::config::Accent::Blue);
         let Ok(mut p) = Preview::new(g, GlassHost::new(None, HWND::default(), true), HWND::default()) else { return };
-        let shots = [("Report.docx", 232.0, 146.0), ("A long window title that has to be cut", 200.0, 146.0), ("", 110.0, 146.0)]
+        let shots = [(without_app("Report.docx - Word", "Word"), 232.0, 146.0), ("A long window title that has to be cut", 200.0, 146.0), ("", 110.0, 146.0)]
             .map(|(t, w, h)| Shot { hwnd: HWND::default(), title: t.into(), thumb: 0, src: RECT::default(), w: w * s, h: h * s });
         p.lay_out(g, shots.into(), 4, 800, 600, RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, s, None);
-        for hover in [false, true] {
-            if let Some((_, r)) = p.more.as_ref().filter(|_| hover) {
-                let (x, y) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-                p.hover_at(x, y);
+        // (The samples need windows of their own to be told apart.)
+        for (i, e) in p.entries.iter_mut().enumerate() {
+            e.hwnd = HWND((i + 1) as *mut _);
+        }
+        let mid = |r: &D2D_RECT_F| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        let (more, cell, close) = (p.more.as_ref().map(|(_, r)| mid(r)), mid(&p.entries[0].img), mid(&p.entries[0].close));
+        for (name, at, down) in [("", None, false), ("-more", more, false), ("-hover", Some(cell), false), ("-press", Some(cell), true), ("-close", Some(close), false), ("-close-press", Some(close), true)] {
+            p.pressed = None;
+            match at {
+                Some((x, y)) if down => p.on_down(g, &pal, x, y),
+                Some((x, y)) => p.on_move(g, &pal, x, y, false),
+                None => {}
             }
             p.render(g, &pal);
-            let _ = p.surf.save_png(&dir.join(format!("preview-{}{}.png", if dark { "dark" } else { "light" }, if hover { "-more" } else { "" })));
+            let _ = p.surf.save_png(&dir.join(format!("preview-{}{name}.png", if dark { "dark" } else { "light" })));
         }
     }
 }
@@ -558,6 +625,35 @@ mod tests {
         assert_eq!(keep_order(&[], h(&[3, 1, 2])), h(&[3, 1, 2]));
         // 1 closed, 4 opened and is on top now: the others stay where they are.
         assert_eq!(keep_order(&h(&[3, 1, 2]), h(&[4, 2, 3])), h(&[3, 2, 4]));
+    }
+
+    #[test]
+    fn titles_leave_out_the_app() {
+        assert_eq!(without_app("Notes - Notepad", "Notepad"), "Notes");
+        assert_eq!(without_app("a - b.rs - aroot - Visual Studio Code", "Visual Studio Code"), "a - b.rs - aroot");
+        assert_eq!(without_app("News - Google Chrome", "Google Chrome"), "News");
+        assert_eq!(without_app("News - Personal - Microsoft\u{200b} Edge", "Microsoft Edge"), "News - Personal");
+        assert_eq!(without_app("News — Mozilla Firefox", "Firefox"), "News");
+        assert_eq!(without_app("Song – spotify", "Spotify"), "Song");
+        // Another name, or nothing else: as it is.
+        assert_eq!(without_app("Trip - Day 2", "Notepad"), "Trip - Day 2");
+        for t in ["Notepad", " - Notepad", "Notepad - ", ""] {
+            assert_eq!(without_app(t, "Notepad"), t);
+        }
+        assert_eq!(without_app("Notes - ", ""), "Notes - ");
+    }
+
+    #[test]
+    fn the_close_button_is_easy_to_hit() {
+        // An 18 DIP circle at (100, 100) - (118, 118): 28 x 28 DIP around its middle count.
+        for s in [1.0, 1.5] {
+            let c = rf(100.0, 100.0, 100.0 + 18.0 * s, 100.0 + 18.0 * s);
+            let m = 100.0 + 9.0 * s;
+            for (dx, dy) in [(14.0, 0.0), (-14.0, 0.0), (0.0, 14.0), (0.0, -14.0), (14.0, 14.0)] {
+                assert!(in_close(&c, m + dx * s, m + dy * s, s));
+            }
+            assert!(!in_close(&c, m + 16.0 * s, m, s));
+        }
     }
 
     #[test]

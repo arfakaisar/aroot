@@ -34,7 +34,7 @@ impl Panel {
 
     pub(super) fn hit(&self, x: f32, y: f32) -> Option<u32> {
         let (x, y) = self.local(x, y);
-        self.els.iter().rev().find_map(|e| e.hit(x, y))
+        scroll::hit(&self.els, x, y)
     }
 
     pub fn inside(&self, x: f32, y: f32) -> bool {
@@ -59,7 +59,8 @@ impl Panel {
     }
 
     /// Keyboard in a panel: Tab / Shift+Tab move the focus ring, Space / Return press the
-    /// focused control, ←/→ step a slider by 1/16 (the macOS volume step).
+    /// focused control, ←/→ step a slider by 1/16 (the macOS volume step). In the calendar
+    /// ←/→ and Page Up / Page Down turn the months.
     pub fn on_key(&mut self, g: &Gfx, pal: &Palette, vk: u16, shift: bool) -> Option<Ext> {
         if let Some(ext) = self.bt_key(g, pal, vk) {
             return ext;
@@ -74,6 +75,11 @@ impl Panel {
         }
         let cur = self.kbd_focus.and_then(|f| ids.iter().position(|(_, id)| *id == f));
         match VIRTUAL_KEY(vk) {
+            VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT if self.kind == Some(PanelKind::Calendar) => {
+                self.cal_offset += if matches!(VIRTUAL_KEY(vk), VK_LEFT | VK_PRIOR) { -1 } else { 1 };
+                self.relayout(g, pal);
+                None
+            }
             VK_TAB | VK_DOWN | VK_UP => {
                 let back = shift || VIRTUAL_KEY(vk) == VK_UP;
                 let n = ids.len() as i32;
@@ -81,7 +87,9 @@ impl Panel {
                     Some(c) => (c as i32 + if back { -1 } else { 1 }).rem_euclid(n),
                     None => if back { n - 1 } else { 0 },
                 };
-                self.kbd_focus = Some(ids[i as usize].1);
+                let id = ids[i as usize].1;
+                self.kbd_focus = Some(id);
+                self.list_follow_focus(id);
                 self.render(g, pal);
                 None
             }
@@ -108,7 +116,10 @@ impl Panel {
                 None
             }
             VK_SPACE | VK_RETURN => {
-                let (r, id) = *ids.iter().find(|(_, id)| Some(*id) == self.kbd_focus)?;
+                let id = self.kbd_focus?;
+                // (Scrolled away with the wheel meanwhile: it comes back first.)
+                self.list_follow_focus(id);
+                let (r, _) = scroll::find(&self.els, id)?;
                 // Power Mode: a click at the centre would always pick "Automatic"; ←/→ choose.
                 if self.slider(id).is_some() || id == A_MODE {
                     return None;
@@ -121,6 +132,31 @@ impl Panel {
             }
             _ => None,
         }
+    }
+
+    /// The wheel over a slider moves it (up = more), one step a notch; a touchpad's finer
+    /// deltas move it by their share. Over a list it scrolls.
+    pub fn on_wheel(&mut self, g: &Gfx, pal: &Palette, delta: i16) {
+        if self.drag.is_some() || self.mute_press.is_some() {
+            return;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return;
+        }
+        let (x, y) = self.local((pt.x - self.sx) as f32, (pt.y - self.sy) as f32);
+        if self.list_wheel(g, pal, (x, y), delta as f32 / 120.0) {
+            return;
+        }
+        let over = self.els.iter().find_map(|e| match e {
+            El::Slider { r, id, v: Some(v), .. } if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom => Some((*r, *id, *v)),
+            _ => None,
+        });
+        let Some((r, id, v)) = over else { return };
+        let Some(v) = slider::stepped(v, delta as f32 / 120.0) else { return };
+        self.grab = 0.0;
+        self.drag_to(id, knob_x(&r, v) + self.margin);
+        self.relayout_values(g, pal);
     }
 
     pub fn on_move(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32) {
@@ -364,13 +400,18 @@ impl Panel {
         match id {
             A_WIFI => {
                 if !self.wifi.present {
-                    return if self.wifi_loaded { Some(Ext::Uri("ms-settings:network-wifi")) } else { None };
+                    // Nothing to switch: the view says why (no adapter, or Try Again).
+                    if self.wifi_loaded {
+                        self.set_view(g, pal, CcView::Wifi);
+                    }
+                    return None;
                 }
                 if self.wifi_pending.is_some() {
                     return None;
                 }
                 // Optimistic: flip now, confirm / revert when the worker reports back.
                 let on = !self.wifi.radio_on;
+                self.wifi_refused = None;
                 self.wifi_pending = Some(on);
                 self.wifi.radio_on = on;
                 if !on {
@@ -383,13 +424,18 @@ impl Panel {
                     return None;
                 }
                 match self.bt {
-                    None if self.bt_loaded => return Some(Ext::Uri("ms-settings:bluetooth")),
+                    None if self.bt_loaded => {
+                        // No adapter: the view says so.
+                        self.set_view(g, pal, CcView::Bluetooth);
+                        return None;
+                    }
                     None => {
                         // Still unknown (the radio query may have timed out): ask again.
                         controls::bluetooth_watch(true);
                         return None;
                     }
                     Some(cur) => {
+                        self.bt_refused = None;
                         self.bt_pending = Some(!cur);
                         self.bt = Some(!cur);
                         controls::radio_set(false, !cur);
@@ -502,6 +548,8 @@ impl Panel {
             }
             A_NOTIF => return Some(Ext::Keys(vec![0x5B, b'N' as u16])),
             A_NOTIF_SETTINGS => return Some(Ext::Uri("ms-settings:notifications")),
+            A_WIFI_REFUSED => return self.refused_open(true),
+            A_BT_REFUSED => return self.refused_open(false),
             A_WIFI_LOCATION => return Some(Ext::Uri("ms-settings:privacy-location")),
             A_BT_SETTINGS => return Some(Ext::Uri("ms-settings:bluetooth")),
             A_HOT_SETTINGS => return Some(Ext::Uri("ms-settings:network-mobilehotspot")),
@@ -527,6 +575,7 @@ impl Panel {
                 }
                 controls::media_cmd(cmd);
             }
+            A_PLAYER => return self.media.clone().map(Ext::Player),
             A_SETTINGS => return Some(Ext::Uri("ms-settings:")),
             A_WIFI_SETTINGS => return Some(Ext::Uri("ms-settings:network-wifi")),
             // "Other…": Join Other Network, in our own sheet.

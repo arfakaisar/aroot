@@ -510,7 +510,8 @@ pub fn execute(file: &str, params: Option<&str>, dir: Option<&std::ffi::OsStr>, 
     }
 }
 
-fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) {
+/// false = Windows took none of them (a window of an elevated app is in front).
+fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
     let inputs: Vec<INPUT> = keys
         .iter()
         .map(|&(vk, up)| {
@@ -537,16 +538,22 @@ fn send_keys(keys: &[(VIRTUAL_KEY, bool)]) {
             }
         })
         .collect();
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let taken = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if taken > 0 && taken < keys.len() {
+        // Only some went in: nothing may stay held down.
+        let down: Vec<(VIRTUAL_KEY, bool)> = keys[..taken].iter().filter(|k| !k.1).map(|k| (k.0, true)).collect();
+        send_keys(&down);
+        return false;
     }
+    taken > 0
 }
 
-/// Press every key in order, then release in reverse (e.g. [Ctrl, Shift, S]).
-pub fn send_combo(vks: &[u16]) {
+/// Press every key in order, then release in reverse (e.g. [Ctrl, Shift, S]). false = the keys
+/// were not taken.
+pub fn send_combo(vks: &[u16]) -> bool {
     let mut seq: Vec<(VIRTUAL_KEY, bool)> = vks.iter().map(|&v| (VIRTUAL_KEY(v), false)).collect();
     seq.extend(vks.iter().rev().map(|&v| (VIRTUAL_KEY(v), true)));
-    send_keys(&seq);
+    send_keys(&seq)
 }
 
 pub fn toggle_maximize(hwnd: HWND) {

@@ -19,7 +19,7 @@ windows, a global shortcut), so it needs this record first.
   the plain host backdrop as fallback) with a dark tint, and the display's windows as **live DWM thumbnails** in a
   non-overlapping layout: each keeps its aspect ratio, rows follow where the windows were (top to bottom, left to
   right), even gaps, never larger than the window. The Dock stays on top of it, like on macOS.
-- **No Spaces.** One desktop: a quiet "Desktop" label at the top echoes macOS's Spaces bar; nothing switches
+- **No Spaces** (until 2026-12-20: [[ADR-035 Desktops in Mission Control]] adds them). One desktop: a quiet "Desktop" label at the top echoes macOS's Spaces bar; nothing switches
   virtual desktops.
 - **Motion** (measured from macOS 27 recordings, [[HIG Motion, Input and Accessibility]]): enter 200 ms ease-out,
   the thumbnails travel from the real window rects to their slots and the backdrop fades in; exit 170 ms, the
@@ -54,7 +54,7 @@ windows, a global shortcut), so it needs this record first.
 - Easier: a macOS-like overview of the windows on a display in one shortcut, with the same safety envelope as the
   Dock previews.
 - Harder: windows on other displays and on other virtual desktops are not shown; there is no way to move a window
-  to another desktop or to make a new one.
+  to another desktop (making and closing desktops: [[ADR-035 Desktops in Mission Control]]).
 - Risk: `ctrl+up` is taken from every app while Aroot runs (editors use it to scroll a line or move a paragraph);
   the setting can move it or turn it off. Off-screen checks (`--mission-render`) can't show DWM thumbnails, so they
   draw placeholders in the computed slots; the real look needs a live check.

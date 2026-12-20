@@ -83,4 +83,4 @@ if ($legacyKilled) { Start-Process -FilePath $exe -ArgumentList '--restore-taskb
 Set-ItemProperty $runKey -Name 'aroot' -Value "`"$exe`""
 
 Start-Process $exe
-Write-Host "Installed: $exe (starts automatically at login)"
+Write-Host "Installed: Aroot $((Get-Item $exe).VersionInfo.ProductVersion), $exe (starts automatically at login)"

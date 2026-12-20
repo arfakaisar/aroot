@@ -23,6 +23,9 @@ pub(super) fn global_command(cmd: u32) {
                 shell::open_async("ms-settings:about", None);
             }
         }
+        CMD_ABOUT_AROOT => {
+            crate::ui::dialog::request(crate::ui::dialog::DLG_ABOUT_AROOT);
+        }
         CMD_FORCE_QUIT => {
             if !crate::ui::dialog::request(crate::ui::dialog::DLG_FORCE_QUIT) {
                 shell::open_async("taskmgr.exe", None);
@@ -46,6 +49,10 @@ pub(super) fn global_command(cmd: u32) {
         CMD_EDIT_CONFIG_FILE => {
             let p = crate::config::path().to_string_lossy().into_owned();
             shell::open_async("notepad.exe", Some(&format!("\"{p}\"")));
+        }
+        CMD_SHOW_CONFIG => {
+            let p = crate::config::path().to_string_lossy().into_owned();
+            shell::open_async("explorer.exe", Some(&format!("/select,\"{p}\"")));
         }
         CMD_AUTOSTART => shell::set_autostart(!shell::autostart_enabled()),
         _ => {}
@@ -139,21 +146,13 @@ impl App {
         self.close_panel(false);
         self.fold_tray(true);
         self.close_preview();
+        self.hide_tip();
+        // The bar over a fullscreen app would stay under the overlay.
+        self.over_end();
         crate::ui::spotlight::hide_now();
         crate::ui::traffic_plate::suspend_all();
         let (mon, s) = self.spotlight_space();
-        let cfg = &self.cfg;
-        let procs = &mut self.procs;
-        procs.begin_pass();
-        let mut wins = Vec::new();
-        for it in &self.dock.items {
-            for &h in &it.windows {
-                let game = cfg.is_unreadable() || procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()));
-                if !game {
-                    wins.push(crate::ui::mission::win(h, &it.name));
-                }
-            }
-        }
+        let wins = self.mission_windows();
         // The Dock stays above the overlay on its display, up even when it hides itself.
         let here = self.dock_space().0 == mon;
         if here && self.dock.wants_hidden() && !self.revealed {
@@ -170,6 +169,64 @@ impl App {
         } else {
             self.arm_conceal(400);
         }
+    }
+
+    /// The windows Mission Control shows (the Dock's) and those it only outlines on other
+    /// desktops' tiles, games left out by name: no process is opened.
+    fn mission_windows(&mut self) -> crate::ui::mission::Wins {
+        // (With one desktop, what the shell hides is only suspended apps.)
+        let elsewhere = if crate::system::spaces::read().list.len() > 1 { crate::system::spaces::hidden_windows() } else { Vec::new() };
+        let cfg = &self.cfg;
+        let procs = &mut self.procs;
+        procs.begin_pass();
+        let mut game = |h: HWND| cfg.is_unreadable() || sysinfo::is_game_window(h) || procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()));
+        let mut here = Vec::new();
+        for it in &self.dock.items {
+            for &h in &it.windows {
+                if !game(h) {
+                    here.push(crate::ui::mission::win(h, &it.name));
+                }
+            }
+        }
+        let elsewhere = elsewhere.into_iter().filter(|&h| !game(h)).map(|h| h.0 as isize).collect();
+        crate::ui::mission::Wins { here, elsewhere }
+    }
+
+    /// Mission Control on its way to another desktop (ADR-035).
+    pub(super) fn mission_spaces(&mut self, need: usize) {
+        match need {
+            crate::ui::mission::NEED_KEYS => {
+                // The last look may be older than the desktop that just came up.
+                self.evaluate_game_mode();
+                let game = self.game_runs();
+                crate::ui::mission::press(game);
+            }
+            crate::ui::mission::NEED_WINDOWS => {
+                // The Dock's list is still the other desktop's.
+                self.scan_windows();
+                let wins = self.mission_windows();
+                if crate::ui::mission::arrived(wins) {
+                    if self.dock_space().0 == self.spotlight_space().0 {
+                        self.raise_dock();
+                    }
+                    self.start_anim();
+                }
+            }
+            // It closed under way: a Dock it brought up may slide away again.
+            _ => self.arm_conceal(400),
+        }
+    }
+
+    /// A listed game runs anywhere, in front or not (or that can't be ruled out): no keys are
+    /// sent then. Names from a fresh snapshot, no handles.
+    fn game_runs(&mut self) -> bool {
+        if self.game_mode || self.staged() || self.cfg.is_unreadable() || sysinfo::is_game_window(unsafe { GetForegroundWindow() }) {
+            return true;
+        }
+        let mut found = false;
+        let cfg = &self.cfg;
+        let read = sysinfo::each_process(|_, _, exe| found = found || cfg.is_game(&exe.to_lowercase()));
+        found || !read
     }
 
     pub(super) fn toggle_mission(&mut self) {

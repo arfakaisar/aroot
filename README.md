@@ -7,14 +7,14 @@
 ### A macOS-style Liquid Glass dock and menu bar for Windows 11
 
 Native Rust on Win32. Built to Apple's Human Interface Guidelines.<br>
-Uses **0% CPU when idle** and stays out of the way of games and anti-cheat.
+Uses **almost no CPU when idle** and stays out of the way of games and anti-cheat.
 
 [![Release](https://img.shields.io/github/v/release/arfakaisar/aroot?style=flat-square&color=0A84FF&label=release)](https://github.com/arfakaisar/aroot/releases/latest)
 ![Windows 11](https://img.shields.io/badge/Windows%2011-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat-square&logo=rust&logoColor=white)
 [![CI](https://img.shields.io/github/actions/workflow/status/arfakaisar/aroot/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/arfakaisar/aroot/actions/workflows/ci.yml)
 ![Size](https://img.shields.io/badge/one%20exe-5.5%20MB-8E8E93?style=flat-square)
-![Idle CPU](https://img.shields.io/badge/idle%20CPU-0%25-34C759?style=flat-square)
+![Idle CPU](https://img.shields.io/badge/idle%20CPU-about%200%25-34C759?style=flat-square)
 ![Anti-cheat safe](https://img.shields.io/badge/no%20injection%2C%20no%20hooks-34C759?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0A84FF?style=flat-square)](LICENSE)
 
@@ -73,6 +73,8 @@ plays, and the window is shown again only after it has redrawn, so it never flas
 - **Status at a glance**: Wi-Fi strength, battery, Focus, a dot while an app uses the camera or microphone, and the
   keyboard layout when you have more than one.
 - **Matches the wallpaper**: the bar is clear over the desktop and takes the colour of a window that touches it.
+- **Over fullscreen apps**: rest the pointer on the top edge and the bar comes down, never over a game.
+- **Your order**: Alt-drag a status icon to move it. Rest on an icon to see what it is.
 
 ### Control Center and status panels
 
@@ -96,12 +98,14 @@ UI never waits for them.
   as maths and unit conversions.
 - **About This PC** and **Force Quit**, drawn as macOS-style dialogs.
 - **System Settings**: Aroot's own settings and the common Windows ones in one macOS-style window with search.
-- **Mission Control** (Ctrl+Up) and an **app switcher** (Alt+`).
+- **Mission Control** (Ctrl+Up) with your virtual desktops on top: switch, add or close them. And an **app switcher** (Alt+`).
 
 ### Desktop and notifications
 
-- **Widgets**: Clock, Calendar, Month, Batteries (with Bluetooth devices) and Now Playing in up to three sizes, added
-  from a gallery.
+- **Widgets**: Clock, Calendar, Month, Batteries (with Bluetooth devices), Now Playing, Reminders (the open tasks of a
+  Markdown note) and Weather, in up to four sizes, added from a gallery. Each has its own options.
+- **Weather** is optional. Nothing is sent until you add a Weather widget and search for a city. After that only the
+  city's rounded position goes to Open-Meteo, at most every 30 minutes while the widget can be seen.
 - **Notifications**: every app's notifications as macOS-style banners, with a Notification Center (optional).
 - **Traffic lights** on other apps' windows, drawn by Aroot without touching the app (optional).
 
@@ -120,11 +124,12 @@ moment nothing moves. Aroot respects Windows' *Animation effects*, *Transparency
 | Global hooks (`SetWindowsHookEx`) | **None.** Events come from ShellHook and out-of-context WinEvents. |
 | Handles to game processes | **Never** for anything in the game list. Process names come from a snapshot. |
 | Overlays on top of games | When a game is in front, every window is **hidden** and drawing stops. With a second display free, the bar and Dock wait there instead, never on the game's display. |
-| Animation loops that never stop | Event-driven: 0 FPS and 0% CPU while idle. |
+| Animation loops that never stop | Event-driven: nothing is drawn while nothing on the screen changes. |
 | Using the GPU | Only for Liquid Glass and while the genie plays. Both are released in game mode. The rest is software Direct2D. |
 | Competing with the game for cores | **EcoQoS**: Windows keeps Aroot on efficiency cores with low memory priority. |
 
-Measured on an i7-14700HX: 0.000 s of CPU over 10 s while idle, the same with a full-screen game in front.
+Measured on an i7-14700HX, CPU time per 10 s: 0.03 s at rest, 0.000 s with a full-screen game in front, and about 0.5 s while
+a live wallpaper moves behind the Liquid Glass (about 0.2% in Task Manager; turn the glass off and that is gone too).
 
 These rules are written down in [Game and Anti-cheat Safety](vault/Principles/Game%20and%20Anti-cheat%20Safety.md).
 Breaking any of them requires a written decision record.
@@ -143,7 +148,21 @@ runs and brings it back when it quits, even when it is ended from Task Manager.
 > The exe is not code-signed yet, so SmartScreen may warn the first time. Choose **More info ▸ Run anyway**, or
 > [build it yourself](#build-from-source).
 
-**Uninstall:** turn off *Open Aroot at Login*, choose **Quit Aroot** in the logo menu and delete the exe. Settings live in `%APPDATA%\aroot`.
+**Updates:** Aroot never goes online to look for them by itself. Choose **About Aroot ▸ Check for Updates** in the logo menu
+when you want to know; a new version is downloaded from the release page by hand.
+
+**Uninstall:** turn off *Open Aroot at Login* and choose **Quit Aroot** in the logo menu. If you ever turned on an option
+that changes Windows itself (Take over Windows, Performance, macOS look, Window style or notifications), put Windows
+back before you delete Aroot: open a terminal in its folder and run
+
+```powershell
+foreach ($a in '--restore-shell', '--restore-taskbar', '--restore-look', '--restore-window-style') { .\aroot.exe $a | Out-Host }
+.\aroot.exe --notify-takeover off | Out-Host
+.\aroot.exe --identity remove | Out-Host
+Start-Process .\aroot.exe '--tune restore' -Verb RunAs -Wait
+```
+
+Then delete the folder. Settings live in `%APPDATA%\aroot`.
 
 ## Usage
 
@@ -153,7 +172,7 @@ runs and brings it back when it quits, even when it is ended from Task Manager.
 | Middle-click a dock icon | New window |
 | Right-click a dock icon | Window list, New Window, Options ▸ (Keep in Dock, Open at Login, Show in File Explorer), Quit |
 | Right-click empty dock space | Magnification, genie, previews, dock mode, glass level |
-| Logo menu | About This PC, Settings, Recent Items, Force Quit, Sleep, Restart, Shut Down, Lock, Dock ▸, Aroot Settings…, Open at Login, Quit |
+| Logo menu | About This PC, About Aroot, Settings, Recent Items, Force Quit, Sleep, Restart, Shut Down, Lock, Dock ▸, Aroot Settings…, Open at Login, Quit |
 | Battery, Wi-Fi, Control Center or clock | Opens its panel. Slide along the bar to switch between them. |
 | Ctrl+Space | Spotlight |
 | Ctrl+Alt+F2 / Ctrl+Alt+F3 | Keyboard focus to the menu bar / the dock |
@@ -229,7 +248,7 @@ and start at [Home](vault/Home.md).
 | [Architecture Overview](vault/Architecture/Architecture%20Overview.md) | Modules, windows and data flow |
 | [Rendering and Glass](vault/Architecture/Rendering%20and%20Glass.md) | Liquid Glass, rendering and motion |
 | [Design Guidelines](vault/Design/Design%20Guidelines.md) | How Apple's HIG maps to Windows |
-| [Decisions](vault/Decisions/) | ADR-001 to ADR-030 |
+| [Decisions](vault/Decisions/) | ADR-001 to ADR-035 |
 | [Roadmap](vault/Roadmap.md) | What is done and what comes next |
 
 ## License
@@ -239,6 +258,10 @@ Aroot is released under the [MIT License](LICENSE).
 Third-party: Aroot's interface font is [Inter](https://github.com/rsms/inter) by The Inter Project Authors
 (v4.1, `assets/fonts/InterVariable.ttf`), embedded in the exe under the
 [SIL Open Font License 1.1](assets/fonts/OFL.txt).
+
+[Weather data by Open-Meteo.com](https://open-meteo.com/), licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); Aroot rounds the values and groups the weather codes. City
+search is based on [GeoNames](https://www.geonames.org/). Open-Meteo's free service is for non-commercial use.
 
 <div align="center">
 <sub>Aroot is an independent project. It is not affiliated with Apple or Microsoft. macOS, Liquid Glass and Spotlight

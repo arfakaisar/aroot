@@ -1,9 +1,11 @@
 //! Off-screen renders of Mission Control (`--mission-render <dir>`): the layout for sample window
-//! sets and for this PC's windows on the primary display, as PNGs, plus mission-render.txt. DWM
+//! sets, the desktop strip (`mission-spaces-*.png`) and this PC's windows on the primary display, as PNGs, plus mission-render.txt. DWM
 //! thumbnails can't be drawn off-screen, so stand-ins take their place (title, app name). Nothing
 //! is shown and no running instance is touched.
 
+use super::strip::{State, Strip};
 use super::*;
+use crate::system::spaces::{Desktop, Snapshot};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
@@ -62,6 +64,31 @@ fn d2(r: &Rect) -> D2D_RECT_F {
     rf(r.l, r.t, r.r, r.b)
 }
 
+/// The desktop strip of a shot.
+#[derive(Default)]
+struct Desks {
+    snap: Snapshot,
+    /// Text size.
+    z: f32,
+    hover: Option<Hit>,
+    aim: Option<usize>,
+    zone: bool,
+    note: Option<&'static str>,
+    /// Pictures on the tiles.
+    pics: bool,
+}
+
+/// `n` desktops, the second in use, two of them named.
+fn desks(n: usize) -> Desks {
+    let name = |i: usize| match i {
+        1 => "Work",
+        3 => "A desktop with quite a long name",
+        _ => "",
+    };
+    let list = (0..n).map(|i| Desktop { id: [i as u8 + 1; 16], name: name(i).into(), wallpaper: None }).collect();
+    Desks { snap: Snapshot { list, current: Some(1.min(n - 1)) }, z: 1.0, pics: true, ..Default::default() }
+}
+
 struct Shot<'a> {
     w: i32,
     h: i32,
@@ -72,13 +99,17 @@ struct Shot<'a> {
     v: f32,
     hover: Option<usize>,
     reduce: bool,
+    desks: Desks,
 }
 
 /// Render one shot to `path`; returns its report lines.
-fn shot(g: &Gfx, pal: &Palette, f: &draw::Fonts, sh: &Shot, path: &std::path::Path) -> Result<String> {
+fn shot(g: &Gfx, pal: &Palette, sh: &Shot, path: &std::path::Path) -> Result<String> {
+    let d = &sh.desks;
+    let f = &draw::Fonts::new(g, sh.s, d.z)?;
+    let strip = Strip::new(d.snap.list.len(), sh.w as f32, sh.w as f32 / sh.h as f32, sh.s * d.z);
     let (w, h, s) = (sh.w as f32, sh.h as f32, sh.s);
     let real: Vec<Rect> = sh.wins.iter().map(|x| x.2).collect();
-    let (sl, p) = slots(&real, w, h - 1.0, s, sh.dock.map(|d| d.t));
+    let (sl, p) = slots(&real, (w, h - 1.0), s * d.z, strip.bottom(), sh.dock.map(|d| d.t));
     let surf = Surface::new(g, sh.w, sh.h)?;
     let rt: ID2D1RenderTarget = (*surf.rt).clone();
     let radius = |i: usize| WIN_RADIUS * s * (sl[i].w() / real[i].w().max(1.0)).min(1.0);
@@ -101,14 +132,33 @@ fn shot(g: &Gfx, pal: &Palette, f: &draw::Fonts, sh: &Shot, path: &std::path::Pa
             }
         }
         let hot = sh.hover.and_then(|i| sl.get(i).map(|slot| draw::Hot { slot: *slot, radius: radius(i), title: &sh.wins[i].0 }));
+        // Stand-in wallpapers on the tiles.
+        let pics: Vec<Option<ID2D1Bitmap>> = strip
+            .tiles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let (tw, th) = (t.w() as i32, t.h() as i32);
+                let c = |k: i32, of: i32, a: u32, b: u32| a + (b - a) * k as u32 / of.max(1) as u32;
+                let px: Vec<u32> = (0..tw * th).map(|k| 0xFF00_0000 | c(k / tw, th, 40, 150) << (8 * (i % 3)) | c(k % tw, tw, 50, 160) << (8 * ((i + 1) % 3)) | 0x30 << (8 * ((i + 2) % 3))).collect();
+                (d.pics && i % 4 != 2).then(|| spaces::tile_bitmap(&rt, tw, th, &px)).flatten()
+            })
+            .collect();
+        let state = State { strip: &strip, snap: &d.snap, can: true, hover: d.hover, aim: d.aim, zone: d.zone, note: d.note };
+        let shares = |i: usize| -> Vec<Rect> {
+            if d.snap.current == Some(i) {
+                return real.iter().rev().map(|r| Rect::new(r.l / w, r.t / h, r.r / w, r.b / h)).collect();
+            }
+            sample(["one", "seven", "three", "stacked"][i % 4]).into_iter().rev().map(|x| Rect::new(x.2 .0, x.2 .1, x.2 .2, x.2 .3)).collect()
+        };
         let scene = draw::Scene {
             w,
             h: h - 1.0,
-            s,
-            tint: TINT,
+            s: s * d.z,
+            look: draw::Look::new(pal, TINT),
+            strip: state.view(|i| pics[i].as_ref(), shares),
             empty: sh.wins.is_empty(),
             hot: if sh.v >= 1.0 { hot } else { None },
-            accent: pal.accent,
             opacity: sh.v,
             clear: false,
         };
@@ -214,17 +264,39 @@ pub fn render_png(dir: &std::path::Path) {
         }
     };
     let pal = Palette::new(true, 0.25, crate::config::Accent::Auto);
-    let mut run = |name: &str, w: i32, h: i32, s: f32, wins: &[W], dock: bool, v: f32, hover: Option<usize>, reduce: bool| {
-        let Ok(f) = draw::Fonts::new(&g, s) else { return };
-        let dock = dock.then(|| dock_at(w as f32, h as f32, s));
-        let sh = Shot { w, h, s, wins, dock, v, hover, reduce };
-        match shot(&g, &pal, &f, &sh, &dir.join(format!("mission-{name}.png"))) {
+    let (w, h, s) = (2560, 1440, 1.5);
+    let mut put = |name: &str, pal: &Palette, sh: Shot| {
+        match shot(&g, pal, &sh, &dir.join(format!("mission-{name}.png"))) {
             Ok(t) => report.push_str(&t),
             Err(e) => report.push_str(&format!("{name}: failed: {e}\n")),
         }
         report.push('\n');
     };
-    let (w, h, s) = (2560, 1440, 1.5);
+    // The desktop strip: light and dark, one and many desktops, messages, text size, contrast.
+    let light = Palette::new(false, 0.25, crate::config::Accent::Auto);
+    let contrast = Palette { hc: true, glass: col(0.0, 0.0, 0.0, 1.0), text: col(1.0, 1.0, 1.0, 1.0), accent: col(0.1, 0.92, 1.0, 1.0), on_accent: col(0.0, 0.0, 0.0, 1.0), card: col(0.0, 0.0, 0.0, 1.0), ..pal };
+    let solo = || Desks { snap: Snapshot { list: desks(1).snap.list, current: Some(0) }, z: 1.0, ..Default::default() };
+    let three = scaled("three", w as f32, h as f32);
+    let cases: Vec<(&str, &Palette, Desks)> = vec![
+        ("dark", &pal, Desks { hover: Some(Hit::Space(0)), ..desks(4) }),
+        ("light", &light, Desks { hover: Some(Hit::Close(2)), ..desks(4) }),
+        ("plain", &light, Desks { pics: false, hover: Some(Hit::Add), ..desks(3) }),
+        ("current", &pal, Desks { hover: Some(Hit::Space(1)), ..desks(2) }),
+        ("aim", &pal, Desks { aim: Some(2), hover: Some(Hit::Space(0)), ..desks(3) }),
+        ("note", &pal, Desks { note: Some("Desktops can’t be switched while a game is running."), ..desks(3) }),
+        ("many", &pal, Desks { hover: Some(Hit::Space(7)), ..desks(18) }),
+        ("text150", &light, Desks { z: 1.5, hover: Some(Hit::Space(0)), note: Some("Windows didn’t change the desktop."), ..desks(4) }),
+        ("contrast", &contrast, Desks { hover: Some(Hit::Close(0)), note: Some("Windows didn’t change the desktop."), ..desks(4) }),
+        ("one-hover", &pal, Desks { zone: true, ..solo() }),
+        ("one-note", &light, Desks { zone: true, note: Some("Windows didn’t change the desktop."), ..solo() }),
+    ];
+    for (name, p, desks) in cases {
+        put(&format!("spaces-{name}"), p, Shot { w, h, s, wins: &three, dock: Some(dock_at(w as f32, h as f32, s)), v: 1.0, hover: None, reduce: false, desks });
+    }
+    let mut run = |name: &str, w: i32, h: i32, s: f32, wins: &[W], dock: bool, v: f32, hover: Option<usize>, reduce: bool| {
+        let dock = dock.then(|| dock_at(w as f32, h as f32, s));
+        put(name, &pal, Shot { w, h, s, wins, dock, v, hover, reduce, desks: solo() });
+    };
     for set in ["one", "three", "seven", "stacked", "twelve"] {
         let wins = scaled(set, w as f32, h as f32);
         run(set, w, h, s, &wins, true, 1.0, Some(0), false);

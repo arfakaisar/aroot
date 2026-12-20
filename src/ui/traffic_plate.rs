@@ -395,6 +395,8 @@ struct Plate {
     texture: Option<(i32, i32, Vec<u32>)>,
     /// The last strip read: where, for which (active, dark), its pixels.
     last_strip: Option<(RECT, (bool, bool), Vec<u32>)>,
+    /// Live reads in a row that found the strip unchanged (`live_gap`).
+    same: u32,
     /// When the window last did something (a hook event, a new `Want`).
     last_event: std::time::Instant,
     /// The strip registered with Liquid Glass's capture.
@@ -547,6 +549,7 @@ fn run(target: HWND, kind: Kind, sh: Arc<Shared>) {
                 translucent: translucent_hint(target),
                 texture: None,
                 last_strip: None,
+                same: 0,
                 last_event: std::time::Instant::now(),
                 watched: None,
                 dpi: 0,
@@ -1472,10 +1475,21 @@ fn live(p: &mut Plate) {
     // Never while the window moves: the strip on the screen lags the window then.
     if p.shown && !p.settling && p.watched.is_some() && !in_motion(p) {
         p.sampled = false;
+        let before = p.last_strip.take();
         update_plate(p);
+        // (None = not read, or read with the pointer near: counts as a change.)
+        let same = before.is_some() && before == p.last_strip;
+        p.same = if same { p.same.saturating_add(1) } else { 0 };
     }
     // (Also after a skip: the timer re-arms the watch.)
-    unsafe { SetTimer(Some(p.hwnd), T_LIVE, crate::ui::liquid::WATCH_GAP_MS, None) };
+    unsafe { SetTimer(Some(p.hwnd), T_LIVE, live_gap(p.same), None) };
+}
+
+/// How long until the strip is read again (ms), after `same` reads in a row that found the same
+/// pixels: a live wallpaper changes the whole screen all the time, but not a title bar that
+/// doesn't let it through after all. The first read that differs is back at the shortest gap.
+fn live_gap(same: u32) -> u32 {
+    crate::ui::liquid::WATCH_GAP_MS << same.min(4)
 }
 
 fn mouse(lp: LPARAM) -> (f32, f32) {
@@ -2997,4 +3011,20 @@ fn motion_test(dir: &std::path::Path) -> Vec<(bool, String)> {
         res.push((true, format!("motion log {}", path.display())));
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_gap;
+    use crate::ui::liquid::WATCH_GAP_MS;
+
+    /// Every unchanged read waits twice as long as the one before, up to about a second; a read
+    /// that differs starts over.
+    #[test]
+    fn an_unchanged_title_bar_is_read_less_often() {
+        assert_eq!(live_gap(0), WATCH_GAP_MS);
+        assert_eq!(live_gap(1), WATCH_GAP_MS * 2);
+        assert!((1..20).all(|n| live_gap(n) >= live_gap(n - 1)));
+        assert!((1000..1100).contains(&live_gap(u32::MAX)));
+    }
 }

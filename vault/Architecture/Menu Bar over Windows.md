@@ -42,7 +42,8 @@ Documented by its developer and users (2026-12-02):
 | Top edge not one colour (tabs, artwork) | Edge extension: the window's top row, blurred sideways (24 DIP) |
 | Minimize | Fades out when the minimize starts; a window coming back gets its cached colour at once (no clear flash) |
 | A title bar dropped under the bar | Moved down to the bar's edge 250 ms after the drop (after Windows' own snap) |
-| Full screen / game | Hidden (game mode); the fill is cleared |
+| App in full screen | Hidden; resting on the display's top edge brings it down over the app on a solid face of its own, without fill or glass ([[ADR-032 Menu bar over fullscreen apps]]) |
+| Game | Hidden (game mode); the fill is cleared |
 | Contrast theme | No fill |
 
 Motion: 200 ms cross-fade, instant with Reduce Motion. Setting: Settings → Menu Bar → *Blend with full-size windows*
@@ -56,14 +57,23 @@ swaps one in for the length of a call (`with_bar`), so the code below works on o
 
 ## Status items (right side)
 Right to left: date and time, privacy indicator, Control Center, Spotlight, Wi-Fi or Ethernet, battery, input menu,
-Focus, then tray icons and Aroot's extras. Watchers behind them run only while the bar shows: they stop in game mode,
+Focus, then tray icons and Aroot's extras. Alt + drag moves an item among its own kind: the status items from Spotlight
+to Focus (`extras_order`), and the tray icons (the order of the `tray_pin` lines; an icon that Windows showed becomes
+pinned). The clock, the privacy indicator and Control Center stay, as on macOS. The order is the same on every bar.
+Watchers behind them run only while the bar shows: they stop in game mode,
 under a fullscreen app and with the bar off (`app/status_glue.rs`).
 
 | Item | Shows | Source |
 |---|---|---|
 | Wi-Fi | 1–3 arcs for the strength (steps 34 and 67 % as in the Wi-Fi panel; an arc changes only 5 points past its step), faded arcs with an exclamation mark when joined without internet, all faded when off | `system/wifisignal.rs` on top of `system/netlink.rs` |
+| Battery | the charge: green while charging, red at 20 % or less, yellow while Battery Saver is on (all other states give way to it) | `GetSystemPowerStatus`, on power events only |
 | Privacy indicator | green dot = camera (also camera and microphone), orange dot = microphone (a square in a contrast theme), arrow = location; gone 1 s after the last use. Click: the apps per device and a link to Privacy & Security | `system/inuse.rs` |
 | Input menu | the code of the front app's keyboard layout on a small plate, only with more than one layout installed: the language (`EN`), its country when a language is there for two (`US`, `GB`), else a number. Click: the layouts (✓ = in use) and Keyboard Settings | `system/inputlang.rs` |
+
+**Tooltips.** Resting 0.6 s on a status item or tray icon shows what it stands for (`app/bar_tips.rs`, `ui/tip.rs`): the
+state in words, or the tray icon's own tip (4 lines at most). One one-shot timer; gone with a click, an open menu or panel,
+the pointer leaving and in game mode. The tip is solid, follows the theme and Windows' text size, and never takes the mouse.
+The text of the status extra is cut at 24 characters; its tip and its menu have all of it.
 
 - **Wi-Fi strength needs location consent.** Windows 11 24H2 and later count these WLAN notifications as Wi-Fi access
   and may ask for it. Aroot looks first (`AppCapability "wiFiControl"`) and registers only when it is allowed; without
@@ -118,6 +128,7 @@ test windows and screen captures every ~50 ms:
 
 ## Code
 `src/ui/barfill.rs` (layout walk, `sample_row`, `span_colors`), `src/ui/bar.rs` (`set_fill`, fill drawing, `Tone`),
-`src/app/unibody.rs` (`bar_fill`, `on_move_end`), `src/app/bars.rs` (the other displays' bars), `src/system/tray.rs` (`forward_own_appbar`).
+`src/app/unibody.rs` (`bar_fill`, `on_move_end`), `src/app/bars.rs` (the other displays' bars), `src/app/bar_reveal.rs` (over fullscreen apps),
+`src/ui/barorder.rs` + `src/app/bar_drag.rs` (order), `src/app/bar_tips.rs` + `src/ui/tip.rs` (tooltips), `src/system/tray.rs` (`forward_own_appbar`).
 
 Related: [[Smart Dock]], [[HIG Menu Bar and Menus]], [[Liquid Glass Analysis]], [[Game and Anti-cheat Safety]]

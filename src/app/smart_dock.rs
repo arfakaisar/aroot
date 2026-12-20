@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// No window of the front app moved for this long: the next move starts a new burst.
+const LOCATION_REST: Duration = Duration::from_secs(1);
+
 impl App {
     pub(super) fn should_hide_dock(&self) -> bool {
         let menu_on_dock = self.menu.is_open() && matches!(self.menu_ctx, Some(MenuCtx::Item(_)) | Some(MenuCtx::DockBg));
@@ -52,8 +55,14 @@ impl App {
     /// A window of the front app moved or changed size (coalesced, see WM_APP_LOCATION).
     pub(super) fn on_location(&mut self) {
         self.kill(TIMER_LOCATION);
-        self.last_location = Some(Instant::now());
+        let moves = self.last_location.replace(Instant::now()).is_none_or(|t| t.elapsed() >= LOCATION_REST);
         if !self.game_mode {
+            // Moved by something other than a drag (Win+arrow, an app placing its own window):
+            // resting glass follows at full rate from here. Once per burst, so that an app that
+            // keeps moving its window doesn't hold the rate up.
+            if moves {
+                crate::ui::liquid::hurry();
+            }
             // The fullscreen app came out of full screen without a shell report, or the front app
             // went into it (F11, a game going borderless after its splash screen): own
             // fullscreen detection, needed where the shell sends no report (shell mode).

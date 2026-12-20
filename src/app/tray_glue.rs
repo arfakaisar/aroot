@@ -114,6 +114,7 @@ impl App {
         let Some(id) = self.bar.as_ref().and_then(|b| b.tray_id(seg)) else { return };
         let hidden = matches!(seg, Seg::TrayHidden(_));
         let at = self.tray_anchor(seg);
+        self.over_tray_clicked();
         if right {
             if hidden {
                 if let Some(b) = &mut self.bar {

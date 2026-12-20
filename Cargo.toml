@@ -1,6 +1,6 @@
 [package]
 name = "aroot"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Aroot: a macOS-style Liquid Glass dock + menu bar for Windows 11: lightweight, no injection, game- and anti-cheat-safe"
 license = "MIT"
@@ -94,9 +94,11 @@ features = [
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_Rras",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Console",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",

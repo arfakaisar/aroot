@@ -138,6 +138,7 @@ fn wifi(pg: &mut Page, c: &Ctx) {
         return;
     }
     let mut top = vec![Row::new("Wi‑Fi", Ctl::Switch(st.radio_on, true), Act::WifiPower).glyph('\u{E701}')];
+    refused(&mut top, l.wifi_refused);
     if let Some(n) = st.connected() {
         top.push(Row::new(n.ssid.clone(), Ctl::Buttons(vec![("Details…".into(), true, false, Act::WifiDetails)]), Act::None).note("Connected").glyph(signal_glyph(n.signal)).keys("connected network"));
     }
@@ -203,6 +204,15 @@ fn wifi(pg: &mut Page, c: &Ctx) {
     pg.group(None, vec![Row::link("Known networks and advanced options", "ms-settings:network-wifisettings").keys("known networks hidden random hardware addresses")]);
 }
 
+/// A radio switch (the last row so far) Windows refused: why under it, and a row to Windows' page.
+fn refused(rows: &mut Vec<Row>, r: Option<crate::system::radio::Refusal>) {
+    let Some(r) = r else { return };
+    if let Some(sw) = rows.last_mut() {
+        sw.note = r.text();
+    }
+    rows.push(Row::link("Open Settings…", r.page()).keys("airplane mode privacy radios"));
+}
+
 fn signal_glyph(q: u32) -> char {
     match q {
         0..=25 => '\u{E872}',
@@ -221,7 +231,9 @@ fn bluetooth(pg: &mut Page, c: &Ctx) {
         Some(None) => Row::new("Bluetooth", Ctl::Value("Not available".into()), Act::None).note("This PC has no Bluetooth radio, or it is turned off in Windows"),
         Some(Some(on)) => Row::new("Bluetooth", Ctl::Switch(on, true), Act::BtPower).note(if on { "This PC is discoverable as long as Bluetooth Settings in Windows is open" } else { "" }),
     };
-    pg.group(None, vec![radio.glyph('\u{E702}')]);
+    let mut top = vec![radio.glyph('\u{E702}')];
+    refused(&mut top, l.bt_refused);
+    pg.group(None, top);
     if l.bt != Some(Some(true)) {
         return;
     }
@@ -405,6 +417,7 @@ fn general(pg: &mut Page, c: &Ctx) {
     pg.group(
         Some("Aroot"),
         vec![
+            Row::new("Version", Ctl::Button("Check for Updates…".into(), true), Act::CheckUpdates).note(format!("Aroot {}", crate::system::update::VERSION)).keys("about aroot update upgrade release"),
             Row::new("Open Aroot at login", Ctl::Switch(l.autostart, true), Act::Autostart).keys("autostart startup"),
             Row::new("Workflow settings", Ctl::Button("Edit…".into(), true), Act::EditWorkflow).note("Projects, dates, Quick Capture"),
             Row::new("All Aroot settings", Ctl::Button("Edit…".into(), true), Act::EditConfig).note("config.ini, for keys not shown here").keys("config ini advanced"),
@@ -892,25 +905,31 @@ fn wallpaper(pg: &mut Page, c: &Ctx) {
 fn widgets(pg: &mut Page, c: &Ctx) {
     use crate::config::DeskKind;
     let cfg = c.cfg;
-    pg.hero(Pane::Widgets, "Click a widget to add it to the desktop, then drag it into place.");
+    pg.hero(Pane::Widgets, "Click a widget to add it to the desktop, then right-click it there to edit it.");
     let st = crate::config::WidgetStyle::ALL.iter().position(|x| *x == cfg.widget_style).unwrap_or(0);
+    let dim = crate::config::WidgetDim::ALL.iter().position(|x| *x == cfg.widget_dim).unwrap_or(0);
     pg.group(
         None,
         vec![
-            Row::new("Show widgets on the desktop", Ctl::Switch(cfg.widgets, true), Act::Widgets).note("Full colour on the desktop, dimmed behind apps"),
+            Row::new("Show widgets on the desktop", Ctl::Switch(cfg.widgets, true), Act::Widgets),
             Row::new("Widget style", Ctl::Popup(vec!["Default".into(), "Dark".into(), "Clear".into(), "Tinted".into()], st, true), Act::WidgetStyle(0)),
+            Row::new("Dim widgets on desktop", Ctl::Popup(vec!["Automatically".into(), "Always".into(), "Never".into()], dim, true), Act::WidgetDim(0))
+                .note("Automatically: while an app is in front")
+                .keys("fade colour"),
         ],
     );
     for kind in DeskKind::ALL {
         let note = match kind {
-            _ if c.live.desk_full == Some(kind) => "There is no room for that size on the desktop. Move or remove a widget first.",
-            DeskKind::Clock => "The time on an analog face.",
+            _ if c.live.desk_full == Some(kind) => "There is no room for that size on the desktop.",
+            DeskKind::Clock => "The time on an analog face, here or in another city.",
             DeskKind::Calendar => "Today and your next dates.",
             DeskKind::Month => "This month at a glance.",
             DeskKind::Batteries => "This PC’s battery and those of connected Bluetooth devices.",
             DeskKind::NowPlaying => "What is playing, with playback controls.",
+            DeskKind::Weather => "Once you choose a city, its weather from Open-Meteo.com.",
+            DeskKind::Reminders => "The open tasks of a Markdown note, to tick off.",
         };
-        let on = cfg.widget_items.iter().find(|w| w.kind == kind).map(|w| w.size);
+        let on = cfg.widget_items.iter().filter(|w| w.kind == kind).map(|w| w.size).collect();
         pg.push(Block::Widget { kind, note: note.into(), on, key: c.live.desk.key(kind) });
     }
 }

@@ -109,7 +109,8 @@ enum K {
     /// The Liquid Glass preview card (never hit or focused).
     Preview,
     /// The gallery: a widget's preview (on the desktop in this size?), and the − on it.
-    Widget(DeskKind, DeskSize, bool),
+    /// How many of that size are on the desktop.
+    Widget(DeskKind, DeskSize, usize),
     Minus,
 }
 
@@ -766,7 +767,7 @@ impl Settings {
                 Block::Group { title, rows, foot } => y = self.lay_group(g, left, right, y, title.as_deref(), rows, foot.as_deref(), &q),
                 Block::Glass(t) => y = self.lay_glass(left, right, y, t),
                 Block::Chips(games) => y = self.lay_chips(g, left, right, y, &games),
-                Block::Widget { kind, note, on, .. } => y = self.lay_widget(g, left, right, y, kind, &note, on, &q),
+                Block::Widget { kind, note, on, .. } => y = self.lay_widget(g, left, right, y, kind, &note, &on, &q),
             }
             self.wtitle.resize(self.widgets.len(), String::new());
         }
@@ -1819,7 +1820,7 @@ impl Settings {
     fn value_act(&self, i: usize, x: f32) -> Option<Act> {
         let w = self.widgets.get(i)?;
         Some(match &w.k {
-            K::Slider(_, false) | K::Switch(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Widget(_, _, true) | K::Field(_) => return None,
+            K::Slider(_, false) | K::Switch(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Field(_) => return None,
             K::Swatches(_) => Act::Accent(swatch_at(&w.r, x, self.s) as u8),
             K::Pictures(kind, _) => w.act.with_index(pic_at(&w.r, kind.labels().len(), x, self.s) as u8),
             K::Slider(..) => w.act.with_value(slider::value_at(&w.r, 0.0, x)),
@@ -1911,7 +1912,6 @@ impl Settings {
                 Outcome::None
             }
             // On the desktop in this size already: only its − does something.
-            (K::Widget(_, _, true), _) => Outcome::None,
             (_, Act::Go(p)) => self.open_pane(p, true),
             _ => match self.value_act(i, x) {
                 Some(a) => Outcome::Set(a, true),
@@ -2279,7 +2279,7 @@ impl Settings {
 
     /// Tab / Shift+Tab: the next (previous) enabled control gets the focus ring, scrolled into view.
     fn move_focus(&mut self, back: bool) {
-        let usable: Vec<usize> = (0..self.widgets.len()).filter(|&i| !matches!(self.widgets[i].k, K::Switch(_, false) | K::Slider(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Widget(_, _, true))).collect();
+        let usable: Vec<usize> = (0..self.widgets.len()).filter(|&i| !matches!(self.widgets[i].k, K::Switch(_, false) | K::Slider(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview)).collect();
         if usable.is_empty() {
             return;
         }

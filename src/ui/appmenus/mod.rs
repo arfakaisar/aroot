@@ -386,6 +386,24 @@ fn cat(parts: Vec<Vec<MenuItem>>) -> Vec<MenuItem> {
 
 // ------------------------------------------------------------------ profiles
 
+/// The app is in full screen: its "Enter Full Screen" reads "Exit Full Screen" (rule 14), in the
+/// menus and in the Help search.
+pub fn in_full_screen(set: &mut Set) {
+    fn relabel(items: &mut [MenuItem]) {
+        for it in items {
+            if it.label == "Enter Full Screen" {
+                it.label = "Exit Full Screen".into();
+            }
+            relabel(&mut it.sub);
+            if let Some(s) = it.search.as_mut().and_then(std::sync::Arc::get_mut) {
+                relabel(&mut s.pool);
+                relabel(&mut s.rest);
+            }
+        }
+    }
+    set.menus.iter_mut().for_each(|m| relabel(&mut m.items));
+}
+
 /// An unknown app: only what nearly every Windows app understands, each with its shortcut so
 /// the menu also teaches it. No View menu: no view command works in every app.
 pub fn fallback_set(c: &Ctx) -> Set {

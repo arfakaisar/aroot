@@ -3,6 +3,7 @@
 //!    countdown (the action runs by itself at 0), Cancel + the verb (default) button.
 //!  - **About This PC**: device picture (the user's wallpaper on its screen), model, and
 //!    Chip / Graphics / Memory / Startup disk / Serial number / Windows rows, "More Info…".
+//!  - **About Aroot**: icon, version, and "Check for Updates" (ADR-031), only on a click.
 //!  - **Force Quit Applications**: the dock's running apps (icons, "(not responding)" in red),
 //!    one selection, Force Quit with a confirmation sheet, then `TerminateProcess`.
 //!
@@ -10,9 +11,9 @@
 //! alert has a `GlassHost` blur behind it; the two windows are opaque like macOS windows).
 //!
 //! Safety (vault: Game and Anti-cheat Safety): created when opened, destroyed when closed;
-//! timers only while open (fade-in, the alert countdown, the Force Quit "not responding"
-//! check every 2 s). Closed at once in game mode. Force Quit never lists a game (config game
-//! list, every process while config.ini is unreadable), aroot, Explorer or system processes, and
+//! timers only while open (fade-in, the alert countdown, the update check's spinner, the Force
+//! Quit "not responding" check every 2 s). Closed at once in game mode. Force Quit never lists a
+//! game (config game list, every process while config.ini is unreadable), aroot, Explorer or system processes, and
 //! opens a process handle (`PROCESS_TERMINATE`, nothing else) only after the user confirmed,
 //! right after a fresh Toolhelp snapshot confirmed that pid still runs the same exe.
 
@@ -44,6 +45,7 @@ use crate::util::log;
 use crate::ui::widgets as wg;
 
 mod about; // About This PC
+mod about_aroot; // About Aroot and its update check
 mod alert; // the Shut Down / Restart / Log Out alert
 mod chrome; // window body, buttons, card, icons, presenting
 mod force_quit; // Force Quit: the list, the sheet, and everything that ends a process or the session
@@ -52,6 +54,7 @@ mod shots; // off-screen renders (--dialog-render)
 mod wndproc; // input and the window procedure
 
 use about::*;
+use about_aroot::*;
 pub use alert::{confirm_exit, Exit};
 use chrome::*;
 pub use force_quit::{force_quit_open, update_force_quit};
@@ -73,15 +76,21 @@ pub const DLG_SHELL_SIGN_OUT: usize = 6;
 pub const DLG_TO_EXPLORER: usize = 7;
 /// "Take over Windows" (ADR-023) changed: sign out to finish (no countdown; Later / Sign Out).
 pub const DLG_TAKEOVER_SIGN_OUT: usize = 8;
+pub const DLG_ABOUT_AROOT: usize = 9;
+/// About Aroot, checking for updates right away (Settings' "Check for Updates…").
+pub const DLG_UPDATE: usize = 10;
 
 const CLASS: PCWSTR = w!("arootDialog");
 /// About: the worker finished reading (`ABOUT_DATA`).
 const WM_DLG_DATA: u32 = WM_APP + 75;
 const WM_DLG_ICONS: u32 = WM_APP + 76;
 const WM_DLG_CLOSE: u32 = WM_APP + 77;
+/// About Aroot: the update check has its answer (`update::take`).
+const WM_DLG_UPDATE: u32 = WM_APP + 270;
 const TIMER_FADE: usize = 1;
 const TIMER_COUNT: usize = 2;
 const TIMER_HUNG: usize = 3;
+const TIMER_SPIN: usize = 4;
 
 /// Room around the body for the window shadow (DIP).
 const SHADOW: f32 = 44.0;
@@ -156,6 +165,9 @@ enum Body {
         /// Read by the off-screen renders only.
         #[cfg_attr(not(aroot_dev), allow(dead_code))]
         wall: Option<Pixels>,
+    },
+    Aroot {
+        upd: Upd,
     },
     Force {
         rows: Vec<FqRow>,
@@ -259,6 +271,12 @@ pub(crate) fn shared_gfx() -> Result<Gfx> {
     })
 }
 
+/// The dialogs and the shared factories go (`ui::release`; nothing may draw after this).
+pub(crate) fn release() {
+    close_all();
+    drop(GFX.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take())));
+}
+
 /// About data from the worker, by the window it is for: (window, info, wallpaper).
 #[allow(clippy::type_complexity)]
 static ABOUT_DATA: Mutex<Vec<(isize, Info, Option<Pixels>)>> = Mutex::new(Vec::new());
@@ -311,6 +329,7 @@ pub fn open(kind: usize, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32
     // One of each at a time: a second request brings the open one forward.
     let open = match kind {
         DLG_ABOUT => find(|d| matches!(d.body, Body::About { .. })),
+        DLG_ABOUT_AROOT | DLG_UPDATE => find(|d| matches!(d.body, Body::Aroot { .. })),
         DLG_FORCE_QUIT => find(|d| matches!(d.body, Body::Force { .. })),
         _ => find(|d| matches!(d.body, Body::Alert { .. })),
     };
@@ -321,11 +340,15 @@ pub fn open(kind: usize, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32
         if with_dlg(h, |d| d.shown) == Some(true) {
             activate(h);
         }
+        if kind == DLG_UPDATE {
+            start_check(h);
+        }
         return;
     }
     let body = match (kind, exit) {
         (_, Some(e)) => Body::Alert { exit: e, deadline: Instant::now() + Duration::from_secs(COUNTDOWN), frozen: None },
         (DLG_ABOUT, _) => Body::About { info: None, wall: None },
+        (DLG_ABOUT_AROOT | DLG_UPDATE, _) => Body::Aroot { upd: Upd::Idle },
         (DLG_FORCE_QUIT, _) => {
             let mut procs = ProcCache::default();
             let rows = build_rows(apps, &guard, &mut procs);
@@ -336,6 +359,7 @@ pub fn open(kind: usize, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32
     let alert = exit.is_some();
     let title = match kind {
         DLG_ABOUT => "About This PC",
+        DLG_ABOUT_AROOT | DLG_UPDATE => "About Aroot",
         DLG_FORCE_QUIT => "Force Quit Applications",
         _ => exit.map(|e| e.verb()).unwrap_or("Aroot"),
     };
@@ -362,6 +386,9 @@ pub fn open(kind: usize, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32
             } else {
                 with_dlg(fg, |d| d.start(true));
                 show(fg);
+                if kind == DLG_UPDATE {
+                    start_check(fg);
+                }
             }
         }
         Err(e) => {
@@ -370,6 +397,7 @@ pub fn open(kind: usize, pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32
                 // Nothing to fall back to: the switch is kept, Explorer comes at the next sign-in.
                 (_, Some(Exit::ShellSignOut | Exit::ToExplorer | Exit::TakeoverSignOut)) => {}
                 (_, Some(e)) => shell::confirm_exit(e.flags()),
+                (DLG_ABOUT_AROOT | DLG_UPDATE, _) => {}
                 (DLG_ABOUT, _) => {
                     shell::shell_open("ms-settings:about", None);
                 }

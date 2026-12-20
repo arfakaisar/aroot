@@ -9,6 +9,9 @@ pub(super) enum Out {
     Close,
     Exit(Exit),
     MoreInfo,
+    /// About Aroot: ask GitHub for the latest release / its page in the browser.
+    CheckUpdates,
+    ReleasePage,
 }
 
 pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -170,6 +173,15 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 TIMER_HUNG => {
                     with_dlg(hwnd, |d| d.check_hung());
                 }
+                TIMER_SPIN => {
+                    let _ = KillTimer(Some(hwnd), TIMER_SPIN);
+                    with_dlg(hwnd, |d| {
+                        if matches!(d.body, Body::Aroot { upd: Upd::Checking(_) }) {
+                            d.redraw();
+                            d.arm_spin();
+                        }
+                    });
+                }
                 _ => {}
             }
             return LRESULT(0);
@@ -215,6 +227,21 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                     show(hwnd);
                 }
             }
+            return LRESULT(0);
+        }
+        WM_DLG_UPDATE => {
+            if WINS.with(|c| c.try_borrow_mut().is_err()) {
+                // Re-entered: the answer stays, try again from the queue.
+                let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+                return LRESULT(0);
+            }
+            with_dlg(hwnd, |d| {
+                let Body::Aroot { upd } = &mut d.body else { return };
+                if let Some(o) = crate::system::update::take() {
+                    *upd = Upd::Done(o);
+                    d.redraw();
+                }
+            });
             return LRESULT(0);
         }
         WM_DLG_CLOSE => {
@@ -277,6 +304,7 @@ impl Dlg {
                 }
             }
             (Body::About { .. }, Hit::Btn(0)) => Out::MoreInfo,
+            (Body::Aroot { upd }, Hit::Btn(0)) => upd.click(),
             (Body::Force { sel, confirm, .. }, Hit::Btn(0)) => {
                 if sel.is_some() {
                     *confirm = true;
@@ -310,6 +338,7 @@ impl Dlg {
         let (order, default): (Vec<u8>, Option<u8>) = match &self.body {
             Body::Alert { .. } => (vec![0, 1], Some(1)),
             Body::About { .. } => (vec![0], None),
+            Body::Aroot { upd } => (vec![0], upd.prominent().then_some(0)),
             Body::Force { sel, .. } => {
                 if confirm {
                     (vec![10, 11], Some(11))

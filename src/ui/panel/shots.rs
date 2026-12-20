@@ -57,10 +57,11 @@ pub fn render_cc_shots(dir: &std::path::Path) -> String {
             p.sample(dark);
             p.shot(&g, &pal, v, 1.5, &dir.join(format!("cc-{name}-{theme}.png")), &mut log);
         }
-        // The Battery menu (the bar's battery item): on battery, and plugged in not charging.
-        for (k, (ac, charging)) in [(false, false), (true, false)].into_iter().enumerate() {
+        // The Battery menu (the bar's battery item): on battery, plugged in not charging, and with
+        // Battery Saver on.
+        for (k, (ac, charging, saver)) in [(false, false, false), (true, false, false), (false, false, true)].into_iter().enumerate() {
             let Ok(mut p) = Panel::offscreen(&g, dark) else { continue };
-            p.batt = Some(crate::system::controls::BatteryInfo { percent: 76, ac, charging, secs_left: (!ac).then_some(4 * 3600 + 12 * 60), saver: false });
+            p.batt = Some(crate::system::controls::BatteryInfo { percent: 76, ac, charging, secs_left: (!ac).then_some(4 * 3600 + 12 * 60), saver });
             p.mode = Some(Some(1));
             p.shot_kind(&g, &pal, PanelKind::Battery, 1.5, &dir.join(format!("battery-{k}-{theme}.png")), &mut log);
         }
@@ -100,6 +101,7 @@ pub fn render_cc_shots(dir: &std::path::Path) -> String {
             ("list-failed", true, on(|w| w.failed = true)),
             ("denied", true, on(|w| w.denied = true)),
             ("empty", true, on(|_| {})),
+            ("searching", true, on(|w| w.scanning = true)),
         ];
         for (name, loaded, st) in states {
             if let Ok(mut p) = Panel::offscreen(&g, dark) {
@@ -122,6 +124,38 @@ pub fn render_cc_shots(dir: &std::path::Path) -> String {
             p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-idle-{theme}.png")), &mut log);
             p.shot(&g, &pal, CcView::Bluetooth, 1.5, &dir.join(format!("cc-bluetooth-off-{theme}.png")), &mut log);
             p.shot(&g, &pal, CcView::Hotspot, 1.5, &dir.join(format!("cc-hotspot-unavailable-{theme}.png")), &mut log);
+        }
+        // A radio stream (nothing to skip to), the pointer on its title and then held there; more
+        // paired devices than fit.
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            p.sample(dark);
+            if let Some(m) = &mut p.media {
+                m.can = controls::MediaCan { prev: false, play: true, next: false };
+            }
+            p.hover = Some(A_PLAYER);
+            p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-radio-hover-{theme}.png")), &mut log);
+            p.pressed = Some(A_PLAYER);
+            p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-radio-press-{theme}.png")), &mut log);
+            (p.hover, p.pressed) = (None, None);
+            p.bt_ops.clear();
+            for i in 0..9 {
+                p.bt_devs.push(BtDev { id: format!("more{i}"), name: format!("Device {i}"), connected: false, kind: BtKind::Other, audio: false });
+            }
+            p.bt_sheet = Some(("more4".into(), BtSheet::Forget));
+            p.shot(&g, &pal, CcView::Bluetooth, 1.5, &dir.join(format!("cc-bluetooth-many-{theme}.png")), &mut log);
+        }
+        // A switch Windows refused: the note in the grid, the Bluetooth view and the Wi‑Fi panel.
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            use crate::system::radio::Why;
+            p.sample(dark);
+            p.bt = Some(false);
+            p.bt_refused = Some(Refusal { wifi: false, on: true, why: Why::Airplane });
+            p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-refused-{theme}.png")), &mut log);
+            p.shot(&g, &pal, CcView::Bluetooth, 1.5, &dir.join(format!("cc-bluetooth-refused-{theme}.png")), &mut log);
+            p.wifi_refused = Some(Refusal { wifi: true, on: false, why: Why::Privacy });
+            p.shot(&g, &pal, CcView::Main, 1.0, &dir.join(format!("cc-main-refused-both-{theme}.png")), &mut log);
+            p.shot(&g, &pal, CcView::Wifi, 1.5, &dir.join(format!("cc-wifi-refused-{theme}.png")), &mut log);
+            p.shot_kind(&g, &pal, PanelKind::Wifi, 1.5, &dir.join(format!("wifi-refused-{theme}.png")), &mut log);
         }
         // Display / Screen Mirroring edge states: Night Shift off, no HDR, one display, a mode
         // switch in flight, Night light unreadable.
@@ -313,6 +347,8 @@ impl Panel {
             app: "Spotify".into(),
             playing: true,
             art: Some(devices::Art { size: n, px: std::sync::Arc::new(px) }),
+            app_id: "Spotify.exe".into(),
+            ..Default::default()
         });
         self.media_loaded = true;
     }
@@ -357,7 +393,7 @@ impl Panel {
         self.kind = Some(kind);
         self.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
         self.set_scale(s);
-        self.anchor_right = 3000;
+        self.anchor = (3000, 3000);
         self.top = 40;
         self.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });
         set_sim_backdrop(self.shot_bg);
@@ -374,7 +410,7 @@ impl Panel {
         self.view = v;
         self.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
         self.set_scale(s);
-        self.anchor_right = 3000;
+        self.anchor = (3000, 3000);
         self.top = 40;
         // A plain "wallpaper" behind the glass (the live panel blurs the real one).
         self.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });
@@ -459,7 +495,7 @@ mod tests {
             p.bt_sample(4);
             (p.kind, p.view) = (Some(kind), view);
             p.mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-            (p.anchor_right, p.top) = (1900, 42);
+            (p.anchor, p.top) = ((1860, 1900), 42);
             (p.base, p.s) = (1.5, 1.5);
             p.relayout(&g, &pal);
             let (h100, s100) = (p.h, p.s);

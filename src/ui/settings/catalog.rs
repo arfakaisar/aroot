@@ -232,7 +232,7 @@ impl Pane {
             Pane::MenuBar => "menu bar size glass battery percentage blend",
             Pane::Spotlight => "spotlight search find shortcut",
             Pane::Wallpaper => "wallpaper background desktop picture",
-            Pane::Widgets => "widgets clock calendar month batteries desktop",
+            Pane::Widgets => "widgets clock calendar month batteries weather reminders tasks desktop",
             Pane::Notifications => "notifications banners alerts apps",
             Pane::Sound => "sound volume output speakers headphones mute audio microphone input",
             Pane::Focus => "focus do not disturb quiet hours",

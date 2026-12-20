@@ -5,6 +5,8 @@ date: 2026-12-08
 ---
 # ADR-017 Dock over fullscreen apps
 
+> Amended by [[ADR-032 Menu bar over fullscreen apps]]: the menu bar comes down from the top edge too.
+
 ## Context
 Every window covering its monitor put Aroot in game mode: everything hidden, nothing reachable. That is right for
 games, but a browser in full screen (F11, a YouTube video) or a fullscreen video player is no game, and Arfa wants

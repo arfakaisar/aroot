@@ -13,7 +13,8 @@ impl App {
         if self.bar_at.is_none() && !self.bars.is_empty() {
             return self.fill_bars(sample);
         }
-        let Some((bx, bw, bottom)) = self.bar.as_ref().map(|b| (b.x, b.w, b.y + b.h)) else { return };
+        // (Over an app in full screen it has a face of its own, ADR-032.)
+        let Some((bx, bw, bottom)) = self.bar.as_ref().filter(|b| !b.over).map(|b| (b.x, b.w, b.y + b.h)) else { return };
         // While desktops slide the bar stays clear (see `start_vd_switch`).
         // (No screen reads while a game runs on another display either, ADR-026.)
         if self.game_mode || self.vd.on || self.staged() {

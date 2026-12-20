@@ -24,7 +24,7 @@ pub fn render_wifi_shots(dir: &std::path::Path) -> String {
             p.view = view;
             p.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
             p.set_scale(1.5);
-            p.anchor_right = 3000;
+            p.anchor = (3000, 3000);
             p.top = 40;
             p.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });
             set_sim_backdrop(p.shot_bg);
@@ -49,6 +49,24 @@ pub fn render_wifi_shots(dir: &std::path::Path) -> String {
         };
         let legion = net("LAPTOP-HOTSPOT 8128", 7);
         shot("list", PanelKind::Wifi, CcView::Main, &|_, _, _| {});
+        // A long list: as it opens, scrolled (the bar shows), and the focus ring on a row.
+        let many = |p: &mut Panel| {
+            for i in 0..18u32 {
+                p.wifi.nets.push(WifiNet { ssid: format!("Neighbour {}", i + 1), signal: 80 - i * 4, secure: i % 3 != 0, ..Default::default() });
+            }
+        };
+        shot("many", PanelKind::Wifi, CcView::Main, &|p, _, _| many(p));
+        shot("many-scrolled", PanelKind::Wifi, CcView::Main, &|p, g, pal| {
+            many(p);
+            p.relayout(g, pal);
+            p.list_wheel(g, pal, (100.0, 260.0), -2.6);
+        });
+        shot("many-focus", PanelKind::Control, CcView::Wifi, &|p, g, pal| {
+            many(p);
+            p.relayout(g, pal);
+            p.kbd_focus = Some(A_NET + 12);
+            p.list_follow_focus(A_NET + 12);
+        });
         shot("ethernet", PanelKind::Wifi, CcView::Main, &|p, _, _| p.wired = Some(("Ethernet".into(), "1 Gbps".into())));
         shot("password-empty", PanelKind::Wifi, CcView::Main, &|p, g, pal| open(p, g, pal, &legion));
         shot("password-typed", PanelKind::Wifi, CcView::Main, &|p, g, pal| {

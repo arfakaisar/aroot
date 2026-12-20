@@ -202,6 +202,13 @@ struct Menu {
     items: Vec<MItem>,
 }
 
+impl WifiUi {
+    /// A row's or a field's menu is open.
+    pub(super) fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+}
+
 /// Text formats for the sheet (per scale).
 struct Fmts {
     s: f32,
@@ -220,7 +227,7 @@ pub(super) struct WifiUi {
     edits: [HWND; 2],
     font: HFONT,
     font_s: f32,
-    /// Network rows: (rect, profile name) for the right-click menu.
+    /// The connected network's row, (rect, profile name), for the right-click menu.
     pub(super) rows: Vec<(D2D_RECT_F, String)>,
     /// The join spinner started (it turns static after 10 s, HIG adaptation).
     pub(super) spin: Option<Instant>,
@@ -262,6 +269,13 @@ fn badge_d(r: &D2D_RECT_F) -> f32 {
 }
 
 impl WEl {
+    pub(super) fn rect_mut(&mut self) -> &mut D2D_RECT_F {
+        match self {
+            WEl::Icon { r, .. } | WEl::Para { r, .. } | WEl::Label { r, .. } | WEl::Field { r, .. } | WEl::Check { r, .. } | WEl::Button { r, .. } | WEl::Popup { r, .. } => r,
+            WEl::Spinner { r } | WEl::MenuBg { r } | WEl::MenuItem { r, .. } | WEl::MenuSep { r } => r,
+        }
+    }
+
     /// Focusable (Tab) elements.
     pub(super) fn rect_id(&self) -> Option<(D2D_RECT_F, u32)> {
         match self {
@@ -962,7 +976,16 @@ impl Panel {
             return Some(None);
         }
         let (lx, ly) = self.local(x, y);
-        let profile = self.wfx.rows.iter().find(|(r, p)| !p.is_empty() && inside(r, lx, ly)).map(|(_, p)| p.clone())?;
+        let profile = match self.hit(x, y).filter(|h| (A_NET..A_BTDEV).contains(h)) {
+            Some(h) => {
+                let ssid = self.net_rows.get((h - A_NET) as usize)?;
+                self.wifi.nets.iter().find(|n| n.ssid == *ssid)?.profile.clone()
+            }
+            None => self.wfx.rows.iter().find(|(r, _)| inside(r, lx, ly)).map(|(_, p)| p.clone())?,
+        };
+        if profile.is_empty() {
+            return None;
+        }
         wlan::profile_info(profile.clone());
         let items = vec![
             MItem { label: "Auto-Join".into(), check: false, enabled: false, sep_before: false },

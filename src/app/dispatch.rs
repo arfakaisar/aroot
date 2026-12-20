@@ -58,6 +58,7 @@ impl App {
         }
         if sysinfo::is_desktop_switcher(fg) {
             self.start_vd_switch(fg);
+            crate::ui::mission::slide(self.vd.on);
         }
         // An app came to the front (often because of a tray click): the expanded overflow folds.
         if !fg.is_invalid() && !self.is_own(fg) {
@@ -70,6 +71,7 @@ impl App {
         }
         let was_game = self.game_mode;
         self.evaluate_game_mode();
+        self.over_foreground(fg);
         // Traffic lights (ADR-024): onto the new front window, or away (game mode too).
         self.traffic_update(true);
         self.one_shot(TIMER_GAME1, 1000);
@@ -178,6 +180,7 @@ impl App {
                 if !up || self.vd.ticks > 100 {
                     self.kill(id);
                     self.end_vd_switch();
+                    crate::ui::mission::slide(false);
                 }
             }
             TIMER_LOCATION => {
@@ -316,6 +319,9 @@ impl App {
                 }
             }
             TIMER_VISIT => self.on_visit_timer(),
+            bar_reveal::TIMER_BAR_DWELL => self.on_dwell_timer(),
+            bar_reveal::TIMER_BAR_CONCEAL => self.on_bar_conceal(),
+            bar_tips::TIMER_BAR_TIP => self.on_tip_timer(),
             status_glue::TIMER_INPUT => {
                 self.kill(id);
                 if self.update_input() {
@@ -526,6 +532,10 @@ impl App {
             self.edge_mouse(hwnd, msg);
             return Some(LRESULT(0));
         }
+        if role == bar_reveal::ROLE_BAR_EDGE && msg == WM_MOUSEMOVE {
+            self.strip_touched(hwnd);
+            return Some(LRESULT(0));
+        }
         // An app in full screen on another display: only a reason to look (its bar's AppBar
         // hears of it), never the report about the main bar's display.
         if msg == WM_APP_APPBAR && wp.0 as u32 == ABN_FULLSCREENAPP && self.bar_of(hwnd) != 0 {
@@ -538,7 +548,7 @@ impl App {
         }
         match msg {
             WM_APP..=0xBFFF => self.on_app_message(msg, wp, lp),
-            WM_HOTKEY | WM_TIMER | WM_POWERBROADCAST | WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_ENDSESSION | WM_DWMCOMPOSITIONCHANGED => {
+            WM_HOTKEY | WM_TIMER | WM_POWERBROADCAST | WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_ENDSESSION | WM_DWMCOMPOSITIONCHANGED | WM_DEVICECHANGE => {
                 self.on_system_message(hwnd, role, msg, wp, lp)
             }
             _ => self.on_window_message(hwnd, role, msg, wp, lp),
@@ -641,6 +651,8 @@ impl App {
             // Mission Control: frames for its animation (0), or `aroot --mission` (open / close).
             crate::ui::mission::WM_APP_MISSION if wp.0 == 0 => self.start_anim(),
             crate::ui::mission::WM_APP_MISSION => self.toggle_mission(),
+            // Its desktop strip: about to press a shortcut, on another desktop, or gone there.
+            crate::ui::mission::WM_APP_SPACES => self.mission_spaces(wp.0),
             // The app switcher asks: activate / quit / hide an app (switcher_glue).
             crate::ui::switcher::WM_APP_SWITCHER => self.switcher_commands(),
             shell::WM_APP_TRASH => self.dock.refresh_trash(true),
@@ -682,9 +694,11 @@ impl App {
             WM_APP_VDSWITCH => {
                 if wp.0 == 1 {
                     self.start_vd_switch(HWND(lp.0 as *mut _));
+                    crate::ui::mission::slide(self.vd.on);
                 } else if self.vd.switcher == lp.0 {
                     self.kill(TIMER_VDSWITCH);
                     self.end_vd_switch();
+                    crate::ui::mission::slide(false);
                 }
             }
             WM_APP_BARCHECK => {
@@ -731,7 +745,11 @@ impl App {
             crate::ui::notify::WM_APP_NOTIFY => self.on_notify_message(wp.0, lp.0),
             crate::ui::perf::WM_APP_PERF => self.on_perf_message(wp.0),
             crate::ui::textsize::WM_APP_TEXT_SIZE => self.text_size_changed(),
-            WM_APP_NET => self.update_link(),
+            WM_APP_NET => {
+                self.update_link();
+                // Weather that could not be loaded.
+                crate::ui::desk::network();
+            }
             // The Wi-Fi strength crossed a step; a camera, microphone or location use began or ended.
             crate::system::wifisignal::WM_APP_SIGNAL => self.update_link(),
             crate::system::inuse::WM_APP_INUSE => self.on_inuse(),
@@ -765,9 +783,12 @@ impl App {
             WM_APP_RESCAN => self.pend.rescan = true,
             // The menu bar is hidden: read the link once, when it shows again.
             WM_APP_NET | WM_APP_NETIF | crate::system::wifisignal::WM_APP_SIGNAL => self.pend.net = true,
-            // Widgets are hidden: no menu, nothing to open (a drag ended with the hiding).
+            // Widgets are hidden: no menu, nothing to open (a drag ended with the hiding). What was
+            // dropped or chosen just before counts when the game is gone (`desk_catch_up`).
             crate::ui::desk::WM_APP_DESK => {}
             crate::ui::desktop::WM_APP_DESKTOP => {}
+            // Mission Control closed with the rest: no switch goes on.
+            crate::ui::mission::WM_APP_SPACES => {}
             WM_APP_MOVESIZE => {}
             // Leaving game mode checks the fill anyway.
             WM_APP_BARCHECK => FILL_PENDING.store(false, Ordering::Relaxed),
@@ -797,6 +818,7 @@ impl App {
                     } else {
                         self.arm_clock();
                         self.one_shot(TIMER_RELAYOUT, 600);
+                        crate::ui::desk::resumed();
                         self.one_shot(TIMER_RESCAN, 800);
                     }
                     self.one_shot(TIMER_GAME1, 1000);
@@ -917,6 +939,14 @@ impl App {
                 }
                 return None;
             }
+            WM_DEVICECHANGE => {
+                // SAFETY: an arrival's lParam points to a DEV_BROADCAST_HDR.
+                let drive = || wp.0 as u32 == DBT_DEVICEARRIVAL && lp.0 != 0 && unsafe { (*(lp.0 as *const DEV_BROADCAST_HDR)).dbch_devicetype } == DBT_DEVTYP_VOLUME;
+                if role == ROLE_DOCK_FG && drive() {
+                    crate::ui::desk::drives();
+                }
+                return None;
+            }
             WM_ENDSESSION => {
                 if wp.0 != 0 {
                     self.cleanup();
@@ -946,6 +976,8 @@ impl App {
                     self.start_anim();
                 }
             }
+            // Another window took the mouse in the middle of an Alt + drag.
+            WM_CAPTURECHANGED if role == ROLE_BAR_FG && lp.0 != hwnd.0 as isize => self.cancel_bar_drag(),
             WM_ACTIVATE if role == ROLE_MENU_FG => {
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     self.close_menu(false);
@@ -981,6 +1013,13 @@ impl App {
                     self.dock_keyboard(false);
                 }
                 return Some(LRESULT(0));
+            }
+            WM_MOUSEWHEEL if role == ROLE_PANEL_FG => {
+                self.panel.on_wheel(&self.gfx, &self.pal, ((wp.0 >> 16) & 0xFFFF) as i16);
+                self.arm_bright();
+                if self.panel.take_anim() {
+                    self.start_anim();
+                }
             }
             WM_KEYDOWN if role == ROLE_PANEL_FG => {
                 if VIRTUAL_KEY(wp.0 as u16) == VK_ESCAPE {

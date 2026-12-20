@@ -1,10 +1,12 @@
 //! Off-screen renders of the dialogs (`--dialog-render`): no window is shown.
 
 use super::*;
+use crate::system::update::{Outcome, Version, Why};
 
 /// `aroot --dialog-render <dir>`: every dialog as PNGs at scale 1.5, light and dark, without
 /// any window: the alert at 60 s and 12 s (and with the keyboard focus ring), About This PC with
-/// this PC's data, Force Quit with sample rows (one not responding) and its confirmation sheet.
+/// this PC's data, About Aroot in each state of the update check, Force Quit with sample rows
+/// (one not responding) and its confirmation sheet.
 /// Writes dialog-render.txt (the About data, the serial number left out).
 pub fn render_png(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
@@ -44,6 +46,8 @@ pub fn render_png(dir: &std::path::Path) {
         let alert = |e: Exit, secs: u64| Body::Alert { exit: e, deadline: Instant::now(), frozen: Some(secs) };
         let mk = |b: Body| Dlg::new(pal, text_zoomed(s, &RECT { left: 0, top: 0, right: 3840, bottom: 2400 }), b);
         let force = |sel: Option<usize>, confirm: bool| Body::Force { rows: fq_rows(), sel, scroll: 0, confirm, guard: Guard::default(), procs: ProcCache::default(), loader: None, pending: Vec::new() };
+        let aroot = |upd: Upd| Body::Aroot { upd };
+        let newer = Version::parse("99.0.0").map_or(Outcome::UpToDate, Outcome::Available);
         for (name, body, kbd) in [
             ("alert-shutdown-60", alert(Exit::ShutDown, 60), false),
             ("alert-shutdown-12", alert(Exit::ShutDown, 12), false),
@@ -51,6 +55,11 @@ pub fn render_png(dir: &std::path::Path) {
             ("alert-logout-60", alert(Exit::LogOut, 60), false),
             ("alert-takeover-sign-out", alert(Exit::TakeoverSignOut, 0), false),
             ("about", Body::About { info: Some(info.clone()), wall: wall.clone() }, false),
+            ("aroot", aroot(Upd::Idle), false),
+            ("aroot-checking", aroot(Upd::Checking(Instant::now())), false),
+            ("aroot-current", aroot(Upd::Done(Outcome::UpToDate)), true),
+            ("aroot-available", aroot(Upd::Done(newer)), false),
+            ("aroot-failed", aroot(Upd::Done(Outcome::Failed(Why::Network))), false),
             ("forcequit", force(Some(2), false), false),
             ("forcequit-confirm", force(Some(2), true), false),
         ] {

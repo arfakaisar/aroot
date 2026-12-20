@@ -52,6 +52,11 @@ pub fn is_game_pid(pid: u32) -> bool {
     pid != 0 && GAME_PIDS.lock().map(|g| g.contains(&pid)).unwrap_or(true)
 }
 
+/// A game runs beside the menu bar and Dock (in full game mode none of our windows is up).
+pub fn game_running() -> bool {
+    GAME_PIDS.lock().map(|g| !g.is_empty()).unwrap_or(true)
+}
+
 /// `h` belongs to a game that runs now.
 pub fn is_game_window(h: HWND) -> bool {
     !h.is_invalid() && is_game_pid(window_pid(h))

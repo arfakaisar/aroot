@@ -37,6 +37,8 @@ impl App {
             || self.bar.as_ref().is_some_and(|b| b.owns(h))
             || self.bars.iter().any(|e| e.bar.owns(h))
             || self.edges.iter().any(|e| e.hwnd == h)
+            || self.reveal.owns(h)
+            || self.tips.owns(h)
             || self.is_cover(h)
             || crate::ui::desk::owns(h)
             || crate::ui::spotlight::owns(h)
@@ -90,6 +92,9 @@ impl App {
             self.one_shot(TIMER_RELAYOUT, 50);
             return;
         }
+        self.cancel_bar_drag();
+        self.hide_tip();
+        self.over_end();
         // A game filling the primary: the free display (ADR-026).
         let (mon, scale) = home_monitor();
         let moved = mon != self.mon || scale != self.scale;
@@ -119,6 +124,8 @@ impl App {
         self.desktop_sync();
         // Notification banners: top right, under the bar.
         self.notify_layout();
+        // Top-edge strips of displays with an app in full screen (ADR-032).
+        self.sync_strips();
     }
 
     pub(super) fn update_wallpaper_tone(&mut self) {
@@ -157,19 +164,22 @@ impl App {
         crate::ui::desk::show(show && !self.staged());
         crate::ui::desktop::show(show);
         self.show_edges(show);
+        // Down over an app in full screen (ADR-032) it shows without its glass and travel copy.
+        let over = self.full_app.is_some() && self.main_bar_up();
         for h in self.shell_windows() {
             // The dock's glass stays hidden while the dock itself is (smart / auto-hide), the
             // menu bar while an app is fullscreen.
             let bar = self.bar.as_ref().is_some_and(|b| h == b.bg || h == b.fg || h == b.travel_hwnd);
-            let off = !show || (h == self.dock.bg && !self.dock_bg_visible) || (bar && self.full_app.is_some());
+            let away = bar && self.full_app.is_some() && !(over && self.bar.as_ref().is_some_and(|b| h == b.fg));
+            let off = !show || (h == self.dock.bg && !self.dock_bg_visible) || away;
             unsafe {
                 let _ = ShowWindow(h, if off { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
         }
         self.show_extras(show);
-        self.status_watch(show && self.full_app.is_none());
+        self.status_watch(show && self.main_bar_up());
         if let Some(b) = &self.bar {
-            b.publish_rect(show && self.full_app.is_none());
+            b.publish_rect(show && self.main_bar_up());
             if !b.glass {
                 unsafe {
                     let _ = ShowWindow(b.bg, SW_HIDE);
@@ -448,6 +458,9 @@ impl App {
             return;
         }
         self.ui_hidden = true;
+        self.cancel_bar_drag();
+        self.hide_tip();
+        self.sync_strips();
         crate::ui::traffic_plate::suspend_all();
         self.close_menu(false);
         self.close_panel(false);

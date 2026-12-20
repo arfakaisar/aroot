@@ -932,6 +932,12 @@ thread_local! {
     static CHROME: std::cell::RefCell<(Vec<Chrome>, u64)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }
 
+/// Drop every baked chrome of this thread (`ui::release`).
+pub fn release_chrome() {
+    let old = CHROME.with(|c| c.try_borrow_mut().map(|mut c| std::mem::take(&mut c.0)).unwrap_or_default());
+    drop(old);
+}
+
 /// Drop the baked chrome of one render target (its surface is going away or shrinking).
 fn forget_chrome(rt: &ID2D1DCRenderTarget) {
     let Ok(rt) = rt.cast::<ID2D1RenderTarget>() else { return };

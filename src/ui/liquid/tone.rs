@@ -73,6 +73,11 @@ impl Tone {
         self.snap();
     }
 
+    /// Nothing to find out soon: the theme's look, or one reading came already.
+    pub fn known(&self) -> bool {
+        !self.adaptive || self.luma.is_some()
+    }
+
     pub fn theme(&self) -> bool {
         self.theme
     }

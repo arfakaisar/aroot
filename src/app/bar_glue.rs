@@ -51,8 +51,28 @@ impl App {
         // What is open hangs under this bar, not another display's (sliding along a bar only
         // switches its own items; a click on one moves the menu or panel here).
         let mine = self.bars.is_empty() || self.bar.as_ref().is_some_and(|b| b.active.is_some());
+        if self.bar_drag.is_some() {
+            return match msg {
+                WM_MOUSEMOVE => self.drag_bar_item(x),
+                WM_LBUTTONUP => self.end_bar_drag(true),
+                _ => {}
+            };
+        }
+        let seg = self.bar.as_ref().and_then(|b| b.seg_at(x));
+        match msg {
+            WM_MOUSEMOVE => {
+                self.over_touched();
+                self.tip_hover(seg);
+            }
+            WM_MOUSELEAVE => {
+                self.hide_tip();
+                self.over_left();
+            }
+            WM_LBUTTONDOWN if self.begin_bar_drag(seg, x) => return,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => self.tip_clicked(),
+            _ => {}
+        }
         let Some(bar) = &mut self.bar else { return };
-        let seg = bar.seg_at(x);
         match msg {
             WM_MOUSEMOVE => {
                 if !bar.tracking {
@@ -172,10 +192,10 @@ impl App {
             self.extras_dirty = true;
         }
         self.bar_opens(seg);
-        let (right, top) = match &self.bar {
-            Some(bar) => (bar.seg_screen_right(seg), bar.y + bar.h + (4.0 * self.scale) as i32),
+        let (item, top) = match &self.bar {
+            Some(bar) => (bar.seg_screen_span(seg), bar.y + bar.h + (4.0 * self.scale) as i32),
             // No menu bar (e.g. `--panel` with the bar disabled): top right of the primary monitor.
-            None => (self.mon.right - (8.0 * self.scale) as i32, self.mon.top + (8.0 * self.scale) as i32),
+            None => ((self.mon.right, self.mon.right), self.mon.top + (8.0 * self.scale) as i32),
         };
         // Same panel again = only re-apply the geometry (DPI / display change); a different
         // one must not inherit the previous panel's pending refresh.
@@ -186,7 +206,7 @@ impl App {
         if seg == Seg::Focus {
             self.panel.focus_view(&self.gfx, &self.pal);
         }
-        self.panel.show(&self.gfx, &self.pal, kind, right, top, self.mon, self.scale);
+        self.panel.show(&self.gfx, &self.pal, kind, item, top, self.mon, self.scale);
         // (A Wi‑Fi attempt that came along from the previous panel keeps its timeout.)
         if let Some(ms) = self.panel.want_refresh.take() {
             self.one_shot(TIMER_PANEL_REFRESH, ms);
@@ -276,6 +296,10 @@ impl App {
                 self.one_shot(TIMER_KEYS, 120);
             }
             Ext::Notify(r) => self.notify_request(r),
+            Ext::Player(m) => {
+                self.close_panel(false);
+                self.show_player(&m);
+            }
             Ext::Workflow(cmd) => {
                 self.close_panel(false);
                 let acts = self.wf.command(cmd, 0);

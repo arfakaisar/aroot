@@ -85,9 +85,11 @@ pub enum Act {
     /// The gallery: a widget (its index in `DeskKind::ALL`) on the desktop in a size (its index in
     /// `DeskSize::ALL`), and off it.
     WidgetAdd(u8, u8),
-    WidgetRemove(u8),
+    WidgetRemove(u8, u8),
     /// The widgets' style (its index in `WidgetStyle::ALL`).
     WidgetStyle(u8),
+    /// When the widgets dim (its index in `WidgetDim::ALL`).
+    WidgetDim(u8),
     /// App icon style (its index in `WidgetStyle::ALL`).
     IconStyle(u8),
     /// The Desktop folders' items on Aroot's desktop.
@@ -99,6 +101,8 @@ pub enum Act {
     EditConfig,
     EditWorkflow,
     OpenFolder,
+    /// About Aroot, with a check for updates (ADR-031).
+    CheckUpdates,
     // ------------------------------------------------ Windows-backed panes
     WifiPower,
     /// Join the network at this index of the scan list.
@@ -171,6 +175,7 @@ impl Act {
             Act::BarDisplays(_) => Act::BarDisplays(k),
             Act::Squircle(_) => Act::Squircle(k),
             Act::WidgetStyle(_) => Act::WidgetStyle(k),
+            Act::WidgetDim(_) => Act::WidgetDim(k),
             Act::IconStyle(_) => Act::IconStyle(k),
             Act::WidgetsDisplay(_) => Act::WidgetsDisplay(k),
             Act::LookTheme(_) => Act::LookTheme(k),
@@ -209,7 +214,7 @@ impl Act {
         std::mem::discriminant(&self) == std::mem::discriminant(&o)
             && match (self, o) {
                 (Act::WidgetAdd(a, x), Act::WidgetAdd(b, y)) => (a, x) == (b, y),
-                (Act::WidgetRemove(a), Act::WidgetRemove(b)) => a == b,
+                (Act::WidgetRemove(a, x), Act::WidgetRemove(b, y)) => (a, x) == (b, y),
                 (Act::RemoveGame(a), Act::RemoveGame(b)) | (Act::WifiJoin(a), Act::WifiJoin(b)) | (Act::BtConnect(a), Act::BtConnect(b)) => a == b,
                 (Act::Go(a), Act::Go(b)) => a == b,
                 (Act::Win(a), Act::Win(b)) => a == b,
@@ -360,7 +365,7 @@ pub enum Block {
     Chips(Vec<String>),
     /// The widget gallery: one widget's card with a preview per size. `on` = the size it has on
     /// the desktop, `key` = what its previews show (`desk::Preview::key`).
-    Widget { kind: crate::config::DeskKind, note: String, on: Option<crate::config::DeskSize>, key: u64 },
+    Widget { kind: crate::config::DeskKind, note: String, on: Vec<crate::config::DeskSize>, key: u64 },
 }
 
 /// Collects a pane's blocks.
@@ -411,7 +416,7 @@ mod tests {
         assert_eq!(Act::Reveal(0.0).with_value(0.5), Act::Reveal(1000.0));
         assert!(Act::WidgetAdd(1, 0).same(Act::WidgetAdd(1, 0)));
         assert!(!Act::WidgetAdd(1, 0).same(Act::WidgetAdd(1, 2)));
-        assert!(!Act::WidgetRemove(1).same(Act::WidgetRemove(2)));
+        assert!(!Act::WidgetRemove(1, 0).same(Act::WidgetRemove(1, 2)));
         assert!(Act::Volume(0.2).same(Act::Volume(0.9)));
         assert!(Act::Admin(Key::TimeAuto, true).same(Act::Admin(Key::TimeAuto, false)));
         assert!(!Act::Admin(Key::Privacy(Device::Camera), true).same(Act::Admin(Key::Privacy(Device::Location), true)));

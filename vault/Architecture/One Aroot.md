@@ -21,7 +21,7 @@ shortcuts and notifications through settings Explorer itself honours. No injecti
 | Win+letters (D, E, R, S, A, N, X…) | `DisabledHotkeys` (HKCU, read by Explorer at start) frees the taskbar's chords; then `RegisterHotKey` | Win+S/D/Q/T Aroot's after a sign-out (live 2026-12-13). Win+A and Win+N are not in the taskbar's list: they stay Windows' without the two parts below |
 | Win+A (Quick Settings) | Takeover part `takeover_quick_settings` (default on): per-user policy HKCU `Software\Policies\Microsoft\Windows\Explorer` `DisableControlCenter=1`, backed up; live after a sign-out | Aroot's Control Center (to test live) |
 | Win+N (Notification Center, calendar flyout) | Takeover part `takeover_notification_center` (default **off**): same key, `DisableNotificationCenter=1`. Refused while `notify_takeover` is on (Windows may stop keeping the toasts the listener reads) until proven safe | Aroot's Notification Center (to test live) |
-| Win+Tab, Win+Ctrl+arrows, Snap | twinui's; probably not freed | Windows' own (Mission Control on Ctrl+↑) |
+| Win+Tab, Win+Ctrl+arrows, Snap | twinui's; probably not freed | Windows' own (Mission Control on Ctrl+↑ shows the same desktops and presses Win+Ctrl+arrow itself) |
 | Alt+Tab | Explorer's; no setting frees it on 24H2+ | Windows' switcher stays; Aroot's on Alt+\` |
 | Desktop | `HideIcons=1` (already set here) + Aroot's own desktop (`src/ui/desktop/`) in companion mode when `desktop_icons=true`: one layered see-through window per display (alpha 1/255 so clicks land on it), `HWND_BOTTOM` = right above Explorer's desktop and under the widgets, z-order kept in `WM_WINDOWPOSCHANGING` (no polling); Show Desktop raises it under the widgets; hidden in game mode / fullscreen like the widgets; off = no window at all (Explorer's desktop and right-click as they are) | **Built 2026-12-13** (rendered, unit-tested, not yet seen live): Finder-like icons, Aroot's right-click menu, drag/rename/double-click; wallpaper still Windows' (not decoded or drawn in companion) |
 | Notifications | Package identity for aroot.exe (sparse package, `AllowExternalContent`) → `UserNotificationListener` reads every toast; per-app `ShowBanner=0` keeps Windows' banners away while toasts stay in the list | every app's notification as an Aroot banner + Aroot Notification Center; a toast's own buttons can't be pressed from ours (click opens the app) |
@@ -61,6 +61,11 @@ buttons, the Settings app's look, setting default apps (blocked by Windows even 
   (through the running instance when there is one), `App::set_takeover` for the coming Settings row,
   `--restore-shell` and `scripts\uninstall.ps1` turn it off. After a change that Explorer has not seen yet: the
   *Sign out to finish* alert (Later / Sign Out); sign-out only on the click.
+- At start (`takeover::at_start`): config.ini and the registry are compared, and a policy value an earlier restore could
+  not put back (the backup still lists it while the switch is off) is tried again. Never with a UAC prompt: what needs
+  one waits for a change in Settings. A value that is already as it was before counts as restored.
+- A change runs on a worker; its end is reported once in every case, also when the thread could not start
+  (`Ended` in `app/shell_glue.rs`), so the count of running changes is always right again.
 - Checks: `aroot --takeover-probe` (which chords are free now), unit tests on a temporary key
   `HKCU\Software\Aroot-test\…`; live steps in [[Testing Checklist]] › Take over Windows.
 

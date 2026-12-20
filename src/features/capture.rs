@@ -58,6 +58,8 @@ struct State {
     targets: Vec<CaptureTarget>,
     hotkey: Option<(HOT_KEY_MODIFIERS, u32)>,
     registered: Option<HWND>,
+    /// Another app has the shortcut (logged once).
+    taken: bool,
     hint: String,
     /// The hint as configured (the line goes back to it whenever the window opens).
     base_hint: String,
@@ -115,6 +117,7 @@ pub fn configure(s: &Settings, _msg_win: HWND) {
                 }
             }
             st.hotkey = hk;
+            st.taken = false;
         }
         let names: Vec<String> = st.targets.iter().take(4).map(|t| format!("{} → {}", t.prefix, t.name)).collect();
         st.hint = if names.is_empty() {
@@ -136,12 +139,18 @@ pub fn register_hotkey(msg_win: HWND) {
             unsafe {
                 if RegisterHotKey(Some(msg_win), HOTKEY_ID, mods | MOD_NOREPEAT, vk).is_ok() {
                     st.registered = Some(msg_win);
-                } else {
+                    st.taken = false;
+                } else if !std::mem::replace(&mut st.taken, true) {
                     crate::util::log("workflow: capture hotkey is taken by another app");
                 }
             }
         }
     });
+}
+
+/// The shortcut opens Quick Capture right now.
+pub fn hotkey_works() -> bool {
+    ST.with(|st| st.borrow().registered.is_some())
 }
 
 pub fn unregister_hotkey(_msg_win: HWND) {

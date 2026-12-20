@@ -21,6 +21,11 @@ fn unlock(was: bool, lock_screen: bool, no_window: bool) -> (bool, bool) {
     (locked, was && !locked)
 }
 
+/// A window is being dragged or resized (the glass follows the screen at full rate until it ends).
+pub(crate) fn window_moving() -> bool {
+    super::moving()
+}
+
 impl App {
     /// `WM_APP_GLASS_TONE`: glass `host` took the other look; its content is drawn to match.
     pub(super) fn glass_tone(&mut self, host: HWND) {

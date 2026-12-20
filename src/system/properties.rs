@@ -64,9 +64,9 @@ pub fn open(paths: Vec<String>, page: Option<&'static str>) {
     }
 }
 
-/// A Get Info helper of ours: its sheets are not apps in the Dock.
+/// A Get Info helper of ours (or the Open dialog's, `pick`): its sheets are not apps in the Dock.
 pub fn is_helper(pid: u32) -> bool {
-    ANY.load(Ordering::Acquire) && HELPERS.lock().is_ok_and(|l| l.iter().any(|c| c.id() == pid))
+    super::pick::is_helper(pid) || ANY.load(Ordering::Acquire) && HELPERS.lock().is_ok_and(|l| l.iter().any(|c| c.id() == pid))
 }
 
 /// `--properties <Aroot's pid> <page or -> <path>...`

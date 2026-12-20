@@ -51,7 +51,10 @@ use crate::system::sysinfo::{self, ProcCache};
 use crate::util::log;
 
 mod badge_glue;
+mod bar_drag;
 mod bar_glue;
+mod bar_reveal;
+mod bar_tips;
 mod bars;
 mod blank;
 mod commands;
@@ -66,12 +69,13 @@ mod drop;
 mod flyouts;
 mod game_mode;
 mod genie_glue;
-mod glass_glue;
+pub(crate) mod glass_glue;
 mod hooks;
 mod jump_glue;
 pub(crate) mod msgstats;
 mod menus;
 mod notify_glue;
+mod player;
 pub use notify_glue::NOTIFY_TAKEOVER;
 mod settings_glue;
 mod shell_glue;
@@ -262,6 +266,9 @@ const CMD_EDIT_CONFIG: u32 = 200;
 const CMD_RELOAD: u32 = 201;
 /// Open config.ini itself (Settings > Workflow > All aroot settings).
 const CMD_EDIT_CONFIG_FILE: u32 = 205;
+const CMD_ABOUT_AROOT: u32 = 206;
+/// Show config.ini in File Explorer (the logo menu, when it couldn't be read).
+const CMD_SHOW_CONFIG: u32 = 207;
 const CMD_AUTOSTART: u32 = 202;
 const CMD_QUIT: u32 = 203;
 const CMD_TOGGLE_SQUIRCLE: u32 = 210;
@@ -469,6 +476,11 @@ pub struct App {
     /// An app (not a game) is fullscreen on the dock's monitor: the menu bar is away and the
     /// Dock comes up over it from the bottom edge (macOS full screen). See `game_mode.rs`.
     full_app: Option<isize>,
+    /// The menu bar over an app in full screen (ADR-032).
+    reveal: bar_reveal::BarReveal,
+    /// A status item or tray icon on its way to another place (Alt + drag).
+    bar_drag: Option<bar_drag::BarDrag>,
+    tips: bar_tips::BarTips,
     /// The link to the internet (menu bar network icon, Ethernet row in the Wi‑Fi panel).
     link: Option<crate::system::netlink::Link>,
     /// The Dock visits another monitor (its rect and scale) instead of the primary.
@@ -734,6 +746,9 @@ impl App {
             game_mode: false,
             abn_fullscreen: false,
             full_app: None,
+            reveal: Default::default(),
+            bar_drag: None,
+            tips: Default::default(),
             link: None,
             dock_away: None,
             edges: Vec::new(),
@@ -820,8 +835,9 @@ impl App {
         if let Some(bar) = &mut app.bar {
             bar.show_percent = app.cfg.battery_percent;
             bar.tray_mono = app.cfg.tray_monochrome;
+            bar.order = crate::ui::barorder::order(&app.cfg.extras_order);
             bar.update_battery();
-            for guid in [&GUID_BATTERY_PERCENTAGE_REMAINING, &GUID_ACDC_POWER_SOURCE] {
+            for guid in [&GUID_BATTERY_PERCENTAGE_REMAINING, &GUID_ACDC_POWER_SOURCE, &GUID_POWER_SAVING_STATUS] {
                 if let Ok(h) = RegisterPowerSettingNotification(HANDLE(bar.fg.0), guid, DEVICE_NOTIFY_WINDOW_HANDLE) {
                     app.sys.power_notify.push(h);
                 }
@@ -913,6 +929,8 @@ impl App {
             return;
         }
         self.cleaned_up = true;
+        self.hide_tip();
+        self.sync_strips();
         crate::ui::traffic_plate::destroy_all();
         // The game stats panel and its frame-rate trace session (ADR-026): stopped now, not
         // left running with the process gone.
@@ -1217,6 +1235,7 @@ pub fn run() {
     if let Some(mut app) = app {
         app.cleanup();
     }
+    crate::ui::release();
     // Close the capture sessions now: from a thread-local destructor during process exit
     // they deadlock (the process then never finishes exiting).
     crate::ui::liquid::shutdown();

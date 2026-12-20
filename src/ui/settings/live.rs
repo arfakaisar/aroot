@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use crate::system::controls::{Audio, BatteryInfo, Res, WifiState};
-use crate::system::{about, admin, devices, display, prefs, users, vpn, wlan};
+use crate::system::{about, admin, devices, display, prefs, radio, users, vpn, wlan};
 
 /// Values read on a worker (tens of milliseconds: SMBIOS, drives, adapters, registry lists).
 #[derive(Clone, Debug, Default)]
@@ -126,6 +126,9 @@ pub struct Live {
     pub wifi_busy: Option<String>,
     pub wifi_error: Option<(String, String)>,
     pub wifi_details: Option<wlan::Details>,
+    /// Windows refused the last switch: the note under it.
+    pub wifi_refused: Option<radio::Refusal>,
+    pub bt_refused: Option<radio::Refusal>,
     /// Bluetooth radio: None = not read yet; Some(None) = no radio.
     pub bt: Option<Option<bool>>,
     /// Paired devices: None = not read yet; Some(None) = Windows couldn't list them.
@@ -163,6 +166,9 @@ impl Live {
                         if c.ssid == *busy {
                             self.wifi_busy = None;
                         }
+                    }
+                    if self.wifi_refused.is_some_and(|r| r.solved_by(st.radio_on)) {
+                        self.wifi_refused = None;
                     }
                     self.wifi = Some(st.clone());
                     true
@@ -202,15 +208,27 @@ impl Live {
                 },
                 Res::Radio { wifi: false, state } => {
                     self.bt = Some(*state);
+                    if self.bt_refused.is_some_and(|r| state.is_none_or(|on| r.solved_by(on))) {
+                        self.bt_refused = None;
+                    }
                     true
                 }
                 Res::RadioSet { wifi: false, on, result } => {
-                    if *result != crate::system::controls::RadioResult::Ok {
+                    self.bt_refused = result.refusal(false, *on);
+                    if self.bt_refused.is_some() {
                         self.bt = Some(Some(!on));
                     }
                     true
                 }
-                Res::RadioSet { wifi: true, .. } | Res::Radio { wifi: true, .. } => {
+                Res::RadioSet { wifi: true, on, result } => {
+                    self.wifi_refused = result.refusal(true, *on);
+                    if let (Some(_), Some(w)) = (self.wifi_refused, &mut self.wifi) {
+                        w.radio_on = !on;
+                    }
+                    crate::system::controls::wifi_refresh();
+                    self.wifi_refused.is_some()
+                }
+                Res::Radio { wifi: true, .. } => {
                     crate::system::controls::wifi_refresh();
                     false
                 }
@@ -300,6 +318,8 @@ impl Live {
             wifi_busy: None,
             wifi_error: None,
             wifi_details: None,
+            wifi_refused: None,
+            bt_refused: Some(radio::Refusal { wifi: false, on: false, why: radio::Why::Policy }),
             bt: Some(Some(true)),
             bt_devs: Some(Some(vec![bt("WH-1000XM5", devices::BtKind::Headphones, true, true), bt("MX Master 3S", devices::BtKind::Mouse, true, false), bt("Xbox Wireless Controller", devices::BtKind::Gamepad, false, false)])),
             outputs: Some(vec![out("Speakers (Realtek Audio)", devices::OutKind::Speakers, true), out("WH-1000XM5", devices::OutKind::Headphones, false), out("AOC Q27G2 (NVIDIA High Definition Audio)", devices::OutKind::Display, false)]),
@@ -369,5 +389,30 @@ impl Live {
             vpn_busy: None,
             vpn_error: Some(("Home NAS".into(), "Couldn’t connect (error 691)".into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::controls::RadioResult;
+
+    #[test]
+    fn a_refused_bluetooth_switch_goes_back_with_a_note() {
+        let mut l = Live { bt: Some(Some(true)), ..Default::default() };
+        let why = radio::Why::Airplane;
+        // The click showed "on" already; Windows says no, then what the radio really is.
+        assert!(l.absorb(&[Res::RadioSet { wifi: false, on: true, result: RadioResult::Refused(why) }, Res::Radio { wifi: false, state: Some(false) }]));
+        assert_eq!(l.bt, Some(Some(false)));
+        assert_eq!(l.bt_refused, Some(radio::Refusal { wifi: false, on: true, why }));
+        // Turned on elsewhere later: the note has nothing left to say.
+        l.absorb(&[Res::Radio { wifi: false, state: Some(true) }]);
+        assert_eq!((l.bt, l.bt_refused), (Some(Some(true)), None));
+        // No answer in time: the same, without a reason.
+        l.absorb(&[Res::RadioSet { wifi: false, on: false, result: RadioResult::TimedOut }]);
+        assert_eq!((l.bt, l.bt_refused.map(|r| r.why)), (Some(Some(true)), Some(radio::Why::Unknown)));
+        // The adapter is gone: the pane says so itself.
+        l.absorb(&[Res::RadioSet { wifi: false, on: false, result: RadioResult::NoDevice }, Res::Radio { wifi: false, state: None }]);
+        assert_eq!((l.bt, l.bt_refused), (Some(None), None));
     }
 }

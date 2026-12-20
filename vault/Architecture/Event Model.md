@@ -9,6 +9,7 @@ Aroot never polls. Idle = `GetMessageW` blocking = **0% CPU, 0 FPS**.
 | Source | Gives us |
 |---|---|
 | `RegisterShellHookWindow` | window created / destroyed / flashing (→ rescan, bounce) |
+| `RegNotifyChangeKeyValue` on Explorer's desktop list | a virtual desktop switched, added, closed, renamed; only while Mission Control is open ([[ADR-035 Desktops in Mission Control]]) |
 | `SetWinEventHook` **out-of-context** | foreground change, cloak/uncloak, `EVENT_OBJECT_SHOW` (flyouts) |
 | AppBar `ABN_FULLSCREENAPP` | a fullscreen app/game started |
 | `RegisterPowerSettingNotification` | battery %, AC/DC |
@@ -21,6 +22,9 @@ Aroot never polls. Idle = `GetMessageW` blocking = **0% CPU, 0 FPS**.
 | `WM_DWMCOMPOSITIONCHANGED`; the first foreground change after the lock screen | DWM restarted: the same relayout as a display change; unlocked: the glass captures start again (`app/glass_glue.rs`, [[ADR-029 Glass that follows its backdrop]]) |
 | `TaskbarCreated` | Explorer restarted → re-hide taskbar, re-register appbars |
 | Clock timer | fires once per minute, aligned to the minute boundary; also samples which second screens are in use (`app/blank.rs`) and gives the desktop widgets the time (`ui/desk`: a widget is drawn again only when its own content changed and it is not covered; their colour follows the foreground event, the Batteries widget the power notifications; Bluetooth battery levels, which have no change event, are read on this tick on a worker while such a widget shows and a device is connected) |
+| Weather timer | one-shot, only while a Weather widget with a city can be seen: the next request, at most every 30 minutes ([[ADR-034 Weather over the network]]) |
+| Note folders | `FindFirstChangeNotificationW`, one waiting thread per note a Reminders widget shows (`features/tasks.rs`); ends when it hides or a game starts |
+| `WM_DEVICECHANGE` (a volume arrived) | Windows' own broadcast: the notes of the Reminders widgets on screen are read again (one may be on that drive) |
 
 Out-of-context WinEvents run in our own process — no DLL is loaded anywhere else (see [[Game and Anti-cheat Safety]]).
 

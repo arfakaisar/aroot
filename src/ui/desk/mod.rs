@@ -1,6 +1,6 @@
-//! Desktop widgets (vault: HIG Widgets): Clock, Calendar, Month, Batteries, Now Playing. They
-//! lie on the desktop under every window, like macOS desktop widgets: full colour while the
-//! desktop is in front, one colour and dimmed while an app is.
+//! Desktop widgets (vault: HIG Widgets): Clock, Calendar, Month, Batteries, Now Playing, Weather,
+//! Reminders, any number of each. They lie on the desktop under every window, like macOS desktop
+//! widgets: full colour while the desktop is in front, one colour and dimmed while an app is.
 //!
 //! Each widget is the usual pair: a glass host (Liquid Glass, live refraction of the wallpaper
 //! behind it: see `GlassHost::new_under`; DWM's glass where Liquid Glass doesn't run) and a
@@ -12,12 +12,15 @@
 //! own content changed, on events the app already has: the clock's minute tick, the power
 //! notifications, a foreground change, a media session or Bluetooth device event (subscribed only
 //! while a widget that shows it is on screen: `sources`). Covered by the front window, it is not drawn at all
-//! until that changes. The only timer runs for the frames of a fade or of a dropped widget
-//! sliding into its cell. The wallpaper's colour (Tinted, dimmed) is decoded once per wallpaper
+//! until that changes. A timer runs for the frames of a fade or of a dropped widget sliding into
+//! its cell, and one waits for the next weather while a Weather widget with a city can be seen
+//! (`system::weather`); a note's tasks come from its folder's change notification
+//! (`features::tasks`). The wallpaper's colour (Tinted, dimmed) is decoded once per wallpaper
 //! change on a short-lived thread (`tint`). Hidden in game mode with everything else. Nothing is
 //! done to Explorer: the widgets are our own top-level windows, never children of the desktop.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows::core::*;
@@ -32,25 +35,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
-use crate::config::{DeskItem, DeskKind, DeskSize, WidgetStyle};
-use crate::features::CalEvent;
+use crate::config::{DeskItem, DeskKind, DeskOpt, DeskSize, TempUnit, WidgetDim, WidgetStyle};
+use crate::features::{tasks, CalEvent};
 use crate::system::btbattery::{self, BtBattery};
 use crate::system::controls::{self, MediaCmd, MediaInfo};
-use crate::system::{shell, sysinfo};
+use crate::system::{shell, sysinfo, weather};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::bar::Power;
 use crate::ui::gfx::*;
 use crate::util::log;
 
 mod draw; // what each widget shows
+mod edit; // Edit Widget…: a widget's own options
 mod gallery; // the previews in Settings > Widgets
 mod grid; // cells, places, who gives way to whom
 mod look; // plate, colours and glass per style and tone
+mod reminders; // the Reminders widget
+mod sky; // the Weather widget and its symbols
 mod tint; // the wallpaper's colour under a widget
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--desk-render)
 
 use draw::Fonts;
+pub use edit::{choose_note, open_editor, take_edits, Edit, OPEN_METEO};
 pub use gallery::Preview;
 use grid::*;
 pub use grid::{free_place, resize, Mon};
@@ -59,8 +66,7 @@ pub use grid::layout;
 #[cfg(aroot_dev)]
 pub use shots::{draw_layout, render_liquid, render_png};
 
-/// Posted to the app's control window: wParam = `DESK_*`, lParam = the widget's kind (its
-/// index in `DeskKind::ALL`).
+/// Posted to the app's control window: wParam = `DESK_*`, lParam = the widget (`widget_code`).
 pub const WM_APP_DESK: u32 = WM_APP + 80;
 /// A widget was dropped in another cell: save `cells()`.
 pub const DESK_MOVED: usize = 1;
@@ -70,6 +76,12 @@ pub const DESK_MENU: usize = 2;
 pub const DESK_OPEN: usize = 3;
 /// The Bluetooth batteries changed (`btbattery::latest`; no widget in lParam).
 pub const DESK_BT: usize = 4;
+/// There is new weather, or the next one is due (no widget in lParam).
+pub const DESK_WEATHER: usize = 5;
+/// A watched note was read (lParam 1: a task could not be ticked).
+pub const DESK_TASKS: usize = 6;
+/// Somebody chose an option of a widget: `take_edits`.
+pub const DESK_EDITED: usize = 7;
 
 const CLASS: PCWSTR = w!("arootDesk");
 /// Continuous corner of a widget under Liquid Glass.
@@ -98,6 +110,7 @@ const WALL_UNKNOWN: tint::Rgb = [0.45, 0.47, 0.50];
 pub struct Spec<'a> {
     pub items: &'a [DeskItem],
     pub style: WidgetStyle,
+    pub dim: WidgetDim,
     pub pal: &'a Palette,
     pub bd: Option<&'a Backdrop>,
     /// The primary monitor first.
@@ -118,18 +131,55 @@ struct Now {
     minute: u32,
 }
 
+impl Now {
+    fn from(t: &SYSTEMTIME) -> Now {
+        Now { year: t.wYear as i64, month: t.wMonth as u32, day: t.wDay as u32, weekday: t.wDayOfWeek as u32, hour: t.wHour as u32, minute: t.wMinute as u32 }
+    }
+}
+
 /// Everything the widgets show.
 #[derive(Clone, Default)]
 struct Data {
     now: Now,
-    /// Upcoming dates (the Calendar panel's list).
+    /// The same moment in UTC (other cities' time, the weather's hours).
+    utc: SYSTEMTIME,
+    /// Upcoming dates (the Calendar panel's list), and the heading of the note each is under.
     events: Vec<CalEvent>,
+    under: Vec<String>,
     /// This PC's battery (percent, power state); None = no battery.
     battery: Option<(u8, Power)>,
     /// Connected Bluetooth devices that report their level.
     bt: Vec<BtBattery>,
     /// The current media session; None = nothing is playing.
     media: Option<MediaInfo>,
+    /// The weather of each Weather widget's city.
+    weather: Vec<(weather::At, weather::Shown)>,
+    /// The region measures in °F; shows the hours as 0 to 23.
+    us_units: bool,
+    h24: bool,
+    /// Each Reminders widget's note, and what was ticked here but isn't in a reading yet.
+    tasks: Vec<(String, Arc<tasks::List>)>,
+    ticked: Vec<(String, tasks::Task)>,
+}
+
+impl Data {
+    /// The time, and how this region writes it.
+    fn read_clock(&mut self) {
+        self.now = now();
+        self.utc = unsafe { windows::Win32::System::SystemInformation::GetSystemTime() };
+        (self.us_units, self.h24) = (weather::system_fahrenheit(), weather::system_24h());
+    }
+
+    fn set_events(&mut self, events: Vec<CalEvent>) {
+        self.under = events.iter().map(|e| crate::features::today::heading_of(e).unwrap_or_default()).collect();
+        self.events = events;
+    }
+
+    /// `utc` as seconds since 1970.
+    fn unix(&self) -> i64 {
+        let t = &self.utc;
+        crate::features::today::days_from_civil(t.wYear as i64, t.wMonth as u32, t.wDay as u32) * 86400 + t.wHour as i64 * 3600 + t.wMinute as i64 * 60 + t.wSecond as i64
+    }
 }
 
 struct Drag {
@@ -143,8 +193,10 @@ struct Drag {
 }
 
 struct Widget {
+    /// Its place in config.ini's list.
+    n: usize,
     kind: DeskKind,
-    /// The size it has (config.ini's, `want`, or the largest that fits on its monitor).
+    /// The size it has (config.ini's, `want`, or the largest there is room for: `resolve`).
     size: DeskSize,
     /// The cell config.ini holds, and the one it is in now (on a monitor and in a grid that
     /// exist; two widgets never share one).
@@ -161,8 +213,11 @@ struct Widget {
     /// What the pixels show (`sig`); None = never drawn at this size and look.
     sig: Option<u64>,
     drag: Option<Drag>,
-    /// A transport button held down (its index), and whether the pointer is still on it.
+    /// A transport button or a task's circle held down (its index), and whether the pointer is
+    /// still on it.
     button: Option<(usize, bool)>,
+    /// The task of that circle.
+    task: Option<tasks::Task>,
     /// Sliding to its cell: since when, from where.
     slide: Option<(Instant, (i32, i32))>,
     /// The wallpaper's colour under its cell.
@@ -185,6 +240,7 @@ struct Desk {
     /// The dark palette (Dark style in Light mode).
     dark_pal: Palette,
     style: WidgetStyle,
+    dim: WidgetDim,
     mons: Vec<Mon>,
     /// Each monitor's whole rect (the wallpaper covers it).
     full: Vec<RECT>,
@@ -232,8 +288,7 @@ fn with<R>(f: impl FnOnce(&mut Desk) -> R) -> Option<R> {
 // ---------------------------------------------------------------- data
 
 fn now() -> Now {
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    Now { year: t.wYear as i64, month: t.wMonth as u32, day: t.wDay as u32, weekday: t.wDayOfWeek as u32, hour: t.wHour as u32, minute: t.wMinute as u32 }
+    Now::from(&unsafe { windows::Win32::System::SystemInformation::GetLocalTime() })
 }
 
 /// This PC's battery, as the menu bar reads it (one cheap call, only on power events).
@@ -278,23 +333,29 @@ fn is_desktop(h: HWND) -> bool {
 }
 
 /// What a widget's picture depends on: it is drawn again only when this changes.
-fn sig(kind: DeskKind, data: &Data, look: u64) -> u64 {
+fn sig(kind: DeskKind, opt: &DeskOpt, data: &Data, look: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     look.hash(&mut h);
     let n = &data.now;
     match kind {
-        DeskKind::Clock => (n.hour % 12, n.minute).hash(&mut h),
+        DeskKind::Clock => match draw::elsewhere(opt, data) {
+            Some((n, diff, day)) => (n.hour % 12, n.minute, diff, day, &opt.city).hash(&mut h),
+            None => (n.hour % 12, n.minute).hash(&mut h),
+        },
         DeskKind::Calendar => {
             (n.year, n.month, n.day).hash(&mut h);
-            for e in data.events.iter().take(draw::LIST_MAX) {
+            for e in draw::dates(opt, data).take(draw::LIST_MAX) {
                 (&e.what, &e.label, e.days, e.approx).hash(&mut h);
             }
-            data.events.len().hash(&mut h);
+            for e in draw::dates(opt, data) {
+                // (How many there are, and the extra large one's dots.)
+                e.day.hash(&mut h);
+            }
         }
         DeskKind::Month => {
             (n.year, n.month, n.day).hash(&mut h);
-            for e in data.events.iter().filter(|e| !e.approx) {
+            for e in draw::dates(opt, data).filter(|e| !e.approx) {
                 e.day.hash(&mut h);
             }
         }
@@ -309,6 +370,26 @@ fn sig(kind: DeskKind, data: &Data, look: u64) -> u64 {
                 (&m.title, &m.artist, &m.app, m.playing, m.art.as_ref().map(|a| std::sync::Arc::as_ptr(&a.px) as usize)).hash(&mut h);
             }
         }
+        DeskKind::Weather => {
+            (opt.at, &opt.city, sky::fahrenheit(opt, data), data.h24).hash(&mut h);
+            if let Some(w) = sky::of(opt, data) {
+                let old = (w.age > sky::OLD_MIN).then(|| sky::ago(w.age));
+                (w.failed, w.forecast.as_ref().map(|f| Arc::as_ptr(f) as usize), old).hash(&mut h);
+                if let Some(f) = &w.forecast {
+                    // The hours left to show, and the day there.
+                    let t = data.unix();
+                    (f.hours.iter().filter(|h| h.time > t).count(), (t + f.offset).div_euclid(86400)).hash(&mut h);
+                }
+            }
+        }
+        DeskKind::Reminders => {
+            opt.file.hash(&mut h);
+            if let Some(l) = reminders::of(opt, data) {
+                // (Not `note`: another text of the note with the same tasks looks the same.)
+                (l.state, &l.open, l.done).hash(&mut h);
+                l.open.iter().filter(|t| reminders::ticked(opt, data, t)).for_each(|t| t.hash(&mut h));
+            }
+        }
     }
     h.finish()
 }
@@ -317,14 +398,21 @@ pub fn kind_index(k: DeskKind) -> isize {
     DeskKind::ALL.iter().position(|x| *x == k).unwrap_or(0) as isize
 }
 
-/// The kind a `WM_APP_DESK` message is about.
-pub fn kind_at(lp: isize) -> Option<DeskKind> {
-    DeskKind::ALL.get(lp as usize).copied()
+/// Widget `n` of config.ini's list, its kind and a size, as a message or a menu item carries it.
+pub fn widget_code(n: usize, kind: DeskKind, size: DeskSize) -> isize {
+    (n as isize) << 8 | kind_index(kind) << 4 | size as isize
+}
+
+/// What `widget_code` made (`None` = no widget).
+pub fn widget_at(code: isize) -> Option<(usize, DeskKind, DeskSize)> {
+    let kind = *DeskKind::ALL.get(usize::try_from(code >> 4 & 15).ok()?)?;
+    let size = *DeskSize::ALL.get(usize::try_from(code & 15).ok()?)?;
+    Some((usize::try_from(code >> 8).ok()?, kind, size))
 }
 
 // ---------------------------------------------------------------- windows
 
-unsafe fn create(gfx: &Gfx, pal: &Palette, bd: Option<&Backdrop>, want: DeskItem) -> Result<Widget> {
+unsafe fn create(gfx: &Gfx, pal: &Palette, bd: Option<&Backdrop>, want: DeskItem, n: usize) -> Result<Widget> {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -362,7 +450,7 @@ unsafe fn create(gfx: &Gfx, pal: &Palette, bd: Option<&Backdrop>, want: DeskItem
     shell::exclude_from_peek(bg);
     shell::exclude_from_peek(fg);
     let host = GlassHost::new_under(bd, bg, pal.dark);
-    Ok(Widget { kind: want.kind, size: want.size, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, button: None, slide: None, wall: WALL_UNKNOWN, glass: None })
+    Ok(Widget { n, kind: want.kind, size: want.size, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, button: None, task: None, slide: None, wall: WALL_UNKNOWN, glass: None })
 }
 
 /// The outline's window: layered, click-through, never activated, not topmost.
@@ -402,6 +490,10 @@ impl Widget {
         self.size.span()
     }
 
+    fn code(&self) -> isize {
+        widget_code(self.n, self.kind, self.size)
+    }
+
     fn spot(&self) -> Spot {
         (self.at, self.span())
     }
@@ -436,6 +528,7 @@ impl Desk {
             pal: *pal,
             dark_pal: dark_of(pal),
             style: WidgetStyle::Default,
+            dim: WidgetDim::Auto,
             mons: Vec::new(),
             full: Vec::new(),
             items: Vec::new(),
@@ -450,6 +543,20 @@ impl Desk {
             wall_key: String::new(),
             outline: None,
         })
+    }
+
+    /// The tone the widgets go to: 1 = dimmed.
+    fn tone_to(&self) -> f32 {
+        let dim = match self.dim {
+            WidgetDim::Auto => !self.front,
+            WidgetDim::Always => true,
+            WidgetDim::Never => false,
+        };
+        if dim {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     fn find(&self, fg: HWND) -> Option<usize> {
@@ -520,7 +627,7 @@ impl Desk {
         // content legible over it); an opaque surface (transparency off, contrast) doesn't.
         let wall = if pal.opaque.is_none() && !pal.hc { w.wall } else { WALL_UNKNOWN };
         let look = pal.look_key() ^ ((tone.to_bits() as u64) << 32) ^ w.s.to_bits() as u64 ^ look::key(*style, wall, glass, drag).rotate_left(13) ^ (w.size as u64) << 61 ^ draw::held(w.button).rotate_left(47);
-        let key = sig(w.kind, data, look);
+        let key = sig(w.kind, &w.want.opt, data, look);
         if w.sig == Some(key) {
             return;
         }
@@ -557,7 +664,7 @@ impl Desk {
             if !under {
                 draw::plate(gfx, &rt, &lk, s, body);
             }
-            draw::widget(gfx, &rt, &w.fonts, pal, s, w.kind, w.size, data, w.button, &lk, body);
+            draw::widget(gfx, &rt, &w.fonts, pal, s, w.kind, w.size, &w.want.opt, data, w.button, &lk, body);
             let _ = rt.EndDraw(None, None);
         }
         w.surf.present(w.fg, w.x - m as i32, w.y - m as i32, 255);
@@ -606,7 +713,7 @@ impl Desk {
         let mut more = false;
         if let Some((from, t0)) = self.fade {
             let t = (t0.elapsed().as_secs_f32() * 1000.0 / TONE_MS).min(1.0);
-            let to = if self.front { 0.0 } else { 1.0 };
+            let to = self.tone_to();
             self.tone = from + (to - from) * (t * t * (3.0 - 2.0 * t));
             if t >= 1.0 {
                 self.tone = to;
@@ -640,7 +747,10 @@ impl Desk {
             return;
         }
         self.front = front;
-        let to = if front { 0.0 } else { 1.0 };
+        let to = self.tone_to();
+        if self.fade.is_none() && self.tone == to {
+            return;
+        }
         if !self.visible || crate::ui::appearance::reduce_motion() {
             self.tone = to;
             self.fade = None;
@@ -784,12 +894,13 @@ impl Desk {
         }
         self.visible = on;
         if on {
-            self.data.now = now();
+            self.data.read_clock();
             self.data.battery = read_battery();
+            self.read_feeds();
             if let Some(f) = desktop_front(|h| self.owns(h)) {
                 self.front = f;
             }
-            self.tone = if self.front { 0.0 } else { 1.0 };
+            self.tone = self.tone_to();
             self.fade = None;
             self.sync_glass();
             for i in 0..self.items.len() {
@@ -812,12 +923,12 @@ impl Desk {
             // Nothing keeps running while hidden: the fade and the slides end where they lead.
             self.stop_timer();
             self.fade = None;
-            self.tone = if self.front { 0.0 } else { 1.0 };
+            self.tone = self.tone_to();
             for i in 0..self.items.len() {
                 let w = &mut self.items[i];
                 let dragged = w.dragged();
                 let moving = w.slide.take().is_some() | w.drag.take().is_some();
-                w.button = None;
+                (w.button, w.task) = (None, None);
                 if dragged {
                     w.host.set_opacity(1.0);
                     w.sig = None;
@@ -847,38 +958,41 @@ impl Desk {
         self.style = spec.style;
         self.mons = spec.mons;
         self.full = self.mons.iter().map(|m| tint::monitor_rect(m.area)).collect();
-        self.data.events = spec.events;
-        self.data.now = now();
+        self.dim = spec.dim;
+        self.data.set_events(spec.events);
+        self.data.read_clock();
         self.data.battery = read_battery();
-        // Gone from the list: closed.
-        let (keep, gone): (Vec<Widget>, Vec<Widget>) = std::mem::take(&mut self.items).into_iter().partition(|w| spec.items.iter().any(|it| it.kind == w.kind));
-        self.items = keep;
-        for w in gone {
+        // Each listed widget keeps its window: the one that is exactly it, else (a new size, cell
+        // or option) one of its kind that is left. Windows nobody wants are closed.
+        let mut old = std::mem::take(&mut self.items);
+        let mut taken: Vec<Option<Widget>> = spec.items.iter().map(|it| old.iter().position(|w| w.want == *it).map(|k| old.remove(k))).collect();
+        for (slot, it) in taken.iter_mut().zip(spec.items).filter(|(slot, _)| slot.is_none()) {
+            *slot = old.iter().position(|w| w.kind == it.kind).map(|k| old.remove(k));
+        }
+        for w in old {
             if self.timer == Some(w.fg) {
                 self.stop_timer();
             }
             w.destroy();
         }
-        for it in spec.items {
-            match self.items.iter_mut().find(|w| w.kind == it.kind) {
-                Some(w) => {
-                    w.want = *it;
+        // config.ini's order (the first of two widgets wanting one cell keeps it).
+        for (n, (slot, it)) in taken.into_iter().zip(spec.items).enumerate() {
+            match slot {
+                Some(mut w) => {
+                    (w.n, w.want) = (n, it.clone());
+                    self.items.push(w);
                 }
-                None => match unsafe { create(&self.gfx, &self.pal, spec.bd, *it) } {
+                None => match unsafe { create(&self.gfx, &self.pal, spec.bd, it.clone(), n) } {
                     Ok(w) => self.items.push(w),
                     Err(e) => log(&format!("widget {}: cannot create the window: {e}", it.kind.key())),
                 },
             }
         }
-        // config.ini's order (the first of two widgets wanting one cell keeps it).
-        self.items.sort_by_key(|w| spec.items.iter().position(|it| it.kind == w.kind));
-        let wants: Vec<DeskItem> = self.items.iter().map(|w| w.want).collect();
-        let cells = resolve(&wants, &self.mons);
-        for (i, at) in cells.into_iter().enumerate() {
+        let wants: Vec<DeskItem> = self.items.iter().map(|w| w.want.clone()).collect();
+        for (i, (at, size)) in resolve(&wants, &self.mons).into_iter().enumerate() {
             let w = &mut self.items[i];
-            w.at = at;
-            w.size = largest_fit(w.kind, w.want.size, &self.mons[at.0]);
-            w.button = None;
+            (w.at, w.size) = (at, size);
+            (w.button, w.task) = (None, None);
             if w.dragged() {
                 w.host.set_opacity(1.0);
             }
@@ -920,6 +1034,19 @@ impl Desk {
                 return true;
             }
         }
+        // A task's circle: the same.
+        if w.kind == DeskKind::Reminders && w.slide.is_none() {
+            if let Some(l) = reminders::of(&w.want.opt, &self.data) {
+                if let Some(k) = reminders::circle_at(w.size, l.open.len(), (p.x - w.x) as f32 / w.s, (p.y - w.y) as f32 / w.s) {
+                    let t = &l.open[k];
+                    if !reminders::ticked(&w.want.opt, &self.data, t) {
+                        (w.button, w.task) = (Some((k, true)), Some(t.clone()));
+                        self.draw(i, None);
+                    }
+                    return true;
+                }
+            }
+        }
         // Caught while sliding: it goes on from where it is.
         w.slide = None;
         w.drag = Some(Drag { px: p.x, py: p.y, ox: w.x, oy: w.y, moved: false });
@@ -930,7 +1057,13 @@ impl Desk {
         let Some(i) = self.find(fg) else { return };
         let w = &mut self.items[i];
         if let Some((k, on)) = w.button {
-            let now = draw::button_at(w.size, (p.x - w.x) as f32 / w.s, (p.y - w.y) as f32 / w.s) == Some(k);
+            let (x, y) = ((p.x - w.x) as f32 / w.s, (p.y - w.y) as f32 / w.s);
+            let under = match &w.task {
+                // (The list may change meanwhile: its length doesn't matter here.)
+                Some(_) => reminders::circle_at(w.size, k + 1, x, y),
+                None => draw::button_at(w.size, x, y),
+            };
+            let now = under == Some(k);
             if now != on {
                 w.button = Some((k, now));
                 self.draw(i, None);
@@ -993,9 +1126,14 @@ impl Desk {
         (m, col, row)
     }
 
-    /// The size widget `i` has on monitor `m`.
+    /// The size widget `i` has on monitor `m`: on its own the one it shows (smaller than config.ini's
+    /// where there was no room).
     fn size_on(&self, i: usize, m: usize) -> DeskSize {
-        largest_fit(self.items[i].kind, self.items[i].want.size, &self.mons[m])
+        let w = &self.items[i];
+        if m == w.at.0 {
+            return w.size;
+        }
+        largest_fit(w.kind, w.want.size, &self.mons[m])
     }
 
     /// The outline at `cell`, right under the dragged widget `i` (made the first time).
@@ -1053,8 +1191,12 @@ impl Desk {
     fn release(&mut self, fg: HWND, lost: bool) -> Option<usize> {
         let i = self.find(fg)?;
         if let Some((k, on)) = self.items[i].button.take() {
+            let task = self.items[i].task.take();
             if on && !lost {
-                self.transport(k);
+                match task {
+                    Some(t) => self.tick_task(i, t),
+                    None => self.transport(k),
+                }
             }
             self.draw(i, None);
             return None;
@@ -1083,6 +1225,55 @@ impl Desk {
         controls::media_cmd(cmd);
     }
 
+    /// A task's circle in widget `i` was clicked: filled at once, the note is changed on a worker;
+    /// its next reading takes the task off the list (or empties the circle again).
+    fn tick_task(&mut self, i: usize, t: tasks::Task) {
+        let file = self.items[i].want.opt.file.clone();
+        let note = reminders::of(&self.items[i].want.opt, &self.data).filter(|l| l.open.contains(&t)).map(|l| l.note);
+        if let Some(note) = note {
+            tasks::tick(&file, &t, note, target(DESK_TASKS));
+            self.data.ticked.push((file, t));
+            // Another widget may show the same note.
+            self.refresh();
+        }
+    }
+
+    /// The cities of the Weather widgets: all, or only those not under the front window.
+    fn places(&self, seen: bool) -> Vec<weather::At> {
+        if !self.items.iter().any(|w| w.want.opt.at.is_some()) {
+            return Vec::new();
+        }
+        let cover = if seen { self.cover() } else { None };
+        let mut v: Vec<weather::At> = Vec::new();
+        for w in self.items.iter().filter(|w| w.kind == DeskKind::Weather) {
+            let b = w.body();
+            let hidden = cover.is_some_and(|c| c.left <= b.left && c.top <= b.top && c.right >= b.right && c.bottom >= b.bottom);
+            if let Some(at) = w.want.opt.at.filter(|at| !hidden && !v.contains(at)) {
+                v.push(at);
+            }
+        }
+        v
+    }
+
+    /// The notes of the Reminders widgets.
+    fn notes(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for w in self.items.iter().filter(|w| w.kind == DeskKind::Reminders && !w.want.opt.file.is_empty()) {
+            if !v.contains(&w.want.opt.file) {
+                v.push(w.want.opt.file.clone());
+            }
+        }
+        v
+    }
+
+    /// The weather and the tasks as last read (nothing is asked for here).
+    fn read_feeds(&mut self) {
+        self.data.weather = self.places(false).into_iter().map(|at| (at, weather::shown(at))).collect();
+        self.data.tasks = self.notes().into_iter().map(|f| (f.clone(), tasks::latest(&f))).collect();
+        let tasks = &self.data.tasks;
+        self.data.ticked.retain(|(f, t)| tasks.iter().any(|(n, l)| n == f && l.open.contains(t)));
+    }
+
     /// Widget `i` was let go: into the nearest place of the monitor it is over. Widgets already
     /// there give way (`rearrange`); with no room for them it goes back where it came from.
     fn drop_at(&mut self, i: usize) {
@@ -1107,7 +1298,7 @@ impl Desk {
         let still = crate::ui::appearance::reduce_motion();
         for k in moved {
             let w = &mut self.items[k];
-            w.want = DeskItem { kind: w.kind, mon: w.at.0 as u8, col: w.at.1 as u16, row: w.at.2 as u16, size: w.want.size };
+            (w.want.mon, w.want.col, w.want.row) = (w.at.0 as u8, w.at.1 as u16, w.at.2 as u16);
             let from = (w.x, w.y);
             // Another monitor may have another scale: redrawn at it, where it is (and in the
             // wallpaper's colour of its new cell).
@@ -1129,6 +1320,7 @@ impl Desk {
 
 /// Show the widgets the settings ask for (none: close them all), on the current monitors.
 pub fn sync(spec: Spec) {
+    edit::check(spec.items, spec.visible);
     if spec.items.is_empty() || spec.mons.is_empty() {
         close();
         return;
@@ -1151,6 +1343,14 @@ pub fn sync(spec: Spec) {
 thread_local! {
     /// What the widgets on screen are subscribed to: media session, Bluetooth batteries.
     static SOURCES: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The notes being watched for them, and whether any weather is waited for.
+    static NOTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static WEATHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Where news for the widgets goes: the app's control window.
+fn target(what: usize) -> (isize, u32, usize) {
+    (crate::app::ctrl_hwnd().0 as isize, WM_APP_DESK, what)
 }
 
 /// Subscribe to what the widgets on screen show, and to nothing else: the media session only
@@ -1172,11 +1372,90 @@ fn sources() {
         }
     }
     if want.1 != was.1 {
-        btbattery::watch((crate::app::ctrl_hwnd().0 as isize, WM_APP_DESK, DESK_BT), want.1);
+        btbattery::watch(target(DESK_BT), want.1);
         if !want.1 {
             with(|d| d.data.bt.clear());
         }
     }
+    // The notes of the Reminders widgets on screen.
+    let notes = with(|d| if d.visible { d.notes() } else { Vec::new() }).unwrap_or_default();
+    if NOTES.with(|n| *n.borrow() != notes) {
+        tasks::watch(&notes, target(DESK_TASKS));
+        NOTES.with(|n| *n.borrow_mut() = notes);
+    }
+    weather::keep(&with(|d| d.places(false)).unwrap_or_default());
+    weather_due();
+}
+
+/// Ask for the weather that is due in the cities of the widgets that can be seen (shown, not
+/// wholly under the front window); without any, nothing waits for the next time.
+fn weather_due() {
+    let seen = with(|d| if d.visible { d.places(true) } else { Vec::new() }).unwrap_or_default();
+    if WEATHER.replace(!seen.is_empty()) || !seen.is_empty() {
+        weather::check(&seen, target(DESK_WEATHER));
+    }
+}
+
+/// New weather, or the next one is due (`DESK_WEATHER`).
+pub fn weather_news() {
+    weather_due();
+    with(|d| {
+        if d.visible {
+            d.read_feeds();
+            d.refresh();
+        }
+    });
+}
+
+/// The network changed: weather that could not be loaded is asked for again, and a note on a
+/// share may be back.
+pub fn network() {
+    retry_weather();
+    tasks::wake();
+}
+
+/// A drive came (it was plugged in, unlocked or connected): a note may be on it.
+pub fn drives() {
+    tasks::wake();
+}
+
+/// Weather that could not be loaded is asked for again (now, or a minute after the last try).
+pub fn retry_weather() {
+    if weather::failing() {
+        weather::retry();
+        weather_due();
+    }
+}
+
+/// The PC woke up: old weather, notes on a drive that was away.
+pub fn resumed() {
+    weather_due();
+    tasks::wake();
+}
+
+/// A note was read (`DESK_TASKS`); `failed` = a task could not be ticked: its circle is empty
+/// again.
+pub fn tasks_news(failed: bool) {
+    with(|d| {
+        if failed {
+            d.data.ticked.clear();
+        }
+        if d.visible {
+            d.read_feeds();
+            d.refresh();
+        }
+    });
+}
+
+/// The weather of `at` could not be loaded, and there is none to show.
+pub fn no_weather(at: weather::At) -> bool {
+    let w = weather::shown(at);
+    w.failed && w.forecast.is_none()
+}
+
+/// The widget with this `DeskItem::id` is on screen now at this rect (its options open next to it).
+fn body_of(id: u32) -> Option<RECT> {
+    with(|d| d.items.iter().find(|w| w.want.id() == id).map(|w| w.body())).flatten()
 }
 
 /// News from the media session (`None` = nothing is playing).
@@ -1201,6 +1480,7 @@ pub fn bluetooth() {
 
 /// Close every widget (widgets off, quitting).
 pub fn close() {
+    edit::close_editor();
     let d = DESK.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take()));
     if let Some(mut d) = d {
         d.stop_timer();
@@ -1218,7 +1498,7 @@ pub fn close() {
 
 /// One of the widgets' windows (the app treats them as its own, not as a front app).
 pub fn owns(h: HWND) -> bool {
-    !h.is_invalid() && DESK.with(|c| c.try_borrow().map(|d| d.as_ref().is_some_and(|d| d.owns(h))).unwrap_or(false))
+    !h.is_invalid() && (edit::owns(h) || DESK.with(|c| c.try_borrow().map(|d| d.as_ref().is_some_and(|d| d.owns(h))).unwrap_or(false)))
 }
 
 /// A widget of this kind is on the desktop.
@@ -1228,6 +1508,9 @@ pub fn has(kind: DeskKind) -> bool {
 
 /// Game mode, `--ui-hide`: hidden with everything else (no timer, no drawing), then back.
 pub fn show(on: bool) {
+    if !on {
+        edit::close_editor();
+    }
     with(|d| d.show(on));
     sources();
 }
@@ -1248,15 +1531,18 @@ pub fn foreground() {
         d.set_front(desktop);
         d.refresh();
     });
+    weather_due();
 }
 
 /// The clock's minute tick: the time, the date, the upcoming dates.
 pub fn minute(events: Option<Vec<CalEvent>>) {
     with(|d| {
-        d.data.now = now();
+        d.data.read_clock();
         if let Some(e) = events {
-            d.data.events = e;
+            d.data.set_events(e);
         }
+        // (The weather's age.)
+        d.read_feeds();
         d.refresh();
     });
     // Bluetooth levels have no change event: read on this tick, on a worker, and only with a
@@ -1288,6 +1574,7 @@ pub fn power() {
 /// Something may have uncovered a widget that was not drawn meanwhile (a window was moved).
 pub fn refresh() {
     with(|d| d.refresh());
+    weather_due();
 }
 
 /// The wallpaper (or how it is fitted, or the desktop colour) may have changed: decoded again
@@ -1298,6 +1585,7 @@ pub fn wallpaper() {
 
 /// Theme, accent, transparency or contrast changed.
 pub fn set_palette(pal: &Palette) {
+    edit::set_palette(pal);
     with(|d| {
         d.pal = *pal;
         d.dark_pal = dark_of(pal);
@@ -1331,14 +1619,15 @@ pub fn rects() -> Vec<RECT> {
     with(|d| d.items.iter().map(|w| w.body()).collect()).unwrap_or_default()
 }
 
-/// Every widget's cell, for config.ini (after a drag).
+/// Every widget with its cell (after a drag).
 pub fn cells() -> Vec<DeskItem> {
-    with(|d| d.items.iter().map(|w| w.want).collect()).unwrap_or_default()
+    with(|d| d.items.iter().map(|w| w.want.clone()).collect()).unwrap_or_default()
 }
 
-fn post(what: usize, kind: Option<DeskKind>) {
+/// `widget` = its `widget_code` (-1 = none).
+fn post(what: usize, widget: isize) {
     unsafe {
-        let _ = PostMessageW(Some(crate::app::ctrl_hwnd()), WM_APP_DESK, WPARAM(what), LPARAM(kind.map(kind_index).unwrap_or(-1)));
+        let _ = PostMessageW(Some(crate::app::ctrl_hwnd()), WM_APP_DESK, WPARAM(what), LPARAM(widget));
     }
 }
 
@@ -1377,10 +1666,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             // Taken before the capture goes (WM_CAPTURECHANGED then finds no drag).
-            let out = with(|d| (d.release(hwnd, false), d.find(hwnd).map(|i| d.items[i].kind)));
+            let out = with(|d| (d.release(hwnd, false), d.find(hwnd).map(|i| d.items[i].code())));
             let _ = ReleaseCapture();
-            if let Some((Some(what), kind)) = out {
-                post(what, kind);
+            if let Some((Some(what), code)) = out {
+                post(what, code.unwrap_or(-1));
             }
             return LRESULT(0);
         }
@@ -1388,7 +1677,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // The mouse was taken away mid-drag (Alt+Tab, a system dialog): dropped there.
             if lp.0 != hwnd.0 as isize {
                 if let Some(Some(what)) = with(|d| d.release(hwnd, true)) {
-                    post(what, None);
+                    post(what, -1);
                 }
             }
             return LRESULT(0);
@@ -1396,8 +1685,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RBUTTONUP => {
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
-            if let Some(Some(kind)) = with(|d| d.find(hwnd).filter(|&i| d.on_body(i, p)).map(|i| d.items[i].kind)) {
-                post(DESK_MENU, Some(kind));
+            if let Some(Some(code)) = with(|d| d.find(hwnd).filter(|&i| d.on_body(i, p)).map(|i| d.items[i].code())) {
+                post(DESK_MENU, code);
             }
             return LRESULT(0);
         }
@@ -1412,30 +1701,73 @@ mod tests {
 
     #[test]
     fn a_widget_is_redrawn_only_for_its_own_content() {
+        use tasks::{List, State, Task};
+        let [clock, calendar, month, batteries, playing, weather, reminders] = [0, 1, 2, 3, 4, 5, 6];
         let mut d = Data { now: Now { year: 2026, month: 12, day: 12, weekday: 6, hour: 10, minute: 9 }, ..Default::default() };
-        let all = |d: &Data| DeskKind::ALL.map(|k| sig(k, d, 7));
-        let a = all(&d);
+        let place = DeskOpt { at: Some((3732, -12203)), city: "Cupertino".into(), ..Default::default() };
+        let note = DeskOpt { file: "a.md".into(), ..Default::default() };
+        let opt = |k| match k {
+            DeskKind::Weather => place.clone(),
+            DeskKind::Reminders => note.clone(),
+            _ => DeskOpt::default(),
+        };
+        let all = |d: &Data| DeskKind::ALL.map(|k| sig(k, &opt(k), d, 7));
+        // What changed between two of them.
+        let diff = |a: [u64; 7], b: [u64; 7]| (0..7).filter(|&i| a[i] != b[i]).collect::<Vec<_>>();
+        let mut last = all(&d);
+        let mut step = |d: &Data, want: &[usize]| {
+            let now = all(d);
+            assert_eq!(diff(last, now), want);
+            last = now;
+        };
         d.now.minute = 10;
-        let b = all(&d);
-        // A minute later: the clock alone.
-        assert!(a[0] != b[0] && a[1..] == b[1..]);
+        step(&d, &[clock]);
         d.battery = Some((80, Power::Battery));
-        let c = all(&d);
-        assert!(b[..3] == c[..3] && b[3] != c[3] && b[4] == c[4]);
+        step(&d, &[batteries]);
         d.now.day = 13;
-        let e = all(&d);
-        assert!(c[0] == e[0] && c[1] != e[1] && c[2] != e[2] && c[3..] == e[3..]);
+        step(&d, &[calendar, month]);
         // A headset's level: Batteries. The track, then pausing it: Now Playing.
         d.bt = vec![BtBattery { name: "Headset".into(), kind: crate::system::devices::BtKind::Headphones, level: 70 }];
-        let f = all(&d);
-        assert!(e[..3] == f[..3] && e[3] != f[3] && e[4] == f[4]);
+        step(&d, &[batteries]);
         d.media = Some(MediaInfo { title: "Song".into(), playing: true, ..Default::default() });
-        let g = all(&d);
-        assert!(f[..4] == g[..4] && f[4] != g[4]);
+        step(&d, &[playing]);
         d.media.as_mut().unwrap().playing = false;
-        let e = all(&d);
-        assert!(e[..4] == g[..4] && e[4] != g[4]);
+        step(&d, &[playing]);
+        // The weather could not be loaded; its age counts only when it is old.
+        d.weather = vec![((3732, -12203), weather::Shown { failed: true, ..Default::default() })];
+        step(&d, &[weather]);
+        d.weather[0].1.age = 20;
+        step(&d, &[]);
+        d.weather[0].1.age = 130;
+        step(&d, &[weather]);
+        // Another city's weather is nothing to this one.
+        d.weather.push(((0, 0), weather::Shown::default()));
+        step(&d, &[]);
+        // The note's tasks, one of them ticked; another note.
+        let t = Task::sample("Buy milk", 0);
+        d.tasks = vec![("a.md".into(), Arc::new(List { state: State::Ok, open: vec![t.clone()], ..Default::default() }))];
+        step(&d, &[reminders]);
+        d.ticked = vec![("a.md".into(), t)];
+        step(&d, &[reminders]);
+        d.tasks.push(("b.md".into(), Arc::default()));
+        step(&d, &[]);
         // Another look (theme, tone, scale): everything.
-        assert!(DeskKind::ALL.iter().zip(e).all(|(k, s)| sig(*k, &d, 8) != s));
+        assert!(DeskKind::ALL.iter().zip(all(&d)).all(|(k, s)| sig(*k, &opt(*k), &d, 8) != s));
+        // A clock in another city.
+        let tokyo = DeskOpt { zone: "Tokyo Standard Time".into(), city: "Tokyo".into(), ..Default::default() };
+        d.utc = SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 13, wHour: 1, wMinute: 10, ..Default::default() };
+        assert_ne!(sig(DeskKind::Clock, &tokyo, &d, 7), sig(DeskKind::Clock, &DeskOpt::default(), &d, 7));
+    }
+
+    #[test]
+    fn a_message_names_one_widget() {
+        for n in [0, 1, 39] {
+            for k in DeskKind::ALL {
+                for z in DeskSize::ALL {
+                    assert_eq!(widget_at(widget_code(n, k, z)), Some((n, k, z)));
+                }
+            }
+        }
+        assert_eq!((widget_at(-1), widget_at(0xF0), widget_at(0x0F)), (None, None, None));
     }
 }

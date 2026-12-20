@@ -47,7 +47,7 @@ breaks Safety rule 5 ("no GPU"), so the rule gets an exception under the conditi
   blurred mip level, which the glass reads). When no visible glass is left on a monitor the session, held frame and pool close; one still
   copy of the last frame stays so glass that reappears renders at once.
 - Device lost: rendering stops, the engine shuts down (DWM glass takes over) and the app restarts it like a display
-  change (`WM_APP_LIQUID_LOST`); a second loss within 10 s stays on DWM glass until the next display change. Full rate was config `liquid_fps`, default 30, range 15–60; since the motion amendment below it is the display's refresh, at most `glass_fps` (default 60).
+  change (`WM_APP_LIQUID_LOST`); a second loss within 10 s stays on DWM glass until the next display change. Full rate was config `liquid_fps`, default 30, range 15–60; since the motion amendment below it is the display's refresh, at most `glass_fps` (default 60, now 90).
 
 **Render**
 - Copy the sampled region of the frame (padded to 64 px).
@@ -177,3 +177,45 @@ made the refracted copy stutter next to the real wallpaper.
 ## Amendment (2026-12-19)
 The fingerprint read that made the UI thread wait for the GPU is gone, the device is created on the GPU that drives the
 display, and HDR displays are captured in half floats: [[ADR-029 Glass that follows its backdrop]].
+
+## Amendment (2026-12-20): ambient motion at a lower rate
+Measured on 1.1.0 with a live wallpaper, no input and a terminal over part of the widgets: 0.5–0.9 s of process CPU per
+10 s, and 0.00–0.04 s with `liquid_glass=false`. The glass followed the wallpaper at 45–60 frames/s for as long as it
+ran. "Smooth always" (the last amendment of 2026-12-13) weighed a 6 s bench against the 2 % budget; at rest, all day, it is the
+largest thing Aroot does. So the full rate is for glass somebody works with, and for motion that has just begun:
+
+| Pace (`ui/liquid/pace.rs`) | When | Frames |
+|---|---|---|
+| Full | glass placed, faded, pointed at; a window dragged or coming to the front; the first 1.5 s of any change | the display's, at most `glass_fps` |
+| Ambient | changes under the Dock, the bar or a panel go on for 1.5 s and nobody touches anything | every n-th display frame, about 20/s (60 Hz → 20, 75 → 18.75, 165 → 20.6) |
+| Ambient, desktop glass only | only widgets see the motion | half of that, about 10/s |
+| Slow | nothing under glass changes for 1.5 s, the screen changes elsewhere | 4/s |
+
+- **The session gets the interval** (`MinUpdateInterval`), so frames in between don't wake Aroot. While the Dock holds the
+  session at 20/s, widgets take every second frame.
+- **Why 20 and 10.** The Dock blurs only 1 DIP and its rim bends a sharp picture, so steps show there first. Widgets frost more.
+  Whole display frames keep the steps even. This is not the old saver (30/s and 10/s at all times), which made glass stutter
+  next to what the user was moving.
+- **Back to full at once**: `stir` (place, opacity, pointer light, merged shapes), `hurry`, and the pointer moving over
+  visible glass (seen with the next frame). Each change of pace is a new capture session; the held picture stays meanwhile.
+- **A window moved without a drag** (Win+arrow, an app placing its own window): the first move after a second without one
+  calls `hurry` too (`App::on_location`, already coalesced to one pass per 8 ms). Later moves of the same burst don't, so an
+  app that keeps moving its window can't hold the full rate.
+- **Never Slow within 1.5 s of a touch**: our own redraws under the pointer count as "nothing under glass changed", so
+  moving along the Dock used to go Slow after 8 of them and start a new session with the next move.
+- **A new session that can't be started** for another rate is tried once more after 1 s (no frame would come to do it).
+- **Motion that stops**: 0.6 s without a frame starts one session at full rate, whose first frame shows the last picture.
+  After it there are no frames and no timer. A change after a pause that long starts at full rate (scrolling a page under the Dock).
+- **Windows over widgets** (`ui/liquid/cover.rs`, replaces "covered means one window over the whole widget"): what other
+  apps' windows leave visible is worked out per widget. Changes under a window alone render nothing, the readings leave that part
+  out, and several windows can cover a widget together. One walk down the window list for all widgets, at rest at most
+  4 times a second.
+- **Our own redraws** inside a frame that also reports the whole monitor: the glass goes by its readings. At the ambient rates one
+  unchanged reading is enough to stop drawing (3 otherwise), so a redraw of ours is not drawn again and again.
+- **Per render**: a reading that leads to a render shares its copy; at the ambient rates readings come at most 5 times a
+  second; one flush for all readings of a frame; no window queries for the glass's own place.
+- **Known limit**: scrolling under the Dock for more than 1.5 s without a 0.6 s pause drops to 20/s in the glass until the next pause.
+- The saver path and `set_motion` are gone; `--liquid-bench` compares the held full rate with the ambient one.
+
+> [!todo] Measure live: the scene above, the same with a still wallpaper, and the "liquid stats" line (`AROOT_DEBUG=1`)
+> for both. No number above was measured with this amendment.

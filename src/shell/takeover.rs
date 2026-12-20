@@ -275,6 +275,11 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
                     errs.push(format!("{name} could not be read; not written"));
                     continue;
                 };
+                // Nothing the elevated helper could put back later: leave such a value alone.
+                if crate::system::admin::PolicyTo::from_data(&old).is_none() {
+                    errs.push(format!("{name} already has a value of its own; not written"));
+                    continue;
+                }
                 let made = !key_exists(pkey) && !b.created.iter().any(|k| k.eq_ignore_ascii_case(pkey));
                 b.policies.push(Entry { key: pkey.into(), name: name.into(), data: old });
                 if made {
@@ -288,7 +293,7 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
                     errs.push(format!("{}: {e}; not written", p.label()));
                     continue;
                 }
-                if reg::write(&Entry { key: pkey.into(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(pkey, name, true) {
+                if reg::write(&Entry { key: pkey.into(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(pkey, name, &Data::Dword(1)) {
                     log(&format!("take over: {name}=1 written ({}; sign out to finish)", p.label()));
                 } else {
                     b.policies.pop();
@@ -303,7 +308,7 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
             (true, Some(i)) => {
                 let key = b.policies[i].key.clone();
                 if reg::read(&key, name) != Data::Dword(1) {
-                    if reg::write(&Entry { key: key.clone(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(&key, name, true) {
+                    if reg::write(&Entry { key: key.clone(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(&key, name, &Data::Dword(1)) {
                         log(&format!("take over: {name} was changed since; 1 written again"));
                     } else {
                         errs.push(format!("{name} could not be written again"));
@@ -312,7 +317,9 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
             }
             (false, Some(i)) => {
                 let back = &b.policies[i];
-                if reg::write(back) || (back.data == Data::None && policy_elevated(&back.key, name, false)) {
+                // (As it was already, e.g. removed by hand: the key may not be writable here.)
+                let same = reg::read_exact(&back.key, name).is_ok_and(|now| now == back.data);
+                if same || reg::write(back) || policy_elevated(&back.key, name, &back.data) {
                     b.policies.remove(i);
                     log(&format!("take over: {name} restored ({} back to Windows after a sign-out)", p.label()));
                 } else {
@@ -457,17 +464,17 @@ pub fn disable_at(key: &str, path: &Path) -> std::result::Result<bool, String> {
 /// HKCU `Software\Policies` is writable by administrators only: the one policy value through the
 /// elevated helper (one UAC prompt). Only Explorer's own policy key, only Aroot's two values;
 /// never in tests (they use their own key, which needs no elevation).
-fn policy_elevated(key: &str, name: &str, on: bool) -> bool {
-    use crate::system::admin::{run_now, Op, PolicyValue};
+fn policy_elevated(key: &str, name: &str, to: &Data) -> bool {
+    use crate::system::admin::{run_now, Op, PolicyTo, PolicyValue};
     if !key.eq_ignore_ascii_case(POLICY_KEY) || cfg!(test) {
         return false;
     }
-    let Some(v) = PolicyValue::from_value(name) else { return false };
+    let (Some(v), Some(to)) = (PolicyValue::from_value(name), PolicyTo::from_data(to)) else { return false };
     if QUIET.with(|q| q.get()) {
         log(&format!("take over: {name} needs administrator permission; not asked now (switch the part off and on again in Settings to apply it)"));
         return false;
     }
-    run_now(&Op::ExplorerPolicy(v, on)) && (reg::read(key, name) == Data::Dword(1)) == on
+    run_now(&Op::ExplorerPolicy(v, to)) && reg::read(key, name) == to.data()
 }
 
 pub fn enable(parts: Parts) -> std::result::Result<String, String> {
@@ -484,6 +491,37 @@ pub fn written() -> bool {
     let p = backup_path();
     // (One that can't be read: written, as far as anyone knows.)
     load(&p).map_or(true, |b| b.is_some_and(|b| !b.hotkeys_back))
+}
+
+/// Off, with a part still to put back (a turn-off that could not finish).
+pub fn left_over() -> bool {
+    load(&backup_path()).ok().flatten().is_some_and(|b| b.hotkeys_back)
+}
+
+/// What the app's start has to do about the switch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AtStart {
+    Nothing,
+    /// The registry follows config.ini's switch.
+    Switch,
+    /// On already: its parts follow config.ini.
+    Parts,
+    /// Off, but an earlier turn-off left a part behind: put it back.
+    Leftover,
+}
+
+/// `on` = config.ini's switch, `written` / `left_over` as above, `parts_same` = the parts written
+/// are the ones wanted. Pure: unit tested.
+pub fn at_start(on: bool, written: bool, left_over: bool, parts_same: bool) -> AtStart {
+    if on != written {
+        AtStart::Switch
+    } else if on && !parts_same {
+        AtStart::Parts
+    } else if !on && left_over {
+        AtStart::Leftover
+    } else {
+        AtStart::Nothing
+    }
 }
 
 /// The state from what was written and what the running Explorer does. Pure: unit tested.
@@ -964,6 +1002,40 @@ mod tests {
         assert_eq!(enable_at(&key.0, &key.0, &path, Parts::default()), Ok(v));
         assert_eq!(disable_at(&key.0, &path), Ok(true));
         assert_eq!(reg::read(&key.0, VALUE), Data::ExpandSz("XS".into()), "same type and text as before");
+    }
+
+    #[test]
+    fn what_the_start_does() {
+        use AtStart::*;
+        // config.ini and the registry disagree: the registry follows, whatever is left behind.
+        assert_eq!(at_start(true, false, false, false), Switch);
+        assert_eq!(at_start(true, false, true, true), Switch);
+        assert_eq!(at_start(false, true, false, true), Switch);
+        // On: only the parts may differ.
+        assert_eq!(at_start(true, true, false, false), Parts);
+        assert_eq!(at_start(true, true, false, true), Nothing);
+        // Off: a part an earlier turn-off couldn't put back is tried again.
+        assert_eq!(at_start(false, false, true, true), Leftover);
+        assert_eq!(at_start(false, false, false, true), Nothing);
+    }
+
+    /// The leftover part was put back by someone else meanwhile: done, and the backup goes.
+    #[test]
+    fn a_leftover_already_as_before_is_done() {
+        let key = TempKey::new("left");
+        let pkey = format!("{}\\Policies", key.0);
+        let path = temp_file("left");
+        let b = Backup {
+            written: LETTERS.into(),
+            values: vec![Entry { key: key.0.clone(), name: VALUE.into(), data: Data::None }],
+            policies: vec![Entry { key: pkey.clone(), name: "DisableControlCenter".into(), data: Data::None }],
+            created: vec![pkey.clone()],
+            hotkeys_back: true,
+        };
+        std::fs::write(&path, render(&b)).unwrap();
+        assert_eq!(disable_at(&key.0, &path), Ok(true));
+        assert!(!key_exists(&pkey), "nothing is created on the way");
+        assert!(!path.exists());
     }
 
     #[test]

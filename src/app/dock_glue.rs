@@ -65,14 +65,14 @@ impl App {
     /// Open the card for item `i`, or bring an open one up to date with its windows.
     fn show_preview(&mut self, i: usize) {
         let it = &self.dock.items[i];
-        let key = it.key.clone();
+        let (key, name) = (it.key.clone(), it.name.clone());
         let wins = it.windows.clone();
         let (cx, _) = self.dock.item_anchor(i);
         // Just above the magnified icon (it grows ~mag-1 of its size while hovered).
         let lift = (self.dock.geo.base * (self.dock.geo.mag - 1.0) * 0.6).max(0.0);
         let (mon, s) = self.dock_space();
         let bottom = self.dock.top_screen() - (lift + 8.0 * s) as i32;
-        if self.preview.show(&self.gfx, &self.pal, &key, &wins, cx, bottom, mon, s) {
+        if self.preview.show(&self.gfx, &self.pal, &key, &name, &wins, cx, bottom, mon, s) {
             self.dock.preview_open = true;
             self.render_dock();
             self.start_anim();
@@ -135,13 +135,15 @@ impl App {
                     self.preview.tracking = true;
                     Self::track_leave(self.preview.fg);
                 }
-                self.preview.on_move(&self.gfx, &self.pal, x, y);
+                let down = unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0;
+                self.preview.on_move(&self.gfx, &self.pal, x, y, down);
             }
             WM_MOUSELEAVE => {
                 self.preview.on_leave(&self.gfx, &self.pal);
                 self.one_shot(TIMER_PREVIEW_HIDE, 260);
             }
-            WM_LBUTTONUP => match self.preview.hit(x, y) {
+            WM_LBUTTONDOWN => self.preview.on_down(&self.gfx, &self.pal, x, y),
+            WM_LBUTTONUP => match self.preview.on_up(&self.gfx, &self.pal, x, y) {
                 Some(preview::Hit::Window(h)) => {
                     self.close_preview();
                     self.bring_forward(h);

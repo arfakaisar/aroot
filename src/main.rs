@@ -39,12 +39,23 @@ fn main() {
         system::properties::cli(&args[2..]);
         return;
     }
+    if args.get(1).is_some_and(|a| a == "--version") {
+        util::console();
+        println!("Aroot {}", system::update::VERSION);
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--pick-note") {
+        // Windows' Open dialog for a Reminders widget's note, in a process of its own.
+        system::pick::cli(&args[2..]);
+        return;
+    }
     // Workflow flags (--event, --status, --focus, --ui-hide, --capture, --which-terminal) talk to the running instance.
     if features::ipc::run_cli(&args) {
         return;
     }
     // Developer tooling: off-screen renders, benches, menu and tray checks.
     if dev_command(&args) {
+        ui::release();
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--admin") {
@@ -226,6 +237,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
+    util::log(&format!("Aroot {} starts", system::update::VERSION));
     // Companion or shell mode, once (after the single-instance check: an instance handing over
     // is gone by now).
     shell::init(&args);
@@ -602,9 +614,14 @@ fn dev_command(args: &[String]) -> bool {
         ui::switcher::probe(&dir);
         return true;
     }
+    if args.iter().any(|a| a == "--update-check") {
+        // The update check once, as the button in About Aroot does it (ADR-031): prints the answer.
+        println!("{:?}", system::update::ask());
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--dialog-render") {
         // Check the Apple-menu dialogs by eye without showing anything: `--dialog-render <dir>`
-        // writes PNGs (alerts, About This PC, Force Quit; light + dark, scale 1.5) and
+        // writes PNGs (alerts, About This PC, About Aroot, Force Quit; light + dark, scale 1.5) and
         // dialog-render.txt. No window, no instance touched, nothing shut down or ended.
         let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
         unsafe {

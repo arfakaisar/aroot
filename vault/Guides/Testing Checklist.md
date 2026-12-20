@@ -34,6 +34,41 @@ URIs over simulated keys.
 - [x] Desktop switch (Win+Ctrl+→/←, full-res captures): each desktop slides with its own bar (logo + status), both
   directions; app menus come back on arrival; idle 0.000 s
 
+## Pass of 2026-12-20 (built, unit-tested and rendered; not yet seen live)
+- [ ] Glass at rest over a live wallpaper: the Dock's rim and the widgets still look smooth (about 20 and 10 frames a
+      second); pointer onto the Dock after 5 s of rest: no hitch, no jump; a window dragged under the Dock for more than
+      3 s stays smooth; wallpaper paused: the glass matches it within about a second.
+- [ ] Browser in full screen (F11): rest on the top edge: the bar comes down, its menus and tray icons work, it leaves
+      with the pointer; tabs at the very top can still be clicked and dragged; a video still plays smoothly.
+- [ ] Start a game, also on the second display: no bar from the top edge.
+- [ ] Alt-drag a status icon and a tray icon: the order is kept after a restart and is the same on every display.
+- [ ] Rest on a status icon: the tip shows after a moment and goes with a click. Battery Saver on: the battery is yellow.
+- [ ] About Aroot: Check for Updates answers; with the network off it says so, and Try Again works.
+- [ ] Explorer and Task Manager show Aroot's icon and version.
+- [ ] Airplane mode on, click Bluetooth in Control Center: the switch goes back with a note; Open Settings… opens the
+      airplane mode page.
+- [ ] System Settings > Displays open, press the brightness keys: the slider follows. The wheel moves the Sound and
+      Display sliders in Control Center; ←/→ and Page Up/Down change the calendar's month.
+- [ ] Mission Control with three desktops: click a tile, also one two steps away: it arrives and a window there has
+      focus, nothing flashes during the slide; + makes a desktop; × closes the current, the first and another one and
+      no window is lost.
+- [ ] Mission Control, the keyboard: hold Ctrl and press ←/→ (only the rim moves), let go (it switches); Esc in the middle
+      of a switch stops it and no key stays held down.
+- [ ] With a listed game running on another display, click a desktop tile: a message, nothing is switched.
+- [ ] Widgets: a second Clock set to Tokyo keeps its city and place after a restart. Edit "Clock"… opens beside the
+      widget and closes with Esc, a click elsewhere or a game; typing works in it, also on the second display.
+- [ ] Weather: nothing loads until a city is chosen; offline it keeps the last data, back online it refreshes.
+- [ ] Reminders: tick a task while the note is open in Obsidian and edit the note there: both sides follow.
+- [ ] Month in extra large can be dragged and fits both displays; dimming on Always and Never does what it says.
+- [ ] A different wallpaper on each desktop: the menu bar's text and the Dock's edge fit after a switch.
+- [ ] Now Playing in Control Center: a click on the artwork brings Spotify, then a browser tab that plays, to the front;
+      with a live stream the skip buttons are dimmed if the player doesn't offer them.
+- [ ] Wi-Fi with more than 8 networks: wheel, Tab and right-click work in the list, also while it refreshes.
+- [ ] Battery, Wi-Fi and Calendar open under their icon on each display and over a fullscreen app.
+- [ ] Dock previews: press, drag off and let go does nothing; the close button closes.
+- [ ] Pointer along the Dock while a video plays elsewhere, and Win+arrow over a live wallpaper: the glass stays smooth.
+- [ ] Use Spotlight, then quit Aroot: no new `aroot.exe` 0xC000000D in the event log.
+
 ## Pass of 2026-12-19 (built, unit-tested and rendered; not yet seen live). Most important first
 - [ ] End task on Aroot in Task Manager: the taskbar comes back with its own auto-hide setting; quitting normally leaves
       no `aroot` process; the guard (`--guard`) stays at 0% CPU.
@@ -367,10 +402,8 @@ missing before (else put back the value in `%APPDATA%\aroot\takeover-backup.json
    `takeover-backup.json` exists; config.ini has `takeover=true`; `aroot --takeover status | Out-String` says pending.
 3. Sign Out (from the alert), sign in. The log has `take over: Aroot answers Win+S, Win+D, Win+A, Win+N, Win+Q,
    Win+T`; `aroot --takeover-probe` says `on` and that the running Aroot holds the letters.
-- [ ] Win+S and Win+Q: Spotlight (again: closes). Windows Search does not open.
-- [ ] Win+D: every window minimized; again: back, the front one in front. Windows' peek does not happen.
-- [ ] Win+A: Aroot's Control Center (Windows' Quick Settings do not open). Win+N: Aroot's Notification Center.
-- [ ] Win+T: focus ring on the Dock; the hidden taskbar does not come up.
+- [x] Win+S and Win+Q: Spotlight; Win+D: Show Desktop; Win+T: the Dock (live 2026-12-13, [[One Aroot]])
+- Dropped: Win+A and Win+N. Explorer keeps Win+A registered even with the policy on (build 26300), so it stays Windows'.
 - [ ] Still Windows': Win+E (File Explorer), Win+R (Run), Win+X (menu), Win+I (Settings), Win+1…9, Win+Tab,
   Win+Ctrl+←/→, Win+←/→ (Snap), Win+Shift+S, Win+V, Win+L, Ctrl+Esc and the lone Win key (Start).
 - [ ] Ctrl+Space, Ctrl+↑, Alt+\` still work (the fallbacks stay).
@@ -639,8 +672,6 @@ missing, a running app left saved, Firefox's `prefs.js` copy put back and a crea
   clear glass with the wallpaper bent at the rounded rim and a bevel light; content legible; Tinted takes the
   wallpaper's hue; dimmed (an app in front) as before.
 - [ ] Still wallpaper, nothing moving: `AROOT_DEBUG=1` liquid stats 0 renders; idle CPU 0.000 s / 10 s.
-- [ ] Wallpaper Engine animating: widgets follow at ≤ 10 fps (liquid stats ≤ 50 renders / 5 s per widget), the
-  capture at its slow rate after 1.5 s; Aroot CPU stays near the dock's figure.
 - [ ] A maximised app over the widgets (dock hidden or on another monitor): liquid stats 0 frames (capture given
   back); restore / move the window away → the widgets render at once (no stale or blank glass).
 - [ ] A video playing in a window over a widget: no widget renders while covered; partly covered: last picture kept.

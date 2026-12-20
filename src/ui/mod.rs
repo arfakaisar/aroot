@@ -3,6 +3,7 @@
 pub mod appearance; // contrast themes, accent colour, Reduce Motion (HIG)
 pub mod apptile; // app icons on uniform squircle tiles (Dock, Spotlight, switcher), icon styles
 pub mod appmenus; // the front app's menus: mirrored Win32 menu bar, app profiles, fallback
+pub mod barorder; // order of the menu bar's status items (Alt + drag) and their glide
 pub mod barfill; // unibody menu bar: takes the colour of maximized / snapped windows
 pub mod backdrop; // Windows.UI.Composition blur behind the glass
 pub mod bar; // top menu bar
@@ -30,8 +31,25 @@ pub mod preview; // live window previews above the dock
 pub mod radii; // corner radii: one source of truth (macOS 27, concentric)
 pub mod settings; // the Aroot Settings window
 pub mod spotlight; // Spotlight: the search window under the menu bar magnifier
+pub mod tip; // tooltips of the menu bar's items
 pub mod textsize; // Windows' text size (Accessibility) for menus, panels, Settings, dialogs, banners
 pub mod traffic; // traffic lights: pure geometry, filter, button scan, pixels (ADR-024)
 pub mod traffic_plate; // traffic light plates: one owned window per window, own threads (ADR-024)
 pub mod switcher; // the app switcher (macOS Command-Tab): running apps in a glass row
 pub mod widgets; // shared controls: switch, slider, segments, buttons, focus ring, spinner, text field
+
+/// Drop what the windows keep on this thread while the process is still whole: called last,
+/// before `main` returns. Left to the thread-local destructors, Direct2D's factory goes only
+/// after Windows has ended every other thread, and its software device then fails on its own
+/// thread-pool timers (the process ended with 0xC000000D and an error report).
+pub fn release() {
+    spotlight::release();
+    switcher::release();
+    notify::release();
+    perf::hide();
+    desk::close();
+    mission::release();
+    gfx::release_chrome();
+    // Last: the factories the others drew with.
+    dialog::release();
+}

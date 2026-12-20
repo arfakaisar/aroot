@@ -33,8 +33,156 @@ pub(super) fn sample(hour: u32, minute: u32) -> Data {
         events: vec![event("Team review", "14 Dec", 2, false), event("Winter break begins", "21 Dec", 9, false)],
         battery: Some((78, Power::Battery)),
         bt: vec![bt("WH-1000XM4", BtKind::Headphones, 90), bt("MX Master 3S", BtKind::Mouse, 15)],
-        media: Some(MediaInfo { title: "Evening Waves".into(), artist: "Aroot Ensemble".into(), app: "Spotify".into(), playing: true, art: Some(art()) }),
+        media: Some(MediaInfo { title: "Evening Waves".into(), artist: "Aroot Ensemble".into(), app: "Spotify".into(), playing: true, art: Some(art()), ..Default::default() }),
+        // This PC in Cupertino (UTC-8).
+        utc: SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: if hour >= 16 { 13 } else { 12 }, wDayOfWeek: 6, wHour: ((hour + 8) % 24) as u16, wMinute: minute as u16, ..Default::default() },
+        under: vec!["School".into(), "Holidays".into()],
+        weather: vec![(HERE, weather::Shown { forecast: Some(Arc::new(forecast(190))), age: 4, failed: false })],
+        us_units: false,
+        h24: false,
+        tasks: vec![(NOTE.into(), list(&["Water the plants", "Call the dentist", "Return the library books"], 2))],
+        ticked: Vec::new(),
     }
+}
+
+/// The sample city's place, and the sample note.
+const HERE: weather::At = (3732, -12203);
+const NOTE: &str = "C:\\Notes\\Reminders.md";
+
+/// A day and a week there from 10:09 on 12 December, `temp` tenths of a degree now.
+fn forecast(temp: i32) -> weather::Forecast {
+    use weather::{Day, Forecast, Hour, Sky};
+    let today = crate::features::today::days_from_civil(2026, 12, 12);
+    let skies = [Sky::Clear, Sky::Partly, Sky::Cloudy, Sky::Rain, Sky::Thunder, Sky::Snow, Sky::Fog];
+    Forecast {
+        temp,
+        sky: Sky::Partly,
+        day: true,
+        offset: -8 * 3600,
+        hours: (0..36).map(|k| Hour { time: today * 86400 + (18 + k) * 3600, temp: temp + [0, 12, 21, 15, -4, -30][(k % 6) as usize], sky: skies[(k % 7) as usize], day: (k + 10) % 24 < 17 && (k + 10) % 24 > 6 }).collect(),
+        days: (0..7).map(|k| Day { date: today + k, low: temp - 90 + 7 * k as i32, high: temp + 15 * ((k as i32 * 2) % 5), sky: skies[k as usize] }).collect(),
+    }
+}
+
+fn list(open: &[&str], done: usize) -> Arc<tasks::List> {
+    let open = open.iter().enumerate().map(|(i, t)| tasks::Task::sample(t, i)).collect();
+    Arc::new(tasks::List { state: tasks::State::Ok, open, done, note: 0 })
+}
+
+/// The options a sample widget has.
+fn sample_opt(kind: DeskKind) -> DeskOpt {
+    match kind {
+        DeskKind::Weather => DeskOpt { city: "Cupertino".into(), at: Some(HERE), ..Default::default() },
+        DeskKind::Reminders => DeskOpt { file: NOTE.into(), ..Default::default() },
+        _ => DeskOpt::default(),
+    }
+}
+
+fn zone(city: &str, zone: &str) -> DeskOpt {
+    DeskOpt { city: city.into(), zone: zone.into(), ..Default::default() }
+}
+
+/// Clocks elsewhere, and every state of Weather and Reminders: options, data.
+fn states_of(kind: DeskKind) -> Vec<(DeskOpt, Data)> {
+    let d = || sample(10, 9);
+    let here = sample_opt(kind);
+    match kind {
+        DeskKind::Clock => vec![
+            (here, d()),
+            (zone("Cupertino", "Pacific Standard Time"), d()),
+            (zone("Tokyo", "Tokyo Standard Time"), d()),
+            (zone("New Delhi", "India Standard Time"), d()),
+            (zone("Petropavlovsk-Kamchatsky", "Russia Time Zone 11"), d()),
+            // At 0:30 here it is yesterday in Honolulu.
+            (zone("Honolulu", "Hawaiian Standard Time"), sample(0, 30)),
+            // A zone this Windows doesn't know: this PC's time.
+            (zone("Nowhere", "No Such Time"), d()),
+        ],
+        DeskKind::Weather => {
+            let shown = |forecast: Option<weather::Forecast>, age, failed| Data { weather: vec![(HERE, weather::Shown { forecast: forecast.map(Arc::new), age, failed })], ..d() };
+            let long = DeskOpt { city: "San Fernando del Valle de Catamarca".into(), ..here.clone() };
+            let f = DeskOpt { unit: TempUnit::Fahrenheit, ..here.clone() };
+            vec![
+                (DeskOpt::default(), d()),
+                (here.clone(), shown(None, 0, false)),
+                (here.clone(), shown(None, 0, true)),
+                (here.clone(), shown(Some(forecast(190)), 185, true)),
+                (long, shown(Some(forecast(-123)), 4, false)),
+                (f, Data { h24: true, ..shown(Some(forecast(384)), 4, false) }),
+            ]
+        }
+        _ => {
+            let with = |l: Arc<tasks::List>| Data { tasks: vec![(NOTE.into(), l)], ..d() };
+            let state = |state| Arc::new(tasks::List { state, ..Default::default() });
+            let many: Vec<String> = (1..=14).map(|k| if k == 2 { "A task with a long description that does not fit on one line of any widget".into() } else { format!("Task number {k}") }).collect();
+            let many: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+            let mut ticked = with(list(&many, 0));
+            ticked.ticked = vec![(NOTE.into(), ticked.tasks[0].1.open[0].clone())];
+            let long = DeskOpt { file: "C:\\Notes\\A note with a rather long name.md".into(), ..Default::default() };
+            let long_data = Data { tasks: vec![(long.file.clone(), list(&["Water the plants"], 0))], ..d() };
+            vec![
+                (DeskOpt::default(), d()),
+                (here.clone(), with(state(tasks::State::Loading))),
+                (here.clone(), with(state(tasks::State::Missing))),
+                (here.clone(), with(state(tasks::State::Unreadable))),
+                (here.clone(), with(list(&[], 0))),
+                (here.clone(), with(list(&[], 5))),
+                (here, ticked),
+                (long, long_data),
+            ]
+        }
+    }
+}
+
+/// A state of the options' window: kind, options, typed text, found cities, status, Tabs.
+type Pose = (DeskKind, DeskOpt, &'static str, Option<Vec<weather::Place>>, &'static str, usize);
+
+/// The options' window in its states.
+fn editors(g: &Gfx, pal: &Palette, s: f32, path: &std::path::Path) -> Result<()> {
+    use super::edit::View;
+    use weather::Place;
+    let place = |n: &str, r: &str, at| Place { name: n.into(), region: r.into(), at };
+    let found = vec![
+        place("Cupertino", "California, United States", HERE),
+        place("San Fernando del Valle de Catamarca", "Catamarca, Argentina", (-2847, -6579)),
+        place("Springfield", "Illinois, United States", (3980, -8964)),
+        place("Springfield", "Missouri, United States", (3722, -9330)),
+        place("Springfield", "Oregon, United States", (4405, -12302)),
+    ];
+    let list = DeskOpt { list: "Holidays".into(), ..Default::default() };
+    let w = sample_opt(DeskKind::Weather);
+    let poses: Vec<Pose> = vec![
+        (DeskKind::Clock, zone("Tokyo", "Tokyo Standard Time"), "", None, "", 0),
+        (DeskKind::Clock, DeskOpt::default(), "san", None, "", 0),
+        (DeskKind::Month, list, "", None, "", 2),
+        (DeskKind::Weather, DeskOpt::default(), "", None, "", 0),
+        (DeskKind::Weather, w.clone(), "Springfield", Some(found), "", 1),
+        (DeskKind::Weather, w, "Cupertino", None, "Can’t reach Open-Meteo", 2),
+    ];
+    let mut views = Vec::new();
+    for (kind, opt, q, f, status, tab) in poses {
+        let mut v = View::new(g.handle(), pal, s, kind, &opt)?;
+        if !q.is_empty() || tab > 0 {
+            v.pose(q, f, status, tab);
+        }
+        views.push(v);
+    }
+    let pad = 44.0 * s;
+    let (cw, ch) = views.iter().fold((0.0f32, 0.0f32), |a, v| (a.0.max(v.size().0), a.1.max(v.size().1)));
+    let (w, h) = ((3.0 * (cw + pad) + pad) as i32, (2.0 * (ch + pad) + pad) as i32);
+    let surf = Surface::new(g, w, h)?;
+    let rt: ID2D1RenderTarget = (*surf.rt).clone();
+    unsafe {
+        rt.BeginDraw();
+        fill_paper(&rt, &paper_for(pal), w, h);
+        for (i, v) in views.iter().enumerate() {
+            rt.SetTransform(&Matrix3x2::translation(pad + (i % 3) as f32 * (cw + pad), pad + (i / 3) as f32 * (ch + pad)));
+            v.draw(&rt);
+        }
+        rt.SetTransform(&Matrix3x2::identity());
+        rt.EndDraw(None, None)?;
+    }
+    surf.save_png(path)
 }
 
 /// More dates than the large Calendar lists.
@@ -52,6 +200,7 @@ type Sample = (DeskKind, Data);
 struct Tile {
     kind: DeskKind,
     size: DeskSize,
+    opt: DeskOpt,
     data: Data,
     style: WidgetStyle,
     tone: f32,
@@ -128,7 +277,7 @@ unsafe fn tile(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palette, da
     rt.PopLayer();
     // The simulated face is drawn with the chrome: the plate over it (live, under the rim).
     draw::plate(g, rt, &lk, s, body);
-    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, None, &lk, body);
+    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.opt, &t.data, None, &lk, body);
 }
 
 /// The widgets `items` on monitor 0 of `mons` as the live ones are laid out (`layout`), drawn
@@ -143,7 +292,7 @@ pub fn draw_layout(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, items: &[Desk
         if m != 0 {
             continue;
         }
-        let t = Tile { kind: w.kind, size: w.size, data: sample(10, 9), style: WidgetStyle::Default, tone: 0.0 };
+        let t = Tile { kind: w.kind, size: w.size, opt: sample_opt(w.kind), data: sample(10, 9), style: WidgetStyle::Default, tone: 0.0 };
         let body = rf((r.left - origin.0) as f32, (r.top - origin.1) as f32, (r.right - origin.0) as f32, (r.bottom - origin.1) as f32);
         unsafe { tile(g, rt, &fonts, pal, &dark, s, &t, [wall.r, wall.g, wall.b], body, false) };
     }
@@ -206,7 +355,7 @@ fn drag_sheet(g: &Gfx, pal: &Palette, s: f32, paper: &Paper, style: WidgetStyle,
         let (x, y) = ((w - pad - sz - c * (sz + gap)) as f32, (pad + r * (sz + gap)) as f32);
         rf(x, y, x + sz as f32, y + sz as f32)
     };
-    let t = |kind| Tile { kind, size: DeskSize::Small, data: sample(10, 9), style, tone: 0.0 };
+    let t = |kind| Tile { kind, size: DeskSize::Small, opt: sample_opt(kind), data: sample(10, 9), style, tone: 0.0 };
     unsafe {
         rt.BeginDraw();
         fill_paper(&rt, paper, w, h);
@@ -245,7 +394,8 @@ fn legibility(pal: &Palette, paper: &Paper) -> String {
 /// and dimmed (an app in front), plus a sheet of other states (another time, no dates, a long
 /// and a short month, the battery charging / low / full on the adapter / missing) and one at
 /// scale 1; every widget style full colour and dimmed on four stand-in wallpapers (light, dark,
-/// amber, white); a widget being dragged with the outline. Writes desk-render.txt (with the
+/// amber, white); a widget being dragged with the outline; the extra large ones; clocks elsewhere,
+/// Weather and Reminders in every state; the options' window. Writes desk-render.txt (with the
 /// primary text's contrast per style and wallpaper).
 pub fn render_png(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
@@ -274,12 +424,12 @@ pub fn render_png(dir: &std::path::Path) {
         with_batt(None),
         (DeskKind::Batteries, Data { battery: None, bt: Vec::new(), ..sample(10, 9) }),
         (DeskKind::NowPlaying, Data { media: None, ..sample(10, 9) }),
-        (DeskKind::NowPlaying, Data { media: Some(MediaInfo { title: "A very long song title that does not fit".into(), artist: "An orchestra with a long name".into(), app: "Edge".into(), playing: false, art: None }), ..sample(10, 9) }),
+        (DeskKind::NowPlaying, Data { media: Some(MediaInfo { title: "A very long song title that does not fit".into(), artist: "An orchestra with a long name".into(), app: "Edge".into(), playing: false, art: None, ..Default::default() }), ..sample(10, 9) }),
     ];
-    let row = |items: &[Sample], style: WidgetStyle, tone: f32| -> Vec<Option<Tile>> { items.iter().map(|(kind, data)| Some(Tile { kind: *kind, size: DeskSize::Small, data: data.clone(), style, tone })).collect() };
+    let row = |items: &[Sample], style: WidgetStyle, tone: f32| -> Vec<Option<Tile>> { items.iter().map(|(kind, data)| Some(Tile { kind: *kind, size: DeskSize::Small, opt: sample_opt(*kind), data: data.clone(), style, tone })).collect() };
     // Medium: Calendar (with dates, with none), Batteries (on battery, charging, none).
     let medium = |style: WidgetStyle, tone: f32| -> Vec<Option<Tile>> {
-        let m = |kind, data| Some(Tile { kind, size: DeskSize::Medium, data, style, tone });
+        let m = |kind, data| Some(Tile { kind, size: DeskSize::Medium, opt: sample_opt(kind), data, style, tone });
         let three = vec![event("Team review", "14 Dec", 2, false), event("Winter break begins", "21 Dec", 9, false), event("Semester two", "Jan 2027", 20, true)];
         vec![
             m(DeskKind::Calendar, Data { events: three, ..sample(10, 9) }),
@@ -289,14 +439,16 @@ pub fn render_png(dir: &std::path::Path) {
             m(DeskKind::Batteries, Data { battery: None, bt: Vec::new(), ..sample(10, 9) }),
             m(DeskKind::NowPlaying, sample(10, 9)),
             m(DeskKind::NowPlaying, Data { media: None, ..sample(10, 9) }),
+            m(DeskKind::Weather, sample(10, 9)),
+            m(DeskKind::Reminders, sample(10, 9)),
         ]
     };
     // Large: Calendar, Month, Batteries; then their other states (more dates than fit, a six-week
     // month with the dots, one battery alone and charging).
     let large = |style: WidgetStyle, tone: f32, states: bool| -> Vec<Option<Tile>> {
-        let l = |kind, data| Some(Tile { kind, size: DeskSize::Large, data, style, tone });
+        let l = |kind, data| Some(Tile { kind, size: DeskSize::Large, opt: sample_opt(kind), data, style, tone });
         if !states {
-            return [DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries].map(|k| l(k, sample(10, 9))).into();
+            return [DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries, DeskKind::Weather, DeskKind::Reminders].map(|k| l(k, sample(10, 9))).into();
         }
         let august = Now { year: 2026, month: 8, day: 31, weekday: 1, hour: 10, minute: 9 };
         let mut dots = many_dates();
@@ -353,6 +505,35 @@ pub fn render_png(dir: &std::path::Path) {
         rows.extend([large(WidgetStyle::Default, 1.0, false), large(WidgetStyle::Default, 0.0, true)]);
         let path = dir.join(format!("desk-large-{theme}.png"));
         put(path.display().to_string(), sheet(&g, &pal, 1.5, &paper, &rows, &path));
+        // Extra large: full colour, dimmed, Clear, Tinted; more dates than fit; one heading's only.
+        let xl = |kind, opt: DeskOpt, data, style, tone| vec![Some(Tile { kind, size: DeskSize::XLarge, opt, data, style, tone })];
+        let pair = |style, tone| [DeskKind::Calendar, DeskKind::Month].map(|k| xl(k, DeskOpt::default(), sample(10, 9), style, tone)).concat();
+        let dates = many_dates();
+        let under: Vec<String> = dates.iter().enumerate().map(|(i, _)| if i % 2 == 0 { "School" } else { "Holidays" }.to_string()).collect();
+        let full = Data { events: dates, under, ..sample(10, 9) };
+        let one = DeskOpt { list: "Holidays".into(), ..Default::default() };
+        let (st, none) = (WidgetStyle::Default, DeskOpt::default());
+        let rows = vec![
+            pair(st, 0.0),
+            pair(st, 1.0),
+            pair(WidgetStyle::Clear, 0.0),
+            pair(WidgetStyle::Tinted, 0.0),
+            [xl(DeskKind::Calendar, none.clone(), full.clone(), st, 0.0), xl(DeskKind::Month, one.clone(), full.clone(), st, 0.0)].concat(),
+            [xl(DeskKind::Calendar, one, full, st, 0.0), xl(DeskKind::Month, none, Data { events: Vec::new(), under: Vec::new(), ..sample(10, 9) }, st, 0.0)].concat(),
+        ];
+        let path = dir.join(format!("desk-xlarge-{theme}.png"));
+        put(path.display().to_string(), sheet(&g, &pal, 1.5, &paper, &rows, &path));
+        // Clocks elsewhere; Weather and Reminders in every state and size, dimmed, Clear, Tinted.
+        for kind in [DeskKind::Clock, DeskKind::Weather, DeskKind::Reminders] {
+            let states = states_of(kind);
+            let line = |size, style, tone| -> Vec<Option<Tile>> { states.iter().map(|(opt, data)| Some(Tile { kind, size, opt: opt.clone(), data: data.clone(), style, tone })).collect() };
+            let mut rows: Vec<_> = kind.sizes().iter().map(|z| line(*z, st, 0.0)).collect();
+            rows.extend([line(DeskSize::Small, st, 1.0), line(DeskSize::Small, WidgetStyle::Clear, 0.0), line(DeskSize::Small, WidgetStyle::Tinted, 0.0)]);
+            let path = dir.join(format!("desk-{}-{theme}.png", kind.key()));
+            put(path.display().to_string(), sheet(&g, &pal, 1.5, &paper, &rows, &path));
+        }
+        let path = dir.join(format!("desk-edit-{theme}.png"));
+        put(path.display().to_string(), editors(&g, &pal, 1.5, &path));
         // Clear and Tinted close up, over the amber and the white wallpaper.
         for paper in [AMBER, WHITE] {
             let rows = vec![row(&all, WidgetStyle::Clear, 0.0), row(&all, WidgetStyle::Tinted, 0.0)];
@@ -510,7 +691,7 @@ unsafe fn live_tile(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palett
     if !under {
         draw::plate(g, rt, &lk, s, body);
     }
-    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, None, &lk, body);
+    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.opt, &t.data, None, &lk, body);
 }
 
 /// One sheet over `bg`: a row of small widgets, one of medium and one of large ones, from the
@@ -523,7 +704,7 @@ fn liquid_sheet(g: &Gfx, pal: &Palette, s: f32, bg: &Pic, style: WidgetStyle, to
     let (w, h) = (bg.w as i32, bg.h as i32);
     let fonts = Fonts::new(g, s)?;
     let dark = dark_of(pal);
-    let mk = |kind, size| Tile { kind, size, data: sample(10, 9), style, tone };
+    let mk = |kind, size| Tile { kind, size, opt: sample_opt(kind), data: sample(10, 9), style, tone };
     let mut tiles: Vec<(Tile, RECT)> = Vec::new();
     let small = [DeskKind::Batteries, DeskKind::Month, DeskKind::Calendar, DeskKind::Clock, DeskKind::NowPlaying];
     for (c, k) in small.iter().enumerate() {

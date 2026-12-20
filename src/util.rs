@@ -89,6 +89,18 @@ pub fn log_crash(msg: std::fmt::Arguments) {
     }
 }
 
+/// For a command that prints: Aroot is a windowed program, so a terminal that starts it gives it
+/// no console. Takes the terminal's, unless the output already goes somewhere (a pipe, a file).
+pub fn console() {
+    use windows::Win32::System::Console::*;
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null()) {
+            return;
+        }
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

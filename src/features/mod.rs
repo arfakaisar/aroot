@@ -19,6 +19,7 @@ pub mod ext;
 pub mod ipc;
 pub mod projects;
 pub mod settings;
+pub mod tasks;
 pub mod today;
 pub mod winfind;
 
@@ -64,6 +65,8 @@ pub struct Extra {
     pub text: String,
     /// A small coloured dot before the text (r, g, b).
     pub dot: Option<(f32, f32, f32)>,
+    /// The whole text, when `text` is cut (the item's tooltip).
+    pub full: Option<String>,
 }
 
 /// An upcoming date for the calendar panel.
@@ -109,6 +112,19 @@ pub struct Workflow {
     project_cache: projects::Cache,
 }
 
+/// Longest text of the status item in the bar (characters, HIG: keep extras short); its menu
+/// lists every text in full.
+const STATUS_CHARS: usize = 24;
+
+/// `text` as the bar shows it, and the whole of it when that is cut.
+fn bar_text(text: String) -> (String, Option<String>) {
+    if text.chars().count() <= STATUS_CHARS {
+        return (text, None);
+    }
+    let cut: String = text.chars().take(STATUS_CHARS - 1).collect();
+    (format!("{}…", cut.trim_end_matches([' ', '·'])), Some(text))
+}
+
 /// Most status items shown at once (any process can add one): the oldest goes first.
 const STATUS_MAX: usize = 16;
 
@@ -141,6 +157,17 @@ impl StatusItems {
         let mut v: Vec<_> = self.items.iter().map(|(id, (t, _, _))| (id, t)).collect();
         v.sort_by(|a, b| a.0.cmp(b.0));
         v
+    }
+}
+
+/// "Quick Capture…" in the Workflow menu. A shortcut that another app has (or that isn't one)
+/// isn't offered: the row says so (HIG 37).
+pub(crate) fn capture_item(shortcut: &str, unavailable: bool) -> MenuItem {
+    let it = MenuItem::new("Quick Capture…", CMD_CAPTURE);
+    if unavailable {
+        it.detail("Shortcut unavailable")
+    } else {
+        it.key(shortcut)
     }
 }
 
@@ -250,10 +277,11 @@ impl Workflow {
         let items = self.status.sorted();
         if !items.is_empty() {
             let text = items.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("  ·  ");
-            v.push(Extra { kind: ExtraKind::Status, text, dot: None });
+            let (text, full) = bar_text(text);
+            v.push(Extra { kind: ExtraKind::Status, text, dot: None, full });
         }
         if let Some((text, dot)) = self.ext.bar_item(&self.settings) {
-            v.push(Extra { kind: ExtraKind::Ext, text, dot });
+            v.push(Extra { kind: ExtraKind::Ext, text, dot, full: None });
         }
         v
     }
@@ -265,8 +293,12 @@ impl Workflow {
             ExtraKind::Ext => {
                 let projects = self.projects_menu();
                 let hk = self.settings.capture_hotkey_label();
+                // (Another app may have let go of it since.)
+                if !self.game_mode {
+                    capture::register_hotkey(self.win);
+                }
                 let tail = vec![
-                    MenuItem::new("Quick Capture…", CMD_CAPTURE).key(&hk),
+                    capture_item(&hk, !hk.is_empty() && !capture::hotkey_works()),
                     MenuItem::sep(),
                     MenuItem::new("Workflow Settings…", CMD_SETTINGS),
                 ];
@@ -367,6 +399,17 @@ impl Workflow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_status_is_cut_in_the_bar_and_whole_in_its_tip() {
+        assert_eq!(bar_text("Build ok".into()), ("Build ok".into(), None));
+        let whole = "Build ok  ·  Tests 12/40  ·  Deploy waiting";
+        let (cut, full) = bar_text(whole.into());
+        assert_eq!(cut, "Build ok  ·  Tests 12/4…");
+        assert_eq!(full.as_deref(), Some(whole));
+        // Not in the middle of a separator.
+        assert_eq!(bar_text("Twenty-one characters  ·  x".into()).0, "Twenty-one characters…");
+    }
 
     #[test]
     fn status_items_are_capped_and_never_overflow() {

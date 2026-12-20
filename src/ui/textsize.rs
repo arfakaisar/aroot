@@ -5,7 +5,8 @@
 //! HIG notes measured. `zoom` caps that so the surface still fits its display; at 100 % every
 //! function here returns exactly 1.0, so nothing changes by a pixel.
 //!
-//! Scaled: menus, status panels, System Settings, dialogs, notification banners.
+//! Scaled: menus, status panels, System Settings, dialogs, notification banners, Mission Control's
+//! desktop strip and labels.
 //! Not scaled (fixed heights, as on macOS): the menu bar, the Dock and its labels.
 //!
 //! The factor comes from `UISettings` with its change event (no polling), read on a short-lived

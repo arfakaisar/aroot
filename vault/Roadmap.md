@@ -40,17 +40,24 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
 - ~~Control Center: Bluetooth device list in place, Now Playing artwork, height animation; Wi-Fi/Battery/Calendar
   loading and error states with Retry; own alerts instead of MessageBox (area 4).~~ Built, the last part 2026-12-19.
 - ~~Windows text-size scaling (area 5).~~ Built 2026-12-19. Not wanted: Narrator / UI Automation (Arfa, 2026-12-01).
-- ~~Jump Lists in dock menus~~ (recent documents, built 2026-12-19); ~~multi-monitor menu bar~~ (built 2026-12-19, [[ADR-028 Menu bar on every display]]; the Dock visits other displays since 2026-12-07, see [[Smart Dock]]); virtual desktops; ~~genie fixes (Mica windows, transparency
+- ~~Jump Lists in dock menus~~ (recent documents, built 2026-12-19); ~~multi-monitor menu bar~~ (built 2026-12-19, [[ADR-028 Menu bar on every display]]; the Dock visits other displays since 2026-12-07, see [[Smart Dock]]); ~~virtual desktops~~ (in Mission Control, built 2026-12-20, [[ADR-035 Desktops in Mission Control]]); ~~genie fixes (Mica windows, transparency
   off, two monitors)~~ (fixed 2026-12-05) (area 6). Not wanted: a Downloads stack.
 
+## Built 2026-12-20 (version 1.2.0; waiting for Arfa's look, see [[Testing Checklist]])
+- **Liquid Glass at rest** draws less over a live wallpaper ([[ADR-012 Live refraction via screen capture]]).
+- **Menu bar** over fullscreen apps ([[ADR-032 Menu bar over fullscreen apps]]), own order of the status icons, tips.
+- **Widgets**: Weather ([[ADR-034 Weather over the network]]), Reminders, options, several of a kind, extra large.
+- **Desktops in Mission Control**, About Aroot, Check for Updates ([[ADR-031 Check for updates]]), scrolling lists.
+
 ## Still to verify by hand
-- [ ] Bug-fix pass of 2026-11-30 (see [[Testing Checklist]])
+- [ ] The short list at the top of [[Testing Checklist]]
 - [ ] Real-game session with Valorant/Vanguard; confirm game mode hides everything
-- [ ] Wi-Fi password entry inside the panel (today: secured networks without a profile hand off to Windows)
-- [ ] Live brightness updates from the keyboard keys while the panel is open (WMI event sink)
+- [x] Wi-Fi password entry inside the panel (password, enterprise and Join Other sheets, [[HIG Panels and Controls]])
+- [x] Live brightness updates from the keyboard keys while the panel is open — 2026-12-19
 
 ## Later
-- [ ] Per-app menu bar menus (classic Win32 `GetMenu`, otherwise UI Automation)
+- [x] Per-app menu bar menus: classic Win32 menus are mirrored, other apps get menus made for them (`ui/appmenus/`);
+  UI Automation is not used
 - [x] App badges and progress on Dock icons, off by default until a Vanguard session
   ([[ADR-027 Badges and progress on Dock icons]]) — 2026-12-19
 - [x] Release pipeline: GitHub Actions CI (build, test, clippy) and a tag-driven draft release with checksum — 2026-12-05
@@ -68,7 +75,7 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
 - [x] Full code audit + Apple HIG analysis into the vault — 2026-12-01
 
 ## Ideas
-- Liquid Glass refraction (displacement) on the dock edge: not adopted while it needs GPU sampling ([[HIG Visual System]])
-- Briefly reveal the hidden dock when an app requests attention (now part of area 6)
-- Calendar: Windows notifications inside Aroot's own panel (needs the notification listener permission)
+- ~~Liquid Glass refraction on the dock edge~~ (built, [[ADR-012 Live refraction via screen capture]])
+- ~~Briefly reveal the hidden dock when an app requests attention~~ (built, area 6)
+- ~~Windows notifications inside Aroot's own panel~~ (built, [[Notification Takeover]])
 - "Minimize into app icon" vs. separate minimized-window tiles on the right of the dock

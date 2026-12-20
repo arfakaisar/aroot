@@ -458,6 +458,12 @@ static STATUS: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(
 /// The card id of a `status()` pill (asker requests count up from 1).
 const STATUS_ID: u64 = u64::MAX;
 
+/// Quitting (`ui::release`): everything Spotlight keeps ready goes; its search thread ends
+/// with the engine.
+pub fn release() {
+    drop(ST.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take())));
+}
+
 pub fn is_open() -> bool {
     with(|sp| sp.open).unwrap_or(false)
 }

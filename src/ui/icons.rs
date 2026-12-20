@@ -258,6 +258,18 @@ fn imagelist_icon(parsing: &str, shil: u32) -> Option<Pixels> {
     }
 }
 
+/// Aroot's own icon at `size` px, from the exe's resources (build.rs links assets/aroot.ico as 1).
+pub fn own(size: i32) -> Option<Pixels> {
+    const ICON_ID: usize = 1;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR};
+    unsafe {
+        let exe = GetModuleHandleW(None).ok()?;
+        let h = LoadImageW(Some(exe.into()), PCWSTR(ICON_ID as *const u16), IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR).ok()?;
+        resample(&icon_pixels(HICON(h.0))?, size.max(1) as u32)
+    }
+}
+
 /// The colour image of `hicon` (destroys it).
 unsafe fn icon_pixels(hicon: HICON) -> Option<Pixels> {
     if hicon.is_invalid() {

@@ -208,6 +208,7 @@ impl Panel {
         let fx = |id: u32| if live { self.fx(id).copied() } else { None };
         let hov = |id: u32| fx(id).map(|f| f.hover.max(f.press).clamp(0.0, 1.0)).unwrap_or(if hot(id) { 1.0 } else { 0.0 });
         let press = |id: u32| fx(id).map(|f| f.press.clamp(-0.3, 1.0)).unwrap_or(0.0);
+        let held = |id: u32| fx(id).map(|f| f.press.clamp(0.0, 1.0)).unwrap_or(if live && id != 0 && self.pressed == Some(id) { 1.0 } else { 0.0 });
         let mut tf = Matrix3x2::default();
         rt.GetTransform(&mut tf);
         // Press feedback: the control shrinks a little around its centre and springs back.
@@ -216,8 +217,21 @@ impl Panel {
                 rt.SetTransform(&wg::scaled_at(&tf, 1.0 - k, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0));
             }
         };
+        let mut list = None;
         for e in els {
             match e {
+                El::List(a) => {
+                    list = Some(a);
+                    rt.PushAxisAlignedClip(&a.view, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                El::ListEnd => {
+                    if let Some(a) = list.take() {
+                        if live {
+                            self.draw_list_bar(rt, brush, pal, a);
+                        }
+                        rt.PopAxisAlignedClip();
+                    }
+                }
                 El::Card(r) => platter(g, rt, brush, *r, crate::ui::radii::CARD * s, s, pal),
                 El::Art(r) => {
                     let rad = 8.0 * s;
@@ -235,7 +249,8 @@ impl Panel {
                 El::Row { r, id } => {
                     let a = hov(*id);
                     if a > 0.003 {
-                        brush.SetColor(&with_a(pal.hover, pal.hover.a * a));
+                        // Held: about twice the hover.
+                        brush.SetColor(&with_a(pal.hover, pal.hover.a * (a + held(*id))));
                         // Notification Center rows are whole cards (their corners).
                         let rad = if self.kind == Some(PanelKind::Notifications) {
                             crate::ui::radii::CARD
@@ -298,7 +313,8 @@ impl Panel {
                             bar::draw_wifi(rt, brush, g, c.X, c.Y - d * 0.06, s * d / (34.0 * s), *bars, fc);
                         }
                         None if matches!(*ch, G_PREV | G_PLAY | G_PAUSE | G_NEXT) => {
-                            brush.SetColor(&fc);
+                            // (Dimmed: the player doesn't take it now.)
+                            brush.SetColor(if *pending { &pal.text3 } else { &fc });
                             transport(rt, brush, g, *ch, c, d * 0.36);
                         }
                         None => glyph(*ch, r, d * 0.46, fc),
@@ -386,9 +402,9 @@ impl Panel {
                     let w = r.right - r.left;
                     rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, w / 2.0), brush);
                 }
-                El::Battery { r, pct, power } => {
+                El::Battery { r, pct, power, saver } => {
                     let cy = (r.top + r.bottom) / 2.0;
-                    bar::draw_battery(rt, brush, r.left, cy, s, *pct, *power, pal.text, true, pal.green, pal.red);
+                    bar::draw_battery(rt, brush, r.left, cy, s, *pct, *power, pal.text, true, bar::charge_colour(*pct, *power, *saver, pal.text, pal));
                 }
                 El::Spinner { r, t0 } => {
                     let (cx, cy) = wg::center(r);
@@ -440,8 +456,15 @@ impl Panel {
             return;
         }
         // (The Wi‑Fi sheet draws its own rings, following each control's corners.)
-        if let Some((r, _)) = self.kbd_focus.filter(|f| !wifi::owns(*f)).and_then(|f| els.iter().filter_map(|e| e.rect_id()).find(|(_, id)| *id == f)) {
+        if let Some((r, view)) = self.kbd_focus.filter(|f| !wifi::owns(*f)).and_then(|f| scroll::find(els, f)) {
+            // (Around a row of a list: cut where the list is, but for the ring's own width.)
+            if let Some(v) = view {
+                rt.PushAxisAlignedClip(&rf(v.left, v.top - 3.0 * s, v.right, v.bottom + 3.0 * s), D2D1_ANTIALIAS_MODE_ALIASED);
+            }
             wg::focus_ring(rt, brush, &r, ((r.bottom - r.top) / 2.0).min(12.0 * s), pal, s);
+            if view.is_some() {
+                rt.PopAxisAlignedClip();
+            }
         }
     }
 }

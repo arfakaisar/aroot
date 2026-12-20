@@ -688,9 +688,9 @@ impl GlassHost {
     }
 
     /// Liquid Glass for glass that lies on the desktop under every other window (desktop
-    /// widgets): the screen capture shows a window lying over it in its place, so it renders
-    /// only while nothing covers it, at most 10 times a second for changes behind it, and its
-    /// renders don't keep the capture at full rate (`liquid::set_under`, ADR-012).
+    /// widgets): the screen capture shows a window lying over it in its place, so only changes in
+    /// the part no window hides count, and motion that goes on behind it (a live wallpaper) is
+    /// followed about 10 times a second (`liquid::set_under`, ADR-012).
     pub fn new_under(bd: Option<&Backdrop>, hwnd: HWND, dark: bool) -> GlassHost {
         let mut g = Self::make(bd, hwnd, dark, false);
         g.under = true;

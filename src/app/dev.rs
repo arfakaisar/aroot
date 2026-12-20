@@ -91,6 +91,12 @@ pub fn render_menus(out: &str, exe: &str, dark: bool) {
     let mut field = MenuItem::search_field(pool, Vec::new());
     field.label = "new".into();
     shots.push(("99-help-search".into(), vec![field]));
+    // Rows that only show when something is wrong.
+    let mut notice = menus::config_notice();
+    notice.push(MenuItem::new("About Aroot", CMD_ABOUT_AROOT));
+    notice.push(MenuItem::sep());
+    notice.extend([false, true].map(|t| crate::features::capture_item("Ctrl+Alt+N", t)));
+    shots.push(("98-notices".into(), notice));
     for (name, items) in shots {
         let sub_row = items.iter().position(|i| i.has_sub());
         menu.snapshot(&gfx, &pal, items, (40, 40), false, false, mon, s, sub_row, false, &dir.join(&name));

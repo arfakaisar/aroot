@@ -196,6 +196,11 @@ pub fn shell_mode() -> bool {
     SHELL_MODE.load(Ordering::Relaxed)
 }
 
+/// Quitting (`ui::release`): the banners and what they draw with.
+pub fn release() {
+    drop(STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take())));
+}
+
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|c| match c.try_borrow_mut() {
         Ok(mut s) => {

@@ -1,5 +1,6 @@
 //! Control Center's Bluetooth view: paired devices, Nearby Devices, pairing and the device sheets.
 
+use super::scroll::List;
 use super::*;
 
 pub(super) fn bt_glyph(k: BtKind) -> char {
@@ -57,6 +58,7 @@ impl Panel {
         self.bt_near_rows.clear();
         let sw = self.bt.map(|on| (on, self.bt_pending.is_some(), A_BT));
         let mut y = self.cc_header("Bluetooth", sw);
+        y = self.refused_note(y, CC_W, false);
         match (self.bt, self.bt_loaded) {
             (Some(true), _) => {
                 match self.bt_list_ok {
@@ -71,10 +73,11 @@ impl Panel {
                     Some(true) => {
                         y = self.cc_label(y, "Devices");
                         let devs: Vec<BtDev> = self.bt_devs.iter().take(BT_ROWS).cloned().collect();
+                        let (slot, top, n) = (self.list_begin(List::Devices), y, devs.len());
                         for d in devs {
                             y = self.bt_dev_row(y, &d);
                         }
-                        y += 6.0 * s;
+                        y = self.list_end(slot, CC_W, top, y, n, CC_ROW * s) + 6.0 * s;
                     }
                 }
                 y = self.bt_nearby(y);
@@ -153,6 +156,7 @@ impl Panel {
         let mut rows: Vec<Nearby> = self.bt_near.iter().filter(|n| pair.as_ref().map(|p| p.step == PairStep::Working || p.id != n.id).unwrap_or(true)).take(BT_NEAR_ROWS).cloned().collect();
         if let Some(p) = pair.as_ref().filter(|p| p.step == PairStep::Working && !rows.iter().any(|n| n.id == p.id)) {
             rows.insert(0, Nearby { id: p.id.clone(), name: p.name.clone(), kind: p.kind });
+            rows.truncate(BT_NEAR_ROWS);
         }
         if rows.is_empty() && pair.is_none() {
             if self.bt_scan_failed {
@@ -162,13 +166,14 @@ impl Panel {
                 y = self.cc_note(y, "Put a device in pairing mode to see it here");
             }
         }
+        let (slot, top, count) = (self.list_begin(List::Nearby), y, rows.len());
         for n in rows {
             let id = A_BTNEAR + self.bt_near_rows.len() as u32;
             self.bt_near_rows.push(n.id.clone());
             let working = pair.as_ref().is_some_and(|p| p.id == n.id && p.step == PairStep::Working);
             y = self.cc_row(y, id, bt_glyph(n.kind), false, working, &n.name, working.then_some("Pairing…"), None);
         }
-        y + 4.0 * s
+        self.list_end(slot, CC_W, top, y, count, CC_ROW * s) + 4.0 * s
     }
 
     /// The pairing sheet: compare a code, show a code to type, enter a PIN, or the failure.

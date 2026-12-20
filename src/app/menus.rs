@@ -56,6 +56,16 @@ pub(super) fn window_menu(win: bool, keys: bool, bring: bool, extras: Vec<MenuIt
     v
 }
 
+/// The logo menu while the settings file can't be read: what runs are the defaults, and where the
+/// file is (Aroot leaves it alone, `Config::save`).
+pub(super) fn config_notice() -> Vec<MenuItem> {
+    vec![
+        MenuItem::new("config.ini couldn’t be read; using defaults", 0).enabled(false),
+        MenuItem::new("Show in File Explorer", CMD_SHOW_CONFIG),
+        MenuItem::sep(),
+    ]
+}
+
 impl App {
     pub(super) fn update_app_name(&mut self) -> bool {
         let fg = unsafe { GetForegroundWindow() };
@@ -368,7 +378,14 @@ impl App {
                 let usable = ctx.keys && unsafe { IsWindowEnabled(h).as_bool() };
                 appmenus::mirror_set(crate::system::winmenu::read(h, init), usable)
             }
-            MenuSrc::Profile(p) => appmenus::profile_set(p, &ctx),
+            MenuSrc::Profile(p) => {
+                let mut set = appmenus::profile_set(p, &ctx);
+                // (The bar can be down over it: ADR-032.)
+                if crate::system::fullscreen::window_fills(self.last_fg, &self.mon) {
+                    appmenus::in_full_screen(&mut set);
+                }
+                set
+            }
             _ => appmenus::fallback_set(&ctx),
         };
         // Keep the bar in step: a mirrored app can change its menu bar while in front.
@@ -454,10 +471,16 @@ impl App {
                     MenuItem::new("Lock Screen", CMD_LOCK).key("Win+L"),
                     MenuItem::new(logout, CMD_LOGOFF),
                     MenuItem::sep(),
+                ];
+                if self.cfg.is_unreadable() {
+                    items.extend(config_notice());
+                }
+                items.extend([
                     MenuItem::submenu("Dock", self.dock_settings_flat()),
+                    MenuItem::new("About Aroot", CMD_ABOUT_AROOT),
                     MenuItem::new("Aroot Settings…", CMD_EDIT_CONFIG).alt(MenuItem::new("Reload Aroot", CMD_RELOAD)),
                     MenuItem::new("Open Aroot at Login", CMD_AUTOSTART).checked(shell::autostart_enabled()),
-                ];
+                ]);
                 // Quit Aroot (shell mode: also Restart with Explorer…, ADR-022).
                 items.extend(self.shell_logo_items());
                 items
@@ -832,6 +855,7 @@ impl App {
                 | CMD_SHOW_IN_EXPLORER
                 | CMD_APP_ABOUT
                 | CMD_ABOUT
+                | CMD_ABOUT_AROOT
                 | CMD_SETTINGS
                 | CMD_STORE
                 | CMD_TASKMGR
@@ -848,6 +872,7 @@ impl App {
                 | CMD_EMPTY_TRASH
                 | CMD_SHOW_APP_WINDOWS
                 | CMD_MISSION
+                | super::desk_glue::CMD_DESK_OPTIONS
                 | CMD_WIN_BASE
                 | appmenus::CMD_APP_OPEN
         );

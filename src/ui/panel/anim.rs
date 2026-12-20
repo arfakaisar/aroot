@@ -33,7 +33,8 @@ impl Panel {
             }
         }
         let fx_moving = self.fx_step(dt);
-        running |= self.bloom.is_some() || fx_moving;
+        let bar_fades = self.list_bar_step();
+        running |= self.bloom.is_some() || fx_moving || bar_fades;
         // (Spinners step on their own one-shot timer: `spin_tick`.)
         if self.fade.is_some() {
             let (a, r) = self.fade_now();
@@ -57,8 +58,8 @@ impl Panel {
             // Every frame moves the glass; the last one also shrinks the window to its final size.
             self.place();
             self.render(g, pal);
-        } else if self.wifi_animating() || fx_moving {
-            // The wrong-password shake, control micro-animations (bounded).
+        } else if self.wifi_animating() || fx_moving || bar_fades {
+            // The wrong-password shake, control micro-animations, a list's scroll bar (bounded).
             running |= self.wifi_animating();
             self.render(g, pal);
         } else if let Some(a) = fade_a {
@@ -159,8 +160,8 @@ impl Panel {
         let b = self.bloom?;
         let k = 0.86 + 0.14 * b.x;
         let m = self.margin;
-        // From the status item: about where its icon sits (the panel's right edge follows it).
-        let ox = (self.anchor_right as f32 - self.sx as f32 - 14.0 * self.s).clamp(m, m + self.w);
+        // From the middle of its menu bar item.
+        let ox = ((self.anchor.0 + self.anchor.1) as f32 / 2.0 - self.sx as f32).clamp(m, m + self.w);
         Some((k, ox, m))
     }
 
@@ -185,7 +186,7 @@ impl Panel {
             next = Some(next.map_or(ms, |n| n.min(ms)));
         };
         let mut wifi = -1;
-        if !self.offscreen && (self.connecting.is_some() || self.wifi_waiting()) && self.wifi_shown() && self.els.iter().any(|e| matches!(e, El::Wifi(wifi::WEl::Spinner { .. }))) {
+        if !self.offscreen && (self.connecting.is_some() || self.wifi_waiting() || self.wifi.scanning) && self.wifi_shown() && self.els.iter().any(|e| matches!(e, El::Wifi(wifi::WEl::Spinner { .. }))) {
             if let Some(t) = self.wfx.spin {
                 let e = t.elapsed().as_secs_f32();
                 if e < 10.0 {
@@ -246,6 +247,7 @@ impl Panel {
             let _ = KillTimer(Some(self.fg), SPIN_TIMER);
             let _ = KillTimer(Some(self.fg), DRAG_TIMER);
             let _ = KillTimer(Some(self.fg), FORGET_TIMER);
+            let _ = KillTimer(Some(self.fg), SCROLL_TIMER);
         }
     }
 
@@ -275,10 +277,7 @@ impl Panel {
     /// the whole animation (its extra rows are transparent, so clicks go through them).
     pub(super) fn place(&mut self) {
         let s = self.s;
-        let x = (self.anchor_right as f32 - self.w + 6.0 * s)
-            .min(self.mon.right as f32 - self.w - 8.0 * s)
-            .max(self.mon.left as f32 + 8.0 * s)
-            .round() as i32;
+        let x = panel_x(self.kind, self.anchor, self.w, (self.mon.left, self.mon.right), s).round() as i32;
         let x = x + self.slide_dx();
         let y = self.top;
         self.sx = x - self.margin as i32;
@@ -301,5 +300,42 @@ impl Panel {
                 let _ = SetWindowPos(self.fg, Some(HWND_TOPMOST), self.sx, self.sy, sw, sh, SWP_NOACTIVATE);
             });
         }
+    }
+}
+
+/// Left edge of a panel `w` wide under the menu bar item at `item` (left, right), on a display
+/// from `mon`.0 to `mon`.1. Battery, Wi‑Fi and the calendar start where their item starts; the
+/// Control Center and the Notification Center end at theirs, in the bar's corner (macOS). All of
+/// them shift to stay on the display.
+fn panel_x(kind: Option<PanelKind>, item: (i32, i32), w: f32, mon: (i32, i32), s: f32) -> f32 {
+    let x = match kind {
+        Some(PanelKind::Battery | PanelKind::Wifi | PanelKind::Calendar) => item.0 as f32,
+        _ => item.1 as f32 - w + 6.0 * s,
+    };
+    x.min(mon.1 as f32 - w - 8.0 * s).max(mon.0 as f32 + 8.0 * s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panels_hang_from_their_item() {
+        let x = |k, item, mon| panel_x(Some(k), item, 300.0, mon, 1.0);
+        let (home, left) = ((0, 1920), (-1920, 0));
+        for k in [PanelKind::Battery, PanelKind::Wifi, PanelKind::Calendar] {
+            assert_eq!(x(k, (1000, 1030), home), 1000.0, "left edges line up");
+            assert_eq!(x(k, (1700, 1730), home), 1612.0, "shifted to stay on the display");
+            assert_eq!(x(k, (-900, -870), left), -900.0);
+            assert_eq!(x(k, (-100, -70), left), -308.0);
+        }
+        for k in [PanelKind::Control, PanelKind::Notifications] {
+            assert_eq!(x(k, (1770, 1800), home), 1506.0);
+            assert_eq!(x(k, (1890, 1920), home), 1612.0);
+        }
+        // Wider than what is left of it: the left margin holds.
+        assert_eq!(x(PanelKind::Wifi, (5, 30), home), 8.0);
+        // No item to hang from (no menu bar): the display's corner.
+        assert_eq!(x(PanelKind::Wifi, (1912, 1912), home), 1612.0);
     }
 }

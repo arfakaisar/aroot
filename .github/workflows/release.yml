@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag such as v1.1.0: builds the published exe, checks it, and attaches it with its checksum to a
-# draft release, ready to be written up and published by hand.
+# draft release. Its notes are the version's section of CHANGELOG.md; it is read over and published by hand.
 on:
   push:
     tags: ["v*"]
@@ -36,10 +36,21 @@ jobs:
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$v" -ne "${{ github.ref_name }}") { throw "Cargo.toml version v$v does not match tag ${{ github.ref_name }}" }
 
-      - name: Build and test
+      # Before the build: a version without notes stops here.
+      - name: Release notes from CHANGELOG.md
+        shell: pwsh
         run: |
-          cargo test --release --locked
-          cargo build --release --locked
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $version = "$env:GITHUB_REF_NAME" -replace '^v', ''
+          $notes = ./scripts/release-notes.ps1 $version
+          Set-Content -Path dist\notes.md -Value $notes -Encoding utf8
+
+      # Two steps: in one, only the last command's result would count.
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
 
       - name: Package
         shell: pwsh
@@ -56,9 +67,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view "${{ github.ref_name }}" 2>$null
+          $draft = gh release view "${{ github.ref_name }}" --json isDraft --jq .isDraft 2>$null
           if ($LASTEXITCODE -eq 0) {
+            if ($draft -ne 'true') { throw "${{ github.ref_name }} is already published: its files are not replaced" }
+            gh release edit "${{ github.ref_name }}" --notes-file dist\notes.md
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
             gh release upload "${{ github.ref_name }}" dist\aroot.exe dist\aroot-notify.exe dist\aroot_bgtask.dll dist\SHA256SUMS.txt --clobber
           } else {
-            gh release create "${{ github.ref_name }}" dist\aroot.exe dist\aroot-notify.exe dist\aroot_bgtask.dll dist\SHA256SUMS.txt --draft --title "Aroot ${{ github.ref_name }}" --notes "Release notes to follow."
+            gh release create "${{ github.ref_name }}" dist\aroot.exe dist\aroot-notify.exe dist\aroot_bgtask.dll dist\SHA256SUMS.txt --draft --title "Aroot ${{ github.ref_name }}" --notes-file dist\notes.md
           }

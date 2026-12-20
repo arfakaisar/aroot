@@ -116,6 +116,9 @@ impl Dlg {
     /// Lay out, size the surface and draw. `backdrop` paints a stand-in wallpaper (PNG checks).
     pub(super) fn paint(&mut self, backdrop: bool) {
         let s = self.s;
+        if matches!(self.body, Body::Aroot { .. }) {
+            self.load_own_icon();
+        }
         // Layout pass: the body size follows the content.
         let (w, h) = match &self.body {
             Body::Alert { exit, .. } => {
@@ -124,6 +127,7 @@ impl Dlg {
                 (w, c.h)
             }
             Body::About { info, .. } => (ABOUT_W * s, self.about_height(info.as_ref())),
+            Body::Aroot { .. } => (ABOUT_W * s, self.aroot_height()),
             Body::Force { .. } => (FQ_W * s, self.force_height()),
         };
         self.w = w.round();
@@ -148,6 +152,7 @@ impl Dlg {
                 match &self.body {
                     Body::Alert { .. } => self.draw_alert(&rt, &brush, &mut hits),
                     Body::About { .. } => self.draw_about(&rt, &brush, &mut hits),
+                    Body::Aroot { .. } => self.draw_aroot(&rt, &brush, &mut hits),
                     Body::Force { .. } => self.draw_force(&rt, &brush, &mut hits),
                 }
             }
@@ -390,7 +395,7 @@ impl Dlg {
 
     pub(super) fn destroy(mut self) {
         unsafe {
-            for t in [TIMER_FADE, TIMER_COUNT, TIMER_HUNG] {
+            for t in [TIMER_FADE, TIMER_COUNT, TIMER_HUNG, TIMER_SPIN] {
                 let _ = KillTimer(Some(self.fg), t);
             }
         }

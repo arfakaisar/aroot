@@ -17,6 +17,7 @@ One main process, single UI thread, no async runtime (helper processes: below). 
 | `src/ui/widgets/` | shared controls drawn the same everywhere (HIG consistency): switch, slider, segmented, buttons, focus ring, spinner, text field, fades, outside-click watch, micro-animation springs |
 | `src/system/json.rs` | the one JSON reader (Windows Terminal settings, workflow events) |
 | `src/system/reg.rs`, `backup.rs` | the one registry reader/writer (missing and unreadable are different answers) and the shared part of every registry backup file; `backup_fixtures.rs` keeps the formats on disk readable |
+| `src/system/update.rs` | "Check for Updates": the one network request, only on a click ([[ADR-031 Check for updates]]); its window is `ui/dialog/about_aroot.rs` |
 | `src/system/` | Windows integration — see [[System Controls]] and [[Flyout Repositioning]] |
 
 ## Windows (all class `arootWnd`)
@@ -46,6 +47,13 @@ All are our own exe, started by Aroot ([[ADR-030 Taskbar guard and helper proces
   programs' code) and ends with the sheet or with Aroot.
 
 A crash restores the taskbar first, from statics, then logs, then does what needs the heap.
+
+## Shutdown order
+What a window module keeps per thread (Spotlight, the app switcher, notifications, dialogs and the Direct2D objects they
+share) is let go by `ui::release()` before the process ends: at the end of `app::run` and after a developer command.
+Left to the thread's own teardown, it would go after Windows has ended all other threads; Direct2D's software device then
+releases a thread pool timer that no longer exists, and the process ends with 0xC000000D. A new module that keeps a
+`Gfx` in a thread-local belongs in that function.
 
 ## Builds
 `build.rs` sets two cfgs. `aroot_local`: machine-local extensions are compiled in when present. `aroot_dev`:

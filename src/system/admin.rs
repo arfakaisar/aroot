@@ -93,12 +93,42 @@ pub enum Op {
     Privacy(Device, bool),
     NaturalScroll(bool),
     UpdateInstall,
-    /// "Take over Windows" (ADR-023): one of Explorer's two per-user policies on (=1) or off
-    /// (value deleted). HKCU `Software\Policies` is writable by administrators only.
-    ExplorerPolicy(PolicyValue, bool),
+    /// "Take over Windows" (ADR-023): one of Explorer's two per-user policies on (=1), off
+    /// (value deleted) or zero (=0, for who had it like that). HKCU `Software\Policies` is writable by administrators only.
+    ExplorerPolicy(PolicyValue, PolicyTo),
     /// The account (a user SID, `S-1-5-21-…`) into Performance Log Users: ETW present events
     /// for the game stats panel's FPS (ADR-026).
     PerfUsers(String),
+}
+
+/// What `explorer-policy` writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PolicyTo {
+    One,
+    Zero,
+    Gone,
+}
+
+impl PolicyTo {
+    const ALL: [(PolicyTo, &'static str); 3] = [(PolicyTo::One, "on"), (PolicyTo::Zero, "zero"), (PolicyTo::Gone, "off")];
+
+    fn arg(self) -> &'static str {
+        PolicyTo::ALL.iter().find(|t| t.0 == self).map_or("off", |t| t.1)
+    }
+
+    pub fn data(self) -> crate::system::reg::Data {
+        use crate::system::reg::Data;
+        match self {
+            PolicyTo::One => Data::Dword(1),
+            PolicyTo::Zero => Data::Dword(0),
+            PolicyTo::Gone => Data::None,
+        }
+    }
+
+    /// The one that writes `d`. None = not a value Aroot puts there.
+    pub fn from_data(d: &crate::system::reg::Data) -> Option<PolicyTo> {
+        PolicyTo::ALL.iter().map(|t| t.0).find(|t| t.data() == *d)
+    }
 }
 
 /// The only policy values `explorer-policy` may touch (HKCU `Software\Policies\Microsoft\Windows\Explorer`).
@@ -227,7 +257,8 @@ pub fn parse(args: &[&str]) -> Result<Op, String> {
                 "notification-center" => PolicyValue::NotificationCenter,
                 o => return Err(format!("explorer-policy: unknown policy {o:?}")),
             };
-            Ok(Op::ExplorerPolicy(v, on_off(rest[1])?))
+            let to = PolicyTo::ALL.iter().find(|t| t.1 == rest[1]).ok_or_else(|| format!("explorer-policy: expected on, zero or off, got {:?}", rest[1]))?;
+            Ok(Op::ExplorerPolicy(v, to.0))
         }
         "perf-users" => {
             want(1)?;
@@ -255,7 +286,7 @@ impl Op {
             Op::Privacy(d, a) => vec!["privacy".into(), d.arg().into(), if *a { "allow" } else { "deny" }.into()],
             Op::NaturalScroll(b) => vec!["natural-scroll".into(), oo(*b)],
             Op::UpdateInstall => vec!["update-install".into()],
-            Op::ExplorerPolicy(v, b) => vec!["explorer-policy".into(), v.arg().into(), oo(*b)],
+            Op::ExplorerPolicy(v, to) => vec!["explorer-policy".into(), v.arg().into(), to.arg().into()],
             Op::PerfUsers(sid) => vec!["perf-users".into(), sid.clone()],
         }
     }
@@ -369,10 +400,10 @@ fn run(op: &Op) -> Result<u32, String> {
         }
         Op::UpdateInstall => install_updates(),
         Op::PerfUsers(sid) => crate::system::perf::etw::add_to_group(sid).map(|_| EXIT_OK),
-        Op::ExplorerPolicy(v, on) => {
+        Op::ExplorerPolicy(v, to) => {
             // The caller's own HKCU: this process's, or `HKEY_USERS\<SID>` when UAC ran it as
             // another account (`for_user`).
-            let e = crate::system::look::entry_for_policy(v.value(), *on);
+            let e = crate::system::look::entry_for_policy(v.value(), to.data());
             if crate::system::reg::write_in(hkcu(), &e.key, &e.name, &e.data) {
                 Ok(EXIT_OK)
             } else {
@@ -808,8 +839,14 @@ mod tests {
         assert_eq!(p("set-time-auto off"), Ok(Op::SetTimeAuto(false)));
         assert_eq!(p("tz-auto on"), Ok(Op::TzAuto(true)));
         assert_eq!(p("natural-scroll off"), Ok(Op::NaturalScroll(false)));
-        assert_eq!(p("explorer-policy control-center on"), Ok(Op::ExplorerPolicy(PolicyValue::ControlCenter, true)));
-        assert_eq!(p("explorer-policy notification-center off"), Ok(Op::ExplorerPolicy(PolicyValue::NotificationCenter, false)));
+        assert_eq!(p("explorer-policy control-center on"), Ok(Op::ExplorerPolicy(PolicyValue::ControlCenter, PolicyTo::One)));
+        assert_eq!(p("explorer-policy notification-center off"), Ok(Op::ExplorerPolicy(PolicyValue::NotificationCenter, PolicyTo::Gone)));
+        for (to, _) in PolicyTo::ALL {
+            let op = Op::ExplorerPolicy(PolicyValue::ControlCenter, to);
+            assert_eq!(p(&op.args().join(" ")), Ok(op));
+            assert_eq!(PolicyTo::from_data(&to.data()), Some(to));
+        }
+        assert_eq!(PolicyTo::from_data(&crate::system::reg::Data::Dword(5)), None);
         assert_eq!(p("perf-users S-1-5-21-1-2-3-1001"), Ok(Op::PerfUsers("S-1-5-21-1-2-3-1001".into())));
         assert!(p("perf-users S-1-5-32-544").is_err());
         assert!(p("explorer-policy NoWinKeys on").is_err());

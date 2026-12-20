@@ -1,6 +1,10 @@
 //! The Wi‑Fi network list (the Wi‑Fi panel and the Control Center's Wi‑Fi view).
 
+use super::scroll::List;
 use super::*;
+
+/// Height of a network's row (DIP).
+const NET_H: f32 = 34.0;
 
 impl Panel {
     pub(super) fn build_wifi(&mut self) -> (f32, f32) {
@@ -16,6 +20,7 @@ impl Panel {
             self.els.push(El::Switch { r: rf(wr - 38.0 * s, cy - sh / 2.0, wr, cy + sh / 2.0), on: self.wifi.radio_on, id: A_WIFI, pending });
         }
         y += 34.0 * s;
+        y = self.refused_note(y, w, true);
         // On a cable: the wired link first (Windows shows it in the same place).
         if let Some((name, speed)) = self.wired.clone() {
             self.text(rf(p, y, wr, y + 16.0 * s), "Ethernet", Font::SmallBold, true, Align::Left);
@@ -72,16 +77,23 @@ impl Panel {
                 // Opened with Alt (Option-click): the connection details.
                 y = self.wifi_details(y, w);
             }
-            let others: Vec<&WifiNet> = nets.iter().filter(|n| !n.connected).take(8).collect();
-            if !others.is_empty() {
+            let others: Vec<&WifiNet> = nets.iter().filter(|n| !n.connected).take(NET_ROWS).collect();
+            let searching = self.wifi.scanning && !self.wifi.denied;
+            if !others.is_empty() || (nets.is_empty() && searching) {
                 y += 4.0 * s;
-                self.text(rf(p, y, wr, y + 16.0 * s), "Other Networks", Font::SmallBold, true, Align::Left);
+                self.text(rf(p, y, wr - 24.0 * s, y + 16.0 * s), "Other Networks", Font::SmallBold, true, Align::Left);
+                // (While searching: a spinner, no text, HIG 26.)
+                if searching {
+                    self.els.push(El::Wifi(wifi::WEl::Spinner { r: rf(wr - 16.0 * s, y, wr, y + 16.0 * s) }));
+                }
                 y += 19.0 * s;
+                let (slot, top, n) = (self.list_begin(List::Nets), y, others.len());
                 for n in others {
                     let id = A_NET + self.net_rows.len() as u32;
                     self.net_rows.push(n.ssid.clone());
                     y = self.net_row(y, w, n, false, id);
                 }
+                y = self.list_end(slot, w, top, y, n, NET_H * s);
             } else if nets.is_empty() && self.wifi.denied {
                 self.text(rf(p, y, wr, y + 18.0 * s), "Turn on Location to see networks.", Font::Small, true, Align::Left);
                 y += 20.0 * s;
@@ -91,8 +103,7 @@ impl Panel {
                 y += 20.0 * s;
                 y = self.row(y, w, G_RETRY, "Try Again", A_RETRY);
             } else if nets.is_empty() {
-                let msg = if self.wifi.scanning { "Searching for networks…" } else { "No networks found" };
-                self.text(rf(p, y, wr, y + 18.0 * s), msg, Font::Small, true, Align::Left);
+                self.text(rf(p, y, wr, y + 18.0 * s), "No networks found", Font::Small, true, Align::Left);
                 y += 22.0 * s;
             }
             // Join Other Network (hidden networks), in aroot's own sheet.
@@ -109,11 +120,12 @@ impl Panel {
     pub(super) fn net_row(&mut self, y: f32, w: f32, n: &WifiNet, on: bool, id: u32) -> f32 {
         let s = self.s;
         let (p, wr) = (14.0 * s, w * s - 14.0 * s);
-        let h = 34.0 * s;
+        let h = NET_H * s;
         let bw = 78.0 * s;
-        // Right-click on a saved network: Auto-Join / Forget This Network.
-        self.wfx.rows.push((rf(6.0 * s, y, w * s - 6.0 * s, y + h), n.profile.clone()));
         if on {
+            // Right-click on a saved network: Auto-Join / Forget This Network (the other rows are
+            // found by their id).
+            self.wfx.rows.push((rf(6.0 * s, y, w * s - 6.0 * s, y + h), n.profile.clone()));
             self.els.push(El::Row { r: rf(wr - bw, y + 5.0 * s, wr + 6.0 * s, y + h - 5.0 * s), id: A_DISCONNECT });
             self.text(rf(wr - bw, y, wr + 6.0 * s, y + h), "Disconnect", Font::Small, true, Align::Center);
         } else {

@@ -120,7 +120,7 @@ fn render(g: &Gfx, pal: &Palette, mon: RECT, s: f32, pic: &wall::Picture, list: 
         // Clock and Calendar side by side, Batteries (medium) under them.
         let mut v = crate::config::default_widgets();
         v.truncate(2);
-        v.push(crate::config::DeskItem { kind: crate::config::DeskKind::Batteries, mon: 0, col: 0, row: 1, size: crate::config::DeskSize::Medium });
+        v.push(crate::config::DeskItem::new(crate::config::DeskKind::Batteries, 0, 0, 1, crate::config::DeskSize::Medium));
         v[1].col = 1;
         v[1].row = 0;
         v

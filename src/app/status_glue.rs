@@ -46,7 +46,7 @@ fn family_name(family: &str) -> String {
 impl App {
     /// The menu bar is on screen.
     fn bar_shows(&self) -> bool {
-        self.bar.is_some() && !self.game_mode && !self.ui_hidden && (self.full_app.is_none() || self.extras_show())
+        self.bar.is_some() && !self.game_mode && !self.ui_hidden && (self.main_bar_up() || self.extras_show())
     }
 
     /// Start or stop what only the visible bar needs (`shown`): the Wi-Fi strength while the

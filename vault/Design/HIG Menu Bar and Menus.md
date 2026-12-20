@@ -35,7 +35,8 @@ Code references are `file:line` as of commit `b1f4f90`.
 6. **When space is tight, the menus win.** The system first narrows the spacing between titles, then truncates
    titles, and hides menu bar extras before it crowds the app menus. *(The menu bar: macOS, Menu bar extras)*
 7. **The menu bar is 24 pt tall.** *(The menu bar: Menu bar extras)*
-8. **Full screen:** the menu bar hides and comes back when the pointer reaches the top edge. *(The menu bar: macOS)*
+8. **Full screen:** the menu bar hides and comes back when the pointer reaches the top edge. *(The menu bar: macOS)* Aroot:
+   [[ADR-032 Menu bar over fullscreen apps]].
 9. **Every command must be reachable from the menu bar**, including commands in toolbars, context menus and the
    Dock menu. People look in the menu bar first, and it is how keyboard-only users reach commands.
    *(The menu bar: App-specific menus; Toolbars: macOS; Context menus; Dock menus)*
@@ -182,65 +183,67 @@ Code references are `file:line` as of commit `b1f4f90`.
 | B10 | Show in Finder | **Show in File Explorer** | It's the platform's file manager, and the bar already calls the shell "File Explorer" (app.rs:1372). |
 | B11 | Template (monochrome) extra icons | Aroot's own extras are monochrome text or glyphs. **Tray icons from other apps are drawn in full color by default**, with an opt-in "Monochrome Icons" setting (luminance turned into alpha, tinted with the bar's text color). | On Windows the color often carries the state (a red badge, a green "connected" dot). Removing it would lose information. |
 | B12 | A click on an extra opens a menu | Aroot's own extras: **left click = glass menu** (already the case). **Tray icons**: left click = the app's own main action, right click = the app's own Win32 menu. | Windows users expect that split, and tray menus belong to the other process. Restyling them would mean injection. |
-| B13 | Menu bar 24 pt | Default 26 px at 100 % (`config.rs:155`). Keep it configurable, and use **24 as the macOS-accurate preset**. | Segoe UI Variable at 13 px needs a little more height on non-retina screens. The difference is small. |
+| B13 | Menu bar 24 pt | 24 DIP by default, configurable (`menubar_height`). | As the HIG; it was 26 before. |
 | B14 | Quit (macOS) vs Close/Exit (Windows) | **Use "Quit" for whole apps and "Close Window" for one window**, everywhere in Aroot. | One vocabulary (A3). The Mac wording is the product's identity. |
 | B15 | Ctrl+F2 focuses the menu bar | A **`RegisterHotKey` hotkey** (default to be chosen, for example Win+Alt+M), unregistered in game mode exactly like the capture hotkey (features/mod.rs:183-191). | F10 and Alt belong to the front app. `RegisterHotKey` is not a hook. |
-| B16 | Menu bar hides in full screen | Already covered by game mode / cover detection, which hides the whole UI. | Safety rule 4 is stricter. |
+| B16 | Menu bar hides in full screen | An app in full screen: hidden, and down over it after a rest on the top edge ([[ADR-032 Menu bar over fullscreen apps]]). A game: everything hidden. | Safety rule 4 is stricter for games. |
 
 ---
 
 ## C. Gap audit (current Aroot vs the rules)
 
 Priority: **P1** = visible HIG break or blocker for other fixes; **P2** = clear improvement; **P3** = polish.
+Checked against the code on 2026-12-20: **Done**, **Decided** (kept different on purpose) or **Open** stands in front of each
+change. The *Where* column is the code of the first audit.
 
 ### C1. Menu engine (`src/ui/menu.rs`)
 
 | Pri | Gap | Where | Change |
 |---|---|---|---|
-| P1 | **No submenus.** Blocks Options ▸, Find ▸, Glass ▸, Recent Items ▸ and the Projects drill-down fix. (rule 26) | menu.rs:27-37 (no child list), render 250-301, app.rs:2459-2491 | Add `sub: Vec<MenuItem>` and draw a trailing chevron. A second `Popup` instance opens at the row's right edge, flipping left at the monitor edge. Right arrow enters the submenu, Left arrow or Esc leaves it. Open on hover after about 200 ms, with a forgiving pointer path toward the submenu. One level only. |
-| P2 | **The shortcut column holds details** (git branch, session state, file names, status id). It reads like keystrokes. (rule 33/A3) | menu.rs:291-295; features/mod.rs:240, 256, 276, 292, 298, 302 | Add a `detail` field drawn as a second, smaller line in the secondary color (macOS 14 style subtitles), or as trailing text in a different style from shortcuts. Keep `shortcut` for real keys only. |
-| P2 | **No section headers.** Disabled rows stand in for them and look like dimmed commands. | features/mod.rs:252, 254 | Add a `header` kind: small, semibold, secondary color, not focusable. |
-| P2 | **No type-select, Home/End or PageUp/Down** in menus. (rule 36) | app.rs:2459-2491 | On `WM_CHAR`, jump to the next item whose label starts with the typed prefix (reset after 1 s). Home/End go to the first/last actionable row. |
-| P2 | **No keyboard way into the menu bar.** (rule 36, B15) | (none) | Hotkey via `RegisterHotKey` that opens the logo menu with focus. Unregister it in game mode. |
-| P2 | **No alternate (Alt) items.** (rule 30, B2) | menu.rs:27-37 | Add `alt: Option<Box<MenuItem>>`. Swap on `WM_SYSKEYDOWN/UP VK_MENU` while the menu has focus. Size the menu for the wider label. |
-| P2 | **No screen-reader exposure** (UIA). Hurts full keyboard access and VoiceOver-equivalent use. | menu.rs (whole file) | Answer `WM_GETOBJECT` with a small UIA fragment (MenuItem roles, enabled/checked state). This runs in our own process only. |
-| P3 | Menus taller than the screen are clamped, not scrolled. (rule 27) | menu.rs:159-162; features/mod.rs:275 (project list has no limit) | Cap the height at the monitor's work area. Add scroll arrows top and bottom, plus the mouse wheel. |
-| P3 | Menus fade in. macOS shows them instantly, then on selection the chosen row blinks and the menu fades out. (macOS behavior) | menu.rs:178-181, 200-212 | Optional: open instantly; after an item is chosen, blink the row once (about 60 ms) and fade out over about 150 ms. |
-| P3 | A bar menu's left edge is at the title's left edge. On macOS the item labels line up with the title text. | app.rs:2330; menu.rs:290 (labels inset by 24) | Shift x left by (24 - hpad) DIP so the label column sits under the title text. |
+| P1 | **No submenus.** Blocks Options ▸, Find ▸, Glass ▸, Recent Items ▸ and the Projects drill-down fix. (rule 26) | menu.rs:27-37 (no child list), render 250-301, app.rs:2459-2491 | **Done**. Add `sub: Vec<MenuItem>` and draw a trailing chevron. A second `Popup` instance opens at the row's right edge, flipping left at the monitor edge. Right arrow enters the submenu, Left arrow or Esc leaves it. Open on hover after about 200 ms, with a forgiving pointer path toward the submenu. One level only. |
+| P2 | **The shortcut column holds details** (git branch, session state, file names, status id). It reads like keystrokes. (rule 33/A3) | menu.rs:291-295; features/mod.rs:240, 256, 276, 292, 298, 302 | **Done** (`detail`). Add a `detail` field drawn as a second, smaller line in the secondary color (macOS 14 style subtitles), or as trailing text in a different style from shortcuts. Keep `shortcut` for real keys only. |
+| P2 | **No section headers.** Disabled rows stand in for them and look like dimmed commands. | features/mod.rs:252, 254 | **Done** (`header`). Add a `header` kind: small, semibold, secondary color, not focusable. |
+| P2 | **No type-select, Home/End or PageUp/Down** in menus. (rule 36) | app.rs:2459-2491 | **Done**. On `WM_CHAR`, jump to the next item whose label starts with the typed prefix (reset after 1 s). Home/End go to the first/last actionable row. |
+| P2 | **No keyboard way into the menu bar.** (rule 36, B15) | (none) | **Done** (Ctrl+Alt+F2). Hotkey via `RegisterHotKey` that opens the logo menu with focus. Unregister it in game mode. |
+| P2 | **No alternate (Alt) items.** (rule 30, B2) | menu.rs:27-37 | **Done** (`alt`). Add `alt: Option<Box<MenuItem>>`. Swap on `WM_SYSKEYDOWN/UP VK_MENU` while the menu has focus. Size the menu for the wider label. |
+| P2 | **No screen-reader exposure** (UIA). Hurts full keyboard access and VoiceOver-equivalent use. | menu.rs (whole file) | **Not wanted (owner's decision, 2026-12-01)**. Answer `WM_GETOBJECT` with a small UIA fragment (MenuItem roles, enabled/checked state). This runs in our own process only. |
+| P3 | Menus taller than the screen are clamped, not scrolled. (rule 27) | menu.rs:159-162; features/mod.rs:275 (project list has no limit) | **Done**. Cap the height at the monitor's work area. Add scroll arrows top and bottom, plus the mouse wheel. |
+| P3 | Menus fade in. macOS shows them instantly, then on selection the chosen row blinks and the menu fades out. (macOS behavior) | menu.rs:178-181, 200-212 | **Done**. Optional: open instantly; after an item is chosen, blink the row once (about 60 ms) and fade out over about 150 ms. |
+| P3 | A bar menu's left edge is at the title's left edge. On macOS the item labels line up with the title text. | app.rs:2330; menu.rs:290 (labels inset by 24) | **Done** (`bar_menu_x`). Shift x left by (24 - hpad) DIP so the label column sits under the title text. |
 
 ### C2. Menu bar (`src/ui/bar.rs`, `bar_menu_items`)
 
 | Pri | Gap | Where | Change |
 |---|---|---|---|
-| P1 | **Window menu has commands that don't belong and misses its own.** Close Window belongs in File. Show All Windows and Show Desktop are system-wide (Mission Control), not this app's windows. Bring All to Front and the window list are missing. (rule 15) | app.rs:2236-2247 | Use the Window spec in D4. Move Close Window to File. Remove Show All Windows and Show Desktop (Win+Tab and Win+D still work; Show All Windows comes back per app in the Dock menu). |
-| P1 | **File menu order and labels.** Close is last and named "Close Tab/Window". (rule 11, 17) | app.rs:2203-2213 | Order: New, Open… \| Close (Ctrl+W), Close Window (Alt+F4) \| Save, Save As… \| Print… |
-| P1 | **Quit *App* shows Alt+F4.** Alt+F4 closes one window, while this item closes every window of the app, so the shortcut is wrong. | app.rs:2201 | Remove the shortcut. Show Alt+F4 only on File > Close Window. |
-| P1 | **Stand-in items are never dimmed.** File, Edit, View and Help send keystrokes even when the desktop or nothing is in front, or when the window is elevated (`SendInput` is silently blocked). (rule 23, B3) | app.rs:2203-2235, 2248 (no `.enabled(win)`) | Apply `.enabled(win && !elevated)`, where `elevated` comes from `TokenElevation` through a `PROCESS_QUERY_LIMITED_INFORMATION` handle. That is the access level we already use for non-game processes. Leave Help > Search on. |
-| P1 | **Dock settings only exist in a hidden context menu.** (rule 9, Context menus: also in main UI) | app.rs:2383-2399 vs 2174-2193 | Add **Dock ▸** to the logo menu's Aroot group with the same items as the divider menu (precedent: the Apple menu had a Dock submenu up to macOS 12). |
-| P2 | **About *App* opens Explorer with the exe selected.** The label promises an About window. (B6) | app.rs:2195, 2566-2570 | Call `SHObjectProperties(hwnd, SHOP_FILEPATH, exe, "Details")`. |
-| P2 | **View > Enter Full Screen never changes.** (rule 14) | app.rs:2234 | When `covers_monitor(last_fg)` (app.rs:2955) is true, show "Exit Full Screen". |
-| P2 | **Edit menu is incomplete.** No Delete, Dictation or Paste from history. Find is flat. (rule 12) | app.rs:2214-2226 | Use the Edit spec in D4: add Delete (Del), Paste from History… (Win+V) in the clipboard group, Find ▸ (Find… Ctrl+F, Find Next F3, Find Previous Shift+F3, Replace… Ctrl+H), Start Dictation (Win+H) above Emoji & Symbols. |
-| P2 | **Logo menu shows Aroot's items as loose rows.** "Open at Login" reads as if it applied to the front app. "Reload Aroot" is a developer action. (B7) | app.rs:2189-2192 | Group: Dock ▸, Aroot Settings… (Alt: Reload Aroot), **Open Aroot at Login** ✓, Quit Aroot. |
-| P2 | **Workflow labels aren't in title case** and use the ellipsis wrongly. (rules 17, 19) | features/mod.rs: "Clear status items", "Workflow settings…", "Terminal here", "Open vault in Obsidian"; a submenu row must not end in "…" | Clear Status Items, Workflow Settings…, Open Terminal Here, Open Vault in Obsidian. |
-| P2 | **Projects drill-down replaces the menu in place** with a back row. HIG has no back-navigation in menus. (rule 26) | features/mod.rs; app.rs:2500-2506 | The projects become a one-level submenu. Choosing one opens the project; holding Alt on a row gives "Open Terminal Here". Per-project extras (vault, Studio, File Explorer, profile picker) don't fit in one level, so move them to a **Projects panel** (popover is allowed when "too complex for a menu", rule 41) or a second extra. |
-| P3 | **Titles are dropped from the end before spacing is reduced.** (rule 6) | bar.rs:220-240 | First shrink `hpad` from 9 to about 5 DIP, then shorten the app name, then drop titles. |
-| P3 | **Bar is 26 px; HIG says 24 pt.** (rule 7, B13) | config.rs:155 | Ship 24 as the "macOS" preset (or the default once checked on 100 % and 150 % screens). |
-| P3 | **Menu titles use Medium weight.** macOS titles are Regular and only the app name is Bold. | bar.rs:116 | Use `DWRITE_FONT_WEIGHT_NORMAL` for titles (compare screenshots first). |
-| P3 | **Shortcut labels are written separately from the keys actually sent**, so the two can drift apart. | app.rs:147-177 vs 2204-2248 | Generate the label from `key_combo(cmd)` with one formatter that follows B1. |
-| P3 | **Help** item "Search Windows" is unclear and has no separator. | app.rs:2248 | *App* Help (F1) \| separator \| Search… (Win+S). Later: a search field that also finds our own menu items (rule 46). |
-| P3 | **Logo menu**: no Recent Items ▸; "Log Out…" doesn't name the user. | app.rs:2176-2187 | Add Recent Items ▸ (read `shell:recent` when the menu opens; 10 items, newest first, names only, Clear Menu). Use "Log Out *UserName*…". |
-| P3 | **Vocabulary drift**: "Show in Explorer" vs "File Explorer"; "Dock Settings…" and "Aroot Settings…" open the same file. (rule 20) | app.rs:1372, 2189, 2365, 2397; features/mod.rs:304 | Use "Show in File Explorer". Keep one name per target ("Aroot Settings…" everywhere, or open different sections). |
+| P1 | **Window menu has commands that don't belong and misses its own.** Close Window belongs in File. Show All Windows and Show Desktop are system-wide (Mission Control), not this app's windows. Bring All to Front and the window list are missing. (rule 15) | app.rs:2236-2247 | **Done**. Use the Window spec in D4. Move Close Window to File. Remove Show All Windows and Show Desktop (Win+Tab and Win+D still work; Show All Windows comes back per app in the Dock menu). |
+| P1 | **File menu order and labels.** Close is last and named "Close Tab/Window". (rule 11, 17) | app.rs:2203-2213 | **Done**: app profiles and mirrored menus; an unknown app gets only Close Window. Order: New, Open… \| Close (Ctrl+W), Close Window (Alt+F4) \| Save, Save As… \| Print… |
+| P1 | **Quit *App* shows Alt+F4.** Alt+F4 closes one window, while this item closes every window of the app, so the shortcut is wrong. | app.rs:2201 | **Done**. Remove the shortcut. Show Alt+F4 only on File > Close Window. |
+| P1 | **Stand-in items are never dimmed.** File, Edit, View and Help send keystrokes even when the desktop or nothing is in front, or when the window is elevated (`SendInput` is silently blocked). (rule 23, B3) | app.rs:2203-2235, 2248 (no `.enabled(win)`) | **Done** (`keys_reach_front`). Apply `.enabled(win && !elevated)`, where `elevated` comes from `TokenElevation` through a `PROCESS_QUERY_LIMITED_INFORMATION` handle. That is the access level we already use for non-game processes. Leave Help > Search on. |
+| P1 | **Dock settings only exist in a hidden context menu.** (rule 9, Context menus: also in main UI) | app.rs:2383-2399 vs 2174-2193 | **Done**. Add **Dock ▸** to the logo menu's Aroot group with the same items as the divider menu (precedent: the Apple menu had a Dock submenu up to macOS 12). |
+| P2 | **About *App* opens Explorer with the exe selected.** The label promises an About window. (B6) | app.rs:2195, 2566-2570 | **Done** (`properties.rs`). Call `SHObjectProperties(hwnd, SHOP_FILEPATH, exe, "Details")`. |
+| P2 | **View > Enter Full Screen never changes.** (rule 14) | app.rs:2234 | **Done** (`appmenus::in_full_screen`). When `covers_monitor(last_fg)` (app.rs:2955) is true, show "Exit Full Screen". |
+| P2 | **Edit menu is incomplete.** No Delete, Dictation or Paste from history. Find is flat. (rule 12) | app.rs:2214-2226 | **Done**, except Delete and Find for an unknown app: their keys don't mean the same everywhere. Use the Edit spec in D4: add Delete (Del), Paste from History… (Win+V) in the clipboard group, Find ▸ (Find… Ctrl+F, Find Next F3, Find Previous Shift+F3, Replace… Ctrl+H), Start Dictation (Win+H) above Emoji & Symbols. |
+| P2 | **Logo menu shows Aroot's items as loose rows.** "Open at Login" reads as if it applied to the front app. "Reload Aroot" is a developer action. (B7) | app.rs:2189-2192 | **Done**. Group: Dock ▸, Aroot Settings… (Alt: Reload Aroot), **Open Aroot at Login** ✓, Quit Aroot. |
+| P2 | **Workflow labels aren't in title case** and use the ellipsis wrongly. (rules 17, 19) | features/mod.rs: "Clear status items", "Workflow settings…", "Terminal here", "Open vault in Obsidian"; a submenu row must not end in "…" | **Done**. Clear Status Items, Workflow Settings…, Open Terminal Here, Open Vault in Obsidian. |
+| P2 | **Projects drill-down replaces the menu in place** with a back row. HIG has no back-navigation in menus. (rule 26) | features/mod.rs; app.rs:2500-2506 | **Done** (one-level submenu, Alt = terminal). The projects become a one-level submenu. Choosing one opens the project; holding Alt on a row gives "Open Terminal Here". Per-project extras (vault, Studio, File Explorer, profile picker) don't fit in one level, so move them to a **Projects panel** (popover is allowed when "too complex for a menu", rule 41) or a second extra. |
+| P3 | **Titles are dropped from the end before spacing is reduced.** (rule 6) | bar.rs:220-240 | **Done**. First shrink `hpad` from 9 to about 5 DIP, then shorten the app name, then drop titles. |
+| P3 | **Bar is 26 px; HIG says 24 pt.** (rule 7, B13) | config.rs:155 | **Done** (24). Ship 24 as the "macOS" preset (or the default once checked on 100 % and 150 % screens). |
+| P3 | **Menu titles use Medium weight.** macOS titles are Regular and only the app name is Bold. | bar.rs:116 | **Decided**: Medium stays ([[Design Guidelines]]). Use `DWRITE_FONT_WEIGHT_NORMAL` for titles (compare screenshots first). |
+| P3 | **Shortcut labels are written separately from the keys actually sent**, so the two can drift apart. | app.rs:147-177 vs 2204-2248 | **Done**: the keys are read from the label (`appmenus::key_item`). Generate the label from `key_combo(cmd)` with one formatter that follows B1. |
+| P3 | **Help** item "Search Windows" is unclear and has no separator. | app.rs:2248 | **Done**, with a search field over the menu items. *App* Help (F1) \| separator \| Search… (Win+S). Later: a search field that also finds our own menu items (rule 46). |
+| P3 | **Logo menu**: no Recent Items ▸; "Log Out…" doesn't name the user. | app.rs:2176-2187 | **Done**. Add Recent Items ▸ (read `shell:recent` when the menu opens; 10 items, newest first, names only, Clear Menu). Use "Log Out *UserName*…". |
+| P3 | **Vocabulary drift**: "Show in Explorer" vs "File Explorer"; "Dock Settings…" and "Aroot Settings…" open the same file. (rule 20) | app.rs:1372, 2189, 2365, 2397; features/mod.rs:304 | **Done**. Use "Show in File Explorer". Keep one name per target ("Aroot Settings…" everywhere, or open different sections). |
 
 ### C3. Dock menus (`dock_menu`, app.rs:2338-2406)
 
 | Pri | Gap | Where | Change |
 |---|---|---|---|
-| P1 | **No Options ▸, Show All Windows or Hide. Keep in Dock and Show in Explorer are loose rows.** (rule 37) | app.rs:2360-2372 | Use the spec in D5. Show All Windows opens our existing preview card for this app (`open_preview`, app.rs:1032). Hide minimizes the app's windows. Open at Login adds or removes a shortcut in `shell:startup`. |
-| P1 | **Unavailable items are dimmed instead of hidden** (Open/New Window when it can't launch; Show in Explorer for Store apps). (rule 24) | app.rs:2363, 2365 | Only add these rows when they apply. |
-| P2 | **The window list doesn't mark the current window**, has a 10-item cap with no hint, and may show empty titles. | app.rs:2346-2352 | ✓ on the window that is `last_fg`, ◆ on minimized ones (macOS Window menu convention). Use the app name when the title is empty. Truncate long titles in the middle. A long list may scroll (rule 27) once the menu engine scrolls. |
-| P2 | **Divider menu**: three items repeat "Glass:", the 3-way mode is a flat list of checks, and "Squircle Square Icons" is jargon. (rules 26, 28, 18) | app.rs:2383-2399 | Use the spec in D6 (Turn Magnification On/Off, Hiding ▸, Minimize Using ▸, Glass ▸, Icon Shape ▸). |
+| P1 | **No Options ▸, Show All Windows or Hide. Keep in Dock and Show in Explorer are loose rows.** (rule 37) | app.rs:2360-2372 | **Done**. Use the spec in D5. Show All Windows opens our existing preview card for this app (`open_preview`, app.rs:1032). Hide minimizes the app's windows. Open at Login adds or removes a shortcut in `shell:startup`. |
+| P1 | **Unavailable items are dimmed instead of hidden** (Open/New Window when it can't launch; Show in Explorer for Store apps). (rule 24) | app.rs:2363, 2365 | **Done**. Only add these rows when they apply. |
+| P2 | **The window list doesn't mark the current window**, has a 10-item cap with no hint, and may show empty titles. | app.rs:2346-2352 | **Done**. ✓ on the window that is `last_fg`, ◆ on minimized ones (macOS Window menu convention). Use the app name when the title is empty. Truncate long titles in the middle. A long list may scroll (rule 27) once the menu engine scrolls. |
+| P2 | **Divider menu**: three items repeat "Glass:", the 3-way mode is a flat list of checks, and "Squircle Square Icons" is jargon. (rules 26, 28, 18) | app.rs:2383-2399 | **Done**. Use the spec in D6 (Turn Magnification On/Off, Hiding ▸, Minimize Using ▸, Glass ▸, Icon Shape ▸). |
 | ✓ | Jump List: at most 5 recent documents under the window list (`src/system/jumplist.rs`, [[Smart Dock]]), done 2026-12-19. Custom tasks have no documented way to read them. (rule 37) | menus.rs | (done) |
-| P3 | **Divider menu has Quit Aroot** (macOS has none there). | app.rs:2398 | Optional: remove it once the logo menu's Aroot group exists (it's always reachable there). |
+| P3 | **Divider menu has Quit Aroot** (macOS has none there). | app.rs:2398 | **Done**. Optional: remove it once the logo menu's Aroot group exists (it's always reachable there). |
 
 ### C4. Menu bar extras (`features/mod.rs`, bar.rs:195-208)
 
@@ -248,10 +251,10 @@ Priority: **P1** = visible HIG break or blocker for other fixes; **P2** = clear 
 |---|---|---|---|
 | OK | Extras give way before app menus (cut off at 42 % of the width). (rule 43) | bar.rs:199-208 | Keep it. |
 | OK | Extras can be turned off. (rule 42) | features/mod.rs | Keep it. Also add a switch for the status extra. |
-| P1 (feature) | **No tray hosting**, so with the taskbar hidden, tray apps can't be reached at all. | (new) | See the spec in D7 and the safety notes below. ADR needed. |
-| P2 | **No user-defined order for extras, and no overflow.** (rules 42, 45) | features/mod.rs:219-232; bar.rs:199-208 | Add an `extras_order=` list in config, Alt-drag to reorder (mouse capture only while dragging), and a chevron overflow extra for whatever doesn't fit (D7). |
-| P3 | The status extra joins any number of script texts into one long label. | features/mod.rs:224 | Cap it at about 24 characters with an ellipsis and list the full items in its menu. Consider one icon plus a count. |
-| P3 | Extras have no tooltips. (rule 21) | bar.rs | A hover tooltip after about 600 ms (one-shot timer, no polling), in sentence case. For tray icons, use `szTip`. |
+| P1 (feature) | **No tray hosting**, so with the taskbar hidden, tray apps can't be reached at all. | (new) | **Done** ([[ADR-009 Tray host]]). See the spec in D7 and the safety notes below. ADR needed. |
+| P2 | **No user-defined order for extras, and no overflow.** (rules 42, 45) | features/mod.rs:219-232; bar.rs:199-208 | **Done**: `extras_order`, Alt + drag also for tray icons, the chevron. Aroot's own text extras keep their place left of the tray icons: their width changes all the time and they give way first. Add an `extras_order=` list in config, Alt-drag to reorder (mouse capture only while dragging), and a chevron overflow extra for whatever doesn't fit (D7). |
+| P3 | The status extra joins any number of script texts into one long label. | features/mod.rs:224 | **Done** (24 characters; tip and menu have all). Cap it at about 24 characters with an ellipsis and list the full items in its menu. Consider one icon plus a count. |
+| P3 | Extras have no tooltips. (rule 21) | bar.rs | **Done** (`app/bar_tips.rs`). A hover tooltip after about 600 ms (one-shot timer, no polling), in sentence case. For tray icons, use `szTip`. |
 
 ### C5. Safety conflicts (read before building)
 
@@ -315,6 +318,7 @@ Lock Screen          Win+L
 Log Out <UserName>…
 ─────────────
 Dock                      ▸   (same items as D6, minus Dock Settings…)
+About Aroot                   (icon, version, Check for Updates)
 aroot Settings…               (Alt: Reload aroot)
 Open aroot at Login     [✓]
 Quit aroot

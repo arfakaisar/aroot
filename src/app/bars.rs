@@ -80,9 +80,9 @@ fn full_next(holds: Option<isize>, front: Option<(isize, bool)>) -> Option<isize
 }
 
 /// Does a display's bar show? Not over an app in full screen there, nor under the black cover of
-/// a display that is off while unused (`blank.rs`).
-fn shows(full: bool, covered: bool) -> bool {
-    !full && !covered
+/// a display that is off while unused (`blank.rs`). `over` = down over that app (ADR-032).
+fn shows(full: bool, over: bool, covered: bool) -> bool {
+    (!full || over) && !covered
 }
 
 /// The bar of the display in use (0 = the main one), None = that display has none (a game's).
@@ -91,6 +91,16 @@ fn bar_on(display: &RECT, home: &RECT, extras: &[RECT]) -> Option<usize> {
         return Some(0);
     }
     extras.iter().position(|e| e == display).map(|i| i + 1)
+}
+
+/// Where bar `k` is while bar `at` is in place (`with_bar`; 0 = the main bar): its index in
+/// `App::bars`, None = in place. The main bar waits in the slot of the one that took its place.
+fn place_of(k: usize, at: usize) -> Option<usize> {
+    match k {
+        _ if k == at => None,
+        0 => Some(at - 1),
+        _ => Some(k - 1),
+    }
 }
 
 /// Is bar `k` dimmed? Not on the display in use, nor while one of its items is open.
@@ -142,18 +152,24 @@ pub(super) unsafe fn new_bar(gfx: &Gfx, bd: Option<&Backdrop>, dark: bool) -> Re
 /// Show or hide a bar's windows (the glass only with a glass background).
 fn show_windows(b: &Bar, on: bool) {
     unsafe {
-        for h in [b.fg, b.travel_hwnd] {
-            let _ = ShowWindow(h, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
-        }
-        let _ = ShowWindow(b.bg, if on && b.glass { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        // (Over an app in full screen only the bar itself: it has a face of its own there.)
+        let _ = ShowWindow(b.fg, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let _ = ShowWindow(b.travel_hwnd, if on && !b.over { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let _ = ShowWindow(b.bg, if on && b.glass && !b.over { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
     b.publish_rect(on);
-    if on && b.glass {
+    if on && b.glass && !b.over {
         b.host.shown();
     }
 }
 
 impl ExtraBar {
+    /// Away until `bars_visible` finds that it shows again.
+    pub(super) fn hide(&mut self) {
+        self.shown = false;
+        show_windows(&self.bar, false);
+    }
+
     /// Its display is gone (or needs no bar any more): the reserved space and the windows go.
     fn destroy(self) {
         shell::appbar_remove(self.bar.fg);
@@ -367,14 +383,20 @@ impl App {
         }
     }
 
+    /// The display of bar `k`, also inside `with_bar`.
+    fn bar_mon(&self, k: usize) -> Option<RECT> {
+        match place_of(k, self.bar_at.unwrap_or(0)) {
+            Some(i) => self.bars.get(i).map(|e| e.mon),
+            None => Some(self.mon),
+        }
+    }
+
     /// Bar `k`, wherever it is right now.
     fn nth_bar(&mut self, k: usize) -> Option<&mut Bar> {
-        let at = self.bar_at.unwrap_or(0);
-        if k == at {
-            return self.bar.as_mut();
+        match place_of(k, self.bar_at.unwrap_or(0)) {
+            Some(i) => self.bars.get_mut(i).map(|e| &mut e.bar),
+            None => self.bar.as_mut(),
         }
-        let i = if k == 0 { at } else { k };
-        self.bars.get_mut(i - 1).map(|e| &mut e.bar)
     }
 
     pub(super) fn each_bar(&mut self, f: impl FnMut(&mut Bar)) {
@@ -412,7 +434,7 @@ impl App {
     /// The bar Ctrl+Alt+F2 and the panel shortcuts open on.
     pub(super) fn key_bar(&self) -> Option<usize> {
         self.bar.as_ref()?;
-        let shown: Vec<bool> = std::iter::once(self.full_app.is_none()).chain(self.bars.iter().map(|e| e.shown)).collect();
+        let shown: Vec<bool> = std::iter::once(self.main_bar_up()).chain(self.bars.iter().map(|e| e.shown)).collect();
         key_bar(if self.bars.is_empty() { Some(0) } else { self.active_bar }, &shown)
     }
 
@@ -420,6 +442,7 @@ impl App {
 
     /// Item `seg` of this bar opens its menu or panel: no other bar has one open any more.
     pub(super) fn bar_opens(&mut self, seg: Seg) {
+        self.tip_clicked();
         self.each_bar(|b| b.stale |= b.active.take().is_some());
         if let Some(b) = &mut self.bar {
             b.active = Some(seg);
@@ -430,6 +453,7 @@ impl App {
 
     /// The menu or panel under the bar closed.
     pub(super) fn bar_closes(&mut self) {
+        self.over_left();
         self.each_bar(|b| b.stale |= b.active.take().is_some());
         self.bars_dim();
     }
@@ -460,8 +484,9 @@ impl App {
             return None;
         }
         let r = monitor_rect(front_monitor(fg))?;
-        let extras: Vec<RECT> = self.bars.iter().map(|e| e.mon).collect();
-        Some(bar_on(&r, &self.mon, &extras))
+        let mut mons = (0..=self.bars.len()).filter_map(|k| self.bar_mon(k));
+        let home = mons.next()?;
+        Some(bar_on(&r, &home, &mons.collect::<Vec<_>>()))
     }
 
     /// Which display is in use, from the window in front (one of ours changes nothing).
@@ -534,10 +559,8 @@ impl App {
             if self.active_bar == Some(k) {
                 continue;
             }
-            let (mon, front) = match k.checked_sub(1) {
-                Some(i) => (self.bars[i].mon, self.bars[i].bar.front),
-                None => (self.mon, self.bar.as_ref().map_or(0, |b| b.front)),
-            };
+            let Some(mon) = self.bar_mon(k) else { continue };
+            let front = self.nth_bar(k).map_or(0, |b| b.front);
             let h = HWND(front as *mut _);
             if front != 0 && (sysinfo::is_shell_window(h) || on(h, &mon)) {
                 continue;
@@ -631,7 +654,9 @@ impl App {
                 fullscreen::still_fills(h, &mon) && on_monitor(h, &mon)
             });
             let here = (front == Some(mon)).then(|| (fg.0 as isize, !shell && fullscreen::window_fills(fg, &mon)));
-            self.bars[i].full = full_next(holds, here);
+            let full = full_next(holds, here).or_else(|| self.over_holds(&mon, fg));
+            self.over_changed(&mon, full);
+            self.bars[i].full = full;
         }
         self.bars_visible();
         self.bars_active();
@@ -658,12 +683,15 @@ impl App {
         let mut changed = false;
         for i in 0..self.bars.len() {
             let e = &self.bars[i];
-            let on = shows(e.full.is_some(), self.screens.iter().any(|s| s.mon == e.mon && s.is_off()));
+            let on = shows(e.full.is_some(), self.is_over(&e.mon), self.screens.iter().any(|s| s.mon == e.mon && s.is_off()));
             if on == e.shown {
                 continue;
             }
             changed = true;
             self.bars[i].shown = on;
+            if !on {
+                self.hide_tip();
+            }
             if !on && self.bars[i].bar.active.is_some() {
                 self.close_menu(false);
                 self.close_panel(false);
@@ -729,6 +757,8 @@ impl App {
                 self.with_bar(k, |a| a.render_bar());
             }
         }
+        // A bar over an app in full screen that is out of sight now.
+        self.over_arrived();
         moving
     }
 
@@ -826,6 +856,20 @@ mod tests {
     const LAPTOP: (RECT, f32) = (r(1920, -297, 4480, 1303), 2.0);
     const THIRD: (RECT, f32) = (r(-2560, 0, 0, 1440), 1.5);
 
+    #[test]
+    fn every_bar_is_found_while_another_is_in_place() {
+        // Bars 0 (main), 1, 2; `with_bar(at)` swaps bar `at` with the main one.
+        for at in 0..3usize {
+            let (mut here, mut rest) = (0, vec![1, 2]);
+            if at > 0 {
+                std::mem::swap(&mut here, &mut rest[at - 1]);
+            }
+            for k in 0..3 {
+                assert_eq!(place_of(k, at).map_or(here, |i| rest[i]), k, "bar {k} while {at} is in place");
+            }
+        }
+    }
+
     fn free(_: &RECT) -> bool {
         false
     }
@@ -882,9 +926,10 @@ mod tests {
         // Another window in front here, or it stopped filling the display.
         assert_eq!(full_next(Some(7), Some((8, false))), None);
         assert_eq!(full_next(None, None), None);
-        assert!(shows(false, false));
-        assert!(!shows(true, false), "full screen");
-        assert!(!shows(false, true), "the display is off");
+        assert!(shows(false, false, false));
+        assert!(!shows(true, false, false), "full screen");
+        assert!(shows(true, true, false), "called from the top edge");
+        assert!(!shows(false, false, true) && !shows(true, true, true), "the display is off");
     }
 
     #[test]

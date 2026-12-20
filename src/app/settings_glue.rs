@@ -190,6 +190,8 @@ impl App {
             Pane::Network => devices::hotspot_read(),
             Pane::Displays => {
                 controls::brightness_read();
+                // The keyboard's brightness keys move the slider (as in Control Center).
+                controls::brightness_watch(true);
                 display::displays_read(origin);
                 l.night = display::night_read();
                 l.screens = prefs::screens();
@@ -220,16 +222,22 @@ impl App {
         }
     }
 
-    /// `p` was left: stop what it watched (unless an open panel watches the same thing).
+    /// `p` was left: stop what it watched (unless the open panel watches the same thing and
+    /// stops it when it closes).
     pub(super) fn settings_leave(&mut self, p: Pane) {
-        let panel = self.panel.open;
+        let panel = self.panel.watching();
         match p {
-            Pane::Wifi if !panel => controls::wifi_unwatch(),
-            Pane::Bluetooth if !panel => {
-                controls::bluetooth_watch(false);
-                devices::bt_watch(false);
+            Pane::Wifi if !panel.wifi => controls::wifi_unwatch(),
+            Pane::Bluetooth => {
+                if !panel.controls {
+                    controls::bluetooth_watch(false);
+                }
+                if !panel.bt_list {
+                    devices::bt_watch(false);
+                }
             }
-            Pane::Focus if !panel => devices::focus_watch(false),
+            Pane::Displays if !panel.controls => controls::brightness_watch(false),
+            Pane::Focus if !panel.controls => devices::focus_watch(false),
             Pane::Vpn => crate::system::vpn::unwatch(),
             Pane::Sound => {
                 if let Some(st) = &mut self.settings {
@@ -241,12 +249,14 @@ impl App {
         if let Some(st) = &mut self.settings {
             st.live.wifi_details = None;
             st.live.wifi_error = None;
+            st.live.wifi_refused = None;
+            st.live.bt_refused = None;
         }
     }
 
     /// The panel stopped its watchers: the open pane starts its own again.
     pub(super) fn settings_rewatch(&mut self) {
-        if self.settings.as_ref().is_some_and(|s| matches!(s.pane, Pane::Wifi | Pane::Bluetooth | Pane::Focus)) {
+        if self.settings.as_ref().is_some_and(|s| matches!(s.pane, Pane::Wifi | Pane::Bluetooth | Pane::Displays | Pane::Focus)) {
             self.settings_enter();
         }
     }
@@ -630,8 +640,9 @@ impl App {
             }
             Act::Widgets => self.desk_toggle_all(),
             Act::WidgetAdd(k, size) => self.desk_add(k, size),
-            Act::WidgetRemove(k) => self.desk_remove(k),
+            Act::WidgetRemove(k, size) => self.desk_remove(k, size),
             Act::WidgetStyle(k) => self.desk_style(k),
+            Act::WidgetDim(k) => self.desk_dim(k),
             Act::DesktopIcons => self.desktop_toggle_icons(),
             Act::GameOtherDisplay => {
                 self.cfg.game_other_display = !self.cfg.game_other_display;
@@ -666,6 +677,9 @@ impl App {
                 defer(move || {
                     shell::shell_open(&d, None);
                 });
+            }
+            Act::CheckUpdates => {
+                crate::ui::dialog::request(crate::ui::dialog::DLG_UPDATE);
             }
             Act::Tune(k) => self.tune_toggle(k as usize),
             Act::AppTitle(k) => {
@@ -775,6 +789,7 @@ impl App {
         match a {
             Act::WifiPower => {
                 if let Some(w) = &mut l.wifi {
+                    l.wifi_refused = None;
                     w.radio_on = !w.radio_on;
                     w.nets.clear();
                     controls::radio_set(true, w.radio_on);
@@ -833,6 +848,7 @@ impl App {
             }
             Act::BtPower => {
                 if let Some(Some(on)) = l.bt {
+                    l.bt_refused = None;
                     l.bt = Some(Some(!on));
                     controls::radio_set(false, !on);
                 }
@@ -1102,6 +1118,7 @@ impl App {
         if let Some(b) = &mut self.bar {
             b.show_percent = self.cfg.battery_percent;
             b.tray_mono = self.cfg.tray_monochrome;
+            b.order = crate::ui::barorder::order(&self.cfg.extras_order);
         }
         self.dock.squircle = self.cfg.squircle_icons;
         self.dock.set_pins(&self.cfg.pins);

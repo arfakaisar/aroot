@@ -48,6 +48,20 @@ const DONE_ON: isize = 4;
 const DONE_ASK_QS: isize = 8;
 const DONE_ASK_NC: isize = 16;
 
+/// Tells the app that one takeover change ended, exactly once and whatever became of its job:
+/// one that never ran (no thread could be started) or died half way counts as failed, so
+/// `TAKEOVER_JOBS` always comes back to 0.
+struct Ended<F: Fn(isize)> {
+    flags: isize,
+    tell: F,
+}
+
+impl<F: Fn(isize)> Drop for Ended<F> {
+    fn drop(&mut self) {
+        (self.tell)(self.flags);
+    }
+}
+
 pub(super) fn is_shell_cmd(cmd: u32) -> bool {
     matches!(cmd, CMD_RESTART_EXPLORER | CMD_SHELL_QUIT)
 }
@@ -230,19 +244,30 @@ impl App {
         // Never a UAC prompt here: the Dock, the menu bar and the shell's ready signal would wait
         // on it. A part that needs one is logged and waits for a change in Settings.
         let on = self.cfg.takeover;
-        if on != takeover::written() {
-            match takeover::set_quiet(on, self.takeover_parts()) {
-                Ok(st) => log(&format!("take over: config.ini says {}; now {}", if on { "on" } else { "off" }, st.name())),
-                Err(e) => log(&format!("take over: {e}")),
+        let same = !on || takeover::parts_written() == self.takeover_parts();
+        match takeover::at_start(on, takeover::written(), takeover::left_over(), same) {
+            takeover::AtStart::Switch => {
+                match takeover::set_quiet(on, self.takeover_parts()) {
+                    Ok(st) => log(&format!("take over: config.ini says {}; now {}", if on { "on" } else { "off" }, st.name())),
+                    Err(e) => log(&format!("take over: {e}")),
+                }
+                self.shell_hotkeys(!self.game_mode);
+                return;
             }
-            self.shell_hotkeys(!self.game_mode);
-        } else if on {
             // The parts follow config.ini too (edited, or the notification takeover changed).
-            if takeover::parts_written() != self.takeover_parts() {
+            takeover::AtStart::Parts => {
                 if let Err(e) = takeover::set_quiet(true, self.takeover_parts()) {
                     log(&format!("take over: {e}"));
                 }
             }
+            // A part an earlier turn-off could not put back: tried again at every start.
+            takeover::AtStart::Leftover => match takeover::set_quiet(false, takeover::Parts::default()) {
+                Ok(_) => log("take over: the part left from an earlier turn-off is restored (sign out to finish)"),
+                Err(e) => log(&format!("take over: {e}")),
+            },
+            takeover::AtStart::Nothing => {}
+        }
+        if on {
             log(&format!("take over: {}", takeover::state().name()));
         }
     }
@@ -283,16 +308,17 @@ impl App {
     fn takeover_job(&mut self, on: bool, parts: takeover::Parts, flags: isize) {
         TAKEOVER_JOBS.with(|j| j.set(j.get() + 1));
         let ctrl = crate::app::ctrl_hwnd().0 as isize;
+        let end = Ended {
+            flags,
+            tell: move |r| unsafe {
+                let _ = PostMessageW(Some(HWND(ctrl as *mut _)), crate::shell::WM_APP_SHELL, WPARAM(crate::shell::OP_TAKEOVER_DONE), LPARAM(r));
+            },
+        };
         TAKEOVER_LANE.run(move || {
-            let ok = match takeover::set(on, parts) {
-                Ok(_) => DONE_OK,
-                Err(e) => {
-                    log(&format!("take over: {e}"));
-                    0
-                }
-            };
-            unsafe {
-                let _ = PostMessageW(Some(HWND(ctrl as *mut _)), crate::shell::WM_APP_SHELL, WPARAM(crate::shell::OP_TAKEOVER_DONE), LPARAM(flags | ok));
+            let mut end = end;
+            match takeover::set(on, parts) {
+                Ok(_) => end.flags |= DONE_OK,
+                Err(e) => log(&format!("take over: {e}")),
             }
         });
     }
@@ -491,5 +517,35 @@ impl App {
         } else {
             vec![MenuItem::new("Quit Aroot", CMD_QUIT)]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_takeover_change_always_reports_once() {
+        let told = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let end = |flags| {
+            let t = told.clone();
+            Ended { flags, tell: move |r| t.borrow_mut().push(r) }
+        };
+        // It ran and worked.
+        let e = end(DONE_SWITCH);
+        let job = move || {
+            let mut e = e;
+            e.flags |= DONE_OK;
+        };
+        job();
+        assert_eq!(told.take(), [DONE_SWITCH | DONE_OK]);
+        // It never ran: no thread could be started, the waiting jobs are dropped.
+        let e = end(DONE_SWITCH | DONE_ON);
+        let job: Box<dyn FnOnce()> = Box::new(move || {
+            let mut e = e;
+            e.flags |= DONE_OK;
+        });
+        drop(job);
+        assert_eq!(told.take(), [DONE_SWITCH | DONE_ON]);
     }
 }

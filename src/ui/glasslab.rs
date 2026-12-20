@@ -285,7 +285,7 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
     let wc2 = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(anim_proc), hInstance: hinst.into(), lpszClassName: ac, ..Default::default() };
     RegisterClassExW(&wc2);
     let bd = Backdrop::new()?;
-    crate::ui::liquid::set_motion(true);
+    crate::ui::liquid::hold_full(true);
     let ok = crate::ui::liquid::start(&bd.compositor(), 60, false);
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     log.push_str(&format!("liquid: {ok}, {cores} logical cores, pid {}\n", std::process::id()));
@@ -295,7 +295,7 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
     let (bx, by) = (mi.rcMonitor.left + 80, mi.rcMonitor.bottom - 460);
     let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
     // An animated gradient with a moving bar (60 fps), and over it a Dock-like plate and a
-    // desktop widget's glass (`new_under`: the widget path, throttled in saver).
+    // desktop widget's glass (`new_under`: the widget path).
     let anim = CreateWindowExW(ex, ac, w!("liquid bench anim"), WS_POPUP, bx, by, 640, 260, None, None, Some(hinst.into()), None)?;
     let bg = CreateWindowExW(ex | backdrop::EX_STYLE, CLASS, w!("liquid bench glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
     let wg = CreateWindowExW(ex | backdrop::EX_STYLE, CLASS, w!("liquid bench widget"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
@@ -332,20 +332,19 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
         last_input() == before
     };
     pump(400);
-    let mut ok = phase("1 smooth, animating under both glasses", 6000, true, log);
+    let mut ok = phase("1 full rate held, animating under both glasses", 6000, true, log);
     if ok {
-        crate::ui::liquid::set_motion(false);
-        pump(300);
-        ok = phase("2 saver, animating under both glasses", 6000, true, log);
-        crate::ui::liquid::set_motion(true);
+        // As in the app: nobody touches the glass, so after 1.5 s the motion counts as ambient.
+        crate::ui::liquid::hold_full(false);
+        ok = phase("2a the first two seconds at rest", 2000, true, log) && phase("2b ambient, animating under both glasses", 6000, true, log);
     }
     if ok {
         let _ = SetWindowPos(anim, None, bx + 1000, by, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         pump(300);
-        ok = phase("3 smooth, animating away from the glass", 6000, true, log);
+        ok = phase("3 animating away from the glass", 6000, true, log);
     }
     if ok {
-        ok = phase("4 smooth, still", 4000, false, log);
+        ok = phase("4 still", 4000, false, log);
     }
     if !ok {
         log.push_str("input arrived: stopped\n");

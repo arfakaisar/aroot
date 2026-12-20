@@ -18,11 +18,12 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY};
 use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, GUID_POWER_SAVING_STATUS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::Matrix3x2;
 
 use crate::system::controls::{self, Audio, BatteryInfo, MediaCmd, MediaInfo, PowerModeWatch, RadioResult, Res, WifiNet, WifiState};
+use crate::system::radio::Refusal;
 use crate::system::btpair::{self, Fail, Nearby, PairResult, Prompt};
 use crate::system::devices::{self, AudioOut, BtDev, BtKind, Hotspot, OutKind};
 use crate::system::display::{self, Displays, Mode, NightLight};
@@ -42,7 +43,9 @@ mod cc; // Control Center: module grid + Hotspot / Focus / Display / Mirroring /
 mod draw; // fonts, frame and element drawing
 mod input; // pointer and keyboard input
 mod network; // the Wi‑Fi network list
+mod refused; // the note under a Wi‑Fi / Bluetooth switch Windows refused
 mod notifications; // Notification Center: today's notifications by app, upcoming dates
+mod scroll; // lists that scroll inside a panel (networks, Bluetooth devices)
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--cc-render)
 // Wi‑Fi sheets (password, enterprise, Join Other Network), the saved-network menu, details.
@@ -93,6 +96,8 @@ const A_MUTE: u32 = 12;
 const A_PREV: u32 = 13;
 const A_PLAY: u32 = 14;
 const A_NEXT: u32 = 15;
+/// Now Playing's artwork and title: the player comes to the front.
+const A_PLAYER: u32 = 16;
 const A_SETTINGS: u32 = 21;
 const A_WIFI_SETTINGS: u32 = 22;
 const A_WIN_NETS: u32 = 23;
@@ -129,6 +134,9 @@ const A_NOTIF: u32 = 75;
 const A_NOTIF_SETTINGS: u32 = 76;
 /// Wi‑Fi list refused: open Privacy & Security > Location.
 const A_WIFI_LOCATION: u32 = 80;
+/// "Open Settings…" under the note about a switch Windows refused (`refused.rs`).
+const A_WIFI_REFUSED: u32 = 81;
+const A_BT_REFUSED: u32 = 82;
 /// `A_FOCUS_FOR + i` = start Focus for `FOCUS_MINUTES[i]`.
 const A_FOCUS_FOR: u32 = 77;
 const FOCUS_MINUTES: [u32; 3] = [30, 60, 120];
@@ -155,9 +163,10 @@ const A_BTS_CONNECT: u32 = 244;
 const A_BTS_FORGET: u32 = 245;
 const A_BTS_FORGET_OK: u32 = 246;
 const A_BTS_SHEET_CANCEL: u32 = 247;
-/// Rows shown per Bluetooth list.
-const BT_ROWS: usize = 10;
-const BT_NEAR_ROWS: usize = 6;
+/// Most rows per list (their ids); a long one scrolls (`scroll.rs`).
+const NET_ROWS: usize = (A_BTDEV - A_NET) as usize;
+const BT_ROWS: usize = (A_BTNEAR - A_BTDEV) as usize;
+const BT_NEAR_ROWS: usize = (A_BTS_PAIR_CANCEL - A_BTNEAR) as usize;
 /// The "Nearby Devices" spinner turns for at most this long (HIG adaptation: bounded animation),
 /// then the search goes on silently.
 const BT_SPIN_SECS: f32 = 10.0;
@@ -172,6 +181,8 @@ const DRAG_TIMER: usize = 0x5351;
 /// "Forgetting…" waits this long for Windows' answer, then the list comes back (`FORGET_TIMER`).
 const FORGET_TIMER: usize = 0x5352;
 const BT_FORGET_MS: u32 = 5000;
+/// A list's scroll bar fades a moment after the last move (`scroll.rs`).
+const SCROLL_TIMER: usize = 0x5353;
 /// A slider drag applies (audio / brightness) at most this often: a 1000 Hz mouse would
 /// otherwise make hundreds of calls a second.
 const DRAG_STEP_MS: u64 = 16;
@@ -244,6 +255,22 @@ pub enum CcView {
     Mirror,
 }
 
+/// See [`Panel::watching`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Watching {
+    pub wifi: bool,
+    /// The Bluetooth radio, the brightness and Focus.
+    pub controls: bool,
+    /// The paired devices.
+    pub bt_list: bool,
+}
+
+/// `kind` = the open panel. Pure: unit tested.
+fn watching(kind: Option<PanelKind>, bt_list: bool) -> Watching {
+    let controls = kind == Some(PanelKind::Control);
+    Watching { wifi: controls || kind == Some(PanelKind::Wifi), controls, bt_list: controls && bt_list }
+}
+
 /// What the app must do after a click.
 pub enum Ext {
     /// Close the panel, then open a URI (ms-settings:, etc.).
@@ -254,6 +281,8 @@ pub enum Ext {
     Workflow(u32),
     /// Notification Center: open it, clear, open a notification (`ui::notify::Request`).
     Notify(crate::ui::notify::Request),
+    /// Close the panel and bring the player to the front (Now Playing).
+    Player(MediaInfo),
 }
 
 /// Result of one focus-watch tick (see [`Panel::focus_tick`]).
@@ -327,7 +356,7 @@ enum El {
     Slider { r: D2D_RECT_F, v: Option<f32>, ch: char, id: u32, dim: bool },
     Seg { r: D2D_RECT_F, labels: [&'static str; 3], sel: Option<usize>, id: u32 },
     Sep(f32, f32, f32),
-    Battery { r: D2D_RECT_F, pct: u8, power: bar::Power },
+    Battery { r: D2D_RECT_F, pct: u8, power: bar::Power, saver: bool },
     /// An upcoming date's calendar-colour bar (macOS Calendar "Up Next" list).
     Mark(D2D_RECT_F),
     /// A calendar day: `today` = accent circle, `mark` = a vault date (dot), `dim` = other month.
@@ -340,6 +369,9 @@ enum El {
     Wifi(wifi::WEl),
     /// A notification's icon (an app icon, or a glyph tile).
     Icon { r: D2D_RECT_F, icon: crate::ui::notify::Icon },
+    /// The elements up to `ListEnd` are the rows of a list that scrolls (`scroll.rs`).
+    List(scroll::Area),
+    ListEnd,
 }
 
 /// Push button styles (HIG: one prominent button per view; destructive in red, never primary).
@@ -363,6 +395,23 @@ impl El {
         }
     }
 
+    /// Move it down by `d` px (a list that scrolls).
+    fn shift(&mut self, d: f32) {
+        let r = match self {
+            El::Card(r) | El::Art(r) | El::Mark(r) => r,
+            El::Text { r, .. } | El::Glyph { r, .. } | El::Circle { r, .. } | El::Row { r, .. } | El::Dismiss { r, .. } | El::Switch { r, .. } | El::Slider { r, .. } | El::Seg { r, .. } => r,
+            El::Battery { r, .. } | El::Day { r, .. } | El::Spinner { r, .. } | El::Button { r, .. } | El::Icon { r, .. } => r,
+            El::Wifi(w) => w.rect_mut(),
+            El::Sep(_, _, y) => {
+                *y += d;
+                return;
+            }
+            El::List(_) | El::ListEnd => return,
+        };
+        r.top += d;
+        r.bottom += d;
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<u32> {
         if let El::Wifi(w) = self {
             return w.hit(x, y);
@@ -377,6 +426,8 @@ impl El {
 
 /// Control Center width (DIP): a 4-column module grid with 10 DIP gaps, as on macOS.
 const CC_W: f32 = 324.0;
+/// Height of a row in a detail view (`cc_row`).
+const CC_ROW: f32 = 36.0;
 
 /// A Bluetooth pairing started from "Nearby Devices".
 #[derive(Clone, Debug)]
@@ -440,7 +491,8 @@ pub struct Panel {
     /// The layout's scale: the display's (`base`) times Windows' text size (`set_scale`).
     s: f32,
     base: f32,
-    anchor_right: i32,
+    /// The menu bar item it belongs to: left and right edge (screen px).
+    anchor: (i32, i32),
     top: i32,
     mon: RECT,
     pub hover: Option<u32>,
@@ -483,6 +535,10 @@ pub struct Panel {
     wifi_pending: Option<bool>,
     /// Switch confirmed, but WLAN may still report the old radio state for a moment.
     wifi_settle: Option<(bool, Instant)>,
+    /// Windows refused the last switch: the note under it (until the next try, the radio
+    /// following after all, or the panel closing).
+    wifi_refused: Option<Refusal>,
+    bt_refused: Option<Refusal>,
     bt: Option<bool>,
     bt_loaded: bool,
     bt_pending: Option<bool>,
@@ -591,6 +647,8 @@ pub struct Panel {
     pub nc_windows_link: bool,
     /// Notification Center: the icons as drawn (baked once, not every frame).
     nc_icons: crate::ui::notify::IconCache,
+    /// Where the lists that scroll are.
+    lists: scroll::Lists,
 }
 
 impl Panel {
@@ -615,7 +673,7 @@ impl Panel {
             sy: 0,
             s: 1.0,
             base: 1.0,
-            anchor_right: 0,
+            anchor: (0, 0),
             top: 0,
             mon: RECT::default(),
             hover: None,
@@ -643,6 +701,8 @@ impl Panel {
             wifi_loaded: false,
             wifi_pending: None,
             wifi_settle: None,
+            wifi_refused: None,
+            bt_refused: None,
             bt: None,
             bt_loaded: false,
             bt_pending: None,
@@ -714,15 +774,17 @@ impl Panel {
             nc_keys: Vec::new(),
             nc_windows_link: false,
             nc_icons: Default::default(),
+            lists: Default::default(),
         })
     }
 
     // ------------------------------------------------------------ open / close
 
     /// Open (or switch to) a panel. Calling it again for the panel that is already open only
-    /// re-applies the geometry (use after a DPI / display change).
+    /// re-applies the geometry (use after a DPI / display change). `anchor` = the left and right
+    /// screen edge of its menu bar item.
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, g: &Gfx, pal: &Palette, kind: PanelKind, anchor_right: i32, top: i32, mon: RECT, s: f32) {
+    pub fn show(&mut self, g: &Gfx, pal: &Palette, kind: PanelKind, anchor: (i32, i32), top: i32, mon: RECT, s: f32) {
         // Reopened while it still fades out: that fade ends now.
         self.finish_close();
         let want = self.open_view.take();
@@ -734,9 +796,10 @@ impl Panel {
             self.built_view = None;
             self.hanim = None;
             self.xfade = None;
+            self.lists = Default::default();
             self.wifi_reset(Some(kind));
         }
-        self.anchor_right = anchor_right;
+        self.anchor = anchor;
         self.top = top;
         self.mon = mon;
         self.set_scale(s);
@@ -773,6 +836,8 @@ impl Panel {
         self.mute_press = None;
         self.pressed_net = None;
         self.connect_failed = None;
+        self.wifi_refused = None;
+        self.bt_refused = None;
         self.dark = pal.dark;
         self.refresh_fast(kind);
         self.start_watching(kind);
@@ -839,6 +904,8 @@ impl Panel {
         self.wifi_pending = None;
         self.wifi_settle = None;
         self.bt_pending = None;
+        self.wifi_refused = None;
+        self.bt_refused = None;
         self.connecting = None;
         self.connect_failed = None;
         self.view = CcView::Main;
@@ -1028,6 +1095,7 @@ impl Panel {
         self.pressed_out = None;
         self.bt_failed = None;
         self.out_failed = None;
+        self.lists = Default::default();
         self.wifi_view_changed();
         self.watch_view(v);
         self.relayout(g, pal);
@@ -1059,6 +1127,12 @@ impl Panel {
         }
         self.set_view(g, pal, CcView::Main);
         true
+    }
+
+    /// What this panel watches now and stops itself when it closes (System Settings, leaving a
+    /// pane that watches the same thing, leaves that alone).
+    pub fn watching(&self) -> Watching {
+        watching(self.kind.filter(|_| self.open), self.bt_watching)
     }
 
     fn stop_watching(&mut self) {
@@ -1227,6 +1301,13 @@ impl Panel {
                             self.connecting = None;
                         }
                     }
+                    if self.wifi_refused.is_some_and(|r| r.solved_by(st.radio_on)) {
+                        self.wifi_refused = None;
+                    }
+                    // A search began: its spinner turns from here (a join's keeps its own start).
+                    if st.scanning && (!self.wifi.scanning || self.wfx.spin.is_none()) && self.connecting.is_none() {
+                        self.wifi_spin();
+                    }
                     self.wifi = st;
                     self.wifi_loaded = true;
                     layout = true;
@@ -1243,6 +1324,10 @@ impl Panel {
                 Res::Radio { wifi: false, state } => {
                     if self.bt_pending.is_none() {
                         self.bt = state;
+                        // (No adapter: the view says so itself.)
+                        if self.bt_refused.is_some_and(|r| state.is_none_or(|on| r.solved_by(on))) {
+                            self.bt_refused = None;
+                        }
                     }
                     self.bt_loaded = true;
                     layout = true;
@@ -1251,11 +1336,8 @@ impl Panel {
                 Res::Radio { wifi: true, .. } => controls::wifi_refresh(),
                 Res::RadioSet { wifi: true, on, result } => {
                     self.wifi_pending = None;
-                    if result == RadioResult::TimedOut {
-                        // Windows didn't answer: nothing changed. Show the real state, no Settings.
-                        self.wifi.radio_on = !on;
-                        controls::wifi_refresh();
-                    } else if result == RadioResult::Ok {
+                    self.wifi_refused = result.refusal(true, on);
+                    if result == RadioResult::Ok {
                         self.wifi_settle = Some((on, Instant::now()));
                         if on {
                             // The adapter needs a moment before it can scan.
@@ -1263,19 +1345,21 @@ impl Panel {
                         }
                         controls::wifi_refresh();
                     } else {
+                        // Nothing changed: the switch goes back, the note says why, and the list
+                        // a switch-off had already cleared comes back.
                         self.wifi.radio_on = !on;
-                        ext = Some(Ext::Uri("ms-settings:network-wifi"));
+                        controls::wifi_refresh();
                     }
                     layout = true;
                 }
                 Res::RadioSet { wifi: false, on, result } => {
                     self.bt_pending = None;
-                    if result == RadioResult::TimedOut {
-                        // Windows didn't answer: keep the previous state, no Settings.
-                        self.bt = Some(!on);
+                    // (No adapter: the view says so itself.)
+                    self.bt_refused = result.refusal(false, on).filter(|_| result != RadioResult::NoDevice);
+                    if result == RadioResult::NoDevice {
+                        self.bt = None;
                     } else if result != RadioResult::Ok {
-                        self.bt = if result == RadioResult::NoDevice { None } else { Some(!on) };
-                        ext = Some(Ext::Uri("ms-settings:bluetooth"));
+                        self.bt = Some(!on);
                     }
                     layout = true;
                 }
@@ -1420,7 +1504,7 @@ impl Panel {
                 }
             }
         }
-        let spin = self.spin_tick(g, pal);
+        let spin = self.spin_tick(g, pal) | self.list_bar_tick();
         if layout {
             self.relayout(g, pal);
         } else if values {
@@ -1483,8 +1567,10 @@ impl Panel {
         let Some(kind) = self.kind else { return };
         let (old_h, old_view) = (self.cur_h(), self.built_view);
         let prev = std::mem::take(&mut self.els);
+        self.lists.untrim();
         let (w, h) = loop {
             self.els.clear();
+            self.lists.clear_laid();
             self.wifi_prepare(g);
             self.net_rows.clear();
             self.bt_rows.clear();
@@ -1500,12 +1586,17 @@ impl Panel {
             // (and it stays so until the panel closes: going back to a shorter view must not
             // change its width).
             let room = (self.mon.bottom - self.top) as f32 - 12.0 * self.base;
+            // (A list that scrolls gives way first.)
+            if h > room && self.trim_lists(h - room) {
+                continue;
+            }
             if self.s <= self.base || h <= room {
                 break (w, h);
             }
             self.s = (self.s * (room / h).min(0.98)).max(self.base);
         };
         let s = self.s;
+        self.list_follow_sheet();
         self.wifi_overlay(w, h);
         self.built_view = (kind == PanelKind::Control).then_some(self.view);
         self.w = (w * s).round();
@@ -1596,20 +1687,6 @@ impl Panel {
         self.text(rf(p + 26.0 * s, y, wr, y + h), label, Font::Body, false, Align::Left);
         y + h
     }
-
-    /// A row with a label and a switch (none in use since Show Percentage moved to Settings).
-    #[allow(dead_code)]
-    fn row_switch(&mut self, y: f32, w: f32, label: &str, on: bool, id: u32) -> f32 {
-        let s = self.s;
-        let h = 32.0 * s;
-        let (p, wr) = (14.0 * s, w * s - 14.0 * s);
-        self.els.push(El::Row { r: rf(6.0 * s, y, w * s - 6.0 * s, y + h), id });
-        self.text(rf(p, y, wr - 44.0 * s, y + h), label, Font::Body, false, Align::Left);
-        let sh = 20.0 * s;
-        let cy = y + h / 2.0;
-        self.els.push(El::Switch { r: rf(wr - 34.0 * s, cy - sh / 2.0, wr, cy + sh / 2.0), on, id, pending: false });
-        y + h
-    }
 }
 
 /// Let the pointer pass through a layered window (while it fades out) or not.
@@ -1624,5 +1701,23 @@ fn click_through(h: HWND, on: bool) {
         if want != ex {
             SetWindowLongPtrW(h, GWL_EXSTYLE, want);
         }
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_panel_that_watches_it_stops_it() {
+        let none = Watching::default();
+        assert_eq!(watching(None, false), none);
+        // These watch nothing System Settings watches: its panes stop their own.
+        for k in [PanelKind::Battery, PanelKind::Calendar, PanelKind::Notifications] {
+            assert_eq!(watching(Some(k), false), none);
+        }
+        assert_eq!(watching(Some(PanelKind::Wifi), false), Watching { wifi: true, ..none });
+        assert_eq!(watching(Some(PanelKind::Control), false), Watching { wifi: true, controls: true, bt_list: false });
+        assert!(watching(Some(PanelKind::Control), true).bt_list);
     }
 }

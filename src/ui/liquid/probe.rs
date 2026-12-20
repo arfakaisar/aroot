@@ -15,10 +15,12 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
-use super::{fnv_bytes, some, FORMAT};
+use super::{some, FORMAT};
 
 /// Look for a finished reading after this long (it is also looked for on every frame).
 pub(super) const READ_WAIT: Duration = Duration::from_millis(10);
+/// The same for a reading no glass waits for: the next frame normally takes it along.
+pub(super) const READ_LATE: Duration = Duration::from_millis(100);
 /// A reading that takes longer than this never comes (the device hangs): given up.
 const GIVE_UP: Duration = Duration::from_secs(1);
 
@@ -44,6 +46,22 @@ pub(super) fn spot(level: u32, cw: u32, ch: u32, need: RECT, glass: RECT) -> Spo
     let l = g.left.clamp(area.left, area.right - 1);
     let top = g.top.clamp(area.top, area.bottom - 1);
     Spot { level, area, glass: RECT { left: l, top, right: g.right.clamp(l + 1, area.right), bottom: g.bottom.clamp(top + 1, area.bottom) } }
+}
+
+/// The parts of `spot`'s area (texels, relative to it) the fingerprint covers, from the visible
+/// parts of the glass's surroundings (px in the copy): texels wholly inside one, so nothing of a
+/// window beside it is mixed in; where that leaves none, the ones they touch. Empty = all of it.
+pub(super) fn parts(spot: &Spot, px: impl Iterator<Item = RECT>) -> Vec<RECT> {
+    let (a, k) = (spot.area, spot.level);
+    let up = |v: i32| (v + (1 << k) - 1) >> k;
+    let cut = |l: i32, t: i32, r: i32, b: i32| RECT { left: l.max(a.left) - a.left, top: t.max(a.top) - a.top, right: r.min(a.right) - a.left, bottom: b.min(a.bottom) - a.top };
+    let filled = |r: &RECT| r.right > r.left && r.bottom > r.top;
+    let px: Vec<RECT> = px.collect();
+    let whole: Vec<RECT> = px.iter().map(|r| cut(up(r.left), up(r.top), r.right >> k, r.bottom >> k)).filter(filled).collect();
+    if !whole.is_empty() {
+        return whole;
+    }
+    px.iter().map(|r| cut(r.left >> k, r.top >> k, up(r.right), up(r.bottom))).filter(filled).collect()
 }
 
 /// Where a reading was taken: equal fingerprints count only for the same place.
@@ -74,7 +92,17 @@ struct Slot {
     tex: ID3D11Texture2D,
     w: u32,
     h: u32,
-    job: Option<(Ask, Spot, Instant)>,
+    job: Option<Job>,
+}
+
+/// A reading under way.
+struct Job {
+    ask: Ask,
+    spot: Spot,
+    parts: Vec<RECT>,
+    at: Instant,
+    /// The GPU was told to get on with it (once is enough).
+    flushed: bool,
 }
 
 /// One glass's readbacks.
@@ -94,8 +122,14 @@ impl Probe {
         self.slots.iter().any(|s| s.job.is_some())
     }
 
-    /// Copy `spot` of `src` out (queued on the GPU, nothing waits). false = both are under way.
-    pub unsafe fn ask(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, spot: Spot, ask: Ask) -> Result<bool> {
+    /// Some glass waits for one of them.
+    pub fn urgent(&self) -> bool {
+        self.slots.iter().any(|s| s.job.as_ref().is_some_and(|j| j.ask.waits))
+    }
+
+    /// Copy `spot` of `src` out (queued on the GPU, nothing waits); the fingerprint covers `parts`
+    /// of it (empty = all). false = both are under way.
+    pub unsafe fn ask(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D, spot: Spot, parts: Vec<RECT>, ask: Ask) -> Result<bool> {
         let (w, h) = ((spot.area.right - spot.area.left) as u32, (spot.area.bottom - spot.area.top) as u32);
         let free = self.slots.iter().position(|s| s.job.is_none());
         let k = match free {
@@ -133,7 +167,7 @@ impl Probe {
         let a = spot.area;
         let bx = D3D11_BOX { left: a.left as u32, top: a.top as u32, front: 0, right: a.right as u32, bottom: a.bottom as u32, back: 1 };
         ctx.CopySubresourceRegion(&self.slots[k].tex, 0, 0, 0, 0, src, spot.level, Some(&bx));
-        self.slots[k].job = Some((ask, spot, Instant::now()));
+        self.slots[k].job = Some(Job { ask, spot, parts, at: Instant::now(), flushed: false });
         Ok(true)
     }
 
@@ -141,10 +175,11 @@ impl Probe {
     pub unsafe fn collect(&mut self, ctx: &ID3D11DeviceContext) -> Result<Vec<Reading>> {
         let mut out = Vec::new();
         let mut order: Vec<usize> = (0..self.slots.len()).filter(|k| self.slots[*k].job.is_some()).collect();
-        order.sort_by_key(|k| self.slots[*k].job.as_ref().map(|j| j.2));
+        order.sort_by_key(|k| self.slots[*k].job.as_ref().map(|j| j.at));
         for k in order {
             let s = &mut self.slots[k];
-            let Some((ask, spot, at)) = s.job else { continue };
+            let Some(j) = &mut s.job else { continue };
+            let (ask, spot) = (j.ask, j.spot);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             match ctx.Map(&s.tex, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut m)) {
                 Ok(()) => {
@@ -152,7 +187,7 @@ impl Probe {
                     let (w, h) = ((a.right - a.left) as usize, (a.bottom - a.top) as usize);
                     let rows = |y: usize| std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w * 4);
                     let g = RECT { left: spot.glass.left - a.left, top: spot.glass.top - a.top, right: spot.glass.right - a.left, bottom: spot.glass.bottom - a.top };
-                    let (hash, luma) = digest((0..h).map(rows), g);
+                    let (hash, luma) = digest((0..h).map(rows), g, &j.parts);
                     ctx.Unmap(&s.tex, 0);
                     s.job = None;
                     let (ox, oy, cw, ch) = ask.copy;
@@ -160,9 +195,11 @@ impl Probe {
                 }
                 // The older one isn't done, so the newer one isn't either.
                 Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
-                    if at.elapsed() < GIVE_UP {
+                    if j.at.elapsed() < GIVE_UP {
                         // Make sure the copy is on its way.
-                        ctx.Flush();
+                        if !std::mem::replace(&mut j.flushed, true) {
+                            ctx.Flush();
+                        }
                         break;
                     }
                     s.job = None;
@@ -174,12 +211,35 @@ impl Probe {
     }
 }
 
-/// Fingerprint of all rows (BGRA), and the mean luma of the `glass` part of them.
-fn digest<'a>(rows: impl Iterator<Item = &'a [u8]>, glass: RECT) -> (u64, f32) {
+/// Continue the fingerprint `h` over `b`, eight bytes at a time (FNV-1a on words: every step is
+/// reversible, so one changed word always changes the result).
+fn mix(mut h: u64, b: &[u8]) -> u64 {
+    let (words, rest) = b.as_chunks::<8>();
+    let mut step = |w: u64| {
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
+        h ^= h >> 32;
+    };
+    words.iter().for_each(|w| step(u64::from_le_bytes(*w)));
+    rest.iter().for_each(|x| step(*x as u64));
+    h
+}
+
+/// Fingerprint of `parts` of the rows (BGRA; empty = all of them), and the mean luma of the `glass`
+/// part.
+fn digest<'a>(rows: impl Iterator<Item = &'a [u8]>, glass: RECT, parts: &[RECT]) -> (u64, f32) {
     let mut hash = 0xcbf2_9ce4_8422_2325;
+    // Other parts are another picture, even of the same colours.
+    for p in parts {
+        hash = [p.left, p.top, p.right, p.bottom].iter().fold(hash, |h, v| mix(h, &v.to_le_bytes()));
+    }
     let (mut sum, mut n) = (0.0f64, 0u32);
     for (y, row) in rows.enumerate() {
-        hash = fnv_bytes(hash, row);
+        if parts.is_empty() {
+            hash = mix(hash, row);
+        }
+        for p in parts.iter().filter(|p| (p.top..p.bottom).contains(&(y as i32))) {
+            hash = mix(hash, &row[p.left as usize * 4..p.right as usize * 4]);
+        }
         if (glass.top..glass.bottom).contains(&(y as i32)) {
             for p in row[glass.left as usize * 4..glass.right as usize * 4].as_chunks::<4>().0 {
                 sum += 0.0722 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.2126 * p[2] as f64;
@@ -190,7 +250,8 @@ fn digest<'a>(rows: impl Iterator<Item = &'a [u8]>, glass: RECT) -> (u64, f32) {
     (hash, (sum / n.max(1) as f64 / 255.0) as f32)
 }
 
-/// Unchanged readings in a row before a glass stops rendering on full-monitor dirty frames.
+/// Unchanged readings in a row before a glass stops rendering on full-monitor dirty frames (one is
+/// enough for ambient motion: its readings lie far apart).
 const QUIET: u32 = 3;
 
 /// What lies under one glass, for frames where Windows reports (nearly) the whole monitor as
@@ -215,8 +276,8 @@ impl Track {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    pub fn quiet(&self) -> bool {
-        self.same >= QUIET
+    pub fn quiet(&self, ambient: bool) -> bool {
+        self.same >= if ambient { 1 } else { QUIET }
     }
 
     /// A reading is back: true = what it read is not what the last one read.
@@ -259,11 +320,39 @@ mod tests {
         let white = [255u8; 16];
         let black = [0u8; 16];
         let rows: [&[u8]; 3] = [&black, &white, &black];
-        let (h, l) = digest(rows.into_iter(), r(0, 1, 4, 2));
+        let (h, l) = digest(rows.into_iter(), r(0, 1, 4, 2), &[]);
         assert!((l - 1.0).abs() < 1e-5);
-        let (h2, l2) = digest(rows.into_iter(), r(0, 0, 4, 2));
+        let (h2, l2) = digest(rows.into_iter(), r(0, 0, 4, 2), &[]);
         assert!((l2 - 0.5).abs() < 1e-5 && h == h2, "the fingerprint covers every row");
-        assert_ne!(digest([&black[..], &black, &black].into_iter(), r(0, 0, 4, 1)).0, h);
+        assert_ne!(digest([&black[..], &black, &black].into_iter(), r(0, 0, 4, 1), &[]).0, h);
+    }
+
+    #[test]
+    fn digest_leaves_out_what_a_window_hides() {
+        let (mut a, mut b) = ([7u8; 16], [7u8; 16]);
+        let of = |row: &[u8], parts: &[RECT]| digest([row, row].into_iter(), r(0, 0, 4, 2), parts).0;
+        // The window hides the two texels on the left.
+        let seen = [r(2, 0, 4, 2)];
+        a[0] = 200;
+        assert_ne!(of(&a, &[]), of(&b, &[]));
+        assert_eq!(of(&a, &seen), of(&b, &seen));
+        b[15] = 8;
+        assert_ne!(of(&a, &seen), of(&b, &seen));
+        assert_ne!(of(&a, &seen), of(&a, &[r(1, 0, 4, 2)]), "more of it shows");
+        // Single bytes count, also behind the last whole word.
+        assert_ne!(mix(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9]), mix(1, &[1, 2, 3, 4, 5, 6, 7, 8, 10]));
+    }
+
+    #[test]
+    fn parts_hold_no_texel_of_the_window() {
+        let s = spot(4, 256, 256, r(0, 0, 256, 256), r(32, 32, 224, 224));
+        // A window over the left part up to x = 100: the squares from 112 on.
+        assert_eq!(parts(&s, [r(100, 0, 256, 256)].into_iter()), vec![r(7, 0, 16, 16)]);
+        // A strip narrower than a square: the squares it touches, rather than nothing.
+        assert_eq!(parts(&s, [r(250, 0, 256, 256)].into_iter()), vec![r(15, 0, 16, 16)]);
+        // Relative to what is read, and inside it.
+        let s = spot(4, 256, 256, r(64, 64, 128, 128), r(80, 80, 112, 112));
+        assert_eq!(parts(&s, [r(0, 96, 256, 256)].into_iter()), vec![r(0, 2, 4, 4)]);
     }
 
     fn reading(w: &Track, hash: u64) -> Reading {
@@ -275,12 +364,12 @@ mod tests {
         let mut w = Track::default();
         assert!(w.read(&reading(&w, 7)), "the first one is news");
         for _ in 0..QUIET {
-            assert!(!w.quiet());
+            assert!(!w.quiet(false));
             assert!(!w.read(&reading(&w, 7)));
         }
-        assert!(w.quiet());
+        assert!(w.quiet(false));
         assert!(w.read(&reading(&w, 8)), "changed");
-        assert!(!w.quiet(), "live again at once");
+        assert!(!w.quiet(false), "live again at once");
         // Same content somewhere else is not the same picture.
         let mut moved = reading(&w, 8);
         moved.place.0 = 5;
@@ -288,7 +377,7 @@ mod tests {
         // A reading from before the glass was drawn without one says nothing about it.
         let old = reading(&w, 8);
         w.reset();
-        assert!(!w.read(&old) && !w.quiet());
+        assert!(!w.read(&old) && !w.quiet(false));
         assert!(w.read(&reading(&w, 8)));
     }
 
@@ -310,9 +399,9 @@ mod tests {
             let mut p = Probe::default();
             let ask = Ask { seq: 1, epoch: 0, waits: true, copy: (0, 0, 64, 64) };
             let s = spot(3, 64, 64, r(0, 0, 64, 64), r(32, 0, 64, 64));
-            assert!(p.ask(&dev, &ctx, &t.tex, s, ask).unwrap() && p.free());
-            assert!(p.ask(&dev, &ctx, &t.tex, s, ask).unwrap());
-            assert!(!p.free() && !p.ask(&dev, &ctx, &t.tex, s, ask).unwrap(), "two at most");
+            assert!(p.ask(&dev, &ctx, &t.tex, s, Vec::new(), ask).unwrap() && p.free());
+            assert!(p.ask(&dev, &ctx, &t.tex, s, Vec::new(), ask).unwrap());
+            assert!(!p.free() && !p.ask(&dev, &ctx, &t.tex, s, Vec::new(), ask).unwrap(), "two at most");
             ctx.Flush();
             let mut got = Vec::new();
             let t0 = Instant::now();

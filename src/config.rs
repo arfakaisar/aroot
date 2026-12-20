@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::util::log;
 
+mod deskopt; // a desktop widget's own options
+pub use deskopt::{hundredths, round_place, DeskOpt, TempUnit};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Theme {
     Auto,
@@ -139,10 +142,14 @@ pub enum DeskKind {
     Batteries,
     /// The media session's artwork, title and transport buttons.
     NowPlaying,
+    /// The weather in a city the user chose (ADR-034: nothing is asked for before that).
+    Weather,
+    /// The open tasks of a Markdown note the user chose.
+    Reminders,
 }
 
 impl DeskKind {
-    pub const ALL: [DeskKind; 5] = [DeskKind::Clock, DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries, DeskKind::NowPlaying];
+    pub const ALL: [DeskKind; 7] = [DeskKind::Clock, DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries, DeskKind::NowPlaying, DeskKind::Weather, DeskKind::Reminders];
 
     /// The name in config.ini.
     pub fn key(self) -> &'static str {
@@ -152,17 +159,25 @@ impl DeskKind {
             DeskKind::Month => "month",
             DeskKind::Batteries => "batteries",
             DeskKind::NowPlaying => "nowplaying",
+            DeskKind::Weather => "weather",
+            DeskKind::Reminders => "reminders",
         }
     }
 
     /// The sizes it comes in, smallest first (only those with a layout of their own).
     pub fn sizes(self) -> &'static [DeskSize] {
         match self {
-            DeskKind::Calendar | DeskKind::Batteries => &[DeskSize::Small, DeskSize::Medium, DeskSize::Large],
-            DeskKind::Month => &[DeskSize::Small, DeskSize::Large],
+            DeskKind::Calendar => &[DeskSize::Small, DeskSize::Medium, DeskSize::Large, DeskSize::XLarge],
+            DeskKind::Batteries | DeskKind::Weather | DeskKind::Reminders => &[DeskSize::Small, DeskSize::Medium, DeskSize::Large],
+            DeskKind::Month => &[DeskSize::Small, DeskSize::Large, DeskSize::XLarge],
             DeskKind::NowPlaying => &[DeskSize::Small, DeskSize::Medium],
             DeskKind::Clock => &[DeskSize::Small],
         }
+    }
+
+    /// It has options of its own (Edit Widget…).
+    pub fn has_options(self) -> bool {
+        !matches!(self, DeskKind::Batteries | DeskKind::NowPlaying)
     }
 
     /// The name people see (menus, Settings).
@@ -173,21 +188,25 @@ impl DeskKind {
             DeskKind::Month => "Month",
             DeskKind::Batteries => "Batteries",
             DeskKind::NowPlaying => "Now Playing",
+            DeskKind::Weather => "Weather",
+            DeskKind::Reminders => "Reminders",
         }
     }
 }
 
-/// A widget's size: small (one cell), medium (two cells side by side, 2:1) or large (2 x 2).
+/// A widget's size: small (one cell), medium (two cells side by side, 2:1), large (2 x 2) or
+/// extra large (4 x 2).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub enum DeskSize {
     #[default]
     Small,
     Medium,
     Large,
+    XLarge,
 }
 
 impl DeskSize {
-    pub const ALL: [DeskSize; 3] = [DeskSize::Small, DeskSize::Medium, DeskSize::Large];
+    pub const ALL: [DeskSize; 4] = [DeskSize::Small, DeskSize::Medium, DeskSize::Large, DeskSize::XLarge];
 
     /// Grid cells it covers: across, down.
     pub fn span(self) -> (i32, i32) {
@@ -195,6 +214,7 @@ impl DeskSize {
             DeskSize::Small => (1, 1),
             DeskSize::Medium => (2, 1),
             DeskSize::Large => (2, 2),
+            DeskSize::XLarge => (4, 2),
         }
     }
 
@@ -204,6 +224,7 @@ impl DeskSize {
             DeskSize::Small => "small",
             DeskSize::Medium => "medium",
             DeskSize::Large => "large",
+            DeskSize::XLarge => "xlarge",
         }
     }
 
@@ -212,6 +233,7 @@ impl DeskSize {
             DeskSize::Small => "Small",
             DeskSize::Medium => "Medium",
             DeskSize::Large => "Large",
+            DeskSize::XLarge => "Extra Large",
         }
     }
 }
@@ -244,39 +266,117 @@ impl WidgetStyle {
     }
 }
 
-/// One widget on the desktop: its kind, its grid cell and its size. `mon` 0 = the primary
-/// monitor; columns count from the right edge, rows from the top (under the menu bar), like
-/// macOS fills the desktop. A medium or large widget's cell is its top right one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// When the desktop widgets step back to the dimmed look (macOS: "Dim widgets on desktop").
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WidgetDim {
+    /// While an app is in front of the desktop.
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl WidgetDim {
+    pub const ALL: [WidgetDim; 3] = [WidgetDim::Auto, WidgetDim::Always, WidgetDim::Never];
+
+    /// The name in config.ini.
+    pub fn key(self) -> &'static str {
+        match self {
+            WidgetDim::Auto => "auto",
+            WidgetDim::Always => "always",
+            WidgetDim::Never => "never",
+        }
+    }
+}
+
+/// Widgets on the desktop at most (each one has two windows).
+pub const WIDGETS_MAX: usize = 40;
+
+/// One widget on the desktop: its kind, its grid cell, its size and its options. `mon` 0 = the
+/// primary monitor; columns count from the right edge, rows from the top (under the menu bar),
+/// like macOS fills the desktop. A wider widget's cell is its top right one.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DeskItem {
     pub kind: DeskKind,
     pub mon: u8,
     pub col: u16,
     pub row: u16,
     pub size: DeskSize,
+    pub opt: DeskOpt,
+    pub tag: DeskTag,
 }
 
+/// What a `DeskItem` carries along; it doesn't count when two are compared.
+#[derive(Clone, Debug)]
+pub struct DeskTag {
+    /// Tells it from every other one while Aroot runs (its place in the list can change).
+    id: u32,
+    /// The line it was read from ("" = none).
+    line: String,
+}
+
+impl DeskTag {
+    fn new(line: &str) -> DeskTag {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        DeskTag { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), line: line.into() }
+    }
+}
+
+impl PartialEq for DeskTag {
+    fn eq(&self, _: &DeskTag) -> bool {
+        true
+    }
+}
+
+impl Eq for DeskTag {}
+
 impl DeskItem {
+    /// A widget with nothing chosen yet.
+    pub fn new(kind: DeskKind, mon: u8, col: u16, row: u16, size: DeskSize) -> DeskItem {
+        DeskItem { kind, mon, col, row, size, opt: DeskOpt::default(), tag: DeskTag::new("") }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.tag.id
+    }
+
     /// "clock,0,0,1" or "batteries,0,0,2,medium": kind, monitor, column, row (missing numbers
-    /// = 0), then the size if it is not small (one the kind does not come in = the next smaller).
+    /// = 0), then the size if it is not small (one the kind does not come in = the next smaller)
+    /// and the widget's options (`DeskOpt`).
     fn parse(v: &str) -> Option<DeskItem> {
-        let mut parts = v.split(',').map(str::trim);
+        // The options are the rest of the line: a path in them may have commas.
+        let mut parts = v.splitn(6, ',').map(str::trim);
         let name = parts.next()?.to_ascii_lowercase();
         let kind = DeskKind::ALL.into_iter().find(|k| k.key() == name)?;
         let mut n = || parts.next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0).min(63);
         let (mon, col, row) = (n() as u8, n(), n());
         let want = parts.next().and_then(|p| DeskSize::ALL.into_iter().find(|s| s.key().eq_ignore_ascii_case(p))).unwrap_or_default();
         let size = kind.sizes().iter().copied().rfind(|s| *s <= want).unwrap_or_default();
-        Some(DeskItem { kind, mon, col, row, size })
+        let opt = parts.next().map(|p| DeskOpt::parse(kind, p)).unwrap_or_default();
+        Some(DeskItem { kind, mon, col, row, size, opt, tag: DeskTag::new(v) })
     }
 
-    /// The config.ini value (`parse` reads it back).
+    /// The config.ini value (`parse` reads it back). What wasn't changed since it was read stays
+    /// as it was written, also where this version didn't understand it (a typo, a newer size or
+    /// option).
     fn render(&self) -> String {
-        let at = format!("{},{},{},{}", self.kind.key(), self.mon, self.col, self.row);
-        match self.size {
-            DeskSize::Small => at,
-            size => format!("{at},{}", size.key()),
+        let line = self.tag.line.as_str();
+        let old: Vec<&str> = if line.is_empty() { Vec::new() } else { line.splitn(6, ',').collect() };
+        let same = DeskItem::parse(line).map_or([false; 6], |w| [true, w.mon == self.mon, w.col == self.col, w.row == self.row, w.size == self.size, w.opt == self.opt]);
+        let mut opt = self.opt.render(self.kind);
+        for o in old.get(5).into_iter().flat_map(|o| DeskOpt::unknown(self.kind, o)) {
+            opt = if opt.is_empty() { o.to_string() } else { format!("{opt}|{o}") };
         }
+        let new = [self.kind.key().to_string(), self.mon.to_string(), self.col.to_string(), self.row.to_string(), self.size.key().to_string(), opt];
+        let mut f: Vec<String> = new.into_iter().enumerate().map(|(i, n)| old.get(i).filter(|_| same[i]).map_or(n, |o| o.to_string())).collect();
+        // No options and the usual size say nothing (unless the line had them).
+        if f[5].is_empty() && !(same[5] && old.len() == 6) {
+            f.pop();
+            if self.size == DeskSize::Small && old.get(4).is_none_or(|_| !same[4]) {
+                f.pop();
+            }
+        }
+        f.join(",")
     }
 }
 
@@ -340,7 +440,7 @@ impl WidgetsDisplay {
 
 /// Clock, Calendar and Batteries in a column at the top right of the primary monitor.
 pub fn default_widgets() -> Vec<DeskItem> {
-    [DeskKind::Clock, DeskKind::Calendar, DeskKind::Batteries].into_iter().enumerate().map(|(i, kind)| DeskItem { kind, mon: 0, col: 0, row: i as u16, size: DeskSize::Small }).collect()
+    [DeskKind::Clock, DeskKind::Calendar, DeskKind::Batteries].into_iter().enumerate().map(|(i, kind)| DeskItem::new(kind, 0, 0, i as u16, DeskSize::Small)).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -357,6 +457,8 @@ pub struct Config {
     pub menubar_match: bool,
     /// Which displays have a menu bar.
     pub menubar_displays: BarDisplays,
+    /// The menu bar's status items, left to right (`ui/barorder.rs`; empty = the default order).
+    pub extras_order: Vec<String>,
     pub hide_taskbar: bool,
     pub dock_mode: DockMode,
     /// Pointer dwell at the bottom edge before a hidden dock slides up (ms).
@@ -393,7 +495,11 @@ pub struct Config {
     /// Widgets on the desktop (macOS desktop widgets), and which ones where.
     pub widgets: bool,
     pub widget_items: Vec<DeskItem>,
+    /// `widget=` lines this version can't read (a typo, a newer kind) or has no room for: written
+    /// back as they were.
+    pub widget_other: Vec<String>,
     pub widget_style: WidgetStyle,
+    pub widget_dim: WidgetDim,
     pub widgets_display: WidgetsDisplay,
     /// The Desktop folders' items on Aroot's desktop (shell and companion mode). Default off: a clean
     /// desktop with widgets only (Arfa's choice, 2026-12-13); Explorer's icons stay hidden.
@@ -590,6 +696,7 @@ impl Default for Config {
             menubar_glass: false,
             menubar_match: true,
             menubar_displays: BarDisplays::Main,
+            extras_order: Vec::new(),
             hide_taskbar: true,
             dock_mode: DockMode::Smart,
             reveal_delay_ms: 120,
@@ -605,7 +712,9 @@ impl Default for Config {
             game_stats_at: None,
             widgets: true,
             widget_items: default_widgets(),
+            widget_other: Vec::new(),
             widget_style: WidgetStyle::Default,
+            widget_dim: WidgetDim::Auto,
             widgets_display: WidgetsDisplay::Main,
             desktop_icons: false,
             glass_tint: 0.25,
@@ -742,6 +851,15 @@ impl Config {
         c
     }
 
+    /// The games list on disk, only read (any thread). None = the file can't be read.
+    pub fn read_games() -> Option<Vec<String>> {
+        match read_with_retry(&path()) {
+            Ok(b) => Some(Config::parse(&decode(&b)).0.games),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Config::default().games),
+            Err(_) => None,
+        }
+    }
+
     /// Settings from config.ini's text. true = an older version was migrated (save it).
     fn parse(text: &str) -> (Config, bool) {
         let mut c = Config::default();
@@ -772,6 +890,7 @@ impl Config {
                 "menubar_height" => c.menubar_height = f(c.menubar_height, 20.0, 48.0),
                 "menubar_glass" => c.menubar_glass = parse_bool(v).unwrap_or(c.menubar_glass),
                 "menubar_match" => c.menubar_match = parse_bool(v).unwrap_or(c.menubar_match),
+                "extras_order" => c.extras_order = v.split(',').map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect(),
                 "menubar_displays" => c.menubar_displays = BarDisplays::parse(v).unwrap_or(c.menubar_displays),
                 "hide_taskbar" => c.hide_taskbar = parse_bool(v).unwrap_or(c.hide_taskbar),
                 "dock_mode" => {
@@ -802,15 +921,19 @@ impl Config {
                 "widgets" => c.widgets = parse_bool(v).unwrap_or(c.widgets),
                 "desktop_icons" => c.desktop_icons = parse_bool(v).unwrap_or(c.desktop_icons),
                 "widget_style" => c.widget_style = WidgetStyle::ALL.into_iter().find(|w| w.key().eq_ignore_ascii_case(v.trim())).unwrap_or(c.widget_style),
+                "widget_dim" => c.widget_dim = WidgetDim::ALL.into_iter().find(|w| w.key().eq_ignore_ascii_case(v.trim())).unwrap_or(c.widget_dim),
                 "widgets_display" => {
                     saw_display = true;
                     c.widgets_display = WidgetsDisplay::parse(v);
                 }
                 "widget" => {
                     saw_widget = true;
-                    // One of each kind (the first line wins).
-                    if let Some(w) = DeskItem::parse(v).filter(|w| !widget_items.iter().any(|x: &DeskItem| x.kind == w.kind)) {
-                        widget_items.push(w);
+                    // Any number of each kind. The same line twice is two widgets (the second one
+                    // is shown in the next free place).
+                    match DeskItem::parse(v).filter(|_| widget_items.len() < WIDGETS_MAX) {
+                        Some(w) => widget_items.push(w),
+                        None if !v.is_empty() => c.widget_other.push(v.to_string()),
+                        None => {}
                     }
                 }
                 "eco_mode" => c.eco_mode = parse_bool(v).unwrap_or(c.eco_mode),
@@ -1026,14 +1149,15 @@ impl Config {
         ));
         s.push_str("# Traffic lights (close / minimize / zoom): macOS lights in place of each window's own\r\n# caption buttons (top right), drawn by Aroot on a patch coloured like the window's title bar;\r\n# never on games or full-screen apps. traffic_lights_selfdrawn: also on apps that draw their\r\n# own title bar (browsers, Explorer, Terminal).\r\n");
         s.push_str(&format!("traffic_lights={}\r\ntraffic_lights_selfdrawn={}\r\n\r\n", b(self.traffic_lights), b(self.traffic_lights_selfdrawn)));
-        s.push_str("# Top menu bar (transparent like macOS; menubar_glass=true for a glass background;\r\n# menubar_match=true: takes the colour of a maximized or snapped window that meets it;\r\n# menubar_displays = main | all: the menu bar on the main display or on every display)\r\n");
+        s.push_str("# Top menu bar (transparent like macOS; menubar_glass=true for a glass background;\r\n# menubar_match=true: takes the colour of a maximized or snapped window that meets it;\r\n# menubar_displays = main | all: the menu bar on the main display or on every display;\r\n# extras_order: its status items from left to right, changed by Alt + dragging one in the bar:\r\n# focus, input, battery, wifi, spotlight; empty = that order)\r\n");
         s.push_str(&format!(
-            "menubar={}\r\nmenubar_height={}\r\nmenubar_glass={}\r\nmenubar_match={}\r\nmenubar_displays={}\r\nbattery_percent={}\r\n",
+            "menubar={}\r\nmenubar_height={}\r\nmenubar_glass={}\r\nmenubar_match={}\r\nmenubar_displays={}\r\nextras_order={}\r\nbattery_percent={}\r\n",
             b(self.menubar),
             self.menubar_height,
             b(self.menubar_glass),
             b(self.menubar_match),
             self.menubar_displays.key(),
+            self.extras_order.join(","),
             b(self.battery_percent)
         ));
         s.push_str("# Top-left logo: path to your own PNG file (empty = built-in logo)\r\n");
@@ -1094,7 +1218,7 @@ impl Config {
         s.push_str(&format!("dock_lens={}\r\n", b(self.dock_lens)));
         s.push_str("# Liquid Glass: the glass refracts a live copy of what is behind it (off = DWM blur)\r\n");
         s.push_str(&format!("liquid_glass={}\r\n", b(self.liquid_glass)));
-        s.push_str("# Most frames per second the liquid glass follows moving content behind it (15-60, never more than the display's refresh)\r\n");
+        s.push_str("# Most frames per second the liquid glass follows moving content behind it (15-90, never more than the display's refresh;\r\n# a live wallpaper behind glass nobody touches is followed at about 20)\r\n");
         s.push_str(&format!("glass_fps={}\r\n\r\n", self.liquid_fps));
         s.push_str("# Minutes a second screen (not the primary) may go unused before it turns black; 0 = never\r\n");
         s.push_str(&format!("screen_off_min={}\r\n\r\n", self.screen_off_min));
@@ -1105,17 +1229,23 @@ impl Config {
         s.push_str("# Where the panel was dragged: x,y from the display's top left (pt); empty = under the menu bar\r\n");
         s.push_str(&format!("game_stats_at={}\r\n\r\n", self.game_stats_at.map(|(x, y)| format!("{x:.0},{y:.0}")).unwrap_or_default()));
         s.push_str("# Desktop widgets (like macOS): on the desktop, under every window.\r\n");
-        s.push_str("# widget = clock | calendar | month | batteries | nowplaying, then monitor (0 = primary), column from the\r\n");
-        s.push_str("# right edge, row from the top, and \"medium\" or \"large\" for those that come in it. Drag a\r\n");
-        s.push_str("# widget to move it, right-click it for its size; Settings > Widgets adds and removes.\r\n");
+        s.push_str("# widget = clock | calendar | month | batteries | nowplaying | weather | reminders, then monitor\r\n");
+        s.push_str("# (0 = primary), column from the right edge, row from the top, size (small | medium | large | xlarge,\r\n");
+        s.push_str("# as it comes in), then its own options. Drag a widget to move it, right-click it for its size and\r\n");
+        s.push_str("# options; Settings > Widgets adds and removes.\r\n");
         s.push_str(&format!("widgets={}\r\n", b(self.widgets)));
-        s.push_str("# Look on the desktop: default | dark | clear | tinted (behind apps they all dim)\r\n");
+        s.push_str("# Look on the desktop: default | dark | clear | tinted\r\n");
         s.push_str(&format!("widget_style={}\r\n", self.widget_style.key()));
+        s.push_str("# Dimmed: auto (behind apps) | always | never\r\n");
+        s.push_str(&format!("widget_dim={}\r\n", self.widget_dim.key()));
         s.push_str("# Where: main (the main display, like macOS) | all (each widget's monitor number) | a display's\r\n");
         s.push_str("# device name such as DISPLAY2 (missing = the main display)\r\n");
         s.push_str(&format!("widgets_display={}\r\n", self.widgets_display.key()));
         for w in &self.widget_items {
             s.push_str(&format!("widget={}\r\n", w.render()));
+        }
+        for v in &self.widget_other {
+            s.push_str(&format!("widget={v}\r\n"));
         }
         if self.widget_items.is_empty() {
             // An empty list stays empty (without any widget= line the defaults would come back).
@@ -1247,6 +1377,18 @@ mod tests {
     }
 
     #[test]
+    fn extras_order_round_trip() {
+        use crate::ui::barorder::{order, Item, DEFAULT};
+        assert_eq!(order(&Config::parse("menubar=true\r\n").0.extras_order), DEFAULT, "an older file");
+        assert_eq!(order(&Config::parse(&Config::default().render()).0.extras_order), DEFAULT);
+        let c = Config::parse("extras_order= Spotlight, volume,,wifi\r\n").0;
+        assert_eq!(c.extras_order, ["spotlight", "volume", "wifi"]);
+        assert_eq!(order(&c.extras_order), [Item::Focus, Item::Input, Item::Battery, Item::Search, Item::Wifi]);
+        // What isn't known here stays in the file.
+        assert_eq!(Config::parse(&c.render()).0.extras_order, c.extras_order);
+    }
+
+    #[test]
     fn widgets_display_and_migration() {
         let small = DeskSize::Small;
         // Before `widgets_display`: widgets on another display move to the main one once, cells kept.
@@ -1264,7 +1406,7 @@ mod tests {
         assert!(!Config::parse(&format!("version={CONFIG_VERSION}\r\nwidget=clock,0,0,0\r\n")).1);
         // `all` keeps each widget's monitor; ids round-trip, upper case, without the \\.\ prefix.
         let (c, _) = Config::parse("widgets_display=all\r\nwidget=clock,1,0,0\r\n");
-        assert_eq!(c.widget_items, vec![DeskItem { kind: DeskKind::Clock, mon: 1, col: 0, row: 0, size: small }]);
+        assert_eq!(c.widget_items, vec![DeskItem::new(DeskKind::Clock, 1, 0, 0, small)]);
         assert_eq!(Config::parse(&c.render()).0.widgets_display, WidgetsDisplay::All);
         assert_eq!(WidgetsDisplay::parse(r"\\.\display2"), WidgetsDisplay::Id("DISPLAY2".into()));
         assert_eq!(WidgetsDisplay::parse("Primary"), WidgetsDisplay::Main);
@@ -1279,13 +1421,14 @@ mod tests {
         let (c, _) = Config::parse(&format!("version={CONFIG_VERSION}\r\nicon_size=50\r\n"));
         assert!(c.widgets);
         assert_eq!(c.widget_items, default_widgets());
-        // Removed widgets stay removed; a moved one keeps its cell; a kind counts once.
+        // Removed widgets stay removed; a moved one keeps its cell; the same line twice is two.
         let c = Config { widget_items: Vec::new(), ..Config::default() };
         assert!(Config::parse(&c.render()).0.widget_items.is_empty());
-        let (c, _) = Config::parse("widgets=off\r\nwidgets_display=all\r\nwidget=month, 1, 2, 3\r\nwidget=month,0,0,0\r\nwidget=nonsense\r\nwidget=clock\r\n");
+        let (c, _) = Config::parse("widgets=off\r\nwidgets_display=all\r\nwidget=month, 1, 2, 3\r\nwidget=month,1,2,3,small\r\nwidget=nonsense\r\nwidget=clock\r\n");
         assert!(!c.widgets);
         let small = DeskSize::Small;
-        assert_eq!(c.widget_items, vec![DeskItem { kind: DeskKind::Month, mon: 1, col: 2, row: 3, size: small }, DeskItem { kind: DeskKind::Clock, mon: 0, col: 0, row: 0, size: small }]);
+        let month = DeskItem::new(DeskKind::Month, 1, 2, 3, small);
+        assert_eq!(c.widget_items, vec![month.clone(), month, DeskItem::new(DeskKind::Clock, 0, 0, 0, small)]);
         assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
         // Medium: only the kinds that come in it; it round-trips.
         let (c, _) = Config::parse("widget=batteries,0,1,2,medium\r\nwidget=clock,0,0,0,Medium\r\nwidget=calendar,0,0,1,small\r\n");
@@ -1294,12 +1437,13 @@ mod tests {
         // Large, and what a kind doesn't come in: the next smaller size it has.
         let (c, _) = Config::parse("widget=calendar,0,0,0,large\r\nwidget=nowplaying,0,0,2,large\r\nwidget=month,0,2,0,medium\r\nwidget=batteries,0,2,1,huge\r\n");
         assert_eq!(c.widget_items.iter().map(|w| w.size).collect::<Vec<_>>(), vec![DeskSize::Large, DeskSize::Medium, small, small]);
-        assert!(c.render().contains("widget=calendar,0,0,0,large\r\nwidget=nowplaying,0,0,2,medium\r\nwidget=month,0,2,0\r\n"));
+        // (The file keeps the size it asks for.)
+        assert!(c.render().contains("widget=calendar,0,0,0,large\r\nwidget=nowplaying,0,0,2,large\r\nwidget=month,0,2,0,medium\r\nwidget=batteries,0,2,1,huge\r\n"));
         assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
         for kind in DeskKind::ALL {
             assert!(kind.sizes().first() == Some(&small) && kind.sizes().windows(2).all(|w| w[0] < w[1]), "{kind:?}");
             for &size in kind.sizes() {
-                let c = Config { widget_items: vec![DeskItem { kind, mon: 0, col: 1, row: 2, size }], ..Config::default() };
+                let c = Config { widget_items: vec![DeskItem::new(kind, 0, 1, 2, size)], ..Config::default() };
                 assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
             }
         }
@@ -1311,6 +1455,63 @@ mod tests {
         }
         assert_eq!(Config::parse("widget_style=Tinted\r\n").0.widget_style, WidgetStyle::Tinted);
         assert_eq!(Config::parse("widget_style=nonsense\r\n").0.widget_style, WidgetStyle::Default);
+        // When they dim: while an app is in front unless said otherwise.
+        assert_eq!(c.widget_dim, WidgetDim::Auto);
+        for dim in WidgetDim::ALL {
+            let c = Config { widget_dim: dim, ..Config::default() };
+            assert_eq!(Config::parse(&c.render()).0.widget_dim, dim);
+        }
+        assert_eq!(Config::parse("widget_dim=sometimes\r\n").0.widget_dim, WidgetDim::Auto);
+    }
+
+    #[test]
+    fn several_of_a_kind_with_options() {
+        let text = "widget=clock,0,0,0\r\nwidget=clock,0,0,1,small,zone=Tokyo Standard Time|city=Tokyo\r\nwidget=weather,0,1,0,medium,city=Cupertino|at=37.32,-122.03|unit=c\r\nwidget=reminders,0,1,1,large,file=C:\\My notes, 2026\\To do.md\r\nwidget=month,0,4,0,xlarge\r\n";
+        let (c, _) = Config::parse(text);
+        assert_eq!(c.widget_items.len(), 5);
+        assert_eq!((c.widget_items[0].opt.zone.as_str(), c.widget_items[1].opt.city.as_str()), ("", "Tokyo"));
+        assert_eq!((c.widget_items[2].opt.at, c.widget_items[2].opt.unit), (Some((3732, -12203)), TempUnit::Celsius));
+        assert_eq!(c.widget_items[3].opt.file, "C:\\My notes, 2026\\To do.md");
+        assert_eq!(c.widget_items[4].size, DeskSize::XLarge);
+        // Written as they were read.
+        let out = c.render();
+        assert!(text.lines().all(|l| out.contains(&format!("{l}\r\n"))), "{out}");
+        assert_eq!(Config::parse(&out).0.widget_items, c.widget_items);
+        // Not more windows than a desktop can take.
+        let many: String = (0..100).map(|k| format!("widget=clock,0,{},{}\r\n", k % 10, k / 10)).collect();
+        let (c, _) = Config::parse(&many);
+        assert_eq!((c.widget_items.len(), c.widget_other.len()), (WIDGETS_MAX, 100 - WIDGETS_MAX));
+        assert!(c.render().contains(&many));
+    }
+
+    #[test]
+    fn widget_lines_that_are_not_understood_stay() {
+        let text = "widgets_display=all\r\nwidget=clok,0,0,0\r\nwidget=clock, 0, x, 1\r\nwidget=stocks,0,3,0,large,symbol=ABC|unit=c\r\n\
+                    widget=weather,0,1,0,huge,city=Cupertino|at=37.32,-122.03|unit=kelvin|wind=knots|new\r\nwidget=clock,0,0,0,,city=Tokyo\r\n";
+        let (mut c, _) = Config::parse(text);
+        assert_eq!((c.widget_items.len(), c.widget_other.len()), (3, 2));
+        let has = |c: &Config, lines: &[&str]| {
+            let out = c.render();
+            lines.iter().for_each(|l| assert!(out.contains(&format!("widget={l}\r\n")), "{l}\n{out}"));
+        };
+        let other = ["clok,0,0,0", "stocks,0,3,0,large,symbol=ABC|unit=c"];
+        has(&c, &other);
+        has(&c, &["clock, 0, x, 1", "weather,0,1,0,huge,city=Cupertino|at=37.32,-122.03|unit=kelvin|wind=knots|new", "clock,0,0,0,,city=Tokyo"]);
+        // Twice through the file: nothing changes.
+        assert_eq!(Config::parse(&c.render()).0.render(), c.render());
+        // Moved: only the cell is new. Another unit: the options it doesn't know stay.
+        (c.widget_items[0].col, c.widget_items[1].row) = (4, 2);
+        has(&c, &["clock, 0,4, 1", "weather,0,1,2,huge,city=Cupertino|at=37.32,-122.03|unit=kelvin|wind=knots|new"]);
+        c.widget_items[1].opt.unit = TempUnit::Fahrenheit;
+        c.widget_items[1].size = DeskSize::Medium;
+        has(&c, &["weather,0,1,2,medium,city=Cupertino|at=37.32,-122.03|unit=f|wind=knots|new"]);
+        // All known ones removed: the others are still there.
+        c.widget_items.clear();
+        has(&c, &other);
+        assert!(Config::parse(&c.render()).0.widget_items.is_empty());
+        // Each widget is told from its twin.
+        let twins = Config::parse("widget=clock\r\nwidget=clock\r\n").0.widget_items;
+        assert!(twins[0] == twins[1] && twins[0].id() != twins[1].id() && twins[0].clone().id() == twins[0].id());
     }
 
     #[test]

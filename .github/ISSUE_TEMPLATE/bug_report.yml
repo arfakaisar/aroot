@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in Aroot doesn't work as it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If the Windows taskbar is missing, run `aroot.exe --restore-taskbar` first, or restart Explorer.
+        Issues are public: leave out anything private, also in screenshots.
+  - type: input
+    id: aroot
+    attributes:
+      label: Aroot version
+      description: Logo menu ▸ About Aroot. Version 1.1.0 and older don't show it; say which release you downloaded.
+      placeholder: 1.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows build
+      description: Press Win+R, run `winver`, and copy the version and OS build.
+      placeholder: 25H2 (OS Build 26200.1234)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you saw, and what you expected. Say if it happens every time.
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup
+      description: Only what may matter, such as the number of displays with their scale and refresh rate, the graphics card, a game that was running, or Aroot settings you changed.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        The last lines of `%APPDATA%\aroot\aroot.log` from around the time it happened (Settings ▸ General ▸ Settings folder).
+
+        **Read them before you post them.** The log can contain app names, file paths (with your Windows user name) and names of Wi-Fi networks or VPN connections. A log written with `AROOT_DEBUG=1` can also contain window titles, so the names of documents, chats and web pages.
+      render: text
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before sending
+      options:
+        - label: I removed everything private from the log and the screenshots.
+          required: true

@@ -373,6 +373,7 @@ impl App {
             self.preview_wait = None;
             crate::ui::mission::hide_now();
             crate::ui::desk::show(false);
+            self.desk_dialog();
             self.forget_fills();
             self.each_bar(|b| {
                 b.set_fill(None, true);
@@ -409,6 +410,7 @@ impl App {
         }
         STAGE.with(|s| *s.borrow_mut() = Stage::default());
         sysinfo::set_game_pids(Vec::new());
+        self.desk_dialog();
         self.perf_sync();
         if into_game {
             log("game on another display: now on every display (or exclusive), everything hidden");
@@ -683,7 +685,8 @@ impl App {
                         }
                         // An app in full screen on the free display while the game still fills
                         // its own: the game goes on, and the bar and Dock stay (ADR-026).
-                        if self.staged() && self.tracked_game_holds(&mut own, Some(fg)) {
+                        // With that setting off everything stays hidden, as in any game.
+                        if self.tracked_game_holds(&mut own, Some(fg)) {
                             game = true;
                         }
                     }
@@ -701,7 +704,7 @@ impl App {
                 }
                 // A window in front on another display: the fullscreen app stays in full screen.
                 if full.is_none() {
-                    full = self.full_app_holds(Some(fg));
+                    full = self.full_app_holds(Some(fg)).or_else(|| self.over_holds(&self.mon, fg));
                 }
             } else if !fg.is_invalid() && sysinfo::is_shell_window(fg) {
                 game = false;
@@ -786,6 +789,10 @@ impl App {
             self.set_guest(None);
             self.one_shot(TIMER_GAME1, left.as_millis() as u32 + 20);
         } else if let Some((home, games, pids)) = stage {
+            if !self.game_mode && !self.staged() {
+                // The bar was away for an app in full screen: nothing later would bring it back.
+                self.set_full_app(None);
+            }
             self.full_app = None;
             self.dock.no_pill = false;
             self.set_stage(home, games, pids, fg_game);
@@ -811,6 +818,7 @@ impl App {
             self.set_full_app(full);
         }
         self.bars_fullscreen();
+        self.sync_strips();
     }
 
     /// The game window seen filling its monitor (`OwnFs::tracked`) still makes this a game:
@@ -872,6 +880,7 @@ impl App {
     /// menu bar is away and the Dock is hidden without its pill; resting on the bottom edge
     /// brings it up over the app, and it slides away again once the pointer leaves.
     fn set_full_app(&mut self, full: Option<isize>) {
+        self.over_changed(&self.mon.clone(), full);
         let was = self.full_app.is_some();
         self.full_app = full;
         if was == full.is_some() {
@@ -887,6 +896,8 @@ impl App {
                 self.close_menu(false);
             }
             self.close_preview();
+            self.cancel_bar_drag();
+            self.hide_tip();
             self.show_bar(false);
             self.raise_dock();
         } else {
@@ -917,6 +928,7 @@ impl App {
         self.game_mode = on;
         GAME.store(on, Ordering::Relaxed);
         self.wf.set_game_mode(on);
+        self.desk_dialog();
         if on {
             // Game in front: hide everything & stop drawing (0 CPU / 0 GPU). The genie ends
             // without bringing a restoring window forward (never in front of the game), and its
@@ -944,6 +956,10 @@ impl App {
             for t in [TIMER_REVEAL, TIMER_CONCEAL, TIMER_PREVIEW, TIMER_PREVIEW_HIDE, TIMER_KEYS, TIMER_FILL, TIMER_FILL2, TIMER_FILL3, TIMER_FILL_CHECK, TIMER_MOVE_END, TIMER_VDSWITCH, TIMER_LOCATION, TIMER_CLOCK] {
                 self.kill(t);
             }
+            // (The top-edge strips go with the evaluation that led here, ADR-032.)
+            self.cancel_bar_drag();
+            self.hide_tip();
+            self.over_end();
             self.pending_setting = None;
             self.fill.move_end = 0;
             if std::mem::take(&mut self.vd.on) {
@@ -978,6 +994,7 @@ impl App {
         } else {
             // A guest state ends with game mode (everything shows again below).
             Self::clear_guest();
+            let edited = self.desk_catch_up();
             // What came in while the game ran, each once; then one pass of everything below
             // (liquid edge, fill, app name, render).
             let p = std::mem::take(&mut self.pend);
@@ -1069,6 +1086,13 @@ impl App {
             self.update_dock_visibility();
             self.render_all();
             self.show_all(true);
+            if edited {
+                self.desk_sync();
+            }
+            if p.net {
+                // Weather that could not be loaded, now that the widgets show.
+                crate::ui::desk::network();
+            }
             self.start_anim();
         }
     }

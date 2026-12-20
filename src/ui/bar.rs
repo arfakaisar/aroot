@@ -81,6 +81,8 @@ pub struct Bar {
     pub titles: Vec<String>,
     /// (percent, power state): see `draw_battery`.
     pub battery: Option<(u8, Power)>,
+    /// Battery Saver is on: the charge is yellow (macOS Low Power Mode).
+    pub saver: bool,
     pub net_level: i32,
     /// The network icon: the Wi‑Fi arcs (how strong, without internet, off) or the Ethernet
     /// glyph, from the link that is up (`netlink::glyph`).
@@ -95,6 +97,13 @@ pub struct Bar {
     pub glass: bool,
     /// Workflow items shown left of the status icons (src/features).
     pub extras: Vec<crate::features::Extra>,
+    /// The status items' order (`extras_order`), and the items on their way to another place.
+    pub order: crate::ui::barorder::Order,
+    pub slide: Slide,
+    /// Over an app in full screen (ADR-032): on a solid face of its own, without glass or the
+    /// windows' colours. `over_t` slides it in from the top edge (0 = away, 1 = down).
+    pub over: bool,
+    over_t: Spring,
     /// Tray icons in the menu bar (right of the extras), and whether the overflow chevron shows.
     pub tray: Vec<BarTray>,
     pub tray_more: bool,
@@ -184,6 +193,7 @@ struct FillCache {
     bmp: Option<ID2D1Bitmap>,
 }
 
+use crate::ui::barorder::{Item, Key, Slide};
 use crate::ui::motion::Spring;
 
 /// How many bars there can be: the main one and those of other displays.
@@ -232,6 +242,7 @@ impl Bar {
             app_name: String::new(),
             titles: DEFAULT_TITLES.iter().map(|t| t.to_string()).collect(),
             battery: None,
+            saver: false,
             net_level: 0,
             glyph: Default::default(),
             show_percent: true,
@@ -240,6 +251,10 @@ impl Bar {
             in_use: (false, false, false),
             glass: false,
             extras: Vec::new(),
+            order: crate::ui::barorder::DEFAULT,
+            slide: Slide::default(),
+            over: false,
+            over_t: Spring::at(0.0),
             tray: Vec::new(),
             tray_more: false,
             tray_hidden: Vec::new(),
@@ -286,7 +301,7 @@ impl Bar {
     /// Something in the bar is still moving (the next frame must render it).
     pub fn animating(&self) -> bool {
         let busy = |sp: &Spring| sp.x != sp.target || sp.v != 0.0;
-        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t) || busy(&self.tray_t) || busy(&self.dim_a)
+        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t) || busy(&self.tray_t) || busy(&self.dim_a) || busy(&self.over_t) || self.slide.busy()
     }
 
     /// One of this bar's windows.
@@ -298,9 +313,10 @@ impl Bar {
     /// name and menus are each bar's own. true = something changed.
     pub fn share_from(&mut self, o: &Bar) -> bool {
         let tray = |a: &[BarTray], b: &[BarTray]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.gen == y.gen);
-        let extras = |a: &[crate::features::Extra], b: &[crate::features::Extra]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.text == y.text && x.dot == y.dot && x.kind == y.kind);
-        let same = (self.battery, self.net_level, self.glyph, self.show_percent, self.focus, self.in_use, self.tray_more, self.tray_mono, self.clock_dot)
-            == (o.battery, o.net_level, o.glyph, o.show_percent, o.focus, o.in_use, o.tray_more, o.tray_mono, o.clock_dot)
+        let extras = |a: &[crate::features::Extra], b: &[crate::features::Extra]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.text == y.text && x.dot == y.dot && x.kind == y.kind && x.full == y.full);
+        let same = (self.saver, self.order) == (o.saver, o.order)
+            && (self.battery, self.net_level, self.glyph, self.show_percent, self.focus, self.in_use, self.tray_more, self.tray_mono, self.clock_dot)
+                == (o.battery, o.net_level, o.glyph, o.show_percent, o.focus, o.in_use, o.tray_more, o.tray_mono, o.clock_dot)
             && self.input == o.input
             && tray(&self.tray, &o.tray)
             && tray(&self.tray_hidden, &o.tray_hidden)
@@ -308,6 +324,7 @@ impl Bar {
         if same {
             return false;
         }
+        (self.saver, self.order) = (o.saver, o.order);
         (self.battery, self.net_level, self.glyph, self.show_percent, self.focus) = (o.battery, o.net_level, o.glyph, o.show_percent, o.focus);
         (self.in_use, self.tray_more, self.tray_mono, self.clock_dot) = (o.in_use, o.tray_more, o.tray_mono, o.clock_dot);
         self.input.clone_from(&o.input);
@@ -332,6 +349,35 @@ impl Bar {
             self.dim_a.set(if dim { 0.0 } else { 1.0 });
         }
         true
+    }
+
+    /// Over an app in full screen: slide in from the top edge (true) or back out; at once with
+    /// Reduce Motion. The bar stays `over` until `end_over`.
+    pub fn set_over(&mut self, down: bool) {
+        if down && !self.over {
+            self.over = true;
+            self.over_t = Spring::at(0.0);
+        }
+        let to = if down { 1.0 } else { 0.0 };
+        if crate::ui::appearance::reduce_motion() {
+            self.over_t = Spring::at(to);
+        } else {
+            self.over_t.set(to);
+        }
+        self.stale = true;
+    }
+
+    /// Its slide out is done.
+    pub fn over_gone(&self) -> bool {
+        self.over && self.over_t.target == 0.0 && self.over_t.x == 0.0
+    }
+
+    /// Full screen is over, or the bar is away again: its usual look when it shows next.
+    pub fn end_over(&mut self) {
+        self.over = false;
+        self.over_t = Spring::at(0.0);
+        self.tracking = false;
+        self.stale = true;
     }
 
     /// Lay the hidden tray icons out in the bar (true) or fold them into the chevron (false):
@@ -363,6 +409,25 @@ impl Bar {
             Seg::TrayHidden(i) => self.tray_inline.get(i as usize).map(|t| t.id),
             _ => None,
         }
+    }
+
+    /// The items that can change places with `key` (the status items, or the tray icons in the
+    /// bar), left to right: each with its left and right edge.
+    pub fn movable(&self, key: Key) -> Vec<(Key, f32, f32)> {
+        let mut v: Vec<(Key, f32, f32)> = self
+            .segs
+            .iter()
+            .filter_map(|&(seg, a, b)| {
+                let k = match (key, seg) {
+                    (Key::Item(_), _) => Key::Item(Item::of(seg)?),
+                    (Key::Tray(_), Seg::Tray(_)) => Key::Tray(self.tray_id(seg)?),
+                    _ => return None,
+                };
+                Some((k, a, b))
+            })
+            .collect();
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        v
     }
 
     /// Screen rects of the tray area (icons and chevron) and of each tray icon laid out in the
@@ -482,6 +547,8 @@ impl Bar {
         // Overflow fold: a critically damped 0.28 s spring is the measured macOS 27 curve
         // (remaining distance 0.78, 0.61, 0.45 ... every 33 ms, done in ≈250 ms).
         moving |= self.tray_t.step(crate::ui::motion::smooth(0.28), dt, 0.002);
+        moving |= self.over_t.step(crate::ui::motion::smooth(0.25), dt, 0.004);
+        moving |= self.slide.step(dt, s);
         // Unibody fill: the same 200 ms MyDockFinder uses, without its clear-frame flash.
         let filling = self.fill_t.step(crate::ui::motion::smooth(0.2), dt, 0.002);
         if !filling && self.fill_clear_after {
@@ -530,6 +597,7 @@ impl Bar {
 
     pub fn update_battery(&mut self) -> bool {
         let mut st = SYSTEM_POWER_STATUS::default();
+        let mut saver = false;
         let new = unsafe {
             if GetSystemPowerStatus(&mut st).is_ok() && st.BatteryFlag != 128 && st.BatteryFlag != 255 && st.BatteryLifePercent <= 100 {
                 // Bit 8 = charging. On AC but full (or held at a charge limit) is not charging.
@@ -540,13 +608,14 @@ impl Bar {
                 } else {
                     Power::Plugged
                 };
+                saver = st.SystemStatusFlag == 1;
                 Some((st.BatteryLifePercent, power))
             } else {
                 None
             }
         };
-        let changed = new != self.battery;
-        self.battery = new;
+        let changed = (new, saver) != (self.battery, self.saver);
+        (self.battery, self.saver) = (new, saver);
         changed
     }
 
@@ -578,7 +647,13 @@ impl Bar {
         self.segs.iter().find(|(s, _, _)| *s == seg).map(|(_, a, _)| self.x + *a as i32).unwrap_or(self.x)
     }
 
-    /// Right screen x of a segment, for positioning status panels.
+    /// Left and right screen x of a segment, for positioning status panels (one the bar doesn't
+    /// show: the bar's right end).
+    pub fn seg_screen_span(&self, seg: Seg) -> (i32, i32) {
+        self.segs.iter().find(|(s, _, _)| *s == seg).map_or((self.x + self.w, self.x + self.w), |(_, a, b)| (self.x + *a as i32, self.x + *b as i32))
+    }
+
+    /// Right screen x of a segment.
     pub fn seg_screen_right(&self, seg: Seg) -> i32 {
         self.segs.iter().find(|(s, _, _)| *s == seg).map(|(_, _, b)| self.x + *b as i32).unwrap_or(self.x + self.w)
     }
@@ -617,40 +692,28 @@ impl Bar {
         let cc_x = r - icon_w;
         segs.push((Seg::Control, cc_x, r));
         r = cc_x;
-        let search_x = r - icon_w;
-        segs.push((Seg::Search, search_x, r));
-        r = search_x;
-        let wifi_x = r - icon_w;
-        segs.push((Seg::Wifi, wifi_x, r));
-        r = wifi_x;
         let pct = self.battery.map(|(p, _)| format!("{p}%")).unwrap_or_default();
         let pct_w = if self.battery.is_some() && self.show_percent { g.measure(&self.fmt, &pct) + 6.0 * s } else { 0.0 };
-        let batt_x = if self.battery.is_some() {
-            // The glyph (23.5 DIP body + nub) and a little air before the next item.
-            let bx = r - (BATTERY_SLOT * s + pct_w + gpad * 2.0);
-            segs.push((Seg::Battery, bx, r));
-            bx
-        } else {
-            r
-        };
         // The input menu: a small plate with the layout's code.
         let code_w = self.input.as_ref().map(|c| (g.measure(&self.fmt_code, c) + 8.0 * s).max(18.0 * s));
-        let input_x = match code_w {
-            Some(cw) => {
-                let x0 = batt_x - (cw + gpad * 2.0);
-                segs.push((Seg::Input, x0, batt_x));
-                x0
-            }
-            None => batt_x,
-        };
-        // Focus: leftmost of the system status items.
-        let focus_x = if self.focus {
-            segs.push((Seg::Focus, input_x - icon_w, input_x));
-            Some(input_x - icon_w)
-        } else {
-            None
-        };
-        let status_left = focus_x.unwrap_or(input_x);
+        // The items that can be moved, in the user's order.
+        let mut status_at: [Option<(f32, f32)>; crate::ui::barorder::COUNT] = Default::default();
+        let mut keys: Vec<(Key, f32)> = Vec::new();
+        for it in self.order.into_iter().rev() {
+            let wide = match it {
+                Item::Search | Item::Wifi => Some(icon_w),
+                // The glyph (23.5 DIP body + nub) and a little air before the next item.
+                Item::Battery => self.battery.map(|_| BATTERY_SLOT * s + pct_w + gpad * 2.0),
+                Item::Input => code_w.map(|cw| cw + gpad * 2.0),
+                Item::Focus => self.focus.then_some(icon_w),
+            };
+            let Some(wide) = wide else { continue };
+            segs.push((it.seg(), r - wide, r));
+            status_at[it as usize] = Some((r - wide, r));
+            keys.push((Key::Item(it), r - wide));
+            r -= wide;
+        }
+        let status_left = r;
 
         // ---- tray icons (menu bar extras of other apps, ADR-009): right to left before the
         // status icons. They give way first when space is short (into the overflow menu).
@@ -668,6 +731,19 @@ impl Bar {
             tx -= tray_w;
             segs.push((Seg::Tray(i as u8), tx, tx + tray_w));
             tray_pos.push((i, tx));
+            keys.push((Key::Tray(t.id), tx));
+        }
+        self.slide.place(keys);
+        // Where each item is drawn: in its place, or on its way there.
+        let drawn = |it: Item| {
+            status_at[it as usize].map(|(a, b)| {
+                let x = self.slide.at(Key::Item(it), a);
+                (x, x + b - a)
+            })
+        };
+        let (search_at, wifi_at, batt_at, input_at, focus_at) = (drawn(Item::Search), drawn(Item::Wifi), drawn(Item::Battery), drawn(Item::Input), drawn(Item::Focus));
+        for (i, x) in &mut tray_pos {
+            *x = self.slide.at(Key::Tray(self.tray[*i].id), *x);
         }
         inline.extend(self.tray_hidden.iter().cloned());
         self.tray_inline = inline;
@@ -834,12 +910,14 @@ impl Bar {
         };
         let view = &fill.view;
         let (glass, light_wall) = (self.glass, self.light_text);
+        // Over an app in full screen the bar has a face of the theme's: its text goes with that.
+        let over = self.over;
         // Text colours for the columns a..b: over the fill its own luminance decides and there is
         // no shadow (a flat title-bar colour needs none); over the wallpaper, the wallpaper tone.
         // So with two snapped windows each half of the bar gets the text that reads on it.
         let tone_for = |a: f32, b: f32| -> Tone {
             let (mut acc, mut n) = ([0f32; 4], 0f32);
-            if !view.is_empty() {
+            if !view.is_empty() && !over {
                 let i0 = (a.max(0.0) as usize).min(view.len());
                 let i1 = (b.max(0.0).ceil() as usize).min(view.len());
                 for c in &view[i0..i1] {
@@ -849,9 +927,17 @@ impl Bar {
                     n += 1.0;
                 }
             }
-            let cover = if n > 0.0 { (acc[3] / n).clamp(0.0, 1.0) } else { 0.0 };
-            let light = if cover >= 0.5 { crate::ui::barfill::luminance(&[acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], 1.0]) <= 0.18 } else { light_wall };
-            let fg = if pal.hc && !glass {
+            let cover = if over {
+                1.0
+            } else if n > 0.0 {
+                (acc[3] / n).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let light = if over {
+                pal.dark
+            } else if cover >= 0.5 { crate::ui::barfill::luminance(&[acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3], 1.0]) <= 0.18 } else { light_wall };
+            let fg = if pal.hc && (!glass || over) {
                 pal.text
             } else if light {
                 col(1.0, 1.0, 1.0, 0.96)
@@ -884,20 +970,25 @@ impl Bar {
                 return;
             };
             // The glass face is drawn by DWM behind; without it (no Composition) tint here.
-            if self.glass && !crate::ui::backdrop::dwm_face() {
+            if over {
+                // Sliding in, all of it hangs above the edge; the window itself never moves (a
+                // display above this one would show it).
+                rt.SetTransform(&windows_numerics::Matrix3x2::translation(0.0, -((1.0 - self.over_t.x.clamp(0.0, 1.0)) * h).round()));
+                brush.SetColor(&pal.opaque.unwrap_or(D2D1_COLOR_F { a: 1.0, ..pal.menu_glass }));
+            } else if self.glass && !crate::ui::backdrop::dwm_face() {
                 brush.SetColor(&pal.glass);
             }
             // Transparent, but still clickable (alpha 1/255).
             rt.FillRectangle(&rf(0.0, 0.0, w, h), &brush);
             // Unibody fill: the row stretched over the bar's height (nearest neighbour: exact
             // columns, no fading at the top and bottom edges).
-            if let Some(bmp) = &fill.bmp {
+            if let Some(bmp) = fill.bmp.as_ref().filter(|_| !over) {
                 rt.DrawBitmap(bmp, Some(&rf(0.0, 0.0, view.len() as f32, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&rf(0.0, 0.0, view.len() as f32, 1.0)));
             }
 
             // Another display is in use: everything on the bar at part strength (the fill and the
             // glass keep theirs).
-            let strength = dim_strength(self.dim_a.x, pal.hc);
+            let strength = if over { 1.0 } else { dim_strength(self.dim_a.x, pal.hc) };
             if strength < 1.0 {
                 let params = D2D1_LAYER_PARAMETERS {
                     contentBounds: rf(0.0, 0.0, w, h),
@@ -1022,11 +1113,14 @@ impl Bar {
                 brush.SetColor(&c);
                 draw_control_center(rt, &brush, cc_x + gpad, cy + sh, s);
             }
-            for (sh, c) in pair(&tone_for(search_x, cc_x)) {
-                brush.SetColor(&c);
-                draw_search(rt, &brush, g, search_x + gpad, cy + sh, s);
+            if let Some((search_x, x1)) = search_at {
+                for (sh, c) in pair(&tone_for(search_x, x1)) {
+                    brush.SetColor(&c);
+                    draw_search(rt, &brush, g, search_x + gpad, cy + sh, s);
+                }
             }
-            for (sh, c) in pair(&tone_for(wifi_x, search_x)) {
+            let (wifi_x, wifi_r) = wifi_at.unwrap_or_default();
+            for (sh, c) in pair(&tone_for(wifi_x, wifi_r)) {
                 brush.SetColor(&c);
                 match self.glyph {
                     crate::system::netlink::Glyph::Wired(online) => draw_ethernet(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, online, c),
@@ -1035,14 +1129,14 @@ impl Bar {
                 }
             }
 
-            if let Some(fx) = focus_x {
-                for (sh, c) in pair(&tone_for(fx, input_x)) {
+            if let Some((fx, x1)) = focus_at {
+                for (sh, c) in pair(&tone_for(fx, x1)) {
                     brush.SetColor(&c);
                     draw_moon(rt, &brush, g, fx + icon_w / 2.0, cy + sh, s);
                 }
             }
-            if let (Some(code), Some(cw)) = (&self.input, code_w) {
-                let tn = tone_for(input_x, batt_x);
+            if let (Some(code), Some(cw), Some((input_x, x1))) = (&self.input, code_w, input_at) {
+                let tn = tone_for(input_x, x1);
                 let (x0, hh) = (input_x + gpad, 7.0 * s);
                 let sw = (GLYPH_STROKE - 0.3) * s;
                 for (sh, c) in pair(&tn) {
@@ -1053,8 +1147,8 @@ impl Bar {
                 let tw = g.measure(&self.fmt_code, code);
                 text(&brush, code, &self.fmt_code, x0 + (cw - tw) / 2.0, &tn);
             }
-            if let Some((p, power)) = self.battery {
-                let tn = tone_for(batt_x, wifi_x);
+            if let (Some((p, power)), Some((batt_x, x1))) = (self.battery, batt_at) {
+                let tn = tone_for(batt_x, x1);
                 if self.show_percent {
                     text(&brush, &pct, &self.fmt, batt_x + gpad, &tn);
                 }
@@ -1062,7 +1156,7 @@ impl Bar {
                 let st = status(&tn);
                 for (sh, c) in pair(&tn) {
                     brush.SetColor(&c);
-                    draw_battery(rt, &brush, bx, cy + sh, s, p, power, c, sh == 0.0, st.green, st.red);
+                    draw_battery(rt, &brush, bx, cy + sh, s, p, power, c, sh == 0.0, charge_colour(p, power, self.saver, c, &st));
                 }
             }
 
@@ -1131,6 +1225,13 @@ impl Bar {
             if strength < 1.0 {
                 rt.PopLayer();
             }
+            if over {
+                // Its lower edge, against whatever the app shows there.
+                let lw = s.round().max(1.0);
+                brush.SetColor(&pal.hairline);
+                rt.FillRectangle(&rf(0.0, h - lw, w, h), &brush);
+                rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+            }
 
             let _ = rt.EndDraw(None, None);
         }
@@ -1198,8 +1299,9 @@ fn sample_icon(n: u32, kind: u32, c: (f32, f32, f32)) -> icons::Pixels {
 /// `--bar-render <dir>`: the menu bar with sample tray icons as PNGs (light, warm and dark
 /// backgrounds, at 2x), no window: the overflow folded, laid out, folding (60 / 30 %) and
 /// unfolding (50 %), an open menu's highlight, the Wi-Fi strengths, the input menu and the
-/// privacy indicator, a crowded bar with the overflow open, the battery states, and the Dock's
-/// name labels.
+/// privacy indicator, a crowded bar with the overflow open, Battery Saver, another order of the
+/// status items and one of them in the hand, the bar over an app in full screen (in place and half
+/// way), the battery states, the Dock's name labels, and tooltips.
 #[cfg(aroot_dev)]
 pub fn render_png(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
@@ -1271,10 +1373,38 @@ pub fn render_png(dir: &std::path::Path) {
             shot(&mut bar, "status-privacy-open");
             bar.active = Some(Seg::Input);
             shot(&mut bar, "status-input-open");
+            bar.active = None;
+            // Battery Saver: on battery, and charging.
+            bar.saver = true;
+            shot(&mut bar, "saver");
+            bar.battery = Some((76, Power::Battery));
+            shot(&mut bar, "saver-battery");
+            bar.saver = false;
+            // Another order; then Spotlight in the hand, between two places.
+            bar.focus = true;
+            bar.order = crate::ui::barorder::order(&["spotlight".into(), "wifi".into()]);
+            shot(&mut bar, "order");
+            if let Some(x) = bar.slide.laid(Key::Item(Item::Search)) {
+                bar.slide.drag = Some((Key::Item(Item::Search), x - 22.0 * s));
+                shot(&mut bar, "order-drag");
+                bar.slide.drag = None;
+            }
+            bar.order = crate::ui::barorder::DEFAULT;
+            bar.focus = false;
+            // Down over an app in full screen: in place, with a menu open, and half way.
+            bar.set_over(true);
+            bar.over_t = Spring::at(1.0);
+            shot(&mut bar, "over");
+            bar.active = Some(Seg::Menu(1));
+            shot(&mut bar, "over-menu");
+            bar.active = None;
+            bar.over_t = Spring::at(0.5);
+            shot(&mut bar, "over-half");
         }
-        // The battery glyph large (4x): 100 % plugged, 45 % charging, 76 %, 15 % on battery.
+        // The battery glyph large (4x): 100 % plugged, 45 % charging, 76 %, 15 % on battery; then
+        // with Battery Saver on battery (76 %, 15 %) and charging.
         let s4 = 4.0;
-        if let Ok(surf) = Surface::new(&g, 640, 80) {
+        if let Ok(surf) = Surface::new(&g, 1090, 80) {
             let rt: &ID2D1RenderTarget = &surf.rt;
             let light = dark;
             let st = Palette::new(light, 0.0, crate::config::Accent::Blue);
@@ -1283,8 +1413,19 @@ pub fn render_png(dir: &std::path::Path) {
                 rt.BeginDraw();
                 rt.Clear(Some(&col(bg[0], bg[1], bg[2], 1.0)));
                 if let Ok(brush) = rt.CreateSolidColorBrush(&fg, None) {
-                    for (k, (p, pw)) in [(100u8, Power::Plugged), (45, Power::Charging), (76, Power::Battery), (15, Power::Battery)].into_iter().enumerate() {
-                        draw_battery(rt, &brush, 30.0 + k as f32 * 150.0, 40.0, s4, p, pw, fg, true, st.green, st.red);
+                    for (k, (p, pw, saver)) in [
+                        (100u8, Power::Plugged, false),
+                        (45, Power::Charging, false),
+                        (76, Power::Battery, false),
+                        (15, Power::Battery, false),
+                        (76, Power::Battery, true),
+                        (15, Power::Battery, true),
+                        (45, Power::Charging, true),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        draw_battery(rt, &brush, 30.0 + k as f32 * 150.0, 40.0, s4, p, pw, fg, true, charge_colour(p, pw, saver, fg, &st));
                     }
                 }
                 let _ = rt.EndDraw(None, None);
@@ -1293,6 +1434,7 @@ pub fn render_png(dir: &std::path::Path) {
         }
     }
     crate::ui::dock::render_label_png(&g, dir);
+    crate::ui::tip::render_png(&g, dir);
 }
 
 /// The menu bars of several displays (`(width, height, scale, dimmed, app)`) for the off-screen
@@ -1373,13 +1515,34 @@ const CODE_TEXT: f32 = 9.5;
 /// Line weight of every status symbol (DIP): SF Symbols *regular* at the bar's symbol size.
 const GLYPH_STROKE: f32 = 1.6;
 
+/// The colour of the battery's charge on a background with text colour `c` and the colours of
+/// `st`: yellow while Battery Saver is on, whatever else is true (macOS Low Power Mode), else
+/// green while charging and red at 20 % or less.
+pub fn charge_colour(p: u8, power: Power, saver: bool, c: D2D1_COLOR_F, st: &Palette) -> D2D1_COLOR_F {
+    if saver {
+        // The system yellow; a deeper one on a light bar, where that would hardly show (1.5:1 on
+        // white).
+        if st.dark {
+            col(1.0, 0.839, 0.039, 1.0)
+        } else {
+            col(0.84, 0.62, 0.0, 1.0)
+        }
+    } else if power == Power::Charging {
+        st.green
+    } else if p <= 20 {
+        st.red
+    } else {
+        c
+    }
+}
+
 /// Battery glyph (macOS 27): a 23.5 × 12 DIP body, solid where charged and a translucent track
 /// where empty, a nub on the right. On the adapter a bolt is cut out of the charge (and drawn
-/// solid over the empty track, so it always reads); charging also turns the charge green
-/// (never colour alone, HIG). `ok`/`low` are the green and red for the background it sits on;
+/// solid over the empty track, so it always reads); the charge has the
+/// colour `level` (`charge_colour`; never colour alone, HIG).
 /// `fill` = false draws only the silhouette (the text shadow pass).
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn draw_battery(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, cy: f32, s: f32, p: u8, power: Power, c: D2D1_COLOR_F, fill: bool, ok: D2D1_COLOR_F, low: D2D1_COLOR_F) {
+pub unsafe fn draw_battery(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, cy: f32, s: f32, p: u8, power: Power, c: D2D1_COLOR_F, fill: bool, level: D2D1_COLOR_F) {
     let (bw, bh) = (23.5 * s, 12.0 * s);
     let y = (cy - bh / 2.0).round();
     let body = rr(x, y, x + bw, y + bh, 3.9 * s);
@@ -1427,13 +1590,6 @@ pub unsafe fn draw_battery(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush,
     rt.PushAxisAlignedClip(&rf(edge, y - 1.0, x + bw + 1.0, y + bh + 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
     rt.FillGeometry(&shape, brush, None);
     rt.PopAxisAlignedClip();
-    let level = if power == Power::Charging {
-        ok
-    } else if p <= 20 {
-        low
-    } else {
-        c
-    };
     brush.SetColor(&level);
     rt.PushAxisAlignedClip(&rf(x - 1.0, y - 1.0, edge, y + bh + 1.0), D2D1_ANTIALIAS_MODE_ALIASED);
     rt.FillGeometry(&shape, brush, None);

@@ -137,6 +137,11 @@ fn with<R>(f: impl FnOnce(&mut Sw) -> R) -> Option<R> {
 
 // ---------------------------------------------------------------- public entry points
 
+/// Quitting (`ui::release`).
+pub fn release() {
+    drop(ST.with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take())));
+}
+
 /// `key` (a Dock item's key) is now the front app.
 pub fn note_front(key: &str) {
     MRU.with(|m| model::note_front(&mut m.borrow_mut(), key));

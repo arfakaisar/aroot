@@ -1,0 +1,278 @@
+//! How often a capture wakes us (ADR-012, amendment of 2026-12-20). Glass somebody works with, or
+//! whose backdrop just started to change, follows the display. Content that simply goes on changing
+//! under resting glass (a live wallpaper, a video) is followed at a fraction of that: the capture
+//! session itself gets the longer interval, so the frames between don't even reach this process.
+//! Only decisions here, no Windows calls.
+
+use std::time::{Duration, Instant};
+
+/// What the capture of one monitor is asked for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Rate {
+    /// The display's refresh (at most `glass_fps`).
+    Full,
+    /// Ambient motion under the Dock, the bar or a panel: `AMBIENT_HZ`.
+    Ambient,
+    /// Ambient motion under desktop glass only: half of that.
+    Under,
+    /// Nothing under glass changes while the screen goes on changing elsewhere.
+    Slow,
+}
+
+impl Rate {
+    pub fn resting(self) -> bool {
+        matches!(self, Rate::Ambient | Rate::Under)
+    }
+}
+
+/// Ambient rate (Hz) under the Dock, the bar and panels. The Dock's blur is only 1 DIP and its rim
+/// bends a sharp picture, so a lower rate shows as steps there. Desktop glass gets every second
+/// frame of it, about 10: it frosts more and lies in the corner of the eye.
+const AMBIENT_HZ: f64 = 20.0;
+/// Changes have to go on this long, with nobody touching the glass, before the rate drops. Short
+/// things (a scroll, a window opening) are over by then and were followed at full rate.
+const AMBIENT_AFTER: Duration = Duration::from_millis(1500);
+/// No frame for this long = the screen came to rest: the next change starts at full rate, and the
+/// capture starts again once so that the glass surely shows the last picture. Longer than a
+/// blinking caret's half period (530 ms).
+const STILL: Duration = Duration::from_millis(600);
+/// The Dock's share of the ambient rate stays this long after the last change under it (every
+/// switch is a new capture session).
+const LINGER: Duration = Duration::from_secs(4);
+/// Nothing under glass changed for this long, and for at least `SLOW_AFTER` frames.
+const SLOW_QUIET: Duration = Duration::from_millis(1500);
+const SLOW_AFTER: u32 = 8;
+
+/// The capture intervals (100 ns units) for ambient motion on a monitor at `hz`: (Dock and panels,
+/// desktop glass). Whole numbers of display frames, so the steps are even; a quarter frame less
+/// than that, so a frame composed a little early is not left for the next one. Never faster
+/// than `full`.
+pub(super) fn rest_intervals(hz: u32, full: i64) -> (i64, i64) {
+    let hz = hz as f64;
+    let n = (hz / AMBIENT_HZ).round().max(1.0);
+    let at = |frames: f64| ((frames - 0.25) * 10_000_000.0 / hz).round() as i64;
+    (at(n).max(full), at(2.0 * n).max(full))
+}
+
+/// Is a glass last looked at `since` ago due, when it is to follow every `every` and frames come
+/// every `tick` (100 ns units)? Half a tick early counts: waiting for the next one is further off.
+pub(super) fn due(since: Duration, every: i64, tick: i64) -> bool {
+    (since.as_nanos() / 100) as i64 + tick / 2 >= every
+}
+
+/// One monitor's pace.
+pub(super) struct Pace {
+    rate: Rate,
+    /// Somebody last did something with the glass or a window (`stir`).
+    stir: Instant,
+    /// Changes under glass have gone on since.
+    since: Instant,
+    /// The last change under any glass, and under glass that isn't desktop glass.
+    hit: Instant,
+    top: Option<Instant>,
+    /// The last frame (not our own redraw), and frames since `hit`.
+    frame: Instant,
+    misses: u32,
+}
+
+impl Pace {
+    pub fn new(now: Instant) -> Pace {
+        Pace { rate: Rate::Full, stir: now, since: now, hit: now, top: None, frame: now, misses: 0 }
+    }
+
+    pub fn rate(&self) -> Rate {
+        self.rate
+    }
+
+    /// Glass is placed, faded or pointed at, or a window moves or comes to the front: full rate.
+    pub fn stir(&mut self, now: Instant) {
+        self.stir = now;
+        self.rate = Rate::Full;
+    }
+
+    /// Was it stirred a moment ago?
+    pub fn stirred(&self, now: Instant) -> bool {
+        now.duration_since(self.stir) < AMBIENT_AFTER
+    }
+
+    /// A capture session started, or its first (whole) frame came: says nothing about changes.
+    pub fn started(&mut self, now: Instant) {
+        self.frame = now;
+        self.misses = 0;
+    }
+
+    /// A frame came and changed something under the Dock, the bar or a panel (`top`) or under
+    /// desktop glass (`under`); `own` = it held only our own redraws. The rate from here on.
+    pub fn seen(&mut self, now: Instant, top: bool, under: bool, own: bool) -> Rate {
+        let quiet = now.duration_since(self.hit) >= SLOW_QUIET;
+        if top || under {
+            if quiet || self.rate == Rate::Slow || now.duration_since(self.frame) >= STILL {
+                self.since = now;
+            }
+            self.hit = now;
+            if top {
+                self.top = Some(now);
+            }
+            self.misses = 0;
+            self.rate = if now.duration_since(self.since.max(self.stir)) < AMBIENT_AFTER {
+                Rate::Full
+            } else if self.top.is_some_and(|t| now.duration_since(t) < LINGER) {
+                Rate::Ambient
+            } else {
+                Rate::Under
+            };
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            // (Not while somebody works with the glass: our own redraws under the pointer are
+            // misses too, and every move of it would start a session at full rate again.)
+            if quiet && self.misses >= SLOW_AFTER && !self.stirred(now) {
+                self.rate = Rate::Slow;
+            }
+        }
+        if !own {
+            self.frame = now;
+        }
+        self.rate
+    }
+
+    /// Looked at by a one-shot timer while resting. Some = look again in this long; None = the
+    /// screen is still (or this isn't resting): full rate, for one last frame and whatever is next.
+    pub fn settle(&mut self, now: Instant) -> Option<Duration> {
+        if !self.rate.resting() {
+            return None;
+        }
+        let age = now.duration_since(self.frame);
+        if age < STILL {
+            return Some(STILL - age);
+        }
+        self.rate = Rate::Full;
+        self.since = now;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    /// Frames every `step` ms from `from` to `to` (ms after `t0`); the rate after the last one.
+    fn run(p: &mut Pace, t0: Instant, from: u64, to: u64, step: u64, top: bool, under: bool) -> Rate {
+        let mut t = from;
+        while t <= to {
+            p.seen(t0 + ms(t), top, under, false);
+            t += step;
+        }
+        p.rate()
+    }
+
+    #[test]
+    fn ambient_motion_slows_down_and_a_touch_brings_it_back() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 1480, 16, true, true), Rate::Full);
+        assert_eq!(run(&mut p, t0, 1500, 1600, 16, true, true), Rate::Ambient);
+        assert_eq!(run(&mut p, t0, 1650, 60_000, 50, true, true), Rate::Ambient, "for as long as it goes on");
+        p.stir(t0 + ms(60_010));
+        assert_eq!(p.rate(), Rate::Full, "at once");
+        assert_eq!(run(&mut p, t0, 60_020, 61_500, 16, true, false), Rate::Full);
+        assert_eq!(run(&mut p, t0, 61_520, 61_530, 16, true, false), Rate::Ambient);
+    }
+
+    #[test]
+    fn only_desktop_glass_goes_slower() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 2000, 16, false, true), Rate::Under);
+        // Something under the Dock too: its rate, and back some time after that stopped.
+        assert_eq!(run(&mut p, t0, 2100, 2100, 100, true, true), Rate::Ambient);
+        assert_eq!(run(&mut p, t0, 2150, 5000, 50, false, true), Rate::Ambient);
+        assert_eq!(run(&mut p, t0, 5050, 6200, 50, false, true), Rate::Under);
+    }
+
+    #[test]
+    fn bursts_start_at_full_rate() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        // Scrolling a page under the Dock for a second at a time, reading in between.
+        for k in 0..10u64 {
+            assert_eq!(run(&mut p, t0, 5000 + k * 2000, 6000 + k * 2000, 16, true, false), Rate::Full);
+        }
+        // A clock that ticks once a second on a still screen never counts as motion.
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 1000, 30_000, 1000, true, false), Rate::Full);
+    }
+
+    #[test]
+    fn a_still_screen_ends_it() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 3000, 16, true, false), Rate::Ambient);
+        let last = 16 + (3000 - 16) / 16 * 16;
+        assert_eq!(p.settle(t0 + ms(last + 100)), Some(STILL - ms(100)));
+        // Our own redraws don't keep it awake.
+        p.seen(t0 + ms(last + 500), false, false, true);
+        assert_eq!(p.settle(t0 + ms(last + 600)), None);
+        assert_eq!(p.rate(), Rate::Full);
+        assert_eq!(p.settle(t0 + ms(last + 700)), None, "nothing more to look at");
+    }
+
+    #[test]
+    fn slow_while_the_changes_are_elsewhere() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        // Time alone is not enough, nor are frames alone.
+        assert_eq!(p.seen(t0 + ms(1600), false, false, false), Rate::Full);
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 1490, 16, false, false), Rate::Full);
+        assert_eq!(run(&mut p, t0, 1500, 1530, 16, false, false), Rate::Slow);
+        // Slow until a change reaches glass, then full at once (and ambient if it goes on).
+        assert_eq!(run(&mut p, t0, 1750, 9000, 250, false, false), Rate::Slow);
+        assert_eq!(p.seen(t0 + ms(9250), true, false, false), Rate::Full);
+        assert_eq!(run(&mut p, t0, 9266, 11_000, 16, true, false), Rate::Ambient);
+        // From ambient too.
+        assert_eq!(run(&mut p, t0, 11_050, 13_000, 50, false, false), Rate::Slow);
+    }
+
+    #[test]
+    fn never_slow_under_the_pointer() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 5000, 16, false, false), Rate::Slow);
+        // The pointer along the Dock: only our own redraws come, for seconds.
+        let mut t = 5000;
+        while t < 9000 {
+            p.stir(t0 + ms(t));
+            for k in 1..=20 {
+                assert_eq!(p.seen(t0 + ms(t + k * 8), false, false, true), Rate::Full, "no new session with every move");
+            }
+            t += 160;
+        }
+        // It left: slow again after a moment.
+        assert_eq!(run(&mut p, t0, t, t + 1200, 16, false, false), Rate::Full);
+        assert_eq!(run(&mut p, t0, t + 1210, t + 1600, 16, false, false), Rate::Slow);
+    }
+
+    #[test]
+    fn intervals_are_whole_display_frames() {
+        for hz in [50u32, 60, 75, 100, 120, 144, 165, 240] {
+            let frame = 10_000_000.0 / hz as f64;
+            let (top, under) = rest_intervals(hz, frame as i64);
+            let fps = |v: i64| hz as f64 / (v as f64 / frame).ceil();
+            assert!((15.0..=22.0).contains(&fps(top)), "{hz} Hz: {}", fps(top));
+            assert!((fps(under) * 2.0 - fps(top)).abs() < 1e-6, "{hz} Hz: {}", fps(under));
+        }
+        // A low `glass_fps` stays the limit.
+        assert_eq!(rest_intervals(60, 666_667).0, 666_667);
+    }
+
+    #[test]
+    fn desktop_glass_takes_every_second_frame() {
+        let (top, under) = rest_intervals(60, 166_667);
+        assert!(!due(ms(50), under, top) && due(ms(100), under, top));
+        assert!(!due(ms(52), under, top) && due(ms(97), under, top), "uneven frames");
+    }
+}

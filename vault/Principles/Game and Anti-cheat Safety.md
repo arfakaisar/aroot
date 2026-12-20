@@ -19,7 +19,8 @@ Hard rules. Any change that breaks one of these needs an ADR.
    shell never takes back, or one about a fullscreen app, hides nothing ([[ADR-018 Fullscreen report needs a window]]).
    Exception: a window covering its monitor whose class is a desktop app's (browser, Electron, Store app, video
    player) and that is not listed is a fullscreen app, not a game: the bar hides and the Dock comes up from the
-   bottom edge ([[ADR-017 Dock over fullscreen apps]]).
+   bottom edge ([[ADR-017 Dock over fullscreen apps]]). The menu bar comes down from the top edge only over windows that
+   are surely apps, never while a game runs anywhere ([[ADR-032 Menu bar over fullscreen apps]]).
    Exception: the black cover of a second screen that is off (`screen_off_min`) stays; it is a still window with no
    work, and a game on that screen comes to the front there, which removes it. It never covers a whole monitor in
    one window (the last row is a second window), so the shell doesn't take it for a fullscreen app.

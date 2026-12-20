@@ -2,17 +2,24 @@
 //! and what they ask of it (their menu, saving a moved widget, opening a panel).
 
 use super::*;
-use crate::config::{DeskItem, DeskKind, DeskSize, WidgetsDisplay};
+use crate::config::{DeskItem, DeskKind, DeskSize, WidgetDim, WidgetsDisplay};
 use crate::system::controls::Res;
 use crate::ui::desk;
 use crate::ui::settings::Pane;
 
-/// A widget's menu (data = its index in `DeskKind::ALL`).
+/// A widget's menu (data = its `desk::widget_code`).
 pub(super) const CMD_DESK_REMOVE: u32 = 240;
 /// Settings > Widgets.
 pub(super) const CMD_DESK_EDIT: u32 = 241;
-/// A widget's size (data = its index in `DeskKind::ALL` x 4 + the size's in `DeskSize::ALL`).
+/// A widget's size (data = its `desk::widget_code` with that size).
 pub(super) const CMD_DESK_SIZE: u32 = 242;
+/// A widget's own options.
+pub(super) const CMD_DESK_OPTIONS: u32 = 243;
+/// Where the weather comes from (Open-Meteo's page).
+pub(super) const CMD_DESK_SOURCE: u32 = 244;
+
+/// Widgets there can be (as many lines config.ini is read with).
+const WIDGETS_MAX: usize = crate::config::WIDGETS_MAX;
 
 impl App {
     /// Every monitor: the primary first (under the menu bar and above the Dock's place, also
@@ -76,6 +83,7 @@ impl App {
         desk::sync(desk::Spec {
             items,
             style: self.cfg.widget_style,
+            dim: self.cfg.widget_dim,
             pal: &self.pal,
             bd: self._backdrop.as_ref(),
             mons: self.desk_mons(),
@@ -119,48 +127,148 @@ impl App {
 
     /// A widget's message (`desk::WM_APP_DESK`).
     pub(super) fn desk_message(&mut self, what: usize, lp: isize) {
-        match (what, desk::kind_at(lp)) {
-            (desk::DESK_MOVED, _) => {
-                // The cells the widgets are in now; the list keeps its order.
-                for c in desk::cells() {
-                    if let Some(w) = self.cfg.widget_items.iter_mut().find(|w| w.kind == c.kind) {
-                        *w = c;
-                    }
-                }
+        // (The list may have changed while the message was on its way.)
+        let widget = desk::widget_at(lp).filter(|(n, kind, _)| self.cfg.widget_items.get(*n).is_some_and(|w| w.kind == *kind));
+        match what {
+            desk::DESK_MOVED => {
+                take_cells(&mut self.cfg.widget_items, &desk::cells());
                 self.save_cfg();
                 crate::ui::desktop::set_widgets(desk::rects());
             }
-            (desk::DESK_BT, _) => {
+            desk::DESK_BT => {
                 desk::bluetooth();
                 self.desk_gallery();
             }
-            (desk::DESK_MENU, Some(kind)) => self.desk_menu(kind),
-            // macOS opens the widget's app: here the panel that shows more of the same.
-            (desk::DESK_OPEN, Some(DeskKind::Calendar | DeskKind::Month)) => self.with_bar(self.bar_here(), |a| a.open_panel(Seg::Clock)),
-            (desk::DESK_OPEN, Some(DeskKind::Batteries)) => self.with_bar(self.bar_here(), |a| a.open_panel(Seg::Battery)),
-            (desk::DESK_OPEN, Some(DeskKind::NowPlaying)) => self.with_bar(self.bar_here(), |a| a.open_panel(Seg::Control)),
-            (desk::DESK_OPEN, Some(DeskKind::Clock)) => shell::open_async("ms-clock:", None),
+            desk::DESK_WEATHER => {
+                desk::weather_news();
+                self.desk_gallery();
+            }
+            desk::DESK_TASKS => {
+                desk::tasks_news(lp == 1);
+                self.desk_gallery();
+            }
+            desk::DESK_EDITED => self.desk_edited(),
+            desk::DESK_MENU => {
+                if let Some((n, kind, size)) = widget {
+                    self.desk_menu(n, kind, size);
+                }
+            }
+            desk::DESK_OPEN => {
+                if let Some((n, kind, _)) = widget {
+                    self.desk_open(n, kind);
+                }
+            }
             _ => {}
         }
     }
 
-    /// A widget's menu, at the pointer (macOS: the sizes, Remove Widget, Edit Widgets…).
-    fn desk_menu(&mut self, kind: DeskKind) {
+    /// A widget was clicked. macOS opens its app: here the panel that shows more of the same, or
+    /// the file or page it is about; one that isn't set up yet opens its options.
+    fn desk_open(&mut self, n: usize, kind: DeskKind) {
+        match kind {
+            DeskKind::Calendar | DeskKind::Month => self.with_bar(self.bar_here(), |a| a.open_panel(Seg::Clock)),
+            DeskKind::Batteries => self.with_bar(self.bar_here(), |a| a.open_panel(Seg::Battery)),
+            DeskKind::NowPlaying => self.with_bar(self.bar_here(), |a| a.open_panel(Seg::Control)),
+            DeskKind::Clock => shell::open_async("ms-clock:", None),
+            DeskKind::Weather => match self.cfg.widget_items[n].opt.at {
+                // (Waiting for the next try: now.)
+                Some(at) if desk::no_weather(at) => desk::retry_weather(),
+                _ => self.desk_options(n, kind),
+            },
+            DeskKind::Reminders => {
+                let file = self.cfg.widget_items[n].opt.file.clone();
+                if file.is_empty() {
+                    self.desk_options(n, kind);
+                    return;
+                }
+                // Looks at the disk (a share may be gone): on a worker.
+                let (id, was) = (self.cfg.widget_items[n].id(), self.cfg.widget_items[n].opt.clone());
+                let opened = std::thread::Builder::new().name("aroot-note".into()).spawn(move || {
+                    if std::path::Path::new(&file).is_file() {
+                        // (The widget may say it is gone: its drive came back unnoticed.)
+                        crate::features::tasks::wake();
+                        crate::features::projects::open_note(&file);
+                    } else {
+                        desk::choose_note(id, &was);
+                    }
+                });
+                if let Err(e) = opened {
+                    log(&format!("widgets: the note was not opened: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Edit <widget>…: its own options, next to it.
+    fn desk_options(&mut self, n: usize, kind: DeskKind) {
+        let Some(w) = self.cfg.widget_items.get(n).filter(|w| w.kind == kind) else { return };
         if self.game_mode {
             return;
         }
-        let k = desk::kind_index(kind);
-        let now = self.cfg.widget_items.iter().find(|w| w.kind == kind).map(|w| w.size).unwrap_or_default();
-        let mut items = vec![MenuItem::header(kind.title())];
+        if kind == DeskKind::Reminders {
+            desk::choose_note(w.id(), &w.opt);
+            return;
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        let (mon, s) = self.space_at((p.x, p.y));
+        desk::open_editor(w, &self.pal, mon, s);
+    }
+
+    /// Options were chosen for widgets: saved and shown.
+    fn desk_edited(&mut self) {
+        if take_edits(&mut self.cfg.widget_items, desk::take_edits()) {
+            self.save_cfg();
+            self.desk_sync();
+            self.desk_gallery();
+        }
+    }
+
+    /// Game mode ends, nothing is laid out yet: a drop or a choice whose message came after it
+    /// began (`app_message_in_game`) counts now. true = `desk_sync` once everything shows.
+    pub(super) fn desk_catch_up(&mut self) -> bool {
+        let moved = take_cells(&mut self.cfg.widget_items, &desk::cells());
+        let edited = take_edits(&mut self.cfg.widget_items, desk::take_edits());
+        if moved || edited {
+            self.save_cfg();
+        }
+        edited
+    }
+
+    /// The Open dialog for a note: never while a game runs, here or on another display.
+    pub(super) fn desk_dialog(&self) {
+        crate::system::pick::allow(!self.game_mode && !self.staged());
+    }
+
+    /// A widget's menu, at the pointer (macOS: the sizes, Remove Widget, Edit Widgets…).
+    fn desk_menu(&mut self, n: usize, kind: DeskKind, shown: DeskSize) {
+        if self.game_mode {
+            return;
+        }
+        let w = &self.cfg.widget_items[n];
+        let (now, code) = (w.size, |z| desk::widget_code(n, kind, z));
+        // Two of a kind are told apart by their city.
+        let title = if w.opt.city.is_empty() { kind.title().to_string() } else { format!("{}: {}", kind.title(), w.opt.city) };
+        let mut items = vec![MenuItem::header(title)];
         // The sizes it comes in, the current one ticked like macOS (a single size, or no room for
         // it: disabled).
         let sizes = kind.sizes();
         let mons = self.desk_mons();
         for &size in sizes {
-            let room = size == now || desk::resize(&self.cfg.widget_items, kind, size, &mons).is_some();
-            items.push(MenuItem::new(size.title(), CMD_DESK_SIZE).data(k * 4 + size as isize).checked(size == now).enabled(sizes.len() > 1 && room));
+            let room = size == now || desk::resize(&self.cfg.widget_items, n, size, &mons).is_some();
+            items.push(MenuItem::new(size.title(), CMD_DESK_SIZE).data(code(size)).checked(size == now).enabled(sizes.len() > 1 && room));
         }
-        items.extend([MenuItem::sep(), MenuItem::new("Remove Widget", CMD_DESK_REMOVE).data(k), MenuItem::sep(), MenuItem::new("Edit Widgets…", CMD_DESK_EDIT)]);
+        items.push(MenuItem::sep());
+        if kind.has_options() {
+            items.push(MenuItem::new(format!("Edit “{}”…", kind.title()), CMD_DESK_OPTIONS).data(code(shown)));
+        }
+        items.push(MenuItem::new("Remove Widget", CMD_DESK_REMOVE).data(code(shown)));
+        if kind == DeskKind::Weather {
+            items.extend([MenuItem::sep(), MenuItem::new("Weather Data by Open-Meteo.com", CMD_DESK_SOURCE)]);
+        }
+        items.extend([MenuItem::sep(), MenuItem::new("Edit Widgets…", CMD_DESK_EDIT)]);
         let mut p = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut p);
@@ -176,16 +284,28 @@ impl App {
 
     /// A pick in a widget's menu. true = it was one of ours.
     pub(super) fn desk_command(&mut self, cmd: u32, data: isize) -> bool {
+        let widget = || desk::widget_at(data).filter(|(n, kind, _)| self.cfg.widget_items.get(*n).is_some_and(|w| w.kind == *kind));
         match cmd {
             CMD_DESK_REMOVE => {
-                self.desk_remove(data as u8);
-                self.refresh_settings(false);
+                if let Some((n, _, _)) = widget() {
+                    self.desk_take(n);
+                    self.refresh_settings(false);
+                }
             }
             CMD_DESK_EDIT => self.open_settings(Pane::Widgets),
             CMD_DESK_SIZE => {
-                self.desk_add((data >> 2) as u8, (data & 3) as u8);
-                self.refresh_settings(false);
+                if let Some((n, kind, size)) = widget().filter(|(_, kind, size)| kind.sizes().contains(size)) {
+                    let new = desk::resize(&self.cfg.widget_items, n, size, &self.desk_mons());
+                    self.desk_put(kind, new);
+                    self.refresh_settings(false);
+                }
             }
+            CMD_DESK_OPTIONS => {
+                if let Some((n, kind, _)) = widget() {
+                    self.desk_options(n, kind);
+                }
+            }
+            CMD_DESK_SOURCE => shell::open_async(desk::OPEN_METEO, None),
             _ => return false,
         }
         true
@@ -209,21 +329,31 @@ impl App {
         }
     }
 
-    /// The gallery's + (and a widget's size menu): widget `k` (its index in `DeskKind::ALL`) on
-    /// the desktop in size `z`, in the first free place; one that is there already takes that
-    /// size where it is. Without room for it nothing changes and the gallery says so.
+    /// Settings > Widgets: when they dim (Automatically / Always / Never).
+    pub(super) fn desk_dim(&mut self, k: u8) {
+        let dim = WidgetDim::ALL[(k as usize).min(2)];
+        if dim != self.cfg.widget_dim {
+            self.cfg.widget_dim = dim;
+            self.save_cfg();
+            self.desk_sync();
+        }
+    }
+
+    /// The gallery's +: another widget `k` (its index in `DeskKind::ALL`) on the desktop in size
+    /// `z`, in the first free place. Without room for it nothing changes and the gallery says so.
     pub(super) fn desk_add(&mut self, k: u8, z: u8) {
-        let (Some(kind), Some(size)) = (desk::kind_at(k as isize), DeskSize::ALL.get(z as usize).copied()) else { return };
+        let Some((_, kind, size)) = desk::widget_at((k as isize) << 4 | z as isize) else { return };
         if !kind.sizes().contains(&size) {
             return;
         }
-        let mons = self.desk_mons();
         let items = &self.cfg.widget_items;
-        let new = if items.iter().any(|w| w.kind == kind) {
-            desk::resize(items, kind, size, &mons)
-        } else {
-            desk::free_place(items, size, &mons).map(|(mon, col, row)| items.iter().copied().chain([DeskItem { kind, mon, col, row, size }]).collect())
-        };
+        let place = if items.len() < WIDGETS_MAX { desk::free_place(items, size, &self.desk_mons()) } else { None };
+        let new = place.map(|(mon, col, row)| items.iter().cloned().chain([DeskItem::new(kind, mon, col, row, size)]).collect());
+        self.desk_put(kind, new);
+    }
+
+    /// The widgets as they should be now; None = there was no room for the one of `kind`.
+    fn desk_put(&mut self, kind: DeskKind, new: Option<Vec<DeskItem>>) {
         if let Some(st) = &mut self.settings {
             st.live.desk_full = new.is_none().then_some(kind);
         }
@@ -237,19 +367,80 @@ impl App {
         }
     }
 
-    /// The gallery's − and a widget's Remove Widget.
-    pub(super) fn desk_remove(&mut self, k: u8) {
-        let Some(kind) = desk::kind_at(k as isize) else { return };
+    /// The gallery's −: the last added widget `k` of size `z`.
+    pub(super) fn desk_remove(&mut self, k: u8, z: u8) {
+        let Some((_, kind, size)) = desk::widget_at((k as isize) << 4 | z as isize) else { return };
+        if let Some(n) = self.cfg.widget_items.iter().rposition(|w| w.kind == kind && w.size == size) {
+            self.desk_take(n);
+        }
+    }
+
+    /// Take widget `n` off the desktop.
+    fn desk_take(&mut self, n: usize) {
         if let Some(st) = &mut self.settings {
             st.live.desk_full = None;
         }
-        self.cfg.widget_items.retain(|w| w.kind != kind);
+        self.cfg.widget_items.remove(n);
         self.save_cfg();
         self.desk_sync();
     }
 }
 
+/// The cells the widgets are in now; the list keeps its order. true = there is a new one.
+fn take_cells(items: &mut [DeskItem], now: &[DeskItem]) -> bool {
+    let mut any = false;
+    for w in items {
+        if let Some(c) = now.iter().find(|c| c.id() == w.id() && (c.mon, c.col, c.row) != (w.mon, w.col, w.row)) {
+            (w.mon, w.col, w.row) = (c.mon, c.col, c.row);
+            any = true;
+        }
+    }
+    any
+}
+
+/// The choices `edits` for the widgets they were made for. One that was changed or removed since
+/// keeps what it has. true = there is a new one.
+fn take_edits(items: &mut [DeskItem], edits: Vec<desk::Edit>) -> bool {
+    let mut any = false;
+    for e in edits {
+        if let Some(w) = items.iter_mut().find(|w| w.id() == e.id && w.opt == e.was) {
+            w.opt = e.opt;
+            any = true;
+        }
+    }
+    any
+}
+
 /// Shows the upcoming dates (Month: as dots).
 fn shows_dates(kind: DeskKind) -> bool {
     matches!(kind, DeskKind::Calendar | DeskKind::Month)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DeskOpt;
+
+    #[test]
+    fn a_choice_and_a_drop_go_to_their_own_widget() {
+        let new = || DeskItem::new(DeskKind::Reminders, 0, 0, 0, DeskSize::Small);
+        let edit = |w: &DeskItem, f: &str| desk::Edit { id: w.id(), was: w.opt.clone(), opt: DeskOpt { file: f.into(), ..Default::default() } };
+        let mut items = vec![new(), new(), new()];
+        let mut shown = items.clone();
+        let (first, second) = (edit(&items[0], "a.md"), edit(&items[1], "b.md"));
+        // The first one was removed while the dialog was open: its twins stay as they are.
+        items.remove(0);
+        assert!(!take_edits(&mut items, vec![first]));
+        assert!(items.iter().all(|w| w.opt == DeskOpt::default()));
+        assert!(take_edits(&mut items, vec![second]));
+        assert_eq!((items[0].opt.file.as_str(), items[1].opt.file.as_str()), ("b.md", ""));
+        // Two that start from the same: the first one counts.
+        let (c, late) = (edit(&items[0], "c.md"), edit(&items[0], "late.md"));
+        assert!(take_edits(&mut items, vec![c, late]) && items[0].opt.file == "c.md");
+        // Cells, with the removed widget still among those on screen.
+        assert!(!take_cells(&mut items, &shown));
+        (shown[0].col, shown[2].col) = (7, 3);
+        assert!(take_cells(&mut items, &shown));
+        assert_eq!((items[0].col, items[1].col, items[0].opt.file.as_str()), (0, 3, "c.md"));
+    }
 }

@@ -45,9 +45,9 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// Restore is running (its backup is about to go: Settings greys Restore out at once).
 static RESTORING: AtomicBool = AtomicBool::new(false);
 
-/// One of Explorer's per-user policy values (`shell::takeover`'s parts): 1, or deleted.
-pub(crate) fn entry_for_policy(name: &str, on: bool) -> Entry {
-    entry("Software\\Policies\\Microsoft\\Windows\\Explorer", name, if on { Data::Dword(1) } else { Data::None })
+/// One of Explorer's per-user policy values (`shell::takeover`'s parts).
+pub(crate) fn entry_for_policy(name: &str, data: Data) -> Entry {
+    entry("Software\\Policies\\Microsoft\\Windows\\Explorer", name, data)
 }
 
 fn entry(key: &str, name: &str, data: Data) -> Entry {

@@ -7,6 +7,10 @@
 // Notification Takeover): the `<msix>` element ties it to Aroot's identity package once
 // `aroot --identity install` registered it; without that package Windows ignores the element.
 // aroot.exe itself never carries it, so nothing Aroot launches can run inside the package.
+//
+// Both exes also get Aroot's icon (assets/aroot.ico, drawn by scripts/build-icon.py) and, like
+// aroot_bgtask.dll, version information from Cargo.toml: what Explorer, Task Manager and an
+// unknown-publisher prompt show.
 use std::path::{Path, PathBuf};
 
 /// Aroot's identity package (`src/system/identity.rs` reads these through `env!`) and the exe
@@ -15,12 +19,14 @@ const PACKAGE_NAME: &str = "Aroot";
 const PUBLISHER: &str = "CN=Aroot";
 const APP_ID: &str = "Aroot";
 const HELPER: &str = "aroot-notify";
+const ICON: &str = "assets/aroot.ico";
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(aroot_local)");
     println!("cargo:rustc-check-cfg=cfg(aroot_dev)");
     println!("cargo:rerun-if-changed=src/features/local");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={ICON}");
     println!("cargo:rerun-if-env-changed=AROOT_PUBLIC_BUILD");
     println!("cargo:rerun-if-env-changed=WINDRES");
     let public = std::env::var_os("AROOT_PUBLIC_BUILD").is_some();
@@ -34,7 +40,7 @@ fn main() {
     println!("cargo:rustc-env=AROOT_PKG_PUBLISHER={PUBLISHER}");
     println!("cargo:rustc-env=AROOT_PKG_APP={APP_ID}");
     println!("cargo:rustc-env=AROOT_PKG_EXE={HELPER}.exe");
-    embed_manifest();
+    embed_resources();
 }
 
 /// Windows 8 .. 11 compatibility: without it Windows runs the exe in Vista's context for some
@@ -72,49 +78,112 @@ fn exe_manifest(name: &str, extra: &str) -> String {
     )
 }
 
-/// aroot.exe (no package identity) and the helper (tied to Aroot's identity package).
-fn embed_manifest() {
-    embed("aroot", &exe_manifest("Aroot.Shell", ""));
-    let msix = format!("  <msix xmlns=\"urn:schemas-microsoft-com:msix.v1\" publisher=\"{PUBLISHER}\" packageName=\"{PACKAGE_NAME}\" applicationId=\"{APP_ID}\"/>\n");
-    embed(HELPER, &exe_manifest(PACKAGE_NAME, &msix));
+/// The version resource of `file`: `what` is the name Task Manager and Explorer show. The numbers
+/// are Cargo.toml's.
+fn version_info(file: &str, what: &str) -> String {
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let part = |k: &str| var(k).parse::<u16>().unwrap_or(0);
+    let version = var("CARGO_PKG_VERSION");
+    let n = format!("{},{},{},0", part("CARGO_PKG_VERSION_MAJOR"), part("CARGO_PKG_VERSION_MINOR"), part("CARGO_PKG_VERSION_PATCH"));
+    // VS_FF_PRERELEASE
+    let flags = if var("CARGO_PKG_VERSION_PRE").is_empty() { 0 } else { 2 };
+    // VFT_DLL, VFT_APP
+    let kind = if file.ends_with(".dll") { 2 } else { 1 };
+    format!(
+        r#"1 VERSIONINFO
+FILEVERSION {n}
+PRODUCTVERSION {n}
+FILEFLAGSMASK 0x3f
+FILEFLAGS {flags}
+FILEOS 0x40004
+FILETYPE {kind}
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Aroot"
+      VALUE "FileDescription", "{what}"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "{file}"
+      VALUE "LegalCopyright", "Released under the MIT License"
+      VALUE "OriginalFilename", "{file}"
+      VALUE "ProductName", "Aroot"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#
+    )
 }
 
-/// Write `manifest` and link it in as resource 1 (RT_MANIFEST) of `bin`.
-fn embed(bin: &str, manifest: &str) {
-    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let file = out.join(format!("{bin}.exe.manifest"));
+/// aroot.exe (no package identity), the helper (tied to Aroot's identity package) and the
+/// background task's DLL (version only).
+fn embed_resources() {
+    embed_exe("aroot", "Aroot", &exe_manifest("Aroot.Shell", ""));
+    let msix = format!("  <msix xmlns=\"urn:schemas-microsoft-com:msix.v1\" publisher=\"{PUBLISHER}\" packageName=\"{PACKAGE_NAME}\" applicationId=\"{APP_ID}\"/>\n");
+    embed_exe(HELPER, "Aroot Notifications", &exe_manifest(PACKAGE_NAME, &msix));
+    if !msvc() {
+        let dir = resource_dir("aroot_bgtask");
+        let obj = windres(&dir, &version_info("aroot_bgtask.dll", "Aroot Notifications background task"), "version.o");
+        println!("cargo:rustc-link-arg-cdylib={}", obj.display());
+    }
+}
+
+fn msvc() -> bool {
+    std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() == "msvc"
+}
+
+/// A folder in OUT_DIR for one file's resources.
+fn resource_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join(format!("{name}-resources"));
+    std::fs::create_dir_all(&dir).expect("resource folder");
+    dir
+}
+
+/// Link `manifest` (RT_MANIFEST 1), the icon and the version information into `bin`.
+fn embed_exe(bin: &str, what: &str, manifest: &str) {
+    let dir = resource_dir(bin);
+    let file = dir.join("app.manifest");
     std::fs::write(&file, manifest).expect("write the exe manifest");
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_env == "msvc" {
+    if msvc() {
+        // The manifest only: an unsupported build, kept working without windres or rc.exe.
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{}", file.display());
         return;
     }
-    // GNU: windres (binutils, part of every MinGW-w64 toolchain) turns a one-line .rc into a COFF
-    // object. gcc links MinGW's own `default-manifest.o` (asInvoker, longPathAware) into every
-    // exe, and two manifests do not merge; ours is named the same and found first (`-B`), so it
-    // takes that one's place (and keeps what it said). Each exe is linked with its own `-B`.
-    let dir = out.join(format!("{bin}-manifest"));
-    std::fs::create_dir_all(&dir).expect("manifest folder");
-    let rc = dir.join("manifest.rc");
-    let obj = dir.join("default-manifest.o");
-    std::fs::write(&rc, format!("LANGUAGE 9, 1\n1 24 \"../{bin}.exe.manifest\"\n")).expect("write the manifest .rc");
-    let _ = std::fs::remove_file(&obj);
+    // GNU: gcc links MinGW's own `default-manifest.o` (asInvoker, longPathAware) into every exe,
+    // and two manifests do not merge; ours is named the same and found first (`-B`), so it takes
+    // that one's place (and keeps what it said) and brings the other resources along. Each exe
+    // is linked with its own `-B`.
+    std::fs::copy(ICON, dir.join("aroot.ico")).expect("assets/aroot.ico");
+    let rc = format!("1 24 \"app.manifest\"\n1 ICON \"aroot.ico\"\n{}", version_info(&format!("{bin}.exe"), what));
+    windres(&dir, &rc, "default-manifest.o");
+    println!("cargo:rustc-link-arg-bin={bin}=-B{}", dir.display());
+}
+
+/// Compile the resource script `rc` in `dir` into the COFF object `obj`, with windres (binutils,
+/// part of every MinGW-w64 toolchain). Files it names are relative to `dir`.
+fn windres(dir: &Path, rc: &str, obj: &str) -> PathBuf {
+    let out = dir.join(obj);
+    std::fs::write(dir.join("app.rc"), format!("LANGUAGE 9, 1\n{rc}")).expect("write the .rc");
+    let _ = std::fs::remove_file(&out);
     let candidates: Vec<String> = match std::env::var("WINDRES") {
         Ok(w) if !w.is_empty() => vec![w],
         _ => vec!["windres".into(), "x86_64-w64-mingw32-windres".into()],
     };
     for exe in &candidates {
         let status = std::process::Command::new(exe)
-            .current_dir(&dir)
-            .args(["--input", "manifest.rc", "--output", "default-manifest.o", "--output-format=coff", "--target=pe-x86-64"])
+            .current_dir(dir)
+            .args(["--input", "app.rc", "--output", obj, "--output-format=coff", "--target=pe-x86-64"])
             .status();
-        if let Ok(s) = status {
-            if s.success() && obj.exists() {
-                println!("cargo:rustc-link-arg-bin={bin}=-B{}", dir.display());
-                return;
-            }
+        if status.is_ok_and(|s| s.success()) && out.exists() {
+            return out;
         }
     }
-    panic!("windres was not found (tried {candidates:?}): put MinGW-w64's bin folder on PATH or set WINDRES; {bin}.exe needs its manifest");
+    panic!("windres failed or was not found (tried {candidates:?}): put MinGW-w64's bin folder on PATH or set WINDRES");
 }

@@ -59,6 +59,39 @@ pub fn wallpapers(mons: &[RECT]) -> Vec<Option<String>> {
     wall::resolve(mons).into_iter().map(|s| s.paths.into_iter().next()).collect()
 }
 
+/// Small pictures for Mission Control's desktop tiles: for each desktop's own wallpaper file
+/// (None: what monitor `mon` shows) what it depends on, and its `w` x `h` pixels unless that key
+/// is in `known` already. Same files share one decode. Same thread rules as `wallpapers`.
+pub fn wall_tiles(mon: RECT, own: &[Option<String>], (w, h): (i32, i32), known: &[String]) -> Vec<(String, Option<Vec<u32>>)> {
+    let Some(base) = wall::resolve(&[mon]).into_iter().next() else { return vec![(String::new(), None); own.len()] };
+    let area = RECT { left: 0, top: 0, right: w, bottom: h };
+    // (Centred, tiled and spanned pictures are laid out in screen pixels: a tile is just filled.)
+    let fit = match base.fit {
+        wall::Fit::Fit | wall::Fit::Stretch => base.fit,
+        _ => wall::Fit::Fill,
+    };
+    // All the same: no desktop has its own, so what this monitor shows (monitors can differ).
+    let shared = own.windows(2).all(|p| p[0] == p[1]);
+    let mut seen: Vec<String> = known.to_vec();
+    own.iter()
+        .map(|p| {
+            let mut paths = base.paths.clone();
+            // (No picture on the monitor: a plain colour, whatever file is still noted.)
+            if let Some(p) = p.as_ref().filter(|_| !shared && !base.paths.is_empty()) {
+                paths.insert(0, p.clone());
+            }
+            let src = wall::Source { paths, fit, bg: base.bg, mon: area, area };
+            let key = wall::key(std::slice::from_ref(&src));
+            if seen.contains(&key) {
+                return (key, None);
+            }
+            seen.push(key.clone());
+            let px = wall::compose(&src).px;
+            (key, Some(px))
+        })
+        .collect()
+}
+
 /// The desktop window's class (`sysinfo::OWN_DESKTOP_CLASS`): Aroot's own "desktop in front"
 /// checks know it; a fullscreen detector should leave it out.
 const CLASS: PCWSTR = w!("arootDesktop");

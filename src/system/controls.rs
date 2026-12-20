@@ -47,12 +47,25 @@ pub const WM_APP_PANEL_ASYNC: u32 = WM_APP + 20;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RadioResult {
     Ok,
-    /// Windows refused (privacy setting / policy): the user has to use Settings.
-    Denied,
+    /// Windows refused, or the switch failed: nothing changed.
+    Refused(super::radio::Why),
     NoDevice,
-    Failed,
     /// Windows didn't list the radios in time: state unknown, nothing was changed.
     TimedOut,
+}
+
+impl RadioResult {
+    /// What to say under the switch (None = it worked).
+    pub fn refusal(self, wifi: bool, on: bool) -> Option<super::radio::Refusal> {
+        use super::radio::Why;
+        let why = match self {
+            RadioResult::Ok => return None,
+            RadioResult::Refused(why) => why,
+            RadioResult::NoDevice => Why::NoAdapter,
+            RadioResult::TimedOut => Why::Unknown,
+        };
+        Some(super::radio::Refusal { wifi, on, why })
+    }
 }
 
 /// Something a worker / system callback found out. Drained by the panel on the UI thread.
@@ -1224,27 +1237,30 @@ pub fn radio_set(wifi: bool, on: bool) {
     NET.run(move || {
         let Some(r) = find_radio(radio_kind(wifi)) else {
             // Windows didn't list the radios in time: nothing changed, the panel keeps the old
-            // state (no Settings, no "Unavailable").
+            // state (not "Unavailable").
             post(Res::RadioSet { wifi, on, result: RadioResult::TimedOut });
             return;
         };
         let result = match &r {
             None => RadioResult::NoDevice,
-            Some(r) => match wait!(Radio::RequestAccessAsync(), 5000) {
-                Some(s) if s == RadioAccessStatus::Allowed => {
-                    let st = if on { RadioState::On } else { RadioState::Off };
-                    match wait!(r.SetStateAsync(st), 8000) {
-                        Some(s) if s == RadioAccessStatus::Allowed => RadioResult::Ok,
-                        Some(s) if s == RadioAccessStatus::DeniedByUser || s == RadioAccessStatus::DeniedBySystem => RadioResult::Denied,
-                        _ => {
-                            forget_radios();
-                            RadioResult::Failed
+            Some(r) => {
+                let refused = |status| RadioResult::Refused(super::radio::why(on, status, r.State().ok(), super::radio::airplane()));
+                match wait!(Radio::RequestAccessAsync(), 5000) {
+                    Some(s) if s == RadioAccessStatus::Allowed => {
+                        let st = if on { RadioState::On } else { RadioState::Off };
+                        match wait!(r.SetStateAsync(st), 8000) {
+                            Some(s) if s == RadioAccessStatus::Allowed => RadioResult::Ok,
+                            s => {
+                                if !s.is_some_and(|s| s == RadioAccessStatus::DeniedByUser || s == RadioAccessStatus::DeniedBySystem) {
+                                    forget_radios();
+                                }
+                                refused(s)
+                            }
                         }
                     }
+                    s => refused(s),
                 }
-                Some(_) => RadioResult::Denied,
-                None => RadioResult::Failed,
-            },
+            }
         };
         post(Res::RadioSet { wifi, on, result });
         post(Res::Radio { wifi, state: r.as_ref().map(radio_on) });
@@ -1302,6 +1318,24 @@ pub struct MediaInfo {
     pub playing: bool,
     /// Artwork (decoded on the worker; `None` = the app gives none).
     pub art: Option<super::devices::Art>,
+    /// Which app plays: its AppUserModelID, or the name of its exe (desktop apps without one).
+    pub app_id: String,
+    pub can: MediaCan,
+}
+
+/// What the player takes right now (a radio stream has no next track). Everything, unless it
+/// says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaCan {
+    pub prev: bool,
+    pub play: bool,
+    pub next: bool,
+}
+
+impl Default for MediaCan {
+    fn default() -> Self {
+        MediaCan { prev: true, play: true, next: true }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1401,7 +1435,15 @@ fn media_query() -> Option<MediaInfo> {
                 }
             }
         }
-        let playing = session.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).ok() == Some(PlaybackStatus::Playing);
+        let info = session.GetPlaybackInfo().ok();
+        let playing = info.as_ref().and_then(|p| p.PlaybackStatus().ok()) == Some(PlaybackStatus::Playing);
+        let can = info.and_then(|p| p.Controls().ok()).map_or(MediaCan::default(), |c| {
+            let on = |r: Result<bool>| r.unwrap_or(true);
+            // Our button toggles: a player that only takes Play or Pause by itself gets the one
+            // that fits (`media_cmd` falls back to the media key).
+            let now = if playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() };
+            MediaCan { prev: on(c.IsPreviousEnabled()), play: on(c.IsPlayPauseToggleEnabled()) || on(now), next: on(c.IsNextEnabled()) }
+        });
         let props = wait!(session.TryGetMediaPropertiesAsync(), 2500);
         let title = props.as_ref().and_then(|p| p.Title().ok()).map(|s| s.to_string()).unwrap_or_default();
         let artist = props.as_ref().and_then(|p| p.Artist().ok()).map(|s| s.to_string()).unwrap_or_default();
@@ -1421,7 +1463,7 @@ fn media_query() -> Option<MediaInfo> {
                 a
             }
         };
-        Some(MediaInfo { title, artist, app: app_name(&aumid), playing, art })
+        Some(MediaInfo { title, artist, app: app_name(&aumid), playing, art, can, app_id: aumid })
     })
 }
 

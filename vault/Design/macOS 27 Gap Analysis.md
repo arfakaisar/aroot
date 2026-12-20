@@ -159,7 +159,7 @@ purpose (reason given).
 | Widget sizes | Batteries medium | Medium for Calendar and Batteries | Done |
 | Widget styles | Default / Dark / Clear / Tinted | `widget_style`, `icon_style` (`src/config.rs:303,330`) | Done |
 | Mission Control | ≈ 170–200 ms ease-out, no bounce | enter 0.20 / exit 0.17 (`src/ui/mission/mod.rs:62-63`) | Done |
-| Spaces switch / Spaces bar | 150–200 ms slide, bar of desktops | one desktop only | Kept: switching desktops needs an undocumented Explorer interface (ADR-019) |
+| Spaces switch / Spaces bar | 150–200 ms slide, bar of desktops | strip of desktops, Windows' own slide (`src/ui/mission/strip.rs`, `switch.rs`) | Built 2026-12-20 (ADR-035), not yet tried live |
 | Liquid Glass pane | live preview card above the Clear ↔ Tinted slider | preview card (`src/ui/settings/mod.rs:68`) | Done |
 | Alerts / About | icon, bold title, buttons bottom right | dialog cards (`src/ui/dialog/`) | Done |
 | Appearance pictures | Light / Dark / Auto thumbnails, accent ring, bold name | `Ctl::Pictures` (`src/ui/settings/mod.rs` `draw_picture`) | Now (wave 11) |

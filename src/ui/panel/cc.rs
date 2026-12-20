@@ -140,6 +140,7 @@ impl Panel {
             }
         }
         y += hc + gap;
+        y = self.refused_cards(y);
 
         // ---- Display, Sound
         let bright = match self.bright {
@@ -190,9 +191,13 @@ impl Panel {
         let hm = 64.0 * s;
         let d = 30.0 * s;
         self.els.push(El::Card(rf(p, y, full, y + hm)));
-        self.els.push(El::Art(rf(p + 10.0 * s, y + 10.0 * s, p + 54.0 * s, y + 54.0 * s)));
         let tx = p + 64.0 * s;
         let tr = full - 10.0 * s - 3.0 * (d + 2.0 * s) - 6.0 * s;
+        // The artwork and the title are one button: the player comes to the front.
+        if self.media.as_ref().is_some_and(|m| !m.app_id.is_empty()) {
+            self.els.push(El::Row { r: rf(p + 5.0 * s, y + 5.0 * s, tr + 2.0 * s, y + hm - 5.0 * s), id: A_PLAYER });
+        }
+        self.els.push(El::Art(rf(p + 10.0 * s, y + 10.0 * s, p + 54.0 * s, y + 54.0 * s)));
         match self.media.clone() {
             Some(m) => {
                 let title = if m.title.is_empty() { m.app.clone() } else { m.title.clone() };
@@ -209,10 +214,12 @@ impl Panel {
         }
         let playing = self.media.as_ref().map(|m| m.playing).unwrap_or(false);
         let play = if playing { G_PAUSE } else { G_PLAY };
-        // Nothing playing: the transport buttons are dimmed and do nothing (HIG: disabled
-        // controls look disabled instead of silently failing).
-        let live = self.media.is_some();
-        for (k, (ch, id)) in [(G_PREV, A_PREV), (play, A_PLAY), (G_NEXT, A_NEXT)].into_iter().enumerate() {
+        // Nothing playing, or the player has no such command now (a radio stream: no next): the
+        // button is dimmed and does nothing (HIG: disabled controls look disabled instead of
+        // silently failing).
+        let can = self.media.as_ref().map(|m| m.can);
+        let buttons = [(G_PREV, A_PREV, can.is_some_and(|c| c.prev)), (play, A_PLAY, can.is_some_and(|c| c.play)), (G_NEXT, A_NEXT, can.is_some_and(|c| c.next))];
+        for (k, (ch, id, live)) in buttons.into_iter().enumerate() {
             let cx = full - 8.0 * s - (3 - k) as f32 * (d + 2.0 * s);
             let cy = y + (hm - d) / 2.0;
             self.els.push(El::Circle { r: rf(cx, cy, cx + d, cy + d), ch, on: false, flat: true, wifi: None, id: if live { id } else { 0 }, pending: !live });
@@ -267,7 +274,7 @@ impl Panel {
     pub(super) fn cc_row(&mut self, y: f32, id: u32, ch: char, on: bool, pending: bool, title: &str, sub: Option<&str>, trail: Option<char>) -> f32 {
         let s = self.s;
         let (p, wr) = (14.0 * s, CC_W * s - 14.0 * s);
-        let h = 36.0 * s;
+        let h = CC_ROW * s;
         let d = 26.0 * s;
         self.els.push(El::Row { r: rf(6.0 * s, y, CC_W * s - 6.0 * s, y + h), id });
         self.els.push(El::Circle { r: rf(p, y + (h - d) / 2.0, p + d, y + (h + d) / 2.0), ch, on, flat: false, wifi: None, id: 0, pending });
@@ -292,6 +299,7 @@ impl Panel {
         if self.wfx.sheet.is_some() {
             return (CC_W, self.sheet_layout(y, CC_W));
         }
+        let y = self.refused_note(y, CC_W, true);
         let y = self.wifi_list(y, CC_W);
         self.cc_footer(y, G_GEAR, "Wi‑Fi Settings…", A_WIFI_SETTINGS)
     }

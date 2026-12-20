@@ -1,16 +1,18 @@
 //! Settings > Widgets: the widget gallery (macOS "Edit Widgets…"). A card per widget with a live
-//! preview of each size it comes in; a click puts it on the desktop in that size (or gives the one
-//! that is there that size), the − on the size that is there takes it off. The pictures come
+//! preview of each size it comes in; a click puts one more on the desktop in that size, the − takes
+//! the last one of that size off. The pictures come
 //! from the widgets' own drawing code (`ui::desk::Preview`), kept as bitmaps until what they show
 //! changes.
 
 use super::*;
 use crate::ui::desk::{kind_index, Preview};
 
-/// A preview's size against the real widget: the three sizes fit side by side in a card.
+/// A preview's size against the real widget: small, medium and large fit side by side in a card
+/// (an extra large one goes under them).
 const K_SIZE: f32 = 0.5;
 const PAD: f32 = 12.0;
-const GAP: f32 = 14.0;
+/// Between two previews (a − and the next one's + stay apart).
+const GAP: f32 = 22.0;
 /// The size's name under a preview.
 const LABEL_H: f32 = 22.0;
 const BADGE: f32 = 18.0;
@@ -36,24 +38,27 @@ pub(super) fn radius(s: f32) -> f32 {
 impl Settings {
     /// One widget's card: its name, what it shows, the previews.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn lay_widget(&mut self, g: &Gfx, left: f32, right: f32, y: f32, kind: DeskKind, note: &str, on: Option<DeskSize>, q: &str) -> f32 {
+    pub(super) fn lay_widget(&mut self, g: &Gfx, left: f32, right: f32, y: f32, kind: DeskKind, note: &str, on: &[DeskSize], q: &str) -> f32 {
         let s = self.s;
         let pad = PAD * s;
         let k = kind_index(kind) as u8;
         self.texts.push((rf(left + pad, y + 10.0 * s, right - pad, y + 29.0 * s), kind.title().into(), Ts::Body));
         let note = fit_text(g, &self.fmt_note, note, right - left - 2.0 * pad);
         self.texts.push((rf(left + pad, y + 28.0 * s, right - pad, y + 44.0 * s), note, Ts::Note));
-        let top = (y + 56.0 * s).round();
+        let mut top = (y + 56.0 * s).round();
         let mut x = left + pad;
         let mut bottom = top;
         for (i, &size) in kind.sizes().iter().enumerate() {
             let (w, h) = Preview::extent(size);
+            if i > 0 && x + w * K_SIZE * s > right - pad {
+                (x, top) = (left + pad, (bottom + 12.0 * s).round());
+            }
             let r = rf(x.round(), top, (x + w * K_SIZE * s).round(), (top + (h * K_SIZE + LABEL_H) * s).round());
-            let here = on == Some(size);
+            let here = on.iter().filter(|z| **z == size).count();
             self.widgets.push(Widget { r, k: K::Widget(kind, size, here), act: Act::WidgetAdd(k, size as u8) });
-            if here {
+            if here > 0 {
                 // After the picture: drawn over its corner (`hit` looks for it first).
-                self.widgets.push(Widget { r: badge(&r, s), k: K::Minus, act: Act::WidgetRemove(k) });
+                self.widgets.push(Widget { r: badge(&r, s, true), k: K::Minus, act: Act::WidgetRemove(k, size as u8) });
             }
             // Names for the press check and a search (the size tells two previews apart).
             self.wtitle.resize(self.widgets.len(), format!("{} {i}", kind.title()));
@@ -69,10 +74,11 @@ impl Settings {
         bottom + GROUP_GAP * s
     }
 
-    /// A preview with its + (or the − drawn as its own control) and its size under it.
+    /// A preview with its + (the − is a control of its own) and its size under it, with how many
+    /// there are.
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn draw_widget(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, r: &D2D_RECT_F, kind: DeskKind, size: DeskSize, on: bool, hot: bool, down: bool) {
-        let s = self.s;
+    pub(super) unsafe fn draw_widget(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, r: &D2D_RECT_F, kind: DeskKind, size: DeskSize, count: usize, hot: bool, down: bool) {
+        let (s, on) = (self.s, count > 0);
         let p = picture(r, s);
         let rad = radius(s);
         let (w, h) = (p.right - p.left, p.bottom - p.top);
@@ -89,7 +95,7 @@ impl Settings {
             }
         }
         if let Some((_, b)) = cache.iter().find(|(k, _)| *k == key) {
-            rt.DrawBitmap(b, Some(&p), if down && !on { 0.8 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            rt.DrawBitmap(b, Some(&p), if down { 0.8 } else { 1.0 }, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
         }
         if let Some(shape) = g.glass_shape(p, rad) {
             // A hairline, as a plate in the card's own colour would have no edge; in the accent
@@ -97,12 +103,11 @@ impl Settings {
             brush.SetColor(&if on { pal.accent } else { with_a(pal.text, if hot { 0.30 } else { 0.12 }) });
             rt.DrawGeometry(&shape, brush, if on { 2.0 * s } else { 1.0 }, None);
         }
-        if !on {
-            self.draw_badge(rt, brush, pal, &badge(r, s), true, hot, down, g);
-        }
+        self.draw_badge(rt, brush, pal, &badge(r, s, false), true, hot, down, g);
         let lr = rf(p.left - 10.0 * s, p.bottom + 3.0 * s, p.right + 10.0 * s, p.bottom + LABEL_H * s);
         let (f, c) = if on { (&self.fmt_center_sel, pal.text) } else { (&self.fmt_center, pal.text2) };
-        self.text(rt, brush, &lr, size.title(), f, c);
+        let name = if count > 1 { format!("{} ({count})", size.title()) } else { size.title().to_string() };
+        self.text(rt, brush, &lr, &name, f, c);
     }
 
     /// The round + (green) or − (grey) at a preview's corner.
@@ -137,8 +142,10 @@ impl Settings {
     }
 }
 
-/// The badge's rect: on the picture's top left corner, a little outside it (macOS).
-fn badge(r: &D2D_RECT_F, s: f32) -> D2D_RECT_F {
-    let (x, y, d) = (r.left - 8.0 * s, r.top - 8.0 * s, BADGE * s);
+/// The badge's rect: on the picture's top left (+) or top right (−) corner, a little outside it.
+fn badge(r: &D2D_RECT_F, s: f32, minus: bool) -> D2D_RECT_F {
+    let d = BADGE * s;
+    let x = if minus { r.right + 8.0 * s - d } else { r.left - 8.0 * s };
+    let y = r.top - 8.0 * s;
     rf(x, y, x + d, y + d)
 }

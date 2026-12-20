@@ -9,38 +9,45 @@ use super::*;
 use crate::system::devices::{Art, BtKind};
 
 /// 16 pt content margin (HIG Widgets), 11 pt for a graphic that fills the widget.
-const PAD: f32 = 16.0;
+pub(super) const PAD: f32 = 16.0;
 const PAD_TIGHT: f32 = 11.0;
 /// A side that covers two cells and the gap between them.
-const SIDE2: f32 = 344.0;
+pub(super) const SIDE2: f32 = 344.0;
 /// Dates the large Calendar lists at most.
 pub(super) const LIST_MAX: usize = 7;
 
 /// Text formats of one widget, made for its monitor's scale.
 pub(super) struct Fonts {
     /// Weekday / month name in capitals.
-    caps: IDWriteTextFormat,
+    pub(super) caps: IDWriteTextFormat,
     /// The big date number.
-    date: IDWriteTextFormat,
-    title: IDWriteTextFormat,
-    sub: IDWriteTextFormat,
+    pub(super) date: IDWriteTextFormat,
+    pub(super) title: IDWriteTextFormat,
+    pub(super) sub: IDWriteTextFormat,
     /// Clock numerals.
-    numeral: IDWriteTextFormat,
+    pub(super) numeral: IDWriteTextFormat,
     /// Month grid: weekday initials, days, today.
-    initial: IDWriteTextFormat,
-    day: IDWriteTextFormat,
-    today: IDWriteTextFormat,
+    pub(super) initial: IDWriteTextFormat,
+    pub(super) day: IDWriteTextFormat,
+    pub(super) today: IDWriteTextFormat,
     /// The large month: its name, weekday initials, days, today.
-    caps_l: IDWriteTextFormat,
-    initial_l: IDWriteTextFormat,
-    day_l: IDWriteTextFormat,
-    today_l: IDWriteTextFormat,
+    pub(super) caps_l: IDWriteTextFormat,
+    pub(super) initial_l: IDWriteTextFormat,
+    pub(super) day_l: IDWriteTextFormat,
+    pub(super) today_l: IDWriteTextFormat,
     /// Right-aligned (a level in a list, the year).
-    value: IDWriteTextFormat,
-    glyph: IDWriteTextFormat,
+    pub(super) value: IDWriteTextFormat,
+    pub(super) glyph: IDWriteTextFormat,
     /// A list row's device; the note where there is no artwork.
-    glyph_row: IDWriteTextFormat,
-    note: IDWriteTextFormat,
+    pub(super) glyph_row: IDWriteTextFormat,
+    pub(super) note: IDWriteTextFormat,
+    /// World clock: the city over the hub, the difference under it.
+    pub(super) city: IDWriteTextFormat,
+    /// Weather: the temperature, an hour's one.
+    pub(super) temp: IDWriteTextFormat,
+    pub(super) mid: IDWriteTextFormat,
+    /// Right-aligned small text.
+    pub(super) sub_r: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -74,11 +81,15 @@ impl Fonts {
             glyph: g.icon_format((22.0 * s).round())?,
             glyph_row: g.icon_format((18.0 * s).round())?,
             note: g.icon_format((24.0 * s).round())?,
+            city: f(10.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, c)?,
+            temp: f(38.0, DWRITE_FONT_WEIGHT_LIGHT, l)?,
+            mid: f(13.0, DWRITE_FONT_WEIGHT_MEDIUM, c)?,
+            sub_r: f(11.0, DWRITE_FONT_WEIGHT_NORMAL, t)?,
         })
     }
 }
 
-unsafe fn text(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, fmt: &IDWriteTextFormat, t: &str, r: D2D_RECT_F, c: D2D1_COLOR_F) {
+pub(super) unsafe fn text(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, fmt: &IDWriteTextFormat, t: &str, r: D2D_RECT_F, c: D2D1_COLOR_F) {
     let v: Vec<u16> = t.encode_utf16().collect();
     brush.SetColor(&c);
     rt.DrawText(&v, fmt, &r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -99,23 +110,35 @@ pub(super) unsafe fn plate(g: &Gfx, rt: &ID2D1RenderTarget, lk: &Look, s: f32, r
 /// The content of one widget over its glass and plate (`plate`). `rect` = the body in `rt`;
 /// `button` = a transport button held down (`Widget::button`).
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Palette, s: f32, kind: DeskKind, size: DeskSize, data: &Data, button: Option<(usize, bool)>, lk: &Look, rect: D2D_RECT_F) {
+pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Palette, s: f32, kind: DeskKind, size: DeskSize, opt: &DeskOpt, data: &Data, button: Option<(usize, bool)>, lk: &Look, rect: D2D_RECT_F) {
     let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else { return };
     let mut old = Matrix3x2::identity();
     rt.GetTransform(&mut old);
     let content = |ink: &Ink, dx: f32, dy: f32| {
         rt.SetTransform(&(Matrix3x2::translation(rect.left + dx, rect.top + dy) * old));
         match (kind, size) {
-            (DeskKind::Clock, _) => clock(g, rt, &brush, f, pal, ink, s, data),
-            (DeskKind::Calendar, DeskSize::Small) => calendar(g, rt, &brush, f, ink, s, data),
-            (DeskKind::Calendar, DeskSize::Medium) => calendar_medium(g, rt, &brush, f, ink, s, data),
-            (DeskKind::Calendar, DeskSize::Large) => calendar_large(g, rt, &brush, f, ink, s, data),
-            (DeskKind::Month, DeskSize::Large) => month_large(rt, &brush, f, ink, s, data),
+            (DeskKind::Clock, _) => clock(g, rt, &brush, f, pal, ink, s, opt, data),
+            (DeskKind::Calendar, DeskSize::Small) => calendar(g, rt, &brush, f, ink, s, opt, data),
+            (DeskKind::Calendar, DeskSize::Medium) => calendar_medium(g, rt, &brush, f, ink, s, opt, data),
+            (DeskKind::Calendar, DeskSize::Large) => calendar_large(g, rt, &brush, f, ink, s, opt, data, true),
+            (DeskKind::Calendar, DeskSize::XLarge) => {
+                // The month at the left, "Up Next" at the right of it.
+                month_large(rt, &brush, f, ink, s, opt, data, &data.now, true);
+                beside(rt, s, || calendar_large(g, rt, &brush, f, ink, s, opt, data, false));
+            }
+            (DeskKind::Month, DeskSize::Large) => month_large(rt, &brush, f, ink, s, opt, data, &data.now, true),
+            (DeskKind::Month, DeskSize::XLarge) => {
+                // This month and the next one.
+                month_large(rt, &brush, f, ink, s, opt, data, &data.now, true);
+                beside(rt, s, || month_large(rt, &brush, f, ink, s, opt, data, &next_month(&data.now), false));
+            }
             (DeskKind::Month, _) => month(rt, &brush, f, ink, s, data),
             (DeskKind::Batteries, DeskSize::Small) => batteries(g, rt, &brush, f, ink, s, data),
             (DeskKind::Batteries, DeskSize::Medium) => batteries_medium(g, rt, &brush, f, ink, s, data),
-            (DeskKind::Batteries, DeskSize::Large) => batteries_large(g, rt, &brush, f, ink, s, data),
+            (DeskKind::Batteries, _) => batteries_large(g, rt, &brush, f, ink, s, data),
             (DeskKind::NowPlaying, _) => now_playing(g, rt, &brush, f, ink, s, size, data, button),
+            (DeskKind::Weather, _) => sky::weather(g, rt, &brush, f, ink, s, size, opt, data),
+            (DeskKind::Reminders, _) => reminders::reminders(g, rt, &brush, f, ink, s, size, opt, data, button),
         }
     };
     // White content over see-through glass gets a soft shadow (legible over light wallpapers):
@@ -129,15 +152,26 @@ pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Pa
     rt.SetTransform(&old);
 }
 
+/// Draw `f` in the right half of an extra large widget.
+unsafe fn beside(rt: &ID2D1RenderTarget, s: f32, f: impl FnOnce()) {
+    let mut old = Matrix3x2::identity();
+    rt.GetTransform(&mut old);
+    let (sz, gap) = unit(s);
+    rt.SetTransform(&(Matrix3x2::translation((2 * (sz + gap)) as f32, 0.0) * old));
+    f();
+    rt.SetTransform(&old);
+}
+
 /// The content's soft shadow: (dx, dy, alpha) of each pass, DIP.
 const SHADOW: [(f32, f32, f32); 5] = [(0.0, 1.0, 0.16), (0.0, 1.8, 0.08), (0.9, 1.2, 0.06), (-0.9, 1.2, 0.06), (0.0, 0.0, 0.10)];
 
 // ---------------------------------------------------------------- Clock
 
 /// Analog clock (macOS Clock, "City"): a round face with the twelve numerals, hour and minute
-/// hands with a thin stem and a thick bar. No second hand: the picture changes once a minute.
+/// hands with a thin stem and a thick bar. No second hand: the picture changes once a minute. A
+/// city somewhere else has its name over the hub and the difference to here under it.
 #[allow(clippy::too_many_arguments)]
-unsafe fn clock(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, pal: &Palette, ink: &Ink, s: f32, data: &Data) {
+unsafe fn clock(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, pal: &Palette, ink: &Ink, s: f32, opt: &DeskOpt, data: &Data) {
     let c = SIZE * s / 2.0;
     let r = (SIZE / 2.0 - PAD_TIGHT) * s;
     // Day face white, night face black (the appearance decides); one-colour looks, a faint disc.
@@ -162,7 +196,19 @@ unsafe fn clock(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f
         let h = 10.0 * s;
         text(rt, brush, &f.numeral, &n.to_string(), rf(x - 2.0 * h, y - h, x + 2.0 * h, y + h), ink.text);
     }
-    let now = &data.now;
+    let far = elsewhere(opt, data);
+    if let Some((_, diff, day)) = &far {
+        let w = 41.0 * s;
+        let line = |t: &str, y: f32, ink: D2D1_COLOR_F| {
+            let t = fit_text(g, &f.city, t, 2.0 * w);
+            // (Room to spare: a line exactly as wide as its rect could lose its end.)
+            text(rt, brush, &f.city, &t, rf(c - w - 8.0 * s, y, c + w + 8.0 * s, y + 14.0 * s), ink);
+        };
+        line(&opt.city, c - 34.0 * s, ink.text2);
+        line(diff, c + 12.0 * s, ink.text2);
+        line(day, c + 25.0 * s, ink.text2);
+    }
+    let now = far.as_ref().map(|x| &x.0).unwrap_or(&data.now);
     let minute = now.minute as f32 * 6.0;
     let hour = (now.hour % 12) as f32 * 30.0 + now.minute as f32 * 0.5;
     let hand = |deg: f32, len: f32| {
@@ -183,7 +229,40 @@ unsafe fn clock(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f
     rt.FillEllipse(&D2D1_ELLIPSE { point: pt(c, c), radiusX: 2.4 * s, radiusY: 2.4 * s }, brush);
 }
 
+/// The time in a clock's city: it, the difference to this PC's time ("+9 h") and which day it is
+/// there. None = this PC's own time (also for a zone Windows doesn't know).
+pub(super) fn elsewhere(opt: &DeskOpt, data: &Data) -> Option<(Now, String, &'static str)> {
+    use crate::features::today::days_from_civil;
+    if opt.zone.is_empty() {
+        return None;
+    }
+    let there = Now::from(&crate::system::zones::local(&opt.zone, &data.utc)?);
+    let minutes = |n: &Now| days_from_civil(n.year, n.month, n.day) * 1440 + (n.hour * 60 + n.minute) as i64;
+    let (a, b) = (minutes(&there), minutes(&data.now));
+    let day = match a.div_euclid(1440) - b.div_euclid(1440) {
+        0 => "Today",
+        d if d > 0 => "Tomorrow",
+        _ => "Yesterday",
+    };
+    Some((there, difference(a - b), day))
+}
+
+/// 540 minutes -> "+9 h", -210 -> "−3:30 h".
+fn difference(m: i64) -> String {
+    let sign = if m < 0 { '\u{2212}' } else { '+' };
+    let (h, rest) = (m.abs() / 60, m.abs() % 60);
+    match rest {
+        0 => format!("{sign}{h} h"),
+        r => format!("{sign}{h}:{r:02} h"),
+    }
+}
+
 // ---------------------------------------------------------------- Calendar
+
+/// The dates a widget shows: all of them, or those under the heading it was given.
+pub(super) fn dates<'a>(opt: &'a DeskOpt, data: &'a Data) -> impl Iterator<Item = &'a CalEvent> + 'a {
+    data.events.iter().enumerate().filter(|(i, _)| opt.list.is_empty() || data.under.get(*i).is_some_and(|h| *h == opt.list)).map(|(_, e)| e)
+}
 
 const WEEKDAYS: [&str; 7] = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
 const MONTHS: [&str; 12] = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"];
@@ -202,19 +281,20 @@ pub(super) fn when(e: &CalEvent) -> String {
 
 /// Calendar, "Up Next": the weekday in red capitals, the date, then the next dates from the
 /// workflow's dates note (the Calendar panel's list), each with a coloured bar.
-unsafe fn calendar(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn calendar(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, opt: &DeskOpt, data: &Data) {
     let (p, w) = (PAD * s, SIZE * s);
     let now = &data.now;
     text(rt, brush, &f.caps, WEEKDAYS[(now.weekday % 7) as usize], rf(p, 13.0 * s, w - p, 27.0 * s), ink.red);
     // The digits' left bearing is taken out, so the number lines up with the capitals.
     text(rt, brush, &f.date, &now.day.to_string(), rf(p - 2.0 * s, 24.0 * s, w - p, 66.0 * s), ink.text);
-    events(g, rt, brush, f, ink, s, data, p, w - p, 74.0 * s, 2);
+    events(g, rt, brush, f, ink, s, opt, data, p, w - p, 74.0 * s, 2);
 }
 
 /// The next `n` dates as rows (a coloured bar, the title, when) between x0 and x1 from `top`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn events(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data, x0: f32, x1: f32, top: f32, n: usize) {
-    let events: Vec<&CalEvent> = data.events.iter().filter(|e| e.days >= 0 || e.approx).take(n).collect();
+unsafe fn events(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, opt: &DeskOpt, data: &Data, x0: f32, x1: f32, top: f32, n: usize) {
+    let events: Vec<&CalEvent> = dates(opt, data).filter(|e| e.days >= 0 || e.approx).take(n).collect();
     if events.is_empty() {
         text(rt, brush, &f.sub, "No upcoming dates", rf(x0, top + 2.0 * s, x1, SIZE * s - PAD * s), ink.text2);
         return;
@@ -236,7 +316,8 @@ unsafe fn events(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, 
 
 /// Calendar, medium "Up Next": the weekday, the date and the month on the left, the next three
 /// dates on the right.
-unsafe fn calendar_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn calendar_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, opt: &DeskOpt, data: &Data) {
     let p = PAD * s;
     let w = SIDE2 * s;
     let left = 128.0 * s;
@@ -246,22 +327,26 @@ unsafe fn calendar_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidCol
     let m = now.month.clamp(1, 12) as usize;
     let month = format!("{}{} {}", &MONTHS[m - 1][..1], MONTHS[m - 1][1..].to_lowercase(), now.year);
     text(rt, brush, &f.sub, &month, rf(p, 68.0 * s, left, 84.0 * s), ink.text2);
-    events(g, rt, brush, f, ink, s, data, left + 8.0 * s, w - p, 14.0 * s, 3);
+    events(g, rt, brush, f, ink, s, opt, data, left + 8.0 * s, w - p, 14.0 * s, 3);
 }
 
 /// Calendar, large "Up Next": the day as in the small one, the month at the right, then the next
-/// dates over the whole width; what doesn't fit is counted.
-unsafe fn calendar_large(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+/// dates over the whole width; what doesn't fit is counted. `month` = with the month's name (not
+/// beside the month itself).
+#[allow(clippy::too_many_arguments)]
+unsafe fn calendar_large(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, opt: &DeskOpt, data: &Data, month: bool) {
     let (p, w) = (PAD * s, SIDE2 * s);
     let now = &data.now;
     text(rt, brush, &f.caps, WEEKDAYS[(now.weekday % 7) as usize], rf(p, 13.0 * s, w / 2.0, 27.0 * s), ink.red);
     text(rt, brush, &f.date, &now.day.to_string(), rf(p - 2.0 * s, 24.0 * s, w / 2.0, 66.0 * s), ink.text);
-    let m = MONTHS[(now.month.clamp(1, 12) - 1) as usize];
-    text(rt, brush, &f.value, &format!("{}{} {}", &m[..1], m[1..].to_lowercase(), now.year), rf(w / 2.0, 12.0 * s, w - p, 28.0 * s), ink.text2);
+    if month {
+        let m = MONTHS[(now.month.clamp(1, 12) - 1) as usize];
+        text(rt, brush, &f.value, &format!("{}{} {}", &m[..1], m[1..].to_lowercase(), now.year), rf(w / 2.0, 12.0 * s, w - p, 28.0 * s), ink.text2);
+    }
     let top = 78.0 * s;
-    let total = data.events.iter().filter(|e| e.days >= 0 || e.approx).count();
+    let total = dates(opt, data).filter(|e| e.days >= 0 || e.approx).count();
     let rows = if total > LIST_MAX { LIST_MAX - 1 } else { LIST_MAX };
-    events(g, rt, brush, f, ink, s, data, p, w - p, top, rows);
+    events(g, rt, brush, f, ink, s, opt, data, p, w - p, top, rows);
     if total > rows {
         let y = top + rows as f32 * 36.0 * s;
         text(rt, brush, &f.sub, &format!("{} more", total - rows), rf(p + 9.0 * s, y + 2.0 * s, w - p, y + 18.0 * s), ink.text2);
@@ -280,11 +365,19 @@ fn month_shape(now: &Now) -> (i64, i64, i64) {
     (first, (first + 3).rem_euclid(7), days_from_civil(ny, nm, 1) - first)
 }
 
+/// The first of the month after `now`'s.
+fn next_month(now: &Now) -> Now {
+    let (year, month) = if now.month >= 12 { (now.year + 1, 1) } else { (now.year, now.month + 1) };
+    Now { year, month, day: 1, ..*now }
+}
+
 /// Calendar, "Month", large: the month with its year, the days in a grid, today on a red disc, a
-/// dot under the days with a date (as in the Calendar panel).
-unsafe fn month_large(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+/// dot under the days with a date (as in the Calendar panel). `now` = a day of the month to show,
+/// `current` = it is today.
+#[allow(clippy::too_many_arguments)]
+unsafe fn month_large(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, opt: &DeskOpt, data: &Data, now: &Now, current: bool) {
     let (p, w) = (PAD * s, SIDE2 * s);
-    let now = &data.now;
+    let marked: Vec<i64> = dates(opt, data).filter(|e| !e.approx).map(|e| e.day).collect();
     text(rt, brush, &f.caps_l, MONTHS[(now.month.clamp(1, 12) - 1) as usize], rf(p, 14.0 * s, w - p, 32.0 * s), ink.red);
     text(rt, brush, &f.value, &now.year.to_string(), rf(p, 14.0 * s, w - p, 32.0 * s), ink.text2);
     // A digit sits in the middle of its column: the first one lines up with the month's name.
@@ -303,7 +396,7 @@ unsafe fn month_large(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &
         // The digit a little above the cell's middle: the dot goes under it.
         let (cx, cy) = (x0 + cw * ((k % 7) as f32 + 0.5), gy + rh * ((k / 7) as f32 + 0.5) - 2.0 * s);
         let r = rf(cx - cw / 2.0, cy - 12.0 * s, cx + cw / 2.0, cy + 12.0 * s);
-        let today = d as u32 == now.day;
+        let today = current && d as u32 == now.day;
         if today {
             let rad = 15.0 * s;
             brush.SetColor(&ink.red);
@@ -312,7 +405,7 @@ unsafe fn month_large(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &
         } else {
             text(rt, brush, &f.day_l, &d.to_string(), r, if k % 7 >= 5 { ink.text2 } else { ink.text });
         }
-        if data.events.iter().any(|e| !e.approx && e.day == first + d - 1) {
+        if marked.contains(&(first + d - 1)) {
             let rad = 2.0 * s;
             let y = cy + if today { 19.0 } else { 14.5 } * s;
             brush.SetColor(&ink.accent);
@@ -700,6 +793,28 @@ mod tests {
             assert_eq!(button_at(size, 30.0, 30.0), None);
             assert_eq!(button_at(size, 100.0, 85.0), None);
         }
+    }
+
+    #[test]
+    fn another_citys_time() {
+        // 12 December 2026, 18:00 UTC; this PC is at UTC+7 (one o'clock on the 13th).
+        let utc = SYSTEMTIME { wYear: 2026, wMonth: 12, wDay: 12, wHour: 18, ..Default::default() };
+        let d = Data { now: Now { year: 2026, month: 12, day: 13, weekday: 0, hour: 1, minute: 0 }, utc, ..Default::default() };
+        let at = |zone: &str| elsewhere(&DeskOpt { zone: zone.into(), ..Default::default() }, &d).map(|(n, diff, day)| (n.hour, diff, day));
+        assert_eq!(at("Tokyo Standard Time"), Some((3, "+2 h".into(), "Today")));
+        assert_eq!(at("Pacific Standard Time"), Some((10, "\u{2212}15 h".into(), "Yesterday")));
+        assert_eq!(at("India Standard Time"), Some((23, "\u{2212}1:30 h".into(), "Yesterday")));
+        assert!(at("").is_none() && at("No Such Time").is_none());
+        assert_eq!((difference(0), difference(345)), ("+0 h".into(), "+5:45 h".into()));
+    }
+
+    #[test]
+    fn only_the_dates_of_a_list() {
+        let e = |what: &str| CalEvent { day: 1, label: "1 Jan".into(), what: what.into(), days: 1, approx: false };
+        let d = Data { events: vec![e("a"), e("b"), e("c")], under: vec!["Work".into(), "Home".into(), "Work".into()], ..Default::default() };
+        let names = |l: &str| dates(&DeskOpt { list: l.into(), ..Default::default() }, &d).map(|e| e.what.clone()).collect::<String>();
+        assert_eq!((names("").as_str(), names("Work").as_str(), names("Gone").as_str()), ("abc", "ac", ""));
+        assert_eq!((next_month(&Now { year: 2026, month: 12, ..d.now }).year, next_month(&Now { year: 2026, month: 11, ..d.now }).month), (2027, 12));
     }
 
     #[test]

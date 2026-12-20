@@ -14,7 +14,7 @@ impl Panel {
             Some(b) => {
                 let (pct, charging, ac, saver, left) = (b.percent, b.charging, b.ac, b.saver, b.secs_left);
                 let power = if charging { bar::Power::Charging } else if ac { bar::Power::Plugged } else { bar::Power::Battery };
-                self.els.push(El::Battery { r: rf(wr - 30.0 * s, y, wr, y + 26.0 * s), pct, power });
+                self.els.push(El::Battery { r: rf(wr - 30.0 * s, y, wr, y + 26.0 * s), pct, power, saver });
                 self.text(rf(p, y, wr - 36.0 * s, y + 26.0 * s), format!("{pct}%"), Font::BodyBold, true, Align::Right);
                 y += 30.0 * s;
                 let src = if ac { "Power Source: Power Adapter" } else { "Power Source: Battery" };

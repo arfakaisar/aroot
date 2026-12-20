@@ -38,22 +38,24 @@ on *Aroot Settings…*).
 | `menubar_glass` | false | glass background instead of transparent |
 | `menubar_match` | true | unibody bar: takes the colour of a maximized or snapped window that meets it, per column, when that colour matches Dark/Light mode ([[Menu Bar over Windows]]) |
 | `menubar_displays` | main | `main` = the menu bar on the main display · `all` = on every display, dimmed on those not in use ([[ADR-028 Menu bar on every display]]) |
+| `extras_order` | empty | the menu bar's status items from left to right: `focus`, `input`, `battery`, `wifi`, `spotlight` (empty = that order). Set by Alt + dragging an item in the bar. Unknown names are ignored, missing ones stand at their usual place |
 | `battery_percent` | true | show % next to the battery icon |
 | `logo_image` | *(empty)* | path to your own PNG for the top-left logo |
 | `hide_taskbar` | true | hide the Windows taskbar while Aroot runs |
 | `dock_mode` | smart | `smart` = slides away while the active window overlaps it · `always` = always visible, maximized windows stop above it · `autohide` = hidden until the pointer touches the bottom edge ([[Smart Dock]]) |
-| `reveal_delay_ms` | 120 | pointer dwell at the bottom edge before a hidden dock slides up |
+| `reveal_delay_ms` | 120 | pointer dwell at the bottom edge before a hidden dock slides up; also at the top edge for the menu bar over an app in full screen, there at least 350 ms |
 | `genie` | true | genie minimize/restore ([[ADR-006 Genie via DWM thumbnail strips]]) |
 | `window_previews` | true | live window previews when hovering a running app |
 | `dock_badges` | false | badges and progress bars on Dock icons, from what apps send the Windows taskbar; needs `tray_host` and `hide_taskbar` ([[ADR-027 Badges and progress on Dock icons]]) |
 | `liquid_glass` | true | Liquid Glass: the glass refracts and lightly blurs a live copy of what is behind it ([[ADR-012 Live refraction via screen capture]]). Off = the DWM glass. While on, Aroot's glass is invisible to other apps' screen captures; use `aroot --screenshot` |
 | `screen_off_min` | 5 | minutes a screen other than the primary may go unused (no pointer, no front window there) before it turns black; on OLED that is off. The pointer or a window there brings it back. Not while an app keeps the display on (video) and has a window there. 0 = never |
 | `widgets` | true | desktop widgets (like macOS: [[HIG Widgets]]): on the desktop under every window, full colour while the desktop is in front, dimmed behind apps; hidden in game mode |
-| `widget` | `clock,0,0,0` · `calendar,0,0,1` · `batteries,0,0,2` | one line per widget: kind (`clock`, `calendar`, `month`, `batteries`, `nowplaying`), monitor (0 = primary), column from the right edge, row from the top, then `medium` (Calendar, Batteries, Now Playing) or `large` (Calendar, Month, Batteries) for a bigger one; a size the kind does not come in becomes the next smaller (right-click a widget for its size). Dragging a widget rewrites its line; Settings > Widgets adds and removes. A single empty `widget=` means none |
-| `widget_style` | default | how the widgets look on the desktop: `default` (full colour, light plate; dark in Dark mode), `dark` (dark plate in Light mode too), `clear` (see-through, white content), `tinted` (a plate in the wallpaper's colour). Behind apps they all dim to the wallpaper-tinted look. Settings > Widgets > Widget style |
+| `widget` | `clock,0,0,0` · `calendar,0,0,1` · `batteries,0,0,2` | one line per widget, several of a kind allowed (40 in all): kind (`clock`, `calendar`, `month`, `batteries`, `nowplaying`, `weather`, `reminders`), monitor (0 = primary), column from the right edge, row from the top, then `medium` (Calendar, Batteries, Now Playing, Weather, Reminders), `large` (all but Clock and Now Playing) or `xlarge` (Calendar, Month) for a bigger one; a size the kind does not come in shows as the next smaller (right-click a widget for its size). After the size a sixth field can hold the widget's own options, `name=value` with a vertical bar (U+007C) between them: Clock `zone` (Windows' time zone name) and `city`; Weather `city`, `at` (latitude and longitude, 2 decimals) and `unit` (`c` / `f`); Calendar and Month `list` (a heading of the calendar note); Reminders `file` (the Markdown note): `widget=reminders,0,1,0,medium,file=C:\Notes\To do.md`. Right-click > Edit writes them. Dragging a widget rewrites its cell; Settings > Widgets adds and removes. Lines, sizes and options this version does not know (a typo, a newer Aroot) stay in the file as they are. A single empty `widget=` means none |
+| `widget_style` | default | how the widgets look on the desktop: `default` (full colour, light plate; dark in Dark mode), `dark` (dark plate in Light mode too), `clear` (see-through, white content), `tinted` (a plate in the wallpaper's colour). Behind apps they all dim to the wallpaper-tinted look (`widget_dim`). Settings > Widgets > Widget style |
+| `widget_dim` | auto | when the widgets dim: `auto` (while an app is in front), `always`, `never`. Settings > Widgets > Dim widgets on desktop |
 | `widgets_display` | main | which display the widgets are on: `main` (the main display, like macOS), `all` (each `widget=` line's monitor number: 0 = main, then the others), or a display's device name such as `DISPLAY2` (not connected = the main display). Settings > Desktop & Dock > Show widgets on. A config.ini without this key (from before it) moves its widgets to the main display once, keeping their cells where they fit |
 | `desktop_icons` | false (Arfa: a clean desktop, widgets only) | the items of the user's and the Public Desktop folders on Aroot's desktop, in shell mode ([[Shell Mode]] › Desktop, with the wallpaper) and in companion mode ([[One Aroot]]: see-through windows right above Explorer's desktop, which keeps the wallpaper; off = no Aroot desktop window, Explorer's desktop as it is). Settings > Desktop & Dock > Show desktop icons. Positions live in `%APPDATA%\aroot\desktop.txt` (one `column<TAB>row<TAB>path` line per item, columns from the right edge; dragging an icon rewrites it; *Clean Up* in the desktop's menu clears it) |
-| `glass_fps` | 60 | most frames per second the liquid glass follows moving content behind it (15–60), never more than the display's refresh: by default the glass, desktop widgets included, follows an animated wallpaper at the display's rate. Only while what is under a visible glass changes; with no change under it it drops to 4/s by itself, a still screen costs nothing, a widget wholly under a window renders nothing ([[ADR-012 Live refraction via screen capture]], motion amendment). Replaces `liquid_fps` (default 30), which is ignored |
+| `glass_fps` | 90 | most frames per second the liquid glass follows moving content behind it (15–90), never more than the display's refresh (a faster display: a whole fraction of it). Motion that goes on by itself behind glass nobody touches (an animated wallpaper) is followed at about 20, behind desktop widgets at about 10. Only while what is under a visible glass changes; with no change under it it drops to 4/s by itself, a still screen costs nothing, what a window hides of a widget renders nothing ([[ADR-012 Live refraction via screen capture]], amendment of 2026-12-20). Replaces `liquid_fps` (default 30), which is ignored |
 | `dock_lens` | true | liquid edge: the dock's rim refracts the wallpaper (a band baked once per wallpaper / dock size / scale on the CPU, [[Liquid Glass Analysis]] item 7). Shown only while nothing but the wallpaper is under the dock: it fades out when a window overlaps the dock, while it slides, with a live wallpaper (Wallpaper Engine, Lively), a solid-colour background, Reduce Transparency, battery saver, a contrast theme or a game. Costs nothing at idle |
 | `max_fps` | 0 | animation frame cap; 0 = the display refresh rate. Others (30–360) become an even divisor of the refresh rate. 120 (the old default) reads as 0 |
 | `eco_mode` | true | EcoQoS + low memory priority |
@@ -63,7 +65,7 @@ on *Aroot Settings…*).
 | `tray_monochrome` | true | tray icons in the menu bar as single-colour template images in the bar's text colour (follows light/dark under it, like macOS menu bar extras); a filled icon keeps its inner mark as a cut-out. `false`: only icons that are single-colour already, colourful ones keep their colours. Settings › Control Center › *Single-colour icons* |
 | `tray_banners` | false | show tray apps' balloon notifications as Aroot banners (top right, under the menu bar) instead of Windows' toasts; needs `tray_host`. Shell mode always does this (nothing else shows them). Settings › General › *Show tray notifications as banners* ([[Shell Mode]] › Notifications) |
 | `notify_takeover` | false | every app's notifications (toasts) as Aroot banners and in Aroot's Notification Center, Windows' own banners off per app ([[Notification Takeover]], [[ADR-023 One Aroot over a hidden Explorer]]). Turning it on registers Aroot's package identity (one UAC prompt the first time), asks Windows for notification access (its consent prompt) and writes `ShowBanner=0` per app with a backup in `%APPDATA%\aroot\notify-backup.json`; off restores every value. Use `aroot --notify-takeover on\|off`, not a hand edit |
-| `tray_pin=` | list | tray icons shown in the menu bar, in order (`exe#uid` or `exe#{guid}`); set from the tray chevron's right-click menu → *Show in Menu Bar* |
+| `tray_pin=` | list | tray icons shown in the menu bar, in order (`exe#uid` or `exe#{guid}`); set from the tray chevron's right-click menu → *Show in Menu Bar*, the order also by Alt + dragging an icon in the bar |
 | `tray_hide=` | list | tray icons Windows shows on its taskbar but the user took out of the menu bar |
 | `spotlight_hotkey=` | text | Spotlight shortcut, default `ctrl+space` (config v8 moves `alt+space` to it); `off` = none |
 | `mission_hotkey=` | text | Mission Control shortcut, default `ctrl+up` (like macOS; it is taken from every app while Aroot runs, editors use Ctrl+↑ too); `off` = none. Also a switch in Settings › Dock. Window › Mission Control and `aroot --mission` always open it ([[ADR-019 Mission Control overlay]]) |
@@ -164,7 +166,7 @@ running one by hand from an elevated terminal works the same):
 | `privacy` | `camera\|microphone\|location allow\|deny` | HKLM `CapabilityAccessManager\ConsentStore\<device>` `Value` (the whole PC) |
 | `natural-scroll` | `on\|off` | `FlipFlopWheel` of every present HID mouse (takes effect when it is reconnected) |
 | `update-install` | – | Windows Update Agent: search, download and install pending software updates that need no input |
-| `explorer-policy` | `control-center\|notification-center on\|off` | HKCU `Software\Policies\Microsoft\Windows\Explorer` `DisableControlCenter` / `DisableNotificationCenter` = 1 or deleted (the takeover's Win+A / Win+N parts; that key is admin-only) |
+| `explorer-policy` | `control-center\|notification-center on\|zero\|off` | HKCU `Software\Policies\Microsoft\Windows\Explorer` `DisableControlCenter` / `DisableNotificationCenter` = 1, 0 or deleted (the takeover's Win+A / Win+N parts; that key is admin-only) |
 
 Optimize Windows ([[Windows Tuning]], Settings › Performance), in every build:
 - `aroot --tune list` (id, user/machine, on/off/partial, title), `--tune status` (`id=state [saved]` lines, then
@@ -204,7 +206,8 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
   the action list), `--menus-render <dir> <exe|desktop|mirror-sample> [dark]`
   (bar titles + every app menu of a profile),
   `--desk-render [dir]` (desktop widgets: full colour, dimmed, other states, light + dark, every widget style over
-  four stand-in wallpapers, a widget being dragged with its outline, a contrast table, and Settings > Widgets),
+  four stand-in wallpapers, a widget being dragged with its outline, the states of every kind, the options' window, a contrast table, and
+  Settings > Widgets),
   `--desk-liquid [dir] [image...]` (the widgets through the real Liquid Glass shader over still pictures, no
   capture, no window: a light and a dark stand-in wallpaper and each image given, default a Windows wallpaper
   photo; every style, dimmed and a drag, light + dark: `desk-liquid-<theme>-<bg>-<style|dimmed|drag>.png`),
@@ -215,9 +218,11 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
   `-companion.png` = it over the wallpaper with Clock, Calendar and a medium Batteries where the live widgets go;
   `desktop-render.txt` names the wallpaper used),
   `--bar-render [dir]` (the menu bar at 2x on light, warm and dark backgrounds with sample tray icons: the overflow
-  folded, open, folding and unfolding, a crowded bar, an open menu's highlight, the battery states, Dock name labels),
+  folded, open, folding and unfolding, a crowded bar, an open menu's highlight, the battery states, another order and an item in the hand, the bar over an
+  app in full screen, tooltips, Dock name labels),
   `--mission-render [dir]` (Mission Control's layout: sample window sets at 2560×1440 @150 % and 1080p, the enter
-  animation at four points, Reduce Motion, no windows, and this PC's windows on the primary display; stand-ins
+  animation at four points, Reduce Motion, no windows, the desktop strip as `mission-spaces-*.png` (light, dark,
+  contrast, 150 % text, many desktops, messages), and this PC's windows on the primary display; stand-ins
   where the live DWM thumbnails go, plus `mission-render.txt` with the slots, scales and gaps),
   `--switcher-render [dir]` (the app switcher at scale 1.5 on a 1920 px display: 6 apps at full size and 14 apps
   shrunk to fit, the selection on the first, middle and last app, the key-above-Tab window title and a hidden app;
@@ -231,6 +236,10 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
   With the environment variable `AROOT_TEXT_SCALE=1.25` (1 to 2.25) the menus, panels, Settings, dialogs and banners
   are drawn at that Windows text size.
   Add `--tint <0..1>` to any render to draw the glass at that Liquid Glass tint (e.g. `--cc-render d --tint 0`).
+- `--dialog-render [dir]` (the alerts, About This PC, About Aroot in each state of its update check, Force Quit; light and
+  dark) writes PNGs and `dialog-render.txt`; nothing is shown or asked.
+- `--update-check` (test only) runs the update check once, as About Aroot does, and prints the answer: one request to
+  GitHub ([[ADR-031 Check for updates]]).
 - `--switcher-probe [dir]` (test only) asks Windows which switcher chords Aroot could register right now (Alt+Tab,
   Alt+Shift+Tab, Alt+\`, Win+Tab, Ctrl+Alt+Tab, Alt+Esc): each is registered and unregistered at once, held for
   microseconds, nothing pressed and no hook; writes `switcher-probe.txt` and a log line.
