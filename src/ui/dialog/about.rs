@@ -4,22 +4,29 @@ use super::*;
 
 pub(super) fn spawn_about(fg: HWND) {
     let target = fg.0 as isize;
-    let ok = std::thread::Builder::new().name("aroot-about".into()).spawn(move || {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        }
+    let ok = crate::system::spawn_com("aroot-about", true, move || {
         let info = crate::system::about::read();
         let wall = shell::wallpaper_path().and_then(|p| icons::load_image(&p, 640, 400));
         if let Ok(mut g) = ABOUT_DATA.lock() {
             g.push((target, info, wall));
         }
-        unsafe {
-            let _ = PostMessageW(Some(HWND(target as *mut _)), WM_DLG_DATA, WPARAM(0), LPARAM(0));
+        let h = HWND(target as *mut _);
+        // The window closed meanwhile (game mode): nobody takes the data (about a megabyte).
+        if unsafe { PostMessageW(Some(h), WM_DLG_DATA, WPARAM(0), LPARAM(0)).is_err() || !IsWindow(Some(h)).as_bool() } {
+            forget_about_data(h);
         }
     });
     if ok.is_err() {
         close(fg);
         shell::shell_open("ms-settings:about", None);
+    }
+}
+
+/// Drop About data left for window `fg` (closed before it was taken).
+pub(super) fn forget_about_data(fg: HWND) {
+    let me = fg.0 as isize;
+    if let Ok(mut g) = ABOUT_DATA.lock() {
+        g.retain(|d| d.0 != me);
     }
 }
 

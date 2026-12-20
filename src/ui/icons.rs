@@ -9,6 +9,7 @@
 //!  - Wallpaper tone (menu bar text colour), computed off the UI thread.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::*;
@@ -73,7 +74,7 @@ impl Pixels {
 
 /// `parsing` = a file path, "shell:AppsFolder\<AUMID>", or "::{CLSID}".
 pub fn load(parsing: &str, size: i32) -> Option<Pixels> {
-    load_sizes(parsing, &[size]).pop().and_then(|(_, p)| p)
+    load_for(parsing, &[size], false).pop().and_then(|(_, p)| p)
 }
 
 /// Requested sizes from this up come from the app's largest image (`best_source`); smaller ones
@@ -88,12 +89,12 @@ fn hires(parsing: &str) -> bool {
 
 /// `parsing` at each of `sizes`. For apps the largest source is read once and resampled to every
 /// size (high-quality cubic), so a magnified Dock icon is as sharp as the app's art allows; the
-/// source is dropped on return.
-pub fn load_sizes(parsing: &str, sizes: &[i32]) -> Vec<(i32, Option<Pixels>)> {
+/// source is dropped on return. `light` = for a light tile (`light_logo`).
+fn load_for(parsing: &str, sizes: &[i32], light: bool) -> Vec<(i32, Option<Pixels>)> {
     if parsing.is_empty() {
         return sizes.iter().map(|&s| (s, None)).collect();
     }
-    let src = (hires(parsing) && sizes.iter().any(|&s| s >= HIRES_MIN)).then(|| best_source(parsing)).flatten();
+    let src = (hires(parsing) && sizes.iter().any(|&s| s >= HIRES_MIN)).then(|| best_source(parsing, light)).flatten();
     sizes
         .iter()
         .map(|&sz| {
@@ -125,11 +126,54 @@ unsafe fn shell_image(parsing: &str, size: i32, flags: SIIGBF) -> Option<Pixels>
 /// scale-400 logo, resolved by the shell item), else the jumbo / 48 px system image list.
 /// An icon that is really a small image centred on the 256 canvas (Windows does that for apps
 /// without a jumbo icon) is cut back to that small image (`native`).
-fn best_source(parsing: &str) -> Option<Pixels> {
+fn best_source(parsing: &str, light: bool) -> Option<Pixels> {
+    if let Some(px) = light.then(|| light_logo(parsing)).flatten() {
+        return Some(px);
+    }
     let px = unsafe { shell_image(parsing, 256, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) }
         .or_else(|| imagelist_icon(parsing, SHIL_JUMBO))
         .or_else(|| imagelist_icon(parsing, SHIL_EXTRALARGE))?;
     Some(native(px.analyze()))
+}
+
+/// Tiles are light (set by the Dock with its look): packaged apps' logos are read for them.
+static LIGHT_TILES: AtomicBool = AtomicBool::new(false);
+
+pub fn set_light_tiles(on: bool) {
+    LIGHT_TILES.store(on, Ordering::Relaxed);
+}
+
+/// Does `parsing`'s picture depend on the tile it goes on (`light_logo`)? Packaged apps.
+pub fn by_tile(parsing: &str) -> bool {
+    parsing.get(..16).is_some_and(|p| p.eq_ignore_ascii_case("shell:appsfolder")) && parsing.contains('!')
+}
+
+/// A packaged app's logo without a plate made for light backgrounds, if the package has one.
+/// The shell already gives the unplated logo, but the one for Windows' own theme: a white glyph
+/// would go on our white tile.
+fn light_logo(parsing: &str) -> Option<Pixels> {
+    // System.AppUserModel.PackageInstallPath, System.Tile.SmallLogoPath
+    const FOLDER: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 15 };
+    const LOGO: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x86D40B4D_9069_443C_819A_2A54090DCCEC), pid: 2 };
+    if !by_tile(parsing) {
+        return None;
+    }
+    let item: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(parsing), None) }.ok()?;
+    let text = |key: &PROPERTYKEY| unsafe {
+        let p = item.GetString(key).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.is_empty())
+    };
+    let file = light_logo_file(&text(&FOLDER)?, &text(&LOGO)?)?;
+    std::path::Path::new(&file).is_file().then(|| load_image(&file, 256, 256)).flatten()
+}
+
+/// `Assets\Logo.png` in `folder` -> its 256 px picture for light backgrounds, no plate.
+fn light_logo_file(folder: &str, logo: &str) -> Option<String> {
+    let inside = std::path::Path::new(logo).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let stem = logo.strip_suffix(".png").filter(|_| inside)?;
+    Some(format!("{}\\{stem}.targetsize-256_altform-lightunplated.png", folder.trim_end_matches('\\')))
 }
 
 /// A small icon padded onto a big canvas (content box at most half the canvas): the centred
@@ -417,6 +461,7 @@ pub fn recycle_bin_full() -> bool {
 pub struct IconJob {
     pub src: String,
     pub sizes: Vec<i32>,
+    light: bool,
 }
 
 /// The loaded icons; `src` is the resolved source (TRASH_QUERY answers with the state's source).
@@ -424,6 +469,8 @@ pub struct IconResult {
     pub req: String,
     pub src: String,
     pub px: Vec<(i32, Option<Pixels>)>,
+    /// Asked for while tiles were light.
+    pub light: bool,
 }
 
 /// Two worker threads (one stuck on a dead network path doesn't hold up the rest), each with
@@ -458,8 +505,8 @@ impl IconLoader {
                     } else {
                         job.src.clone()
                     };
-                    let px = load_sizes(&src, &job.sizes);
-                    if rtx.send(IconResult { req: job.src, src, px }).is_err() {
+                    let px = load_for(&src, &job.sizes, job.light);
+                    if rtx.send(IconResult { req: job.src, src, px, light: job.light }).is_err() {
                         break;
                     }
                     unsafe {
@@ -472,7 +519,7 @@ impl IconLoader {
     }
 
     pub fn request(&self, src: &str, sizes: Vec<i32>) {
-        let _ = self.tx.send(IconJob { src: src.to_string(), sizes });
+        let _ = self.tx.send(IconJob { src: src.to_string(), sizes, light: LIGHT_TILES.load(Ordering::Relaxed) });
     }
 
     /// Everything that finished since the last call.
@@ -665,6 +712,17 @@ mod tests {
         assert!(is_single_colour(&icon([255, 255, 255, 255], [255, 255, 255, 0])));
         assert!(is_single_colour(&icon([200, 80, 20, 255], [255, 120, 40, 255])), "one hue in two shades");
         assert!(!is_single_colour(&icon([255, 0, 0, 255], [0, 0, 255, 255])), "blue and red");
+    }
+
+    #[test]
+    fn light_logos_stay_inside_the_package() {
+        assert_eq!(
+            light_logo_file(r"C:\Apps\X\", r"Assets\App.png").as_deref(),
+            Some(r"C:\Apps\X\Assets\App.targetsize-256_altform-lightunplated.png")
+        );
+        assert_eq!(light_logo_file(r"C:\Apps\X", r"..\App.png"), None);
+        assert_eq!(light_logo_file(r"C:\Apps\X", r"C:\App.png"), None);
+        assert!(by_tile("shell:AppsFolder\\A_b!App") && !by_tile("shell:AppsFolder\\Chrome._crx_x") && !by_tile("C:\\a.exe"));
     }
 
     #[test]

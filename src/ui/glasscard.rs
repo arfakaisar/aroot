@@ -6,7 +6,8 @@
 //!
 //! The Settings window is opaque software Direct2D, so the backdrop is composited here on the
 //! CPU from our own picture (Aroot's wallpaper art); Direct2D then adds the rim and the glyphs.
-//! Cached by size, theme and tint: a slider step recomposes only the button areas.
+//! The plain picture is kept by size and theme (until Settings closes): a tint step recomposes
+//! only the button areas; Settings keeps the result as a bitmap until the tint changes.
 
 use std::cell::RefCell;
 
@@ -32,23 +33,25 @@ pub fn buttons(w: f32, s: f32) -> [(D2D_RECT_F, f32); 4] {
     ]
 }
 
+/// The picture at one size, theme and scale: the plain picture with its rounded corners
+/// (premultiplied BGRA, what lies outside the buttons), the colours and their blur.
 struct Photo {
-    key: (usize, usize, bool),
+    key: (usize, usize, bool, u32, u32),
     base: Vec<[f32; 3]>,
     blurred: Vec<[f32; 3]>,
+    plain: Vec<u8>,
 }
 
-/// What a composed card depends on: size, scale, theme and the tint's fill.
-type CardKey = (usize, usize, u32, bool, u32);
+/// What a composed card depends on: size, scale, theme, corner radius and the tint's fill.
+pub type CardKey = (usize, usize, u32, bool, u32, u32);
 
 thread_local! {
     static PHOTO: RefCell<Option<Photo>> = const { RefCell::new(None) };
-    static CARD: RefCell<Option<(CardKey, Vec<u8>)>> = const { RefCell::new(None) };
 }
 
 /// The picture: the lower part of Aroot's wallpaper (where the waves are), and its blur (what
 /// DWM's host backdrop hands the glass: the content behind, already blurred).
-fn photo(w: usize, h: usize, dark: bool, s: f32) -> Photo {
+fn photo(w: usize, h: usize, dark: bool, s: f32, radius: f32) -> Photo {
     let full_h = h * 3 / 2;
     let art = crate::system::look::wallpaper::render(w, full_h, dark);
     let off = full_h - h;
@@ -59,31 +62,56 @@ fn photo(w: usize, h: usize, dark: bool, s: f32) -> Photo {
     let ones = crate::system::look::raster::blur(&vec![1.0; w * h], w, h, sigma);
     let (r, g, b) = (ch(0), ch(1), ch(2));
     let blurred = (0..w * h).map(|i| [r[i] / ones[i].max(1e-3), g[i] / ones[i].max(1e-3), b[i] / ones[i].max(1e-3)]).collect();
-    Photo { key: (w, h, dark), base, blurred }
+    let mut plain = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            put(&mut plain, i, base[i], corner(x, y, w, h, radius));
+        }
+    }
+    Photo { key: (w, h, dark, s.to_bits(), radius.to_bits()), base, blurred, plain }
 }
 
 fn col(c: [f32; 3]) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: 1.0 }
 }
 
+/// The picture's own rounded corners: the coverage of pixel (x, y).
+fn corner(x: usize, y: usize, w: usize, h: usize, radius: f32) -> f32 {
+    let (cw, ch) = (w as f32 / 2.0, h as f32 / 2.0);
+    (0.5 - round_box(P(x as f32 + 0.5, y as f32 + 0.5), P(cw, ch), P(cw, ch), radius)).clamp(0.0, 1.0)
+}
+
+/// Pixel `i` of `out`: colour `c` at coverage `a`, premultiplied BGRA.
+fn put(out: &mut [u8], i: usize, c: [f32; 3], a: f32) {
+    let o = i * 4;
+    out[o] = (c[2] * a * 255.0).round() as u8;
+    out[o + 1] = (c[1] * a * 255.0).round() as u8;
+    out[o + 2] = (c[0] * a * 255.0).round() as u8;
+    out[o + 3] = (a * 255.0).round() as u8;
+}
+
+/// What `compose` would draw now (the tint read from the glass recipe): equal keys, equal cards.
+pub fn key(w: usize, h: usize, s: f32, dark: bool, radius: f32) -> CardKey {
+    (w, h, s.to_bits(), dark, radius.to_bits(), backdrop::text_fill(false).to_bits())
+}
+
 /// The picture with the glass buttons composited at the current `glass_tint`, `w` x `h`
 /// pixels, corners rounded by `radius`: premultiplied BGRA bytes for `ID2D1Bitmap`.
 pub fn compose(w: usize, h: usize, s: f32, dark: bool, radius: f32) -> Vec<u8> {
-    let tint = backdrop::text_fill(false);
-    let key = (w, h, s.to_bits(), dark, tint.to_bits());
-    if let Some(px) = CARD.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, px)| px.clone())) {
-        return px;
-    }
-    let px = PHOTO.with(|p| {
+    PHOTO.with(|p| {
         let mut p = p.borrow_mut();
-        if p.as_ref().is_none_or(|ph| ph.key != (w, h, dark)) {
-            *p = Some(photo(w, h, dark, s));
+        if p.as_ref().is_none_or(|ph| ph.key != (w, h, dark, s.to_bits(), radius.to_bits())) {
+            *p = Some(photo(w, h, dark, s, radius));
         }
         let ph = p.as_ref().expect("photo just made");
         draw(ph, w, h, s, dark, radius)
-    });
-    CARD.with(|c| *c.borrow_mut() = Some((key, px.clone())));
-    px
+    })
+}
+
+/// The picture and its blur are let go (System Settings closed).
+pub fn release() {
+    PHOTO.with(|p| p.borrow_mut().take());
 }
 
 fn draw(ph: &Photo, w: usize, h: usize, s: f32, dark: bool, radius: f32) -> Vec<u8> {
@@ -91,43 +119,43 @@ fn draw(ph: &Photo, w: usize, h: usize, s: f32, dark: bool, radius: f32) -> Vec<
     // Search field holds text, so it is regular glass (between the readable floor and Tinted).
     let looks = [backdrop::face(Look::Dock, dark), backdrop::face(Look::Regular, dark)];
     let shapes = buttons(w as f32, s);
-    let mut out = vec![0u8; w * h * 4];
-    let (cw, ch) = (w as f32 / 2.0, h as f32 / 2.0);
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let p = P(x as f32 + 0.5, y as f32 + 0.5);
-            let mut c = ph.base[i];
-            for (k, (r, rad)) in shapes.iter().enumerate() {
-                let fx = &looks[(k == 3) as usize];
-                let half = P((r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0);
-                let d = round_box(p, P((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), half, *rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
-                }
-                // DWM's face: the matrix over the blurred backdrop, the edge band, the fill.
-                let b = ph.blurred[i];
-                let face = backdrop::apply_matrix(&fx.face, col(b));
-                let edge = backdrop::apply_matrix(&fx.edge, col(b));
-                let mut g = [face.r, face.g, face.b];
-                let inside = -d;
-                for (bw, a) in BAND {
-                    if inside < bw * s {
-                        g = [g[0] + (edge.r - g[0]) * a, g[1] + (edge.g - g[1]) * a, g[2] + (edge.b - g[2]) * a];
+    // Outside the buttons the picture is the same at every tint: only their areas are composed.
+    let mut out = ph.plain.clone();
+    for (r, _) in &shapes {
+        let x0 = (r.left.floor() as isize - 1).clamp(0, w as isize) as usize;
+        let x1 = (r.right.ceil() as isize + 1).clamp(0, w as isize) as usize;
+        let y0 = (r.top.floor() as isize - 1).clamp(0, h as isize) as usize;
+        let y1 = (r.bottom.ceil() as isize + 1).clamp(0, h as isize) as usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let p = P(x as f32 + 0.5, y as f32 + 0.5);
+                let mut c = ph.base[i];
+                for (k, (r, rad)) in shapes.iter().enumerate() {
+                    let fx = &looks[(k == 3) as usize];
+                    let half = P((r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0);
+                    let d = round_box(p, P((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), half, *rad);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
                     }
+                    // DWM's face: the matrix over the blurred backdrop, the edge band, the fill.
+                    let b = ph.blurred[i];
+                    let face = backdrop::apply_matrix(&fx.face, col(b));
+                    let edge = backdrop::apply_matrix(&fx.edge, col(b));
+                    let mut g = [face.r, face.g, face.b];
+                    let inside = -d;
+                    for (bw, a) in BAND {
+                        if inside < bw * s {
+                            g = [g[0] + (edge.r - g[0]) * a, g[1] + (edge.g - g[1]) * a, g[2] + (edge.b - g[2]) * a];
+                        }
+                    }
+                    let fa = fx.fill.a;
+                    g = [g[0] + (fx.fill.r - g[0]) * fa, g[1] + (fx.fill.g - g[1]) * fa, g[2] + (fx.fill.b - g[2]) * fa];
+                    c = [c[0] + (g[0] - c[0]) * cov, c[1] + (g[1] - c[1]) * cov, c[2] + (g[2] - c[2]) * cov];
                 }
-                let fa = fx.fill.a;
-                g = [g[0] + (fx.fill.r - g[0]) * fa, g[1] + (fx.fill.g - g[1]) * fa, g[2] + (fx.fill.b - g[2]) * fa];
-                c = [c[0] + (g[0] - c[0]) * cov, c[1] + (g[1] - c[1]) * cov, c[2] + (g[2] - c[2]) * cov];
+                put(&mut out, i, c, corner(x, y, w, h, radius));
             }
-            // The picture's own rounded corners.
-            let a = (0.5 - round_box(p, P(cw, ch), P(cw, ch), radius)).clamp(0.0, 1.0);
-            let o = i * 4;
-            out[o] = (c[2] * a * 255.0).round() as u8;
-            out[o + 1] = (c[1] * a * 255.0).round() as u8;
-            out[o + 2] = (c[0] * a * 255.0).round() as u8;
-            out[o + 3] = (a * 255.0).round() as u8;
         }
     }
     out

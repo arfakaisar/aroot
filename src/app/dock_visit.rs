@@ -48,7 +48,7 @@ fn strip(mon: RECT, s: f32) -> RECT {
 impl App {
     /// The monitor and scale the Dock is on now (the primary unless it visits another one).
     pub(super) fn dock_space(&self) -> (RECT, f32) {
-        self.dock_away.unwrap_or((self.mon, self.scale))
+        self.dock_away.unwrap_or_else(|| self.home_space())
     }
 
     /// Monitors changed: one trigger strip per monitor but the primary.

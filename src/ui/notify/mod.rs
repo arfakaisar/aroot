@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::ui::backdrop::Backdrop;
 use crate::ui::gfx::*;
 use crate::ui::icons::Pixels;
+use crate::ui::textsize;
 
 mod banner;
 #[cfg(aroot_dev)]
@@ -233,8 +234,16 @@ pub fn when(age_s: u64, clock: (u32, u32)) -> String {
 
 // ---------------------------------------------------------------- the app's side
 
+/// Windows' text size for the banners: as far as three of them still fit the display.
+fn text_zoom(s: f32, mon: &RECT) -> f32 {
+    textsize::zoom(s, textsize::size(mon), (banner::WIDTH + 40.0, 420.0))
+}
+
 /// Where the banners hang (call on layout changes and before a banner shows).
-pub fn set_place(p: Place) {
+pub fn set_place(mut p: Place) {
+    // The banners grow with Windows' text size (the place's margins stay the display's).
+    let mon = textsize::monitor_at(POINT { x: p.right - 1, y: p.top });
+    p.s *= text_zoom(p.s, &mon);
     with(|st| {
         if st.place != p {
             st.place = p;
@@ -482,6 +491,53 @@ impl State {
 
 // ---------------------------------------------------------------- drawing shared with the panel
 
+/// Notification icons of a surface that repaints often (the Notification Center, every frame
+/// of its fades and scrolls): each made once per icon, size and look instead of every frame.
+/// The bitmaps belong to that surface's render target.
+#[derive(Default)]
+pub struct IconCache(RefCell<Vec<CachedIcon>>);
+
+struct CachedIcon {
+    /// Held, so the pointer can't be reused by other pixels while the entry lives.
+    px: Arc<Pixels>,
+    /// (cell px, tile look, on a uniform tile).
+    key: (u32, u64, bool),
+    /// Drawn since the last `sweep`.
+    used: bool,
+    bmp: ID2D1Bitmap,
+}
+
+impl IconCache {
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    /// After a frame: drop the icons it didn't draw (a frame that drew none, such as one
+    /// showing a bitmap of the content, keeps them all).
+    pub fn sweep(&self) {
+        let mut v = self.0.borrow_mut();
+        if !v.iter().any(|c| c.used) {
+            return;
+        }
+        v.retain(|c| c.used);
+        for c in v.iter_mut() {
+            c.used = false;
+        }
+    }
+
+    fn get(&self, px: &Arc<Pixels>, key: (u32, u64, bool), make: impl FnOnce() -> Option<ID2D1Bitmap>) -> Option<ID2D1Bitmap> {
+        let mut v = self.0.borrow_mut();
+        if let Some(c) = v.iter_mut().find(|c| Arc::ptr_eq(&c.px, px) && c.key == key) {
+            c.used = true;
+            return Some(c.bmp.clone());
+        }
+        // (A failed bake isn't kept: the next frame tries again.)
+        let bmp = make()?;
+        v.push(CachedIcon { px: px.clone(), key, used: true, bmp: bmp.clone() });
+        Some(bmp)
+    }
+}
+
 /// Draw a notification's icon into `r`: an app's icon on its uniform tile (unless the user
 /// turned uniform icons off), a glyph on a rounded tile. `glyph_font` = an icon-font format of
 /// about half the tile's height (None: no glyph).
@@ -490,8 +546,26 @@ impl State {
 /// `rt` must be between `BeginDraw` and `EndDraw`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_icon_tiled(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, icon: &Icon, r: D2D_RECT_F, glyph_font: Option<&windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>) {
+    draw_icon_in(None, g, rt, brush, pal, icon, r, glyph_font);
+}
+
+/// `draw_icon_tiled` with the icon bitmaps kept in `cache` (made on `rt`'s render target).
+///
+/// # Safety
+/// `rt` must be between `BeginDraw` and `EndDraw`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_icon_cached(cache: &IconCache, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, icon: &Icon, r: D2D_RECT_F, glyph_font: Option<&windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>) {
+    draw_icon_in(Some(cache), g, rt, brush, pal, icon, r, glyph_font);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_icon_in(cache: Option<&IconCache>, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, icon: &Icon, r: D2D_RECT_F, glyph_font: Option<&windows::Win32::Graphics::DirectWrite::IDWriteTextFormat>) {
     use crate::ui::apptile;
-    if let (Icon::Image(px), true) = (icon, apptile::uniform()) {
+    let Icon::Image(px) = icon else {
+        draw_icon(rt, brush, icon, r, glyph_font);
+        return;
+    };
+    if apptile::uniform() {
         // macOS 26: an app's icon always sits on the uniform squircle (the Dock's tile, Design
         // Guidelines › App icons). `r` is the visible tile; the baked cell keeps the icon grid's
         // margin around it, so the cell is a little larger.
@@ -499,12 +573,25 @@ pub unsafe fn draw_icon_tiled(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1Soli
         let cell = (side / (1.0 - 2.0 * apptile::INSET)).round();
         let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
         let c = rf(cx - cell / 2.0, cy - cell / 2.0, cx + cell / 2.0, cy + cell / 2.0);
-        if let Some(bmp) = apptile::bake(g, rt, &apptile::Look::new(pal), px, cell) {
+        let look = apptile::Look::new(pal);
+        let bake = || apptile::bake(g, rt, &look, px, cell);
+        let bmp = match cache {
+            Some(k) => k.get(px, (cell as u32, look.key(), true), bake),
+            None => bake(),
+        };
+        if let Some(bmp) = bmp {
             rt.DrawBitmap(&bmp, Some(&apptile::dest(c, cell)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             return;
         }
     }
-    draw_icon(rt, brush, icon, r, glyph_font);
+    let plain = || crate::ui::icons::to_bitmap(rt, px);
+    let bmp = match cache {
+        Some(k) => k.get(px, (0, 0, false), plain),
+        None => plain(),
+    };
+    if let Some(bmp) = bmp {
+        draw_image(rt, px, &bmp, r);
+    }
 }
 
 /// A notification's icon in `r`: the app's icon as Windows draws it, or a glyph on a coloured
@@ -517,16 +604,7 @@ pub unsafe fn draw_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, ic
     match icon {
         Icon::Image(px) => {
             if let Some(bmp) = crate::ui::icons::to_bitmap(rt, px) {
-                // The icon's content box fills the square (padding trimmed off like the Dock's).
-                let (x0, y0, x1, y1) = px.bbox;
-                let src = (x1 > x0 && y1 > y0).then(|| rf(x0 as f32, y0 as f32, x1 as f32, y1 as f32));
-                let (bw, bh) = src.map(|s| (s.right - s.left, s.bottom - s.top)).unwrap_or((px.w as f32, px.h as f32));
-                let side = (r.right - r.left).min(r.bottom - r.top);
-                let k = side / bw.max(bh).max(1.0);
-                let (w, h) = (bw * k, bh * k);
-                let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-                let dst = rf(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
-                rt.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src.as_ref().map(|s| s as *const _));
+                draw_image(rt, px, &bmp, r);
             }
         }
         Icon::Glyph(ch, (cr, cg, cb)) => {
@@ -541,6 +619,20 @@ pub unsafe fn draw_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, ic
             }
         }
     }
+}
+
+/// An app's icon as Windows draws it (`bmp` made from `px`), its content box filling `r`.
+unsafe fn draw_image(rt: &ID2D1RenderTarget, px: &Pixels, bmp: &ID2D1Bitmap, r: D2D_RECT_F) {
+    // The icon's content box fills the square (padding trimmed off like the Dock's).
+    let (x0, y0, x1, y1) = px.bbox;
+    let src = (x1 > x0 && y1 > y0).then(|| rf(x0 as f32, y0 as f32, x1 as f32, y1 as f32));
+    let (bw, bh) = src.map(|s| (s.right - s.left, s.bottom - s.top)).unwrap_or((px.w as f32, px.h as f32));
+    let side = (r.right - r.left).min(r.bottom - r.top);
+    let k = side / bw.max(bh).max(1.0);
+    let (w, h) = (bw * k, bh * k);
+    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let dst = rf(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
+    rt.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src.as_ref().map(|s| s as *const _));
 }
 
 #[cfg(test)]

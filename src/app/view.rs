@@ -34,7 +34,8 @@ impl App {
         ];
         // No allocation: this runs several times per window event.
         v.contains(&h)
-            || self.bar.as_ref().is_some_and(|b| h == b.bg || h == b.fg || h == b.travel_hwnd)
+            || self.bar.as_ref().is_some_and(|b| b.owns(h))
+            || self.bars.iter().any(|e| e.bar.owns(h))
             || self.edges.iter().any(|e| e.hwnd == h)
             || self.is_cover(h)
             || crate::ui::desk::owns(h)
@@ -56,6 +57,9 @@ impl App {
             shell::appbar_register(b.fg, WM_APP_APPBAR);
         }
         shell::appbar_register(self.dock.bg, WM_APP_APPBAR);
+        for e in &self.bars {
+            shell::appbar_register(e.bar.fg, WM_APP_APPBAR);
+        }
     }
 
     pub(super) fn set_appbar_positions(&self) {
@@ -66,18 +70,26 @@ impl App {
         // and the dock slides over or away instead.
         let reserve = if self.cfg.dock_mode == DockMode::Always { self.dock.geo.reserve() } else { 0 };
         shell::appbar_set(self.dock.bg, false, self.mon, reserve);
+        for e in &self.bars {
+            shell::appbar_set(e.bar.fg, true, e.mon, e.bar.h);
+        }
         // Shell mode: no AppBar host sets the work area (ADR-022).
         self.shell_work_area();
     }
 
     pub(super) fn layout_all(&mut self) {
         self.layout();
-        self.fill.sig.clear();
+        self.forget_fills();
         self.bar_fill(true);
     }
 
     /// Monitor, scale, dock and bar geometry, AppBar positions (no unibody pass).
     pub(super) fn layout(&mut self) {
+        // Another display's bar is in the main one's place (`with_bar`): right after that call.
+        if self.bar_at.is_some() {
+            self.one_shot(TIMER_RELAYOUT, 50);
+            return;
+        }
         // A game filling the primary: the free display (ADR-026).
         let (mon, scale) = home_monitor();
         let moved = mon != self.mon || scale != self.scale;
@@ -98,6 +110,8 @@ impl App {
             b.host.invalidate();
             b.host.place(x, y, w, h, 0.0, true);
         }
+        // The other displays' bars (`menubar_displays`).
+        self.sync_bars();
         self.set_appbar_positions();
         // Desktop widgets: on the monitors as they are now, under the bar.
         self.desk_sync();
@@ -110,10 +124,10 @@ impl App {
     pub(super) fn update_wallpaper_tone(&mut self) {
         // The desktop widgets take the wallpaper's colour too (decoded only if it changed).
         crate::ui::desk::wallpaper();
-        let dark = self.pal.dark;
+        self.extra_tones();
         let Some(b) = &mut self.bar else { return };
         if b.glass {
-            b.light_text = dark;
+            b.light_text = b.host.is_dark();
             b.tone_key.clear();
             return;
         }
@@ -152,7 +166,10 @@ impl App {
                 let _ = ShowWindow(h, if off { SW_HIDE } else { SW_SHOWNOACTIVATE });
             }
         }
+        self.show_extras(show);
+        self.status_watch(show && self.full_app.is_none());
         if let Some(b) = &self.bar {
+            b.publish_rect(show && self.full_app.is_none());
             if !b.glass {
                 unsafe {
                     let _ = ShowWindow(b.bg, SW_HIDE);
@@ -179,18 +196,32 @@ impl App {
             }
             let _ = ShowWindow(b.bg, if show && b.glass { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
+        b.publish_rect(show);
+        self.status_watch(show);
         if show && b.glass {
             b.host.shown();
         }
     }
 
     // Nothing renders in game mode: leaving it redraws everything (set_game_mode).
+    /// The Dock's colours: the theme's, or the other look while its glass took that one from what
+    /// is behind it. Contrast themes and solid glass keep the theme.
+    fn dock_pal(&self) -> Palette {
+        let dark = self.dock.host.is_dark();
+        if dark != self.pal.dark && self.pal.opaque.is_none() && !self.pal.hc {
+            Palette::new(dark, self.cfg.glass_tint, self.cfg.accent)
+        } else {
+            self.pal
+        }
+    }
+
     pub(super) fn render_dock(&mut self) {
         // (The Dock visiting a free display during a game draws: ADR-025.)
         if self.game_mode && !self.guest_dock() {
             return;
         }
-        self.dock.render(&self.gfx, &self.pal);
+        let pal = self.dock_pal();
+        self.dock.render(&self.gfx, &pal);
         // The render may have baked a new icon (fade-in): keep frames coming until it is done.
         if self.dock.icon_fading() {
             self.start_anim();
@@ -212,7 +243,13 @@ impl App {
                 self.start_anim();
             }
         }
-        self.shell_tray_rects();
+        // (Shell mode: where the main bar has the tray icons.)
+        if self.bar_at.unwrap_or(0) == 0 {
+            self.shell_tray_rects();
+        }
+        if !self.bars.is_empty() {
+            self.render_others();
+        }
     }
 
     pub(super) fn render_all(&mut self) {
@@ -243,11 +280,7 @@ impl App {
         }
         let fading = self.menu.animating() | self.panel.fade_step(&self.gfx, &self.pal) | self.preview.fade_step();
         // Menu bar: the highlight capsule gliding / fading, titles fading in.
-        let bar_moving = self.bar.as_mut().is_some_and(|b| b.tick());
-        if bar_moving {
-            self.render_bar();
-        }
-        let fading = fading | bar_moving;
+        let fading = fading | self.tick_bars();
         let (moving, structure) = self.dock.tick();
         if structure {
             self.relayout_dock();
@@ -334,6 +367,9 @@ impl App {
         if let Some(b) = &mut self.bar {
             b.host.recover(bd);
         }
+        for e in &mut self.bars {
+            e.bar.host.recover(bd);
+        }
         self.menu.recover(bd);
         self.panel.host.recover(bd);
         self.preview.host.recover(bd);
@@ -389,9 +425,7 @@ impl App {
         // Glass fallbacks (accent tint / solid fill when transparency is off) follow the theme.
         let dark = self.pal.dark;
         self.dock.host.set_dark(dark);
-        if let Some(b) = &mut self.bar {
-            b.host.set_dark(dark);
-        }
+        self.each_bar(|b| b.host.set_dark(dark));
         self.menu.set_dark(dark);
         self.panel.host.set_dark(dark);
         self.preview.host.set_dark(dark);
@@ -431,6 +465,9 @@ impl App {
         if let Some(b) = &self.bar {
             shell::appbar_remove(b.fg);
         }
+        for e in &self.bars {
+            shell::appbar_remove(e.bar.fg);
+        }
         shell::appbar_remove(self.dock.bg);
         self.one_shot(crate::features::TIMER_UI_SHOW, secs * 1000);
     }
@@ -450,5 +487,7 @@ impl App {
         self.show_all(true);
         self.render_all();
         self.start_anim();
+        // `hide_ui` suspended the traffic light plates: back on the windows that want them.
+        self.traffic_update(false);
     }
 }

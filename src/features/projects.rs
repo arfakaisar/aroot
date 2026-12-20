@@ -3,10 +3,6 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::core::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
 use super::settings::Settings;
 use crate::system::quick::url_encode as percent;
 use crate::util::log;
@@ -162,16 +158,13 @@ impl Cache {
     }
 }
 
+/// On the opening worker (`open_pwsh`).
 fn run(file: &str, params: &str, dir: &str) -> bool {
-    unsafe {
-        let (f, p, d) = (HSTRING::from(file), HSTRING::from(params), HSTRING::from(dir));
-        let r = ShellExecuteW(None, w!("open"), &f, &p, &d, SW_SHOWNORMAL);
-        let ok = r.0 as isize > 32;
-        if !ok {
-            log(&format!("workflow: failed to run {file} {params}"));
-        }
-        ok
+    let ok = crate::system::shell::execute(file, Some(params), Some(std::ffi::OsStr::new(dir)), true);
+    if !ok {
+        log(&format!("workflow: failed to run {file} {params}"));
     }
+    ok
 }
 
 fn wt_available() -> bool {
@@ -199,24 +192,33 @@ fn wt_default_profile() -> Option<String> {
     })
 }
 
-/// A PowerShell 7 window in the project running `script` (`;`-separated statements).
+/// A PowerShell 7 window in the project running `script` (`;`-separated statements). On a
+/// worker: the project folder may be on a network drive.
 pub fn open_pwsh(p: &Project, script: &str) {
+    let (path, script) = (p.path.clone(), script.to_string());
+    let started = crate::system::spawn_com("aroot-open", true, move || open_pwsh_now(&path, &script));
+    if let Err(e) = started {
+        log(&format!("workflow: cannot start a thread to open a terminal ({e})"));
+    }
+}
+
+fn open_pwsh_now(path: &str, script: &str) {
     if wt_available() {
         // In wt's command line `;` separates wt commands: escape it.
         let s = script.replace(';', "\\;");
         let prof = wt_default_profile().map(|g| format!("-p \"{g}\" ")).unwrap_or_default();
         let args = if s.is_empty() {
-            format!("-w new {prof}-d \"{}\" pwsh -NoExit", p.path)
+            format!("-w new {prof}-d \"{path}\" pwsh -NoExit")
         } else {
-            format!("-w new {prof}-d \"{}\" pwsh -NoExit -Command \"{s}\"", p.path)
+            format!("-w new {prof}-d \"{path}\" pwsh -NoExit -Command \"{s}\"")
         };
-        if run("wt.exe", &args, &p.path) {
+        if run("wt.exe", &args, path) {
             return;
         }
     }
     let args = if script.is_empty() { "-NoExit".to_string() } else { format!("-NoExit -Command \"{script}\"") };
-    if !run("pwsh.exe", &args, &p.path) {
-        run("powershell.exe", &args, &p.path);
+    if !run("pwsh.exe", &args, path) {
+        run("powershell.exe", &args, path);
     }
 }
 
@@ -232,16 +234,20 @@ pub fn open_terminal(p: &Project) {
 }
 
 pub fn open_vault(vault: &str) {
-    crate::system::shell::shell_open(&format!("obsidian://open?path={}", percent(vault)), None);
+    crate::system::shell::open_async(&format!("obsidian://open?path={}", percent(vault)), None);
+}
+
+/// This note lives inside an Obsidian vault.
+pub fn in_vault(file: &str) -> bool {
+    Path::new(file).ancestors().skip(1).any(is_vault)
 }
 
 /// A Markdown note: in Obsidian when it lives inside a vault, otherwise with its default app.
 pub fn open_note(file: &str) {
-    let inside_vault = Path::new(file).ancestors().skip(1).any(is_vault);
-    if inside_vault {
-        crate::system::shell::shell_open(&format!("obsidian://open?path={}", percent(file)), None);
+    if in_vault(file) {
+        crate::system::shell::open_async(&format!("obsidian://open?path={}", percent(file)), None);
     } else {
-        crate::system::shell::shell_open(file, None);
+        crate::system::shell::open_async(file, None);
     }
 }
 

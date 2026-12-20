@@ -6,6 +6,28 @@ use super::live::Live;
 use super::model::*;
 use crate::config::{Accent, Config, DockMode, LookTheme, Theme, Tri, WinBackdrop, WinBorder};
 
+thread_local! {
+    /// The frame-rate permission as last read: asking costs a SAM call (a local group's
+    /// members), and the pane is built on every layout (each frame of a slider drag).
+    static FPS_PERMISSION: std::cell::Cell<Option<crate::system::perf::etw::Permission>> = const { std::cell::Cell::new(None) };
+}
+
+fn fps_permission() -> crate::system::perf::etw::Permission {
+    FPS_PERMISSION.with(|c| {
+        c.get().unwrap_or_else(|| {
+            let p = crate::system::perf::etw::permission();
+            c.set(Some(p));
+            p
+        })
+    })
+}
+
+/// Read the frame-rate permission again at the next build (a pane entered, a padlock action
+/// done).
+pub fn forget_permission() {
+    FPS_PERMISSION.with(|c| c.set(None));
+}
+
 /// What a pane is built from.
 pub struct Ctx<'a> {
     pub cfg: &'a Config,
@@ -700,6 +722,7 @@ fn desktop(pg: &mut Page, c: &Ctx) {
             Row::new("Automatically hide and show the Dock", Ctl::Popup(vec!["When Windows Overlap".into(), "Never".into(), "Always".into()], mode, true), Act::DockMode(0)).keys("autohide smart"),
             Row::new("Reveal delay", Ctl::Slider(rv, cfg.dock_mode != DockMode::Always, 180.0, None), Act::Reveal(0.0)).note(format!("{} ms", cfg.reveal_delay_ms)),
             Row::new("Show window previews", Ctl::Switch(cfg.window_previews, true), Act::Previews).keys("thumbnails"),
+            Row::new("Show badges and progress", Ctl::Switch(cfg.dock_badges, cfg.tray_host && cfg.hide_taskbar), Act::DockBadges).note("What apps show on the Windows taskbar").keys("unread count download"),
             Row::new("Icon shape", Ctl::Popup(vec!["Original".into(), "Uniform".into()], cfg.squircle_icons as usize, true), Act::Squircle(0)).note("Uniform fits square icons into one shape").keys("squircle"),
         ],
         "Keep or remove apps from the Dock itself: drag them, or use Options in an icon’s menu.",
@@ -814,6 +837,12 @@ fn menu_bar(pg: &mut Page, c: &Ctx) {
         vec![
             Row::new("Show the menu bar", Ctl::Switch(cfg.menubar, true), Act::MenuBar).note("Aroot restarts to apply this"),
             Row::new("Menu bar size", Ctl::Popup(vec!["Small".into(), "Medium".into(), "Large".into()], sz, true), Act::BarSize(0)),
+            Row::new(
+                "Show the menu bar on",
+                Ctl::Popup(vec!["Main Display".into(), "All Displays".into()], (cfg.menubar_displays == crate::config::BarDisplays::All) as usize, cfg.menubar),
+                Act::BarDisplays(0),
+            )
+            .keys("second display monitor screens"),
             Row::new("Glass background", Ctl::Switch(cfg.menubar_glass, true), Act::BarGlass).keys("transparent"),
             Row::new("Blend with full-size windows", Ctl::Switch(cfg.menubar_match, true), Act::BarMatch).note("Joins maximized or snapped windows that match Dark or Light mode").keys("unibody colour"),
         ],
@@ -863,7 +892,7 @@ fn wallpaper(pg: &mut Page, c: &Ctx) {
 fn widgets(pg: &mut Page, c: &Ctx) {
     use crate::config::DeskKind;
     let cfg = c.cfg;
-    pg.hero(Pane::Widgets, "Small widgets on the desktop: the time, your dates and this PC’s battery at a glance.");
+    pg.hero(Pane::Widgets, "Click a widget to add it to the desktop, then drag it into place.");
     let st = crate::config::WidgetStyle::ALL.iter().position(|x| *x == cfg.widget_style).unwrap_or(0);
     pg.group(
         None,
@@ -872,21 +901,18 @@ fn widgets(pg: &mut Page, c: &Ctx) {
             Row::new("Widget style", Ctl::Popup(vec!["Default".into(), "Dark".into(), "Clear".into(), "Tinted".into()], st, true), Act::WidgetStyle(0)),
         ],
     );
-    let rows = DeskKind::ALL
-        .iter()
-        .enumerate()
-        .map(|(k, kind)| {
-            let note = match kind {
-                DeskKind::Clock => "The time on an analog face",
-                DeskKind::Calendar => "Today and the next dates",
-                DeskKind::Month => "This month at a glance",
-                DeskKind::Batteries => "This PC’s battery level",
-            };
-            let on = cfg.widget_items.iter().any(|w| w.kind == *kind);
-            Row::new(kind.title(), Ctl::Switch(on, cfg.widgets), Act::Widget(k as u8)).note(note)
-        })
-        .collect();
-    pg.group_foot(Some("Widgets"), rows, "Drag a widget to move it: it lands on a grid. Right-click one for its size or to remove it.");
+    for kind in DeskKind::ALL {
+        let note = match kind {
+            _ if c.live.desk_full == Some(kind) => "There is no room for that size on the desktop. Move or remove a widget first.",
+            DeskKind::Clock => "The time on an analog face.",
+            DeskKind::Calendar => "Today and your next dates.",
+            DeskKind::Month => "This month at a glance.",
+            DeskKind::Batteries => "This PC’s battery and those of connected Bluetooth devices.",
+            DeskKind::NowPlaying => "What is playing, with playback controls.",
+        };
+        let on = cfg.widget_items.iter().find(|w| w.kind == kind).map(|w| w.size);
+        pg.push(Block::Widget { kind, note: note.into(), on, key: c.live.desk.key(kind) });
+    }
 }
 
 // ---------------------------------------------------------------- notifications, sound, focus
@@ -1025,7 +1051,7 @@ fn games(pg: &mut Page, c: &Ctx) {
     let cfg = c.cfg;
     let on = cfg.game_other_display;
     use crate::system::perf::etw::Permission;
-    let fps = match crate::system::perf::etw::permission() {
+    let fps = match fps_permission() {
         Permission::Granted => Row::new("Show FPS", Ctl::Value("On".into()), Act::None),
         Permission::AfterSignOut => Row::new("Show FPS", Ctl::Value("After signing out".into()), Act::None).note("Allowed. Sign out and in again for the frame rate to show."),
         Permission::Missing => padlock(

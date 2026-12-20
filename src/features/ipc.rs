@@ -157,8 +157,8 @@ fn target() -> Option<HWND> {
 /// Send one event; false if aroot isn't running (or didn't answer within a second).
 pub fn send(fields: &[&str]) -> bool {
     let Some(h) = target() else { return false };
-    let text = fields.join("\u{1f}");
-    let cds = COPYDATASTRUCT { dwData: TAG, cbData: text.len() as u32, lpData: text.as_ptr() as *mut _ };
+    let mut text = fields.join("\u{1f}").into_bytes();
+    let cds = COPYDATASTRUCT { dwData: TAG, cbData: text.len() as u32, lpData: text.as_mut_ptr() as *mut _ };
     unsafe {
         // The receiver may need foreground rights (focus, capture window).
         let mut pid = 0u32;

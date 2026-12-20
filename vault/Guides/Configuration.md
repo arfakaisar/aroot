@@ -37,6 +37,7 @@ on *Aroot Settings…*).
 | `menubar_height` | 24 | DIP (Apple HIG; config v5 moves an old 26 to 24) |
 | `menubar_glass` | false | glass background instead of transparent |
 | `menubar_match` | true | unibody bar: takes the colour of a maximized or snapped window that meets it, per column, when that colour matches Dark/Light mode ([[Menu Bar over Windows]]) |
+| `menubar_displays` | main | `main` = the menu bar on the main display · `all` = on every display, dimmed on those not in use ([[ADR-028 Menu bar on every display]]) |
 | `battery_percent` | true | show % next to the battery icon |
 | `logo_image` | *(empty)* | path to your own PNG for the top-left logo |
 | `hide_taskbar` | true | hide the Windows taskbar while Aroot runs |
@@ -44,10 +45,11 @@ on *Aroot Settings…*).
 | `reveal_delay_ms` | 120 | pointer dwell at the bottom edge before a hidden dock slides up |
 | `genie` | true | genie minimize/restore ([[ADR-006 Genie via DWM thumbnail strips]]) |
 | `window_previews` | true | live window previews when hovering a running app |
+| `dock_badges` | false | badges and progress bars on Dock icons, from what apps send the Windows taskbar; needs `tray_host` and `hide_taskbar` ([[ADR-027 Badges and progress on Dock icons]]) |
 | `liquid_glass` | true | Liquid Glass: the glass refracts and lightly blurs a live copy of what is behind it ([[ADR-012 Live refraction via screen capture]]). Off = the DWM glass. While on, Aroot's glass is invisible to other apps' screen captures; use `aroot --screenshot` |
 | `screen_off_min` | 5 | minutes a screen other than the primary may go unused (no pointer, no front window there) before it turns black; on OLED that is off. The pointer or a window there brings it back. Not while an app keeps the display on (video) and has a window there. 0 = never |
-| `widgets` | true | desktop widgets (small, like macOS: [[HIG Widgets]]): on the desktop under every window, full colour while the desktop is in front, dimmed behind apps; hidden in game mode |
-| `widget` | `clock,0,0,0` · `calendar,0,0,1` · `batteries,0,0,2` | one line per widget: kind (`clock`, `calendar`, `month`, `batteries`), monitor (0 = primary), column from the right edge, row from the top, then `medium` for a medium Calendar or Batteries (right-click a widget for its size). Dragging a widget rewrites its line; Settings > Widgets adds and removes. A single empty `widget=` means none |
+| `widgets` | true | desktop widgets (like macOS: [[HIG Widgets]]): on the desktop under every window, full colour while the desktop is in front, dimmed behind apps; hidden in game mode |
+| `widget` | `clock,0,0,0` · `calendar,0,0,1` · `batteries,0,0,2` | one line per widget: kind (`clock`, `calendar`, `month`, `batteries`, `nowplaying`), monitor (0 = primary), column from the right edge, row from the top, then `medium` (Calendar, Batteries, Now Playing) or `large` (Calendar, Month, Batteries) for a bigger one; a size the kind does not come in becomes the next smaller (right-click a widget for its size). Dragging a widget rewrites its line; Settings > Widgets adds and removes. A single empty `widget=` means none |
 | `widget_style` | default | how the widgets look on the desktop: `default` (full colour, light plate; dark in Dark mode), `dark` (dark plate in Light mode too), `clear` (see-through, white content), `tinted` (a plate in the wallpaper's colour). Behind apps they all dim to the wallpaper-tinted look. Settings > Widgets > Widget style |
 | `widgets_display` | main | which display the widgets are on: `main` (the main display, like macOS), `all` (each `widget=` line's monitor number: 0 = main, then the others), or a display's device name such as `DISPLAY2` (not connected = the main display). Settings > Desktop & Dock > Show widgets on. A config.ini without this key (from before it) moves its widgets to the main display once, keeping their cells where they fit |
 | `desktop_icons` | false (Arfa: a clean desktop, widgets only) | the items of the user's and the Public Desktop folders on Aroot's desktop, in shell mode ([[Shell Mode]] › Desktop, with the wallpaper) and in companion mode ([[One Aroot]]: see-through windows right above Explorer's desktop, which keeps the wallpaper; off = no Aroot desktop window, Explorer's desktop as it is). Settings > Desktop & Dock > Show desktop icons. Positions live in `%APPDATA%\aroot\desktop.txt` (one `column<TAB>row<TAB>path` line per item, columns from the right edge; dragging an icon rewrites it; *Clean Up* in the desktop's menu clears it) |
@@ -226,6 +228,8 @@ source (`cfg(aroot_dev)`), not in the published exe ([[Architecture Overview]] �
   writes `settings-<id>-light|dark.png` and `settings-render.txt`; `--search` types into the sidebar field first),
   `--look-render [dir]` (the macOS look's pointer sheets at 32/64/128 px, the `.cur`/`.ani` files and both
   wallpapers at the primary display's resolution; nothing is applied to Windows).
+  With the environment variable `AROOT_TEXT_SCALE=1.25` (1 to 2.25) the menus, panels, Settings, dialogs and banners
+  are drawn at that Windows text size.
   Add `--tint <0..1>` to any render to draw the glass at that Liquid Glass tint (e.g. `--cc-render d --tint 0`).
 - `--switcher-probe [dir]` (test only) asks Windows which switcher chords Aroot could register right now (Alt+Tab,
   Alt+Shift+Tab, Alt+\`, Win+Tab, Ctrl+Alt+Tab, Alt+Esc): each is registered and unregistered at once, held for

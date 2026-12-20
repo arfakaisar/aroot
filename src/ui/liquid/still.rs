@@ -89,15 +89,14 @@ unsafe fn run(bg: &[u8], w: u32, h: u32, glasses: &[StillGlass], layer: bool) ->
         }
         let (gw, gh) = (gw as u32, gh as u32);
         let s = g.scale.max(1.0);
-        let Plan { mut cb, level, margin } = plan(g.look, g.dark, gw, gh, g.radius, s);
-        let radius = g.radius.clamp(0.0, gw.min(gh) as f32 / 2.0);
+        let Plan { mut cb, level, margin } = plan(g.look, g.dark as u8 as f32, gw, gh, g.radius, s);
         let (nx0, ny0) = (x - margin, y - margin);
         let (nw, nh) = (gw + 2 * margin as u32, gh + 2 * margin as u32);
         let cw = up(nw, 64).min(w);
         let ch = up(nh, 64).min(h);
         let ox = (nx0 - (cw as i32 - nw as i32) / 2).clamp(0, (w - cw) as i32);
         let oy = (ny0 - (ch as i32 - nh as i32) / 2).clamp(0, (h - ch) as i32);
-        let mut src = texture(&dev, cw, ch, mip_count(level, cw, ch))?;
+        let mut src = texture(&dev, cw, ch, mip_count(level.max(cb.adapt[0] as u32), cw, ch))?;
         let (lw, lh) = ((cw >> level).max(1), (ch >> level).max(1));
         let t1 = texture(&dev, lw, lh, 1)?;
         let dst = texture(&dev, gw, gh, 1)?;
@@ -133,7 +132,7 @@ unsafe fn run(bg: &[u8], w: u32, h: u32, glasses: &[StillGlass], layer: bool) ->
         cb.blur = [0.0, 1.0 / lh as f32, cb.blur[2], 0.0];
         upload(&cb)?;
         pass(&lvl, &t1.srv, &ps_blur, lw, lh);
-        cb.blur[3] = level as f32;
+        cb.blur = [lw as f32, lh as f32, 0.0, level as f32];
         upload(&cb)?;
         pass(&dst.rtv, &src.srv, &ps_glass, gw, gh);
         // Read it back.
@@ -155,8 +154,7 @@ unsafe fn run(bg: &[u8], w: u32, h: u32, glasses: &[StillGlass], layer: bool) ->
         ctx.CopyResource(&st, &dst.tex);
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-        // Clipped to the rounded rect (the composition clip), at the glass's opacity.
-        let (hw, hh) = (gw as f32 / 2.0, gh as f32 / 2.0);
+        // The glass's own coverage (its outline, antialiased), at the glass's opacity.
         for py in 0..gh {
             let sy = y + py as i32;
             if sy < 0 || sy >= h as i32 {
@@ -168,23 +166,21 @@ unsafe fn run(bg: &[u8], w: u32, h: u32, glasses: &[StillGlass], layer: bool) ->
                 if sx < 0 || sx >= w as i32 {
                     continue;
                 }
-                let (qx, qy) = (px as f32 + 0.5 - hw, py as f32 + 0.5 - hh);
-                let (dx, dy) = (qx.abs() - hw + radius, qy.abs() - hh + radius);
-                let d = dx.max(dy).min(0.0) + (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() - radius;
-                let a = (0.5 - d).clamp(0.0, 1.0) * g.opacity;
+                let a = row[px as usize * 4 + 3] as f32 / 255.0 * g.opacity;
                 if a <= 0.0 {
                     continue;
                 }
                 let k = ((sy as u32 * w + sx as u32) * 4) as usize;
+                // Premultiplied by its coverage already.
                 if layer {
                     for c in 0..3 {
-                        out[k + c] = (row[px as usize * 4 + c] as f32 * a).round() as u8;
+                        out[k + c] = (row[px as usize * 4 + c] as f32 * g.opacity).round() as u8;
                     }
                     out[k + 3] = (a * 255.0).round() as u8;
                     continue;
                 }
                 for c in 0..3 {
-                    let v = out[k + c] as f32 * (1.0 - a) + row[px as usize * 4 + c] as f32 * a;
+                    let v = out[k + c] as f32 * (1.0 - a) + row[px as usize * 4 + c] as f32 * g.opacity;
                     out[k + c] = v.round().clamp(0.0, 255.0) as u8;
                 }
             }

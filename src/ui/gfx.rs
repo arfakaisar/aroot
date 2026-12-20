@@ -339,6 +339,16 @@ pub fn glass_corner(radius: f32, w: f32, h: f32) -> f32 {
     }
 }
 
+/// Superellipse exponent of a glass corner (`glass_outline`): 4.6, or 2 (a circular arc) when the
+/// corner reaches half the short side (capsules).
+pub fn glass_exponent(radius: f32, w: f32, h: f32) -> f32 {
+    if radius * SQUIRCLE_K >= w.min(h) / 2.0 {
+        2.0
+    } else {
+        4.6
+    }
+}
+
 /// Outline of every glass surface (glass layer, its shadow and rim, and the DWM blur clip):
 /// - continuous (superellipse) corners, like Apple's;
 /// - a radius that reaches half the height or more stays a circular arc, so capsules (Spotlight's
@@ -371,6 +381,8 @@ pub struct Surface {
     pub w: i32,
     pub h: i32,
     pub rt: ID2D1DCRenderTarget,
+    /// The render target covers only this rect of the DIB (`bind`); None = all of it.
+    part: Option<RECT>,
 }
 
 impl Surface {
@@ -387,7 +399,7 @@ impl Surface {
             let rt = g.d2d.CreateDCRenderTarget(&props)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let hdc = CreateCompatibleDC(None);
-            let mut s = Surface { hdc, bmp: HBITMAP::default(), old: HGDIOBJ::default(), w: 0, h: 0, rt };
+            let mut s = Surface { hdc, bmp: HBITMAP::default(), old: HGDIOBJ::default(), w: 0, h: 0, rt, part: None };
             s.resize(w, h)?;
             Ok(s)
         }
@@ -422,9 +434,33 @@ impl Surface {
             self.bmp = bmp;
             self.w = w;
             self.h = h;
+            self.part = None;
             self.rt.BindDC(self.hdc, &RECT { left: 0, top: 0, right: w, bottom: h })?;
+            self.rt.SetTransform(&Matrix3x2::identity());
         }
         Ok(())
+    }
+
+    /// Draw into `part` of the DIB only (surface pixels; None = all of it) until bound again.
+    /// BeginDraw and EndDraw copy the whole bound area between the DIB and Direct2D, so a small
+    /// change drawn this way costs only its own pixels. Drawing stays in surface coordinates (a
+    /// translation is set; don't replace the transform). The rest of the DIB keeps its pixels.
+    pub fn bind(&mut self, part: Option<RECT>) {
+        let part = part.filter(|r| *r != RECT { left: 0, top: 0, right: self.w, bottom: self.h });
+        if part == self.part {
+            return;
+        }
+        let r = part.unwrap_or(RECT { left: 0, top: 0, right: self.w, bottom: self.h });
+        unsafe {
+            if self.rt.BindDC(self.hdc, &r).is_ok() {
+                self.part = part;
+            } else {
+                self.part = None;
+                let _ = self.rt.BindDC(self.hdc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h });
+            }
+            let o = self.part.map_or((0.0, 0.0), |r| (-r.left as f32, -r.top as f32));
+            self.rt.SetTransform(&Matrix3x2::translation(o.0, o.1));
+        }
     }
 
     /// Change only the window's global opacity, keeping the pixels it already has (fades): no
@@ -467,11 +503,17 @@ impl Surface {
     /// Push only `dirty` (surface pixels) of the DIB to the layered window at screen (x, y),
     /// fully opaque as drawn (the window's first present must cover all of it).
     pub fn present_dirty(&self, hwnd: HWND, x: i32, y: i32, dirty: RECT) {
+        self.present_rect(hwnd, x, y, 255, dirty);
+    }
+
+    /// `present` of only `dirty` (surface pixels): the rest of the window keeps what it showed,
+    /// so the last present must have had this size and opacity. false = not sent (send it all).
+    pub fn present_rect(&self, hwnd: HWND, x: i32, y: i32, alpha: u8, dirty: RECT) -> bool {
         unsafe {
             let dst = POINT { x, y };
             let size = SIZE { cx: self.w, cy: self.h };
             let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
             let info = UPDATELAYEREDWINDOWINFO {
                 cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
                 hdcDst: HDC::default(),
@@ -484,7 +526,7 @@ impl Surface {
                 dwFlags: ULW_ALPHA,
                 prcDirty: &dirty,
             };
-            let _ = UpdateLayeredWindowIndirect(hwnd, &info);
+            crate::ui::motion::prof_phase(crate::ui::motion::PH_PRESENT, || UpdateLayeredWindowIndirect(hwnd, &info).as_bool())
         }
     }
 }
@@ -1068,7 +1110,14 @@ unsafe fn draw_glass_direct(kind: Glass, g: &Gfx, rt: &ID2D1RenderTarget, rect: 
             Glass::Regular => (pal.glass_shadow * (1.0 + 0.35 * small), 8.0 * s, 7.0 * s, 24.0 * s),
         };
         if let Some(out) = g.outside(rect, radius, 60.0 * s) {
-            with_clip(rt, &out, || glass_shadow(rt, &brush, rect, radius, a, sigma, dy, room));
+            with_clip(rt, &out, || {
+                glass_shadow(rt, &brush, rect, radius, a, sigma, dy, room);
+                // A tight contact shadow under the soft one (macOS menus and panels sit on two:
+                // a wide ambient shade and a short dark edge that seats them on the content).
+                if kind == Glass::Regular {
+                    glass_shadow(rt, &brush, rect, radius, pal.glass_shadow * 0.4, 1.5 * s, 1.0 * s, room);
+                }
+            });
         }
     }
     if let Some(fill) = pal.opaque {

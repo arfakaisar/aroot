@@ -5,7 +5,8 @@ tags: [principle, safety]
 
 Hard rules. Any change that breaks one of these needs an ADR.
 
-1. **No injection.** Never load a DLL into another process; never patch explorer.exe.
+1. **No injection.** Never load a DLL into another process; never patch explorer.exe. The other way round too: what loads
+   other programs' code (the Properties sheet) runs in a short-lived helper, not in Aroot (ADR-030).
 2. **No global hooks.** No `SetWindowsHookEx`. WinEvents are `WINEVENT_OUTOFCONTEXT` only. Menus close via `WM_ACTIVATE`, not a mouse hook.
 3. **Never touch game processes.** Process names come from a Toolhelp snapshot. A handle
    (`PROCESS_QUERY_LIMITED_INFORMATION` only) is opened just for non-game processes that own a dock window, once per process.
@@ -43,9 +44,11 @@ Hard rules. Any change that breaks one of these needs an ADR.
    second on a worker, only while it shows; the FPS comes from a passive ETW session of our own (no driver, opt-in
    permission), also only while it shows ([[ADR-026 Menu bar and Dock beside a game]]).
 7. **Yield the CPU.** EcoQoS (E-cores) + low memory priority, unless `eco_mode=false`. Exception: while our own
-   animation frames run, the UI thread is HighQoS; at rest and in game mode it follows the process again
-   ([[ADR-013 Smooth motion]]).
-8. **Always give the taskbar back.** On quit, crash (panic hook), or `--restore-taskbar`.
+   animation frames run, the UI thread and the vblank helper it waits for are HighQoS; at rest and in game mode they
+   follow the process again ([[ADR-013 Smooth motion]], [[ADR-016 Pace to the primary display]]).
+8. **Always give the taskbar back.** On quit, crash (panic hook: the first step, without the heap), or
+   `--restore-taskbar`; when Aroot is killed, by its guard, a second process of our own exe that only waits on Aroot
+   itself ([[ADR-030 Taskbar guard and helper processes]]).
 
 ## Measured
 i7-14700HX: idle 0.000 s CPU over 10 s; fullscreen game 0.000 s; ~24–32 MB private RAM.

@@ -13,7 +13,7 @@ Uses **0% CPU when idle** and stays out of the way of games and anti-cheat.
 ![Windows 11](https://img.shields.io/badge/Windows%2011-0078D4?style=flat-square&logo=windows11&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-native-B7410E?style=flat-square&logo=rust&logoColor=white)
 [![CI](https://img.shields.io/github/actions/workflow/status/arfakaisar/aroot/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/arfakaisar/aroot/actions/workflows/ci.yml)
-![Size](https://img.shields.io/badge/one%20exe-2.8%20MB-8E8E93?style=flat-square)
+![Size](https://img.shields.io/badge/one%20exe-5.5%20MB-8E8E93?style=flat-square)
 ![Idle CPU](https://img.shields.io/badge/idle%20CPU-0%25-34C759?style=flat-square)
 ![Anti-cheat safe](https://img.shields.io/badge/no%20injection%2C%20no%20hooks-34C759?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0A84FF?style=flat-square)](LICENSE)
@@ -35,7 +35,7 @@ injected into Explorer. Aroot is a native desktop shell layer written from scrat
 |---|---|
 | 🫧 **Real Liquid Glass** | The glass bends and blurs a live copy of what is behind it, with a specular rim. It is drawn on the GPU and stops as soon as nothing moves. |
 | 🍎 **Follows Apple's HIG** | Menus, panels, motion, spacing and keyboard behaviour are built to the Human Interface Guidelines. Every deviation is written down with a reason. |
-| 🪶 **One small exe** | About 2.8 MB. No runtime, no Electron, no background service, no admin rights. |
+| 🪶 **One small exe** | About 5.5 MB. No runtime, no Electron, no background service, no admin rights. |
 | 🎮 **Safe with games** | No injection, no global hooks, no handles to game processes. Everything hides while a game runs. |
 
 ## Features
@@ -49,6 +49,7 @@ injected into Explorer. Aroot is a native desktop shell layer written from scrat
 - **Live window previews** on hover: click one to switch to it, × or middle-click to close it.
 - **Smart hide**: the dock slides away when a window covers it and comes back when you touch the bottom edge.
   You can also set it to Always Show or Auto-Hide.
+- **Recent documents** of an app in its right-click menu. Optional badges and progress bars on the icons.
 - **Drag and drop**: reorder icons; drop a file on an app, on the Trash or on a folder. Pinned folders open as
   stacks.
 
@@ -66,7 +67,11 @@ plays, and the window is shown again only after it has redrawn, so it never flas
 - **The front app's menus** (File, Edit, View, Window, Help). Classic Win32 menus are mirrored.
 - **Glass menus** with submenus, shortcuts, Alt alternates, type-select and full keyboard navigation.
 - **Slide between titles**: with one menu open, move along the bar and every menu opens at once, as on macOS.
-- **Tray icons in the bar**, with a ⌄ overflow strip. Click, double-click and right-click work as on the taskbar.
+- **Tray icons in the bar**: the rest fold away behind a « chevron. Click, double-click and right-click work as on the
+  taskbar.
+- **On every display** if you like: each bar names the app in front on its own display and dims while you work elsewhere.
+- **Status at a glance**: Wi-Fi strength, battery, Focus, a dot while an app uses the camera or microphone, and the
+  keyboard layout when you have more than one.
 - **Matches the wallpaper**: the bar is clear over the desktop and takes the colour of a window that touches it.
 
 ### Control Center and status panels
@@ -90,7 +95,15 @@ UI never waits for them.
 - **Spotlight** (Ctrl+Space): apps, files, actions and clipboard in one glass window, with instant answers such
   as maths and unit conversions.
 - **About This PC** and **Force Quit**, drawn as macOS-style dialogs.
-- **Settings** with General, Dock, Menu Bar, Games and Workflow panes. Every change applies at once.
+- **System Settings**: Aroot's own settings and the common Windows ones in one macOS-style window with search.
+- **Mission Control** (Ctrl+Up) and an **app switcher** (Alt+`).
+
+### Desktop and notifications
+
+- **Widgets**: Clock, Calendar, Month, Batteries (with Bluetooth devices) and Now Playing in up to three sizes, added
+  from a gallery.
+- **Notifications**: every app's notifications as macOS-style banners, with a Notification Center (optional).
+- **Traffic lights** on other apps' windows, drawn by Aroot without touching the app (optional).
 
 ### Motion
 
@@ -106,7 +119,7 @@ moment nothing moves. Aroot respects Windows' *Animation effects*, *Transparency
 | DLL injection into Explorer or other processes | **None.** It draws only in its own windows. |
 | Global hooks (`SetWindowsHookEx`) | **None.** Events come from ShellHook and out-of-context WinEvents. |
 | Handles to game processes | **Never** for anything in the game list. Process names come from a snapshot. |
-| Overlays on top of games | When a game or full-screen app is in front, every window is **hidden** and drawing stops. |
+| Overlays on top of games | When a game is in front, every window is **hidden** and drawing stops. With a second display free, the bar and Dock wait there instead, never on the game's display. |
 | Animation loops that never stop | Event-driven: 0 FPS and 0% CPU while idle. |
 | Using the GPU | Only for Liquid Glass and while the genie plays. Both are released in game mode. The rest is software Direct2D. |
 | Competing with the game for cores | **EcoQoS**: Windows keeps Aroot on efficiency cores with low memory priority. |
@@ -121,9 +134,11 @@ Breaking any of them requires a written decision record.
 1. Download **`aroot.exe`** from the [latest release](https://github.com/arfakaisar/aroot/releases/latest).
 2. Put it in a folder of its own, for example `%LOCALAPPDATA%\Programs\aroot\`, and run it.
 3. To start it at every login, choose **Open Aroot at Login** in the logo menu.
+4. Optional: for Aroot's own notification banners, put `aroot-notify.exe` and `aroot_bgtask.dll` from the same
+   release in that folder too.
 
 Requirements: Windows 11 on x64. No admin rights are needed. Aroot hides the Windows taskbar while it
-runs and brings it back when it quits.
+runs and brings it back when it quits, even when it is ended from Task Manager.
 
 > The exe is not code-signed yet, so SmartScreen may warn the first time. Choose **More info ▸ Run anyway**, or
 > [build it yourself](#build-from-source).
@@ -190,8 +205,9 @@ aroot/
 │  │  ├─ shaders/                                    HLSL for the glass and the genie
 │  │  ├─ dock.rs, genie/, genie_gpu.rs, preview.rs   dock, genie, window previews
 │  │  ├─ bar.rs, barfill.rs, menu.rs, appmenus/      menu bar and menus
-│  │  ├─ traystrip.rs, panel/                        tray strip, Control Center, status panels
-│  │  ├─ spotlight/, dialog/, settings.rs            Spotlight, dialogs, Settings
+│  │  ├─ panel/, notify/                             Control Center, status panels, banners
+│  │  ├─ spotlight/, dialog/, settings/              Spotlight, dialogs, System Settings
+│  │  ├─ desk/, mission/, switcher/, traffic*.rs     widgets, Mission Control, app switcher, traffic lights
 │  │  ├─ widgets/                                    shared controls: switch, slider, field, focus ring
 │  │  └─ motion.rs, appearance.rs, icons.rs          pacing and springs, system appearance, icons
 │  ├─ system/           Windows integration: controls, Wi-Fi, Bluetooth, display, tray, shell, search
@@ -213,7 +229,7 @@ and start at [Home](vault/Home.md).
 | [Architecture Overview](vault/Architecture/Architecture%20Overview.md) | Modules, windows and data flow |
 | [Rendering and Glass](vault/Architecture/Rendering%20and%20Glass.md) | Liquid Glass, rendering and motion |
 | [Design Guidelines](vault/Design/Design%20Guidelines.md) | How Apple's HIG maps to Windows |
-| [Decisions](vault/Decisions/) | ADR-001 to ADR-015 |
+| [Decisions](vault/Decisions/) | ADR-001 to ADR-030 |
 | [Roadmap](vault/Roadmap.md) | What is done and what comes next |
 
 ## License

@@ -10,6 +10,7 @@ pub mod desk; // desktop widgets (small): Clock, Calendar, Month, Batteries
 pub mod desktop; // shell mode: the desktop itself (wallpaper per monitor, icons, Show Desktop)
 pub mod dialog; // Apple-menu dialogs: Shut Down/Restart/Log Out alert, About This PC, Force Quit
 pub mod dock; // bottom dock (incl. smart hide)
+pub mod dockmark; // badge and progress bar on a Dock icon (ADR-027)
 pub mod genie; // genie minimize/restore (snapshot + mesh warp)
 pub mod genie_gpu; // GPU renderer for the genie (Direct3D 11 + DirectComposition)
 pub mod gfx; // Direct2D/DirectWrite, palette, glass drawing
@@ -29,6 +30,7 @@ pub mod preview; // live window previews above the dock
 pub mod radii; // corner radii: one source of truth (macOS 27, concentric)
 pub mod settings; // the Aroot Settings window
 pub mod spotlight; // Spotlight: the search window under the menu bar magnifier
+pub mod textsize; // Windows' text size (Accessibility) for menus, panels, Settings, dialogs, banners
 pub mod traffic; // traffic lights: pure geometry, filter, button scan, pixels (ADR-024)
 pub mod traffic_plate; // traffic light plates: one owned window per window, own threads (ADR-024)
 pub mod switcher; // the app switcher (macOS Command-Tab): running apps in a glass row

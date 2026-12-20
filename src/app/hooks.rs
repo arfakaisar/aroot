@@ -83,14 +83,8 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
                 return;
             }
             // Unibody bar: only big top-level windows that reach the bar (not tooltips, menus).
-            let bottom = crate::ui::bar::bar_bottom();
             let mut r = RECT::default();
-            if bottom > 0
-                && GetWindowRect(_hwnd, &mut r).is_ok()
-                && r.top <= bottom + 8
-                && r.bottom - r.top > 200
-                && r.right - r.left > 200
-            {
+            if GetWindowRect(_hwnd, &mut r).is_ok() && r.bottom - r.top > 200 && r.right - r.left > 200 && crate::ui::bar::reaches_bar(&r) {
                 // A failed post (full queue) must not leave the flag set forever.
                 if !FILL_PENDING.swap(true, Ordering::Relaxed) && PostMessageW(Some(ctrl), WM_APP_BARCHECK, WPARAM(0), LPARAM(0)).is_err() {
                     FILL_PENDING.store(false, Ordering::Relaxed);
@@ -105,6 +99,8 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
             let root = GetAncestor(_hwnd, GA_ROOT);
             let root = if root.is_invalid() { _hwnd } else { root };
             MOVING.store(root.0 as isize, Ordering::Relaxed);
+            // The window may be dragged under the glass: follow at full rate from the start.
+            crate::ui::liquid::hurry();
         }
         return;
     }
@@ -131,6 +127,9 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
         return;
     }
     if event == EVENT_SYSTEM_FOREGROUND {
+        if !game {
+            crate::ui::liquid::hurry();
+        }
         let _ = PostMessageW(Some(ctrl), WM_APP_FOREGROUND, WPARAM(0), LPARAM(0));
     } else if id_object == OBJID_WINDOW.0 && game {
         RESCAN_PENDING.store(true, Ordering::Relaxed);

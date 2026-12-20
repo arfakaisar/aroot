@@ -67,6 +67,8 @@ pub(crate) struct OutsideWatch {
     /// Focus changes are watched (a menu); the window in front when it started.
     focus: AtomicBool,
     start_fg: AtomicIsize,
+    /// The popup being watched (0 = none).
+    owner: AtomicIsize,
     /// Posted to the popup when it must close.
     msg: u32,
     timer: usize,
@@ -86,7 +88,7 @@ pub(crate) fn own_window(h: HWND) -> bool {
 
 impl OutsideWatch {
     pub(crate) const fn new(msg: u32, timer: usize) -> OutsideWatch {
-        OutsideWatch { pace: WatchPace::new(), focus: AtomicBool::new(false), start_fg: AtomicIsize::new(0), msg, timer }
+        OutsideWatch { pace: WatchPace::new(), focus: AtomicBool::new(false), start_fg: AtomicIsize::new(0), owner: AtomicIsize::new(0), msg, timer }
     }
 
     /// Start watching for `hwnd` (`proc_` is the timer procedure that calls [`Self::tick`]);
@@ -94,16 +96,20 @@ impl OutsideWatch {
     pub(crate) fn start(&self, hwnd: HWND, fg: Option<HWND>, proc_: TIMERPROC) {
         self.focus.store(fg.is_some(), Ordering::Relaxed);
         self.start_fg.store(fg.map(|h| h.0 as isize).unwrap_or(0), Ordering::Relaxed);
+        self.owner.store(hwnd.0 as isize, Ordering::Relaxed);
         self.pace.reset();
         unsafe {
             SetTimer(Some(hwnd), self.timer, WatchPace::FAST, proc_);
         }
     }
 
-    /// Stop watching (the popup closed or got the focus after all).
+    /// Stop watching (the popup closed or got the focus after all). Another popup's stop
+    /// leaves the running watch alone.
     pub(crate) fn stop(&self, hwnd: HWND) {
-        self.focus.store(false, Ordering::Relaxed);
-        self.start_fg.store(0, Ordering::Relaxed);
+        if self.owner.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            self.focus.store(false, Ordering::Relaxed);
+            self.start_fg.store(0, Ordering::Relaxed);
+        }
         unsafe {
             let _ = KillTimer(Some(hwnd), self.timer);
         }
@@ -121,7 +127,7 @@ impl OutsideWatch {
     /// `proc_` must be the timer's own procedure.
     pub(crate) unsafe fn tick(&self, hwnd: HWND, id: usize, proc_: TIMERPROC) {
         if !IsWindowVisible(hwnd).as_bool() {
-            let _ = KillTimer(Some(hwnd), id);
+            self.stop(hwnd);
             return;
         }
         let mut close = false;
@@ -130,7 +136,7 @@ impl OutsideWatch {
             let fg = GetForegroundWindow();
             if fg == hwnd {
                 // Got the focus after all (WM_ACTIVATE takes over).
-                let _ = KillTimer(Some(hwnd), id);
+                self.stop(hwnd);
                 return;
             }
             // Focus moved to another app (Alt+Tab, a click that activated something, ...).
@@ -146,7 +152,7 @@ impl OutsideWatch {
             }
         }
         if close {
-            let _ = KillTimer(Some(hwnd), id);
+            self.stop(hwnd);
             let _ = PostMessageW(Some(hwnd), self.msg, WPARAM(0), LPARAM(0));
         }
     }

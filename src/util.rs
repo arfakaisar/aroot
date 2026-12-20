@@ -1,6 +1,7 @@
 //! Small helpers: UTF-16 conversion and the log file.
 
 use std::io::Write;
+use std::sync::OnceLock;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -33,5 +34,74 @@ pub fn log(msg: &str) {
             "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] {msg}",
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
         );
+    }
+}
+
+/// Text of at most `N` bytes on the stack (what does not fit is cut off).
+pub struct Fixed<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Fixed<N> {
+    pub const fn new() -> Self {
+        Fixed { buf: [0; N], len: 0 }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> std::fmt::Write for Fixed<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let n = s.len().min(N - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// aroot.log as a wide string, kept from the start for `log_crash`.
+static LOG_PATH: OnceLock<Vec<u16>> = OnceLock::new();
+
+pub fn prepare_crash_log() {
+    let _ = LOG_PATH.get_or_init(|| wide(&crate::config::dir().join("aroot.log").to_string_lossy()));
+}
+
+/// A log line from a process whose heap may be locked or broken: only the stack and the path
+/// `prepare_crash_log` kept (nothing is written without it). No rotation.
+pub fn log_crash(msg: std::fmt::Arguments) {
+    use std::fmt::Write as _;
+    use windows::core::PCWSTR;
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS};
+    let Some(path) = LOG_PATH.get() else { return };
+    let mut line = Fixed::<512>::new();
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let _ = write!(line, "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    let _ = line.write_fmt(msg);
+    let _ = line.write_str("\n");
+    unsafe {
+        if let Ok(h) = CreateFileW(PCWSTR(path.as_ptr()), FILE_APPEND_DATA.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None) {
+            let _ = std::fs::File::from_raw_handle(h.0).write_all(line.bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn fixed_text_is_cut_not_overrun() {
+        let mut t = Fixed::<8>::new();
+        write!(t, "{:#06x}", 0xABu32).unwrap();
+        assert_eq!(t.bytes(), b"0x00ab");
+        write!(t, "{}", 12345).unwrap();
+        assert_eq!(t.bytes(), b"0x00ab12");
+        write!(t, "more").unwrap();
+        assert_eq!(t.bytes(), b"0x00ab12");
     }
 }

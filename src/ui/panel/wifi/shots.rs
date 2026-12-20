@@ -22,8 +22,8 @@ pub fn render_wifi_shots(dir: &std::path::Path) -> String {
             p.sample(dark);
             p.kind = Some(kind);
             p.view = view;
-            p.s = 1.5;
             p.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
+            p.set_scale(1.5);
             p.anchor_right = 3000;
             p.top = 40;
             p.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });

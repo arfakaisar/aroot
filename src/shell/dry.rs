@@ -40,7 +40,11 @@ pub fn report(args: &[String]) -> String {
             (m.rect.left, m.rect.top, m.rect.right, m.rect.bottom),
             (m.work.left, m.work.top, m.work.right, m.work.bottom),
             (w.left, w.top, w.right, w.bottom),
-            if cfg.dock_mode == crate::config::DockMode::Always { " (minus the Dock's height)" } else { "" }
+            match (m.primary, cfg.dock_mode, cfg.menubar_displays) {
+                (true, crate::config::DockMode::Always, _) => " (minus the Dock's height)",
+                (false, _, crate::config::BarDisplays::All) if cfg.menubar => " (minus its own menu bar)",
+                _ => "",
+            }
         );
     }
 

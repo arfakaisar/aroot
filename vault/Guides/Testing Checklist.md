@@ -34,6 +34,32 @@ URIs over simulated keys.
 - [x] Desktop switch (Win+Ctrl+→/←, full-res captures): each desktop slides with its own bar (logo + status), both
   directions; app menus come back on arrival; idle 0.000 s
 
+## Pass of 2026-12-19 (built, unit-tested and rendered; not yet seen live). Most important first
+- [ ] End task on Aroot in Task Manager: the taskbar comes back with its own auto-hide setting; quitting normally leaves
+      no `aroot` process; the guard (`--guard`) stays at 0% CPU.
+- [ ] Valorant / Vanguard with the tray host on; then once more with *Show badges and progress* on.
+- [ ] Two displays, a fullscreen game closes: bar and Dock come back once, no flash. An app maximized on the second display
+      while a browser is fullscreen on the first: no game mode.
+- [ ] Dock under load with both displays on: a pacing line "for now" in the log is followed by "back on the primary
+      display's vblank".
+- [ ] Lock and unlock, sleep and wake: no black or frozen glass. Docked / undocked: the log line `glass gpu:` fits.
+- [ ] Dock and glass bar over a dark, then a white window: they turn dark / light with a fade, no flicker over a video.
+- [ ] Menu bar: Wi‑Fi arcs drop one at a time walking away; a recording shows the orange dot and names the app; the
+      camera shows the green one; nothing during a game.
+- [ ] Control Center open: the slider follows the brightness keys and doesn't jump back after a drag.
+- [ ] Windows text size 150%: menus, panels, Settings, dialogs and Spotlight grow, nothing is cut off.
+- [ ] Menu bar on All Displays (Settings > Menu Bar): a bar on the second display, maximized windows stop below it; the
+      bright bar follows the window in front; menus, Control Center and tray icons open on the bar that was clicked; a
+      fullscreen video takes only its own display's bar; no bar on a game's display. Unplug, replug, change scale and
+      primary; restart Explorer; quit: no leftover reserved space. Back to Main Display: the space returns.
+- [ ] Widgets: Now Playing keeps up with Control Center closed (also after sliding to another panel) and its buttons don't take the focus; a Large widget
+      pushes others aside and survives a restart; a Bluetooth device's battery appears; the gallery adds and removes.
+- [ ] Dock: "+N more" opens the window list, × closes one window and keeps the card; recent documents open in the app.
+- [ ] Calendar: an Upcoming row marks its day, a second click opens the note at its heading.
+- [ ] Get Info (desktop, Spotlight, About): the sheet comes to the front, no Dock icon, gone with Aroot.
+- [ ] macOS look: Apply, then Restore: Windows looks as before.
+- [ ] Idle CPU 0.000 s / 10 s with all of this on.
+
 ## Not yet verified
 - [ ] Unibody bar by hand: maximize/restore Chrome, Explorer (Mica), VS Code, a light app; Snap Layouts halves and
   thirds; minimize a maximized app to the Dock and back (no clear flash); drag a window's title bar up under the bar

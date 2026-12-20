@@ -621,9 +621,11 @@ pub struct GlassHost {
     look: Look,
     /// The effect brush in use (None: plain backdrop or solid fill); its fill is a property.
     effect: Option<CompositionEffectBrush>,
-    last: (i32, i32, i32, i32, i32),
+    last: (i32, i32, i32, i32, i32, i32),
     /// Last size + corner radius (re-applied when the layer is rebuilt).
     size: (f32, f32, f32),
+    /// Height of the shape (>= the window's; `place_cut`).
+    shape_h: f32,
     opacity: Cell<f32>,
     dark: bool,
     /// The look currently applied (true = solid fill).
@@ -634,7 +636,15 @@ pub struct GlassHost {
     no_liquid: bool,
     /// Desktop glass (see `new_under`).
     under: bool,
+    /// Small glass that turns light or dark with what is behind it (`set_adaptive`).
+    adaptive: bool,
+    /// Two shapes in one glass (`place_merged`): the first one's rect in the window (left, top,
+    /// w, h, radius) for the fallback clip, and what Liquid Glass melts.
+    merge: Option<(ShapeRect, crate::ui::liquid::Merge)>,
 }
+
+/// A shape's rect in its window and its corner radius: left, top, w, h, radius.
+type ShapeRect = (f32, f32, f32, f32, f32);
 
 impl Drop for GlassHost {
     fn drop(&mut self) {
@@ -704,14 +714,17 @@ impl GlassHost {
             fx: bd.and_then(|b| b.fx()),
             look: Look::Regular,
             effect: None,
-            last: (0, 0, 0, 0, -1),
+            last: (0, 0, 0, 0, -1, 0),
             size: (0.0, 0.0, 0.0),
+            shape_h: 0.0,
             opacity: Cell::new(1.0),
             dark,
             solid: solid(),
             liquid: false,
             no_liquid,
             under: false,
+            adaptive: false,
+            merge: None,
         };
         g.build();
         g
@@ -737,7 +750,7 @@ impl GlassHost {
                 self.apply_brush();
                 let (w, h, r) = self.size;
                 if w > 0.0 && h > 0.0 {
-                    self.apply_size(w, h, r);
+                    self.apply_size(w, h, r, self.shape_h);
                 }
                 self.set_opacity(self.opacity.get());
             }
@@ -753,16 +766,32 @@ impl GlassHost {
     }
 
     fn apply_brush(&mut self) {
+        let was = self.liquid;
+        self.apply_brush_inner();
+        // Liquid Glass draws its own outline; DWM's effect graph needs the clip path.
+        let (w, h, r) = self.size;
+        if self.liquid != was && w > 0.0 && h > 0.0 {
+            self.apply_size(w, h, r, self.shape_h);
+        }
+        if self.liquid {
+            crate::ui::liquid::merge(self.hwnd, self.merge.map(|m| m.1), false);
+        }
+    }
+
+    fn apply_brush_inner(&mut self) {
         self.effect = None;
         let (Some(l), Some(c)) = (&self.layer, &self.comp) else { return };
         // Liquid Glass (live refraction) when it runs; DWM's effect graph otherwise.
         if !self.solid && !self.no_liquid && self.look != Look::Plain && crate::ui::liquid::active() {
-            let (x, y, w, h, r4) = self.last;
-            let rect = (r4 >= 0).then_some((x, y, w, h, r4 as f32 / 4.0));
+            let (x, y, w, h, r4, sh) = self.last;
+            let rect = (r4 >= 0).then_some((x, y, w, h, r4 as f32 / 4.0, sh));
             if crate::ui::liquid::attach(self.hwnd, &l.sprite, self.look, self.dark, rect, self.opacity.get()) {
                 self.liquid = true;
                 if self.under {
                     crate::ui::liquid::set_under(self.hwnd, true);
+                }
+                if self.adaptive {
+                    crate::ui::liquid::set_adaptive(self.hwnd, true);
                 }
                 return;
             }
@@ -806,22 +835,33 @@ impl GlassHost {
         Ok(b)
     }
 
-    fn apply_size(&self, w: f32, h: f32, radius: f32) {
+    fn apply_size(&self, w: f32, h: f32, radius: f32, shape_h: f32) {
+        let shape_h = shape_h.max(h);
         let Some(l) = &self.layer else { return };
         let size = Vector2 { X: w, Y: h };
         let _ = l.sprite.SetSize(size);
         let _ = l.mask_vis.SetSize(size);
         let _ = l.mask_surf.SetSourceSize(size);
-        // Exactly the outline draw_glass uses, in the same pixels.
-        let path = self.fx.as_ref().ok_or(Error::from(E_FAIL)).and_then(|fx| composition_path(&fx.d2d, gfx::glass_outline(0.0, 0.0, w, h, radius)));
+        if self.liquid {
+            // The glass draws its own outline (antialiased coverage): the clip is only the
+            // window's rect, so resizing every frame builds no path.
+            let _ = l.round.SetSize(size);
+            let _ = l.round.SetCornerRadius(Vector2 { X: 0.0, Y: 0.0 });
+            let _ = l.clip.SetGeometry(&l.round);
+            return;
+        }
+        // Exactly the outline draw_glass uses, in the same pixels (the first shape of a merged
+        // glass: the neck between the two is Liquid Glass only).
+        let (ol, ot, ow, oh, or) = self.merge.map(|m| m.0).unwrap_or((0.0, 0.0, w, shape_h, radius));
+        let path = self.fx.as_ref().ok_or(Error::from(E_FAIL)).and_then(|fx| composition_path(&fx.d2d, gfx::glass_outline(ol, ot, ol + ow, ot + oh, or)));
         match path {
             Ok(p) => {
                 let _ = l.path.SetPath(&p);
                 let _ = l.clip.SetGeometry(&l.path);
             }
             Err(_) => {
-                let _ = l.round.SetSize(size);
-                let r = radius.min(w / 2.0).min(h / 2.0);
+                let _ = l.round.SetSize(Vector2 { X: w, Y: shape_h });
+                let r = radius.min(w / 2.0).min(shape_h / 2.0);
                 let _ = l.round.SetCornerRadius(Vector2 { X: r, Y: r });
                 let _ = l.clip.SetGeometry(&l.round);
             }
@@ -855,6 +895,27 @@ impl GlassHost {
         }
     }
 
+    /// Small glass (the menu bar's, the Dock, a widget; never menus or panels, whose big glass
+    /// only adapts): its look turns light or dark with what is behind it, whatever the theme, with
+    /// hysteresis and a short fade. Its owner draws the content for `is_dark` instead of the
+    /// theme, and again when `app::WM_APP_GLASS_TONE` (wParam 1 = dark, lParam = this window)
+    /// says the look changed. Only Liquid Glass does it; the fallbacks keep the theme.
+    pub fn set_adaptive(&mut self, on: bool) {
+        self.adaptive = on;
+        if self.liquid {
+            crate::ui::liquid::set_adaptive(self.hwnd, on);
+        }
+    }
+
+    /// The look the glass has now, for its content: true = dark (white text).
+    pub fn is_dark(&self) -> bool {
+        if self.liquid && self.adaptive {
+            crate::ui::liquid::is_dark(self.hwnd).unwrap_or(self.dark)
+        } else {
+            self.dark
+        }
+    }
+
     /// Rebuild the composition objects (after a DWM restart / GPU reset / display change,
     /// the old visuals can stay empty). `bd` = the current backdrop (None keeps the old one).
     /// Wired by the app on WM_DISPLAYCHANGE / DWM restart.
@@ -864,6 +925,12 @@ impl GlassHost {
             self.fx = bd.fx();
         }
         self.solid = solid();
+        // After a wake-up or a DWM restart the host backdrop can stay black although the visuals
+        // are new: the window asks for it again (off here, on in `Layer::new`).
+        let off: BOOL = FALSE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &off as *const _ as *const _, 4);
+        }
         self.build();
         self.invalidate();
     }
@@ -871,8 +938,17 @@ impl GlassHost {
     /// Place the glass at screen (x, y, w, h) with corner radius `radius` (pixels). `topmost`
     /// raises it to the top of the topmost band with the windows it owns still above it.
     pub fn place(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, topmost: bool) {
+        self.place_cut(x, y, w, h, radius, topmost, h);
+    }
+
+    /// `place` for a shape `shape_h` tall whose window shows only its top `h` pixels: the Dock
+    /// sliding off the bottom of the screen keeps its lower corners below the edge instead of
+    /// rounding them at it (see-through notches beside a plate that runs on straight).
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_cut(&mut self, x: i32, y: i32, w: i32, h: i32, radius: f32, topmost: bool, shape_h: i32) {
         self.check_liquid();
-        let key = (x, y, w, h, (radius * 4.0) as i32);
+        let shape_h = shape_h.max(h);
+        let key = (x, y, w, h, (radius * 4.0) as i32, shape_h);
         if key == self.last {
             if self.liquid {
                 // Maybe shown again with ShowWindow since (see `shown`).
@@ -880,11 +956,12 @@ impl GlassHost {
             }
             return;
         }
-        let resized = (w as f32, h as f32, radius) != self.size;
+        let resized = (w as f32, h as f32, radius) != self.size || shape_h as f32 != self.shape_h;
         self.last = key;
         self.size = (w as f32, h as f32, radius);
+        self.shape_h = shape_h as f32;
         if resized {
-            self.apply_size(w as f32, h as f32, radius);
+            self.apply_size(w as f32, h as f32, radius, shape_h as f32);
         }
         unsafe {
             // Raised to the top of the topmost band, the glass takes the windows it owns (the
@@ -903,7 +980,7 @@ impl GlassHost {
             l.set_band_scale(dpi_scale(self.hwnd));
         }
         if self.liquid {
-            crate::ui::liquid::place(self.hwnd, x, y, w, h, radius);
+            crate::ui::liquid::place(self.hwnd, x, y, w, h, radius, shape_h);
         }
     }
 
@@ -923,6 +1000,46 @@ impl GlassHost {
         }
     }
 
+    /// Two shapes in one glass, melting together where they come within `k` DIP (a shape coming
+    /// out of another one); `b` None = `a` alone, like `place`. Liquid Glass shows the neck;
+    /// DWM's fallback shows `a` alone.
+    pub fn place_merged(&mut self, a: (i32, i32, i32, i32, f32), b: Option<(i32, i32, i32, i32, f32)>, k: f32, topmost: bool) {
+        let Some(b) = b.filter(|b| b.2 > 0 && b.3 > 0) else {
+            if self.merge.take().is_some() {
+                self.invalidate();
+                if self.liquid {
+                    crate::ui::liquid::merge(self.hwnd, None, false);
+                }
+            }
+            self.place(a.0, a.1, a.2, a.3, a.4, topmost);
+            return;
+        };
+        let (x0, y0) = (a.0.min(b.0), a.1.min(b.1));
+        let (x1, y1) = ((a.0 + a.2).max(b.0 + b.2), (a.1 + a.3).max(b.1 + b.3));
+        let m = crate::ui::liquid::Merge { a, b, k };
+        let rel = ((a.0 - x0) as f32, (a.1 - y0) as f32, a.2 as f32, a.3 as f32, a.4);
+        let changed = self.merge.map(|o| o.1) != Some(m);
+        let first = changed && self.merge.map(|o| o.0) != Some(rel);
+        self.merge = Some((rel, m));
+        if first {
+            // The fallback clip follows the first shape inside the bounds.
+            self.invalidate();
+        }
+        let moved = (x0, y0, x1 - x0, y1 - y0) != (self.last.0, self.last.1, self.last.2, self.last.3);
+        if self.liquid {
+            crate::ui::liquid::merge(self.hwnd, Some(m), changed && !moved && !first);
+        }
+        self.place_cut(x0, y0, x1 - x0, y1 - y0, a.4, topmost, y1 - y0);
+    }
+
+    /// The pointer over this glass (screen pixels; None = it left) and whether it presses:
+    /// Liquid Glass lights the rim near it and blooms where it presses (interactive glass).
+    pub fn pointer(&self, at: Option<(i32, i32)>, press: bool) {
+        if self.liquid {
+            crate::ui::liquid::pointer(self.hwnd, at, press);
+        }
+    }
+
     /// Blur opacity (fades together with the glass layer).
     pub fn set_opacity(&self, a: f32) {
         self.opacity.set(a.clamp(0.0, 1.0));
@@ -935,7 +1052,7 @@ impl GlassHost {
     }
 
     pub fn invalidate(&mut self) {
-        self.last = (0, 0, 0, 0, -1);
+        self.last = (0, 0, 0, 0, -1, 0);
     }
 }
 

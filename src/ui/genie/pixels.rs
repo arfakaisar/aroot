@@ -176,18 +176,13 @@ pub(super) fn downscale(px: Vec<u32>, w: usize, h: usize, threads: usize) -> (Ve
     let (sx, sy) = (w as f32 / nw as f32, h as f32 / nh as f32);
     let mut out = vec![0u32; nw * nh];
     let tex = Tex { w, h, px: &px };
-    let per = nh.div_ceil(threads.max(1));
-    std::thread::scope(|s| {
-        for (i, chunk) in out.chunks_mut(per * nw).enumerate() {
-            s.spawn(move || {
-                for (j, line) in chunk.chunks_mut(nw).enumerate() {
-                    let y = i * per + j;
-                    let (r0, r1, fy) = tex.rows((y as f32 + 0.5) * sy - 0.5);
-                    for (x, d) in line.iter_mut().enumerate() {
-                        *d = sample(r0, r1, fy, (x as f32 + 0.5) * sx - 0.5, w);
-                    }
-                }
-            });
+    par_rows(&mut out, nw, threads, |y0, rows| {
+        for (j, line) in rows.chunks_mut(nw).enumerate() {
+            let y = y0 + j;
+            let (r0, r1, fy) = tex.rows((y as f32 + 0.5) * sy - 0.5);
+            for (x, d) in line.iter_mut().enumerate() {
+                *d = sample(r0, r1, fy, (x as f32 + 0.5) * sx - 0.5, w);
+            }
         }
     });
     (out, nw, nh)
@@ -254,13 +249,25 @@ fn foreground(c: [i32; 3], bgs: &[[i32; 3]]) -> f32 {
 }
 
 /// Run `f(first_row, rows)` over horizontal bands of a `w`-wide image on up to `threads` cores.
+/// A band whose thread can't be started runs here instead (`spawn` would panic, and a panic
+/// ends the shell).
 fn par_rows<T: Send>(px: &mut [T], w: usize, threads: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    /// A band (first row, its rows), taken by whoever runs it.
+    type Job<'a, T> = std::sync::Mutex<Option<(usize, &'a mut [T])>>;
     let h = px.len() / w.max(1);
     let band = h.div_ceil(threads.max(1)).max(1);
+    let jobs: Vec<Job<T>> = px.chunks_mut(band * w.max(1)).enumerate().map(|(i, c)| std::sync::Mutex::new(Some((i * band, c)))).collect();
+    let run = |j: &Job<T>| {
+        if let Some((y, rows)) = j.lock().ok().and_then(|mut g| g.take()) {
+            f(y, rows);
+        }
+    };
     std::thread::scope(|s| {
-        for (i, chunk) in px.chunks_mut(band * w).enumerate() {
-            let f = &f;
-            s.spawn(move || f(i * band, chunk));
+        for j in &jobs {
+            let run = &run;
+            if std::thread::Builder::new().spawn_scoped(s, move || run(j)).is_err() {
+                run(j);
+            }
         }
     });
 }

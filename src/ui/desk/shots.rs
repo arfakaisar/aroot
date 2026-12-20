@@ -1,18 +1,47 @@
 //! Off-screen renders of the widgets (`--desk-render`): no window is shown.
 
 use super::*;
+use crate::system::devices::{Art, BtKind};
 
 fn event(what: &str, label: &str, days: i64, approx: bool) -> CalEvent {
-    CalEvent { day: 0, label: label.into(), what: what.into(), days, approx }
+    // From Saturday, 12 December 2026.
+    CalEvent { day: crate::features::today::days_from_civil(2026, 12, 12) + days, label: label.into(), what: what.into(), days, approx }
 }
 
-fn sample(hour: u32, minute: u32) -> Data {
+/// A stand-in artwork: a soft sunset.
+fn art() -> Art {
+    let n = 288u32;
+    let mut px = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = (x as f32 / n as f32, y as f32 / n as f32);
+            let sun = (1.0 - ((u - 0.62).powi(2) + (v - 0.42).powi(2)).sqrt() * 5.0).clamp(0.0, 1.0);
+            let sea = v > 0.62;
+            let c = if sea { [0.16 + 0.25 * (1.0 - u), 0.18, 0.42] } else { [0.95 - 0.35 * v, 0.45 + 0.25 * v, 0.40 + 0.35 * (1.0 - v)] };
+            let c = c.map(|c| ((c + (1.0 - c) * sun.sqrt() * 0.9).clamp(0.0, 1.0) * 255.0) as u8);
+            px.extend([c[2], c[1], c[0], 255]);
+        }
+    }
+    Art { size: n, px: std::sync::Arc::new(px) }
+}
+
+pub(super) fn sample(hour: u32, minute: u32) -> Data {
+    let bt = |name: &str, kind, level| BtBattery { name: name.into(), kind, level };
     Data {
         // Saturday, 12 December 2026.
         now: Now { year: 2026, month: 12, day: 12, weekday: 6, hour, minute },
         events: vec![event("Team review", "14 Dec", 2, false), event("Winter break begins", "21 Dec", 9, false)],
         battery: Some((78, Power::Battery)),
+        bt: vec![bt("WH-1000XM4", BtKind::Headphones, 90), bt("MX Master 3S", BtKind::Mouse, 15)],
+        media: Some(MediaInfo { title: "Evening Waves".into(), artist: "Aroot Ensemble".into(), app: "Spotify".into(), playing: true, art: Some(art()) }),
     }
+}
+
+/// More dates than the large Calendar lists.
+fn many_dates() -> Vec<CalEvent> {
+    let mut v = vec![event("Team review", "14 Dec", 2, false), event("Winter break begins", "21 Dec", 9, false), event("New Year", "1 Jan", 20, false)];
+    v.extend((1..=6).map(|k| event(&format!("Workshop, part {k}"), &format!("{} Jan", 3 + k), 22 + k, false)));
+    v
 }
 
 /// A widget and what it shows.
@@ -99,7 +128,7 @@ unsafe fn tile(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palette, da
     rt.PopLayer();
     // The simulated face is drawn with the chrome: the plate over it (live, under the rim).
     draw::plate(g, rt, &lk, s, body);
-    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, &lk, body);
+    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, None, &lk, body);
 }
 
 /// The widgets `items` on monitor 0 of `mons` as the live ones are laid out (`layout`), drawn
@@ -121,17 +150,18 @@ pub fn draw_layout(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, items: &[Desk
     set_sim_backdrop(None);
 }
 
-/// Cells a row of tiles takes (a medium one takes two).
-fn cells(row: &[Option<Tile>]) -> i32 {
-    row.iter().map(|t| t.as_ref().map(|t| t.size.span()).unwrap_or(1)).sum()
+/// Cells a row of tiles takes, across and down.
+fn cells(row: &[Option<Tile>]) -> Span {
+    let span = |t: &Option<Tile>| t.as_ref().map(|t| t.size.span()).unwrap_or((1, 1));
+    (row.iter().map(|t| span(t).0).sum(), row.iter().map(|t| span(t).1).max().unwrap_or(1))
 }
 
 /// One sheet: rows of widgets (None = an empty cell) over a stand-in wallpaper, as PNG.
 fn sheet(g: &Gfx, pal: &Palette, s: f32, paper: &Paper, rows: &[Vec<Option<Tile>>], path: &std::path::Path) -> Result<()> {
     let (sz, gap) = unit(s);
     let pad = (40.0 * s) as i32;
-    let n = rows.iter().map(|r| cells(r)).max().unwrap_or(1).max(1);
-    let m = rows.len().max(1) as i32;
+    let n = rows.iter().map(|r| cells(r).0).max().unwrap_or(1).max(1);
+    let m = rows.iter().map(|r| cells(r).1).sum::<i32>().max(1);
     let (w, h) = (2 * pad + n * sz + (n - 1) * gap, 2 * pad + m * sz + (m - 1) * gap);
     let surf = Surface::new(g, w, h)?;
     let fonts = Fonts::new(g, s)?;
@@ -142,16 +172,19 @@ fn sheet(g: &Gfx, pal: &Palette, s: f32, paper: &Paper, rows: &[Vec<Option<Tile>
         fill_paper(&rt, paper, w, h);
         // The DWM face is simulated over the paper's middle colour.
         set_sim_backdrop(Some(paper.mid()));
-        for (j, row) in rows.iter().enumerate() {
+        let mut j = 0;
+        for row in rows {
             let mut i = 0;
             for t in row {
-                let span = t.as_ref().map(|t| t.size.span()).unwrap_or(1);
+                let span = t.as_ref().map(|t| t.size.span()).unwrap_or((1, 1));
                 if let Some(t) = t {
-                    let (x, y) = ((pad + i * (sz + gap)) as f32, (pad + j as i32 * (sz + gap)) as f32);
-                    tile(g, &rt, &fonts, pal, &dark, s, t, paper.rgb(), rf(x, y, x + width(s, span) as f32, y + sz as f32), false);
+                    let (x, y) = ((pad + i * (sz + gap)) as f32, (pad + j * (sz + gap)) as f32);
+                    let (wd, ht) = extent(s, span);
+                    tile(g, &rt, &fonts, pal, &dark, s, t, paper.rgb(), rf(x, y, x + wd as f32, y + ht as f32), false);
                 }
-                i += span;
+                i += span.0;
             }
+            j += cells(row).1;
         }
         set_sim_backdrop(None);
         rt.EndDraw(None, None)?;
@@ -239,6 +272,9 @@ pub fn render_png(dir: &std::path::Path) {
         with_batt(Some((12, Power::Battery))),
         with_batt(Some((100, Power::Plugged))),
         with_batt(None),
+        (DeskKind::Batteries, Data { battery: None, bt: Vec::new(), ..sample(10, 9) }),
+        (DeskKind::NowPlaying, Data { media: None, ..sample(10, 9) }),
+        (DeskKind::NowPlaying, Data { media: Some(MediaInfo { title: "A very long song title that does not fit".into(), artist: "An orchestra with a long name".into(), app: "Edge".into(), playing: false, art: None }), ..sample(10, 9) }),
     ];
     let row = |items: &[Sample], style: WidgetStyle, tone: f32| -> Vec<Option<Tile>> { items.iter().map(|(kind, data)| Some(Tile { kind: *kind, size: DeskSize::Small, data: data.clone(), style, tone })).collect() };
     // Medium: Calendar (with dates, with none), Batteries (on battery, charging, none).
@@ -250,7 +286,26 @@ pub fn render_png(dir: &std::path::Path) {
             m(DeskKind::Calendar, Data { events: Vec::new(), ..sample(10, 9) }),
             m(DeskKind::Batteries, sample(10, 9)),
             m(DeskKind::Batteries, Data { battery: Some((43, Power::Charging)), ..sample(10, 9) }),
-            m(DeskKind::Batteries, Data { battery: None, ..sample(10, 9) }),
+            m(DeskKind::Batteries, Data { battery: None, bt: Vec::new(), ..sample(10, 9) }),
+            m(DeskKind::NowPlaying, sample(10, 9)),
+            m(DeskKind::NowPlaying, Data { media: None, ..sample(10, 9) }),
+        ]
+    };
+    // Large: Calendar, Month, Batteries; then their other states (more dates than fit, a six-week
+    // month with the dots, one battery alone and charging).
+    let large = |style: WidgetStyle, tone: f32, states: bool| -> Vec<Option<Tile>> {
+        let l = |kind, data| Some(Tile { kind, size: DeskSize::Large, data, style, tone });
+        if !states {
+            return [DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries].map(|k| l(k, sample(10, 9))).into();
+        }
+        let august = Now { year: 2026, month: 8, day: 31, weekday: 1, hour: 10, minute: 9 };
+        let mut dots = many_dates();
+        dots.iter_mut().for_each(|e| e.day -= 125);
+        vec![
+            l(DeskKind::Calendar, Data { events: many_dates(), ..sample(10, 9) }),
+            l(DeskKind::Calendar, Data { events: Vec::new(), ..sample(10, 9) }),
+            l(DeskKind::Month, Data { now: august, events: dots, ..sample(10, 9) }),
+            l(DeskKind::Batteries, Data { battery: Some((43, Power::Charging)), bt: Vec::new(), ..sample(10, 9) }),
         ]
     };
     let mut put = |name: String, r: Result<()>| match r {
@@ -293,6 +348,11 @@ pub fn render_png(dir: &std::path::Path) {
         let rows = vec![medium(WidgetStyle::Default, 0.0), medium(WidgetStyle::Default, 1.0), medium(WidgetStyle::Dark, 0.0), medium(WidgetStyle::Clear, 0.0), medium(WidgetStyle::Tinted, 0.0)];
         let path = dir.join(format!("desk-medium-{theme}.png"));
         put(path.display().to_string(), sheet(&g, &pal, 1.5, &paper, &rows, &path));
+        // Large: every style, dimmed, the other states.
+        let mut rows: Vec<_> = WidgetStyle::ALL.iter().map(|st| large(*st, 0.0, false)).collect();
+        rows.extend([large(WidgetStyle::Default, 1.0, false), large(WidgetStyle::Default, 0.0, true)]);
+        let path = dir.join(format!("desk-large-{theme}.png"));
+        put(path.display().to_string(), sheet(&g, &pal, 1.5, &paper, &rows, &path));
         // Clear and Tinted close up, over the amber and the white wallpaper.
         for paper in [AMBER, WHITE] {
             let rows = vec![row(&all, WidgetStyle::Clear, 0.0), row(&all, WidgetStyle::Tinted, 0.0)];
@@ -332,6 +392,7 @@ fn settings_pane(g: &Gfx, pal: &Palette, cfg: &crate::config::Config, path: &std
     }
     match Settings::open(g, Pane::Widgets, s, pal.dark) {
         Ok(mut st) => {
+            st.live.desk = Preview::sample(cfg.widget_style);
             st.refresh(g, cfg, mon, true);
             st.snapshot(g, pal, path);
             st.close();
@@ -449,11 +510,11 @@ unsafe fn live_tile(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palett
     if !under {
         draw::plate(g, rt, &lk, s, body);
     }
-    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, &lk, body);
+    draw::widget(g, rt, fonts, pal, s, t.kind, t.size, &t.data, None, &lk, body);
 }
 
-/// One sheet over `bg`: a small row (Clock, Calendar, Month, Batteries) and a medium row
-/// (Calendar, Batteries) at the top right like macOS, through the real shader; `drag` = the
+/// One sheet over `bg`: a row of small widgets, one of medium and one of large ones, from the
+/// top right like macOS, through the real shader; `drag` = the
 /// Batteries widget held over the Calendar, see-through.
 #[allow(clippy::too_many_arguments)]
 fn liquid_sheet(g: &Gfx, pal: &Palette, s: f32, bg: &Pic, style: WidgetStyle, tone: f32, drag: bool, path: &std::path::Path) -> Result<()> {
@@ -464,15 +525,17 @@ fn liquid_sheet(g: &Gfx, pal: &Palette, s: f32, bg: &Pic, style: WidgetStyle, to
     let dark = dark_of(pal);
     let mk = |kind, size| Tile { kind, size, data: sample(10, 9), style, tone };
     let mut tiles: Vec<(Tile, RECT)> = Vec::new();
-    let small = [DeskKind::Batteries, DeskKind::Month, DeskKind::Calendar, DeskKind::Clock];
+    let small = [DeskKind::Batteries, DeskKind::Month, DeskKind::Calendar, DeskKind::Clock, DeskKind::NowPlaying];
     for (c, k) in small.iter().enumerate() {
         let x = w - pad - sz - c as i32 * (sz + gap);
         tiles.push((mk(*k, DeskSize::Small), RECT { left: x, top: pad, right: x + sz, bottom: pad + sz }));
     }
-    for (c, k) in [DeskKind::Batteries, DeskKind::Calendar].iter().enumerate() {
+    let medium = [DeskKind::Batteries, DeskKind::Calendar, DeskKind::NowPlaying].map(|k| (k, DeskSize::Medium, 1));
+    let large = [DeskKind::Batteries, DeskKind::Month, DeskKind::Calendar].map(|k| (k, DeskSize::Large, 2));
+    for (c, (k, size, row)) in medium.into_iter().enumerate().chain(large.into_iter().enumerate()) {
         let wd = width(s, 2);
-        let x = w - pad - wd - c as i32 * (wd + gap);
-        tiles.push((mk(*k, DeskSize::Medium), RECT { left: x, top: pad + sz + gap, right: x + wd, bottom: pad + 2 * sz + gap }));
+        let (x, y) = (w - pad - wd - c as i32 * (wd + gap), pad + row * (sz + gap));
+        tiles.push((mk(k, size), RECT { left: x, top: y, right: x + wd, bottom: y + extent(s, size.span()).1 }));
     }
     let held = drag.then(|| {
         let home = tiles[2].1;
@@ -526,7 +589,7 @@ pub fn render_liquid(dir: &std::path::Path, images: &[String]) {
     let cfg = crate::config::Config::default();
     let mut report = Vec::new();
     let Ok(g) = Gfx::new() else { return };
-    let (w, h) = (1700u32, 980u32);
+    let (w, h) = (2300u32, 1570u32);
     let mut bgs: Vec<(String, Pic)> = Vec::new();
     for p in [LIGHT, DARK] {
         if let Some(pic) = paper_pic(&g, &p, w, h, &dir.join(format!("desk-liquid-bg-{}.png", p.name))) {

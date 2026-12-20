@@ -17,7 +17,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::core::*;
@@ -28,7 +28,8 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::identity;
-use super::look::{self, Data, Entry};
+use super::backup;
+use super::reg::{self, Data, Entry};
 pub use super::toast_wire::Toast;
 use super::toast_wire as wire;
 use crate::util::{log, wide};
@@ -69,7 +70,8 @@ pub struct TakeoverState {
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// How many `set_takeover` calls are running or waiting (on and off overlap otherwise).
+static BUSY: AtomicU32 = AtomicU32::new(0);
 static HELPER_STATE: Mutex<Option<Helper>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -77,7 +79,7 @@ static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 pub fn takeover_state() -> TakeoverState {
     TakeoverState {
         on: ON.load(Ordering::Relaxed),
-        busy: BUSY.load(Ordering::Relaxed),
+        busy: BUSY.load(Ordering::Relaxed) != 0,
         helper: HELPER_STATE.lock().ok().and_then(|h| h.clone()).unwrap_or(Helper::Stopped),
         banners_off: backup_path().exists(),
         error: LAST_ERROR.lock().ok().and_then(|e| e.clone()),
@@ -104,9 +106,18 @@ fn set_helper(h: Helper) {
 /// Off: Windows' banners back exactly as they were. The identity stays registered (turning it
 /// on again asks nothing); the uninstaller removes it.
 pub fn set_takeover(on: bool) -> std::result::Result<String, String> {
-    BUSY.store(true, Ordering::Relaxed);
-    let r = if on { turn_on() } else { turn_off() };
-    BUSY.store(false, Ordering::Relaxed);
+    // One at a time: both directions read and write the same backup.
+    static ONE: Mutex<()> = Mutex::new(());
+    BUSY.fetch_add(1, Ordering::Relaxed);
+    let r = {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            turn_on()
+        } else {
+            turn_off()
+        }
+    };
+    BUSY.fetch_sub(1, Ordering::Relaxed);
     if let Ok(mut e) = LAST_ERROR.lock() {
         *e = r.as_ref().err().cloned();
     }
@@ -164,49 +175,43 @@ fn backup_path() -> PathBuf {
 
 /// The app ids under `base` (HKCU): every app Windows keeps notification settings for.
 pub fn apps_in(base: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(base), None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return out;
-        }
-        let mut i = 0u32;
-        loop {
-            let mut buf = [0u16; 512];
-            let mut len = buf.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None) != ERROR_SUCCESS {
-                break;
-            }
-            out.push(String::from_utf16_lossy(&buf[..len as usize]));
-            i += 1;
-        }
-        let _ = RegCloseKey(key);
-    }
-    out
+    reg::subkeys(HKEY_CURRENT_USER, base)
 }
 
-fn load_backup(path: &Path) -> Vec<Entry> {
-    std::fs::read_to_string(path).ok().and_then(|t| look::parse_backup(&t)).unwrap_or_default()
+/// Missing file = nothing saved; a file that can't be read is an error (never overwritten).
+fn load_backup(path: &Path) -> std::result::Result<Vec<Entry>, String> {
+    backup::load(path, backup::parse_values).map(Option::unwrap_or_default)
 }
 
-/// `ShowBanner=0` for each app in `aumids` under `base`. Each value is saved to `backup` before
+/// `ShowBanner=0` for each app in `aumids` under `base`. Each value is saved to `file` before
 /// it is first written (values saved earlier are kept: the backup always holds what Windows
 /// had before Aroot). Returns how many apps were written.
-pub fn banners_off_at(base: &str, aumids: &[String], backup: &Path) -> std::result::Result<usize, String> {
-    let mut saved = load_backup(backup);
-    let keys: Vec<String> = aumids.iter().filter(|a| !a.is_empty() && !a.contains('\\')).map(|a| format!("{base}\\{a}")).collect();
+pub fn banners_off_at(base: &str, aumids: &[String], file: &Path) -> std::result::Result<usize, String> {
+    let mut saved = load_backup(file)?;
+    let mut keys: Vec<String> = aumids.iter().filter(|a| !a.is_empty() && !a.contains('\\')).map(|a| format!("{base}\\{a}")).collect();
     let before = saved.len();
-    for k in &keys {
-        if !saved.iter().any(|e| e.key.eq_ignore_ascii_case(k) && e.name == SHOW_BANNER) {
-            saved.push(Entry { key: k.clone(), name: SHOW_BANNER.into(), data: look::read(k, SHOW_BANNER) });
+    // An app whose value can't be read is left alone (a backup of "missing" would delete it).
+    keys.retain(|k| {
+        if saved.iter().any(|e| e.key.eq_ignore_ascii_case(k) && e.name == SHOW_BANNER) {
+            return true;
         }
-    }
+        match reg::read_exact(k, SHOW_BANNER) {
+            Ok(data) => {
+                saved.push(Entry { key: k.clone(), name: SHOW_BANNER.into(), data });
+                true
+            }
+            Err(e) => {
+                log(&format!("notification takeover: {k}\\{SHOW_BANNER} could not be read ({}); left as it is", e.0));
+                false
+            }
+        }
+    });
     if saved.len() != before {
-        crate::config::write_atomic(backup, look::render_backup(&saved).as_bytes()).map_err(|e| format!("{}: {e}", backup.display()))?;
+        backup::save(file, &backup::render_values(&saved))?;
     }
     let mut n = 0;
     for k in &keys {
-        if look::write(&Entry { key: k.clone(), name: SHOW_BANNER.into(), data: Data::Dword(0) }) {
+        if reg::write(&Entry { key: k.clone(), name: SHOW_BANNER.into(), data: Data::Dword(0) }) {
             n += 1;
         }
     }
@@ -215,18 +220,17 @@ pub fn banners_off_at(base: &str, aumids: &[String], backup: &Path) -> std::resu
 
 /// Write every saved value back (a value that did not exist goes again); the backup goes once
 /// all are written. false = something could not be written (the backup stays).
-pub fn restore_at(backup: &Path) -> bool {
-    if !backup.exists() {
-        return true;
-    }
-    let saved = load_backup(backup);
-    if saved.is_empty() && std::fs::read_to_string(backup).map(|t| look::parse_backup(&t).is_none()).unwrap_or(true) {
-        log("notification takeover: the backup cannot be read; kept");
-        return false;
-    }
-    let ok = saved.iter().fold(true, |ok, e| look::write(e) & ok);
+pub fn restore_at(file: &Path) -> bool {
+    let saved = match load_backup(file) {
+        Ok(s) => s,
+        Err(e) => {
+            log(&format!("notification takeover: {e}"));
+            return false;
+        }
+    };
+    let ok = saved.iter().fold(true, |ok, e| reg::write(e) & ok);
     if ok {
-        let _ = std::fs::remove_file(backup);
+        let _ = backup::remove(file);
     }
     ok
 }
@@ -271,6 +275,17 @@ thread_local! {
 
 /// The helper's process id (only its messages are taken).
 static HELPER_PID: AtomicU32 = AtomicU32::new(0);
+/// This helper's token (`toast_wire::seal`): given on its command line, in front of every
+/// message either side sends.
+static TOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh random token (the standard library's hash keys come from the OS's random source).
+fn new_token() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.finish() | 1
+}
 
 /// wParam of `WM_APP_NOTIFY` when the helper sent something (`take_events`).
 pub const NOTIFY_TOASTS: usize = 20;
@@ -298,7 +313,9 @@ pub fn start(ctrl: HWND) {
         return;
     };
     set_helper(Helper::Starting);
-    match std::process::Command::new(&exe).args(["--listen", &win.to_string(), &std::process::id().to_string()]).spawn() {
+    let token = new_token();
+    TOKEN.store(token, Ordering::Relaxed);
+    match std::process::Command::new(&exe).args(["--listen", &win.to_string(), &std::process::id().to_string(), &format!("{token:x}")]).spawn() {
         Ok(ch) => {
             HELPER_PID.store(ch.id(), Ordering::Relaxed);
             CHILD.with(|c| *c.borrow_mut() = Some(ch));
@@ -324,11 +341,11 @@ pub fn stop() {
 
 /// Take toast `id` out of Windows' notification center (the user dismissed or opened ours).
 pub fn remove_toast(id: u32) {
-    let bytes = wire::encode_id(id);
+    let mut bytes = wire::seal(TOKEN.load(Ordering::Relaxed), &wire::encode_id(id));
     let me = HWND(WINDOW.with(|w| w.get()) as *mut _);
     unsafe {
         let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), None, &HSTRING::from(wire::HELPER_CLASS), None) else { return };
-        let cds = COPYDATASTRUCT { dwData: wire::TAG_REMOVE, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut _ };
+        let cds = COPYDATASTRUCT { dwData: wire::TAG_REMOVE, cbData: bytes.len() as u32, lpData: bytes.as_mut_ptr() as *mut _ };
         let mut res = 0usize;
         let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(me.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut res));
     }
@@ -352,13 +369,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if cds.lpData.is_null() || cds.cbData > 64 << 10 {
         return LRESULT(0);
     }
-    // Only the helper Aroot started may send toasts.
+    // Only the helper Aroot started may send toasts: its window, and its token in front.
     let mut pid = 0u32;
     GetWindowThreadProcessId(HWND(wp.0 as *mut _), Some(&mut pid));
     if pid == 0 || pid != HELPER_PID.load(Ordering::Relaxed) {
         return LRESULT(0);
     }
-    let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+    let sealed = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+    let Some(bytes) = wire::unseal(TOKEN.load(Ordering::Relaxed), sealed) else { return LRESULT(0) };
     let ev = match cds.dwData {
         wire::TAG_ADDED => wire::decode_toast(bytes).map(Event::Added),
         wire::TAG_REMOVED => wire::decode_id(bytes).map(Event::Removed),
@@ -426,7 +444,7 @@ mod tests {
         let base = format!("Software\\Aroot-test\\notify-{}", std::process::id());
         let _guard = TestKey(base.clone());
         let key = |a: &str| format!("{base}\\{a}");
-        let set = |a: &str, name: &str, d: Data| assert!(look::write(&Entry { key: key(a), name: name.into(), data: d }));
+        let set = |a: &str, name: &str, d: Data| assert!(reg::write(&Entry { key: key(a), name: name.into(), data: d }));
         set("App.One", SHOW_BANNER, Data::Dword(1));
         set("App.Two", "Enabled", Data::Dword(1)); // no ShowBanner at all
         set("App.Three", SHOW_BANNER, Data::Dword(0));
@@ -437,22 +455,22 @@ mod tests {
         assert_eq!(apps.len(), 3);
         assert_eq!(banners_off_at(&base, &apps, &backup).unwrap(), 3);
         for a in ["App.One", "App.Two", "App.Three"] {
-            assert_eq!(look::read(&key(a), SHOW_BANNER), Data::Dword(0), "{a}");
+            assert_eq!(reg::read(&key(a), SHOW_BANNER), Data::Dword(0), "{a}");
         }
         // A later app, and a second pass: the first saved values stay.
         set("App.One", SHOW_BANNER, Data::Dword(0));
         assert_eq!(banners_off_at(&base, &["App.Four".to_string(), "App.One".to_string()], &backup).unwrap(), 2);
-        let saved = load_backup(&backup);
+        let saved = load_backup(&backup).unwrap();
         assert_eq!(saved.len(), 4);
         assert_eq!(saved.iter().find(|e| e.key == key("App.One")).unwrap().data, Data::Dword(1));
 
         assert!(restore_at(&backup));
         assert!(!backup.exists());
-        assert_eq!(look::read(&key("App.One"), SHOW_BANNER), Data::Dword(1));
-        assert_eq!(look::read(&key("App.Two"), SHOW_BANNER), Data::None);
-        assert_eq!(look::read(&key("App.Two"), "Enabled"), Data::Dword(1));
-        assert_eq!(look::read(&key("App.Three"), SHOW_BANNER), Data::Dword(0));
-        assert_eq!(look::read(&key("App.Four"), SHOW_BANNER), Data::None);
+        assert_eq!(reg::read(&key("App.One"), SHOW_BANNER), Data::Dword(1));
+        assert_eq!(reg::read(&key("App.Two"), SHOW_BANNER), Data::None);
+        assert_eq!(reg::read(&key("App.Two"), "Enabled"), Data::Dword(1));
+        assert_eq!(reg::read(&key("App.Three"), SHOW_BANNER), Data::Dword(0));
+        assert_eq!(reg::read(&key("App.Four"), SHOW_BANNER), Data::None);
         // Nothing to restore: fine.
         assert!(restore_at(&backup));
     }

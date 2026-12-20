@@ -53,6 +53,12 @@ use items::Item;
 #[cfg(aroot_dev)]
 pub use shots::render_png;
 
+/// The picture file each of these monitors shows (None: a plain colour). Needs COM on the calling
+/// thread; never on the UI thread.
+pub fn wallpapers(mons: &[RECT]) -> Vec<Option<String>> {
+    wall::resolve(mons).into_iter().map(|s| s.paths.into_iter().next()).collect()
+}
+
 /// The desktop window's class (`sysinfo::OWN_DESKTOP_CLASS`): Aroot's own "desktop in front"
 /// checks know it; a fullscreen detector should leave it out.
 const CLASS: PCWSTR = w!("arootDesktop");
@@ -74,6 +80,11 @@ const WM_DT_WALL: u32 = WM_APP + 163;
 const WM_DT_WATCH: u32 = WM_APP + 164;
 const WM_DT_ACTIVE: u32 = WM_APP + 165;
 const WM_DT_EDIT_END: u32 = WM_APP + 166;
+/// The new windows' wallpaper is late: they show without it (one-shot, on the message window).
+const WALL_WAIT_TIMER: usize = 0x4457;
+const WALL_WAIT_MS: u32 = 3000;
+/// Return / Open on a selection opens at most this many items (Ctrl+A, Return).
+const MAX_OPEN: usize = 16;
 
 /// Movement before a press becomes a drag (DIP).
 const DRAG_SLOP: f32 = 4.0;
@@ -168,9 +179,13 @@ struct Desktop {
     stale_scan: bool,
     dirs: Vec<String>,
     watcher: Option<items::Watcher>,
-    /// Show Desktop: the windows it minimized, front first.
-    #[allow(dead_code)]
-    hidden: Vec<HWND>,
+    /// A scan is running; another was asked for meanwhile (it runs when this one lands).
+    scanning: bool,
+    scan_again: bool,
+    /// Shell mode, monitors changed: the new windows wait (hidden) for their wallpaper while
+    /// the old ones stay up, instead of a grey desktop until the picture is decoded again.
+    wall_wait: bool,
+    retired: Vec<Screen>,
 }
 
 thread_local! {
@@ -340,12 +355,15 @@ impl Desktop {
             stale_scan: false,
             dirs: Vec::new(),
             watcher: None,
-            hidden: Vec::new(),
+            scanning: false,
+            scan_again: false,
+            wall_wait: false,
+            retired: Vec::new(),
         })
     }
 
     fn owns(&self, h: HWND) -> bool {
-        self.screens.iter().any(|s| s.hwnd == h || s.edge == h) || self.edit.as_ref().is_some_and(|e| e.hwnd == h)
+        self.screens.iter().chain(&self.retired).any(|s| s.hwnd == h || s.edge == h) || self.edit.as_ref().is_some_and(|e| e.hwnd == h)
     }
 
     fn apply(&mut self, spec: Spec) {
@@ -353,11 +371,33 @@ impl Desktop {
         let same = spec.companion == self.layered && spec.mons.len() == self.screens.len() && spec.mons.iter().zip(&self.screens).all(|((m, s), sc)| *m == sc.mon && (*s - sc.s).abs() < 0.01);
         if !same {
             self.end_edit(false);
-            for sc in self.screens.drain(..) {
-                sc.destroy();
+            // The window with the capture is destroyed here, and its WM_CAPTURECHANGED can't
+            // reach us (the desktop is borrowed): a press or drag ends now.
+            self.cancel_press();
+            // Shell mode with the desktop up: the old windows (their wallpaper drawn) stay until
+            // the new ones have theirs (`end_wall_wait`).
+            let keep = !spec.companion && !self.layered && spec.visible && self.visible && !self.wall_wait;
+            let old = std::mem::take(&mut self.screens);
+            for sc in old {
+                if keep {
+                    // Seen, not used: clicks wait for the new windows.
+                    unsafe {
+                        let _ = EnableWindow(sc.hwnd, false);
+                    }
+                    self.retired.push(sc);
+                } else {
+                    sc.destroy();
+                }
             }
             self.layered = spec.companion;
             self.raised = false;
+            self.wall_wait = !self.layered;
+            if self.wall_wait {
+                unsafe {
+                    // Should the picture never come (no worker), they show without it.
+                    SetTimer(Some(self.msg), WALL_WAIT_TIMER, WALL_WAIT_MS, None);
+                }
+            }
             for &(m, s) in &spec.mons {
                 match unsafe { create_screen(&self.gfx, m, s, self.layered) } {
                     Ok(sc) => self.screens.push(sc),
@@ -412,14 +452,9 @@ impl Desktop {
                 sc.mark_all();
             }
             self.flush();
-            for sc in &self.screens {
-                for h in [sc.hwnd, sc.edge].into_iter().filter(|h| !h.is_invalid()) {
-                    unsafe {
-                        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-                    }
-                }
+            if !self.wall_wait {
+                self.show_windows();
             }
-            self.sink();
         } else {
             self.cancel_press();
             self.end_edit(false);
@@ -430,6 +465,43 @@ impl Desktop {
                     }
                 }
             }
+            // Hidden means every window (game mode): the old ones go now.
+            self.end_wall_wait();
+        }
+    }
+
+    fn show_windows(&mut self) {
+        for sc in &self.screens {
+            for h in [sc.hwnd, sc.edge].into_iter().filter(|h| !h.is_invalid()) {
+                unsafe {
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                }
+            }
+        }
+        self.sink();
+    }
+
+    /// The new windows have their wallpaper (or waited long enough): they show, the old go.
+    fn end_wall_wait(&mut self) {
+        if !std::mem::take(&mut self.wall_wait) {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.msg), WALL_WAIT_TIMER);
+        }
+        if self.visible {
+            self.show_windows();
+        }
+        if self.retired.is_empty() {
+            return;
+        }
+        for sc in self.retired.drain(..) {
+            sc.destroy();
+        }
+        // The shell window went with the old primary (Windows lets it go no other way): the
+        // new one takes over.
+        if let Some(sc) = self.screens.first().filter(|_| !self.layered) {
+            crate::shell::set_desktop_hwnd(sc.hwnd);
         }
     }
 
@@ -468,6 +540,7 @@ impl Desktop {
             }
         }
         self.flush();
+        self.end_wall_wait();
     }
 
     // ------------------------------------------------------------ items
@@ -480,38 +553,84 @@ impl Desktop {
             self.stale_scan = true;
             return;
         }
-        self.scan_gen += 1;
-        items::spawn_scan(self.scan_gen, self.dirs.clone(), self.msg, WM_DT_SCAN);
+        // One scan at a time (a burst of changes, a new folder): one asked for meanwhile runs
+        // when the running one lands.
+        if self.scanning {
+            self.scan_again = true;
+            return;
+        }
+        self.scan_gen = items::next_scan();
+        self.scanning = items::spawn_scan(self.scan_gen, self.dirs.clone(), self.msg, WM_DT_SCAN);
     }
 
     fn take_scan(&mut self) {
-        let Some((gen, list)) = items::take_scan() else { return };
-        if gen != self.scan_gen || !self.icons_on {
-            return;
+        let Some((gen, list, read)) = items::take_scan() else { return };
+        if gen == self.scan_gen {
+            self.scanning = false;
         }
-        self.set_items(list);
-        if let Some(k) = self.rename_next.take() {
-            if let Some(i) = self.items.iter().position(|it| it.key == k) {
+        let again = std::mem::take(&mut self.scan_again);
+        if gen == self.scan_gen && self.icons_on {
+            self.set_items(list, &read);
+            // The new folder: renamed once a scan has it (an older scan may land first).
+            if let Some(i) = self.rename_next.as_ref().and_then(|k| self.items.iter().position(|it| it.key == *k)) {
+                self.rename_next = None;
                 self.select_only(Some(i));
                 self.begin_edit(i);
+            } else if !again {
+                self.rename_next = None;
             }
+            self.flush();
         }
-        self.flush();
+        if again {
+            self.rescan();
+        }
     }
 
-    /// A new list of items: the selection follows the items it was on.
-    fn set_items(&mut self, list: Vec<Item>) {
+    /// A new list of items: the selection follows the items it was on, and a rename in progress
+    /// stays open while its item is still there (the watcher's scan after New Folder, a download
+    /// landing during F2).
+    fn set_items(&mut self, list: Vec<Item>, read: &[String]) {
+        if list == self.items {
+            return;
+        }
+        // Icons of items whose file changed (saved over, replaced) are read again; the old one
+        // shows until the new one is in.
+        let stamps: HashMap<&str, u64> = self.items.iter().map(|o| (o.key.as_str(), o.stamp)).collect();
+        for it in &list {
+            if stamps.get(it.key.as_str()).is_some_and(|s| *s != it.stamp) {
+                self.asked.remove(&it.key);
+            }
+        }
+        if list.len() == self.items.len() && list.iter().zip(&self.items).all(|(a, b)| a.key == b.key && a.name == b.name && a.path == b.path && a.folder == b.folder) {
+            // Only file times changed: nothing moves or is labelled again.
+            self.items = list;
+            self.want_icons();
+            return;
+        }
         let chosen: HashSet<String> = self.items.iter().zip(&self.sel).filter(|(_, s)| **s).map(|(i, _)| i.key.clone()).collect();
         let focus = self.focus.and_then(|f| self.items.get(f)).map(|i| i.key.clone());
-        self.end_edit(false);
+        let editing = self.edit.as_ref().and_then(|e| self.items.get(e.item)).and_then(|it| list.iter().position(|i| i.key == it.key));
+        if editing.is_none() {
+            self.end_edit(false);
+        }
         self.items = list;
+        if let (Some(e), Some(i)) = (self.edit.as_mut(), editing) {
+            e.item = i;
+        }
         self.sel = self.items.iter().map(|i| chosen.contains(&i.key)).collect();
         self.focus = focus.and_then(|k| self.items.iter().position(|i| i.key == k));
-        // Positions of items that are gone are forgotten (as Explorer does).
+        // Positions of items that are gone are forgotten (as Explorer does); only in folders
+        // that were read (a share that is offline, a folder being moved: they come back).
         let keys: HashSet<&String> = self.items.iter().map(|i| &i.key).collect();
         let before = self.saved.len();
-        self.saved.retain(|k, _| keys.contains(k));
+        self.saved.retain(|k, _| keys.contains(k) || !items::under(k, read));
         let pruned = self.saved.len() != before;
+        // Icons of items that are gone are let go (and read again should one come back).
+        self.px.retain(|k, _| keys.contains(k));
+        self.asked.retain(|k| keys.contains(k));
+        if let Some(sc) = self.screens.first_mut() {
+            sc.bitmaps.retain(|k, _| keys.contains(k));
+        }
         self.relabel();
         self.layout_and_save(pruned);
         self.want_icons();
@@ -545,9 +664,13 @@ impl Desktop {
     }
 
     fn take_icons(&mut self) {
-        let mut got = false;
+        let mut got: HashSet<String> = HashSet::new();
         for r in self.loader.drain() {
             let key = r.req.to_lowercase();
+            // An answer for an item that has gone meanwhile is not kept.
+            if !self.asked.contains(&key) {
+                continue;
+            }
             for (sz, px) in r.px {
                 if sz == self.icon_px {
                     if let Some(px) = px {
@@ -555,15 +678,18 @@ impl Desktop {
                         if let Some(sc) = self.screens.first_mut() {
                             sc.bitmaps.remove(&key);
                         }
-                        got = true;
+                        got.insert(key.clone());
                     }
                 }
             }
         }
-        if got {
+        if !got.is_empty() {
             self.make_bitmaps();
-            if let Some(sc) = self.screens.first_mut() {
-                sc.mark_all();
+            // Only those items are drawn again (not the whole screen per icon at startup).
+            for i in 0..self.items.len() {
+                if got.contains(&self.items[i].key) {
+                    self.mark_item(i);
+                }
             }
             self.flush();
         }
@@ -595,6 +721,7 @@ impl Desktop {
         let blocked = self.blocked();
         let (cells, added) = grid::place(&keys, &mut self.saved, self.grid.dims(), &blocked);
         self.cells = cells;
+        self.place_edit();
         if added || force {
             self.save_positions();
         }
@@ -687,7 +814,7 @@ impl Desktop {
             pal: &self.pal,
         });
         let (wall, bg) = if self.layered { (None, SEE_THROUGH) } else { (sc.wall.as_ref(), NO_WALL) };
-        let scene = draw::Scene { origin: (sc.mon.left, sc.mon.top), wall, bg, icons };
+        let scene = draw::Scene { origin: (sc.mon.left, sc.mon.top), wall, bg, icons, clip };
         unsafe {
             rt.BeginDraw();
             if let Some(c) = clip {
@@ -702,9 +829,9 @@ impl Desktop {
     }
 
     fn paint(&self, hwnd: HWND, hdc: HDC) {
-        if let Some(sc) = self.screens.iter().find(|s| s.hwnd == hwnd) {
+        if let Some(sc) = self.screens.iter().chain(&self.retired).find(|s| s.hwnd == hwnd) {
             sc.surf.blit(hdc);
-        } else if let Some(sc) = self.screens.iter().find(|s| s.edge == hwnd) {
+        } else if let Some(sc) = self.screens.iter().chain(&self.retired).find(|s| s.edge == hwnd) {
             paint_row(hdc, &sc.edge_row);
         }
     }
@@ -908,8 +1035,12 @@ impl Desktop {
     // ------------------------------------------------------------ actions
 
     fn open_selected(&mut self) {
-        for p in self.selected_paths() {
-            items::open(&p);
+        let paths = self.selected_paths();
+        if paths.len() > MAX_OPEN {
+            log(&format!("desktop: {} items selected, opening the first {MAX_OPEN}", paths.len()));
+        }
+        for p in paths.iter().take(MAX_OPEN) {
+            items::open(p);
         }
     }
 
@@ -944,27 +1075,14 @@ impl Desktop {
 
     fn begin_edit(&mut self, i: usize) {
         self.end_edit(true);
-        let Some(sc) = self.screens.first() else { return };
-        if i >= self.cells.len() {
-            return;
-        }
+        let (Some(sc), Some((x, y, w, h))) = (self.screens.first(), self.edit_place(i)) else { return };
         let s = self.grid.s;
-        let r = self.grid.rect(self.cells[i]);
-        let (_, (lx, ly)) = draw::parts(r, s);
-        let (w, h) = (((grid::CELL_W - 8.0) * s) as i32, (36.0 * s) as i32);
-        let (mut x, mut y) = (lx as i32 - sc.mon.left, ly as i32 - sc.mon.top - (2.0 * s) as i32);
         let name = self.items[i].name.clone();
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             // A layered window does not show child windows: there the field is a popup it owns
             // (screen coordinates; `GetParent` still gives the desktop window).
-            let (kind, ex) = if self.layered {
-                x += sc.mon.left;
-                y += sc.mon.top;
-                (WS_POPUP, WS_EX_TOOLWINDOW)
-            } else {
-                (WS_CHILD, WINDOW_EX_STYLE(0))
-            };
+            let (kind, ex) = if self.layered { (WS_POPUP, WS_EX_TOOLWINDOW) } else { (WS_CHILD, WINDOW_EX_STYLE(0)) };
             let style = kind | WS_VISIBLE | WS_BORDER | WINDOW_STYLE((ES_CENTER | ES_MULTILINE | ES_AUTOVSCROLL) as u32);
             let Ok(e) = CreateWindowExW(ex, w!("EDIT"), &HSTRING::from(name.as_str()), style, x, y, w, h, Some(sc.hwnd), None, Some(hinst.into()), None) else { return };
             let font = CreateFontW(-(12.0 * s).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
@@ -977,6 +1095,23 @@ impl Desktop {
             self.edit = Some(Edit { hwnd: e, item: i, font });
         }
         self.mark_item(i);
+    }
+
+    /// Where the name field of item `i` goes (x, y, w, h): over its label, in the desktop
+    /// window's coordinates, or the screen's for the popup of a layered one.
+    fn edit_place(&self, i: usize) -> Option<(i32, i32, i32, i32)> {
+        let (sc, s) = (self.screens.first()?, self.grid.s);
+        let (_, (lx, ly)) = draw::parts(self.grid.rect(*self.cells.get(i)?), s);
+        let (ox, oy) = if self.layered { (0, 0) } else { (sc.mon.left, sc.mon.top) };
+        Some((lx as i32 - ox, ly as i32 - oy - (2.0 * s) as i32, ((grid::CELL_W - 8.0) * s) as i32, (36.0 * s) as i32))
+    }
+
+    /// The items were laid out again: an open field goes where its item went.
+    fn place_edit(&self) {
+        let Some((e, (x, y, _, _))) = self.edit.as_ref().and_then(|e| Some((e.hwnd, self.edit_place(e.item)?))) else { return };
+        unsafe {
+            let _ = SetWindowPos(e, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 
     /// Close the field; `commit` renames to what was typed.
@@ -1004,57 +1139,18 @@ impl Desktop {
         }
         match items::renamed_path(&it.path, &it.name, &typed) {
             Some(to) => {
-                // The new name keeps the place.
-                if let Some(c) = self.saved.remove(&it.key) {
-                    self.saved.insert(to.to_lowercase(), c);
-                    self.save_positions();
+                // The new name keeps the place. The old name keeps it too until the next scan
+                // (the rename may fail or be refused), and an item already called that keeps its own.
+                let to_key = to.to_lowercase();
+                if let Some(c) = self.saved.get(&it.key).copied() {
+                    if to_key != it.key && !self.saved.contains_key(&to_key) {
+                        self.saved.insert(to_key, c);
+                        self.save_positions();
+                    }
                 }
                 items::rename(it.path.clone(), to);
             }
             None => log(&format!("desktop: \"{typed}\" is not a file name")),
-        }
-    }
-
-    // ------------------------------------------------------------ Show Desktop
-
-    #[allow(dead_code)]
-    fn show_desktop(&mut self, on: bool) {
-        if on {
-            unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-                let v = &mut *(lp.0 as *mut Vec<HWND>);
-                if sysinfo::is_app_window(h) && !IsIconic(h).as_bool() {
-                    v.push(h);
-                }
-                TRUE
-            }
-            let mut v: Vec<HWND> = Vec::new();
-            unsafe {
-                let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
-                for &h in &v {
-                    let _ = ShowWindowAsync(h, SW_SHOWMINNOACTIVE);
-                }
-            }
-            self.hidden = v;
-            if let Some(sc) = self.screens.first() {
-                unsafe {
-                    let _ = SetForegroundWindow(sc.hwnd);
-                }
-            }
-        } else {
-            let v = std::mem::take(&mut self.hidden);
-            unsafe {
-                // Back to front, so the front window ends up in front again.
-                for (k, &h) in v.iter().enumerate().rev() {
-                    if IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() {
-                        let _ = ShowWindowAsync(h, if k == 0 { SW_RESTORE } else { SW_SHOWNOACTIVATE });
-                    }
-                }
-                if let Some(&h) = v.first() {
-                    if IsWindow(Some(h)).as_bool() {
-                        let _ = SetForegroundWindow(h);
-                    }
-                }
-            }
         }
     }
 
@@ -1185,10 +1281,11 @@ pub fn close() {
     if let Some(mut d) = d {
         d.end_edit(false);
         d.watcher = None;
-        for sc in d.screens.drain(..) {
+        for sc in d.screens.drain(..).chain(d.retired.drain(..)) {
             sc.destroy();
         }
         unsafe {
+            let _ = KillTimer(Some(d.msg), WALL_WAIT_TIMER);
             let _ = DestroyWindow(d.msg);
         }
     }
@@ -1205,9 +1302,11 @@ pub fn owns(h: HWND) -> bool {
     !h.is_invalid() && DESKTOP.with(|c| c.try_borrow().map(|d| d.as_ref().is_some_and(|d| d.owns(h))).unwrap_or(false))
 }
 
-/// The primary monitor's desktop window (for `SetShellWindow`).
+/// The primary monitor's desktop window (for `SetShellWindow`). While old windows wait for the
+/// new ones' wallpaper it is still the old one: Windows has one shell window, and takes another
+/// only once that one is gone (`end_wall_wait`).
 pub fn primary_hwnd() -> Option<HWND> {
-    DESKTOP.with(|c| c.try_borrow().ok().and_then(|d| d.as_ref().and_then(|d| d.screens.first().map(|s| s.hwnd))))
+    DESKTOP.with(|c| c.try_borrow().ok().and_then(|d| d.as_ref().and_then(|d| d.retired.first().or(d.screens.first()).map(|s| s.hwnd))))
 }
 
 /// Game mode, `--ui-hide`: hidden (nothing drawn), then back.
@@ -1274,10 +1373,18 @@ pub fn foreground() {
             if let Some(after) = lowest_topmost(|h| d.owns(h) || crate::ui::desk::owns(h)) {
                 d.raise(after);
             }
-        } else if !desktop && d.raised && sysinfo::window_pid(fg) != unsafe { windows::Win32::System::Threading::GetCurrentProcessId() } {
+        } else if !desktop && d.raised && !d.owns(fg) && !own_topmost(fg) {
+            // Also our own ordinary windows (Settings, a Properties sheet): the raised layer
+            // would sit over them and take their clicks.
             d.sink();
         }
     });
+}
+
+/// One of Aroot's own topmost surfaces (menus, Dock, menu bar): the desktop stays raised under
+/// them.
+fn own_topmost(h: HWND) -> bool {
+    sysinfo::window_pid(h) == unsafe { windows::Win32::System::Threading::GetCurrentProcessId() } && unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0
 }
 
 /// The lowest topmost window that `skip` does not take (the Dock, the menu bar, other apps').
@@ -1300,19 +1407,6 @@ fn lowest_topmost(skip: impl Fn(HWND) -> bool) -> Option<HWND> {
     last
 }
 
-
-/// Show Desktop (Win+D in shell mode): app windows minimized and the desktop in front; `false`
-/// brings them back. Nothing when the desktop is not running. Wired to Win+D by the shell core.
-#[allow(dead_code)]
-pub fn show_desktop(on: bool) {
-    with(|d| d.show_desktop(on));
-}
-
-/// Show Desktop is on (some windows it minimized are still minimized): Win+D toggles with it.
-#[allow(dead_code)]
-pub fn showing_desktop() -> bool {
-    with(|d| d.hidden.iter().any(|&h| unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() })).unwrap_or(false)
-}
 
 /// The paths the right-click menu is about (the selection).
 pub fn selection() -> Vec<String> {
@@ -1338,11 +1432,7 @@ pub fn act(a: Action) {
         match a {
             Action::Open => d.open_selected(),
             Action::Trash => d.trash_selected(),
-            Action::Info => {
-                for p in d.selected_paths().into_iter().take(8) {
-                    items::properties(&p);
-                }
-            }
+            Action::Info => items::properties(d.selected_paths().into_iter().take(8).collect()),
             Action::Rename => {
                 if let Some(i) = d.focus.filter(|&i| d.sel.get(i) == Some(&true)).or_else(|| d.sel.iter().position(|s| *s)) {
                     d.begin_edit(i);
@@ -1360,7 +1450,7 @@ pub fn act(a: Action) {
             Action::CleanUp => d.clean_up(),
             Action::DesktopInfo => {
                 if let Some(p) = items::user_desktop() {
-                    items::properties(&p);
+                    items::properties(vec![p]);
                 }
             }
         }
@@ -1531,6 +1621,10 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_DT_WALL => {
             with(|d| d.take_wall());
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == WALL_WAIT_TIMER => {
+            with(|d| d.end_wall_wait());
             return LRESULT(0);
         }
         WM_DT_WATCH => {

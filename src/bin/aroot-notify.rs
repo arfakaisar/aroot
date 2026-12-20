@@ -7,8 +7,10 @@
 //!
 //!   aroot-notify --status                 identity + listener access (key=value lines)
 //!   aroot-notify --request-access         asks Windows (its consent prompt), prints the answer
-//!   aroot-notify --listen <hwnd> <pid>    Aroot starts it: every toast that comes in is sent to
-//!                                         Aroot; ends with Aroot (or WM_CLOSE)
+//!   aroot-notify --listen <hwnd> <pid> <token>
+//!                                         Aroot starts it: every toast that comes in is sent to
+//!                                         Aroot (with the token in front); ends with Aroot (or
+//!                                         WM_CLOSE)
 //!
 //! Safety (vault: Game and Anti-cheat Safety): no polling. The listener's `NotificationChanged`
 //! event wakes it; otherwise the thread sleeps in `MsgWaitForMultipleObjects` on Aroot's
@@ -61,6 +63,7 @@ fn main() {
         Some("--listen") => {
             let hwnd = args.get(2).and_then(|s| s.parse::<isize>().ok()).unwrap_or(0);
             let pid = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            TOKEN.store(args.get(4).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
             listen(HWND(hwnd as *mut _), pid)
         }
         _ => 2,
@@ -179,9 +182,13 @@ fn request_access() -> i32 {
 
 // ---------------------------------------------------------------- listening
 
+/// The token Aroot gave on the command line (`toast_wire::seal`): in front of every message.
+static TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Send one message to Aroot's toasts window (a second at most: Aroot never blocks us).
 fn send(to: HWND, from: HWND, tag: usize, bytes: &[u8]) -> bool {
-    let cds = COPYDATASTRUCT { dwData: tag, cbData: bytes.len() as u32, lpData: bytes.as_ptr() as *mut _ };
+    let mut bytes = wire::seal(TOKEN.load(std::sync::atomic::Ordering::Relaxed), bytes);
+    let cds = COPYDATASTRUCT { dwData: tag, cbData: bytes.len() as u32, lpData: bytes.as_mut_ptr() as *mut _ };
     let mut res = 0usize;
     unsafe { SendMessageTimeoutW(to, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut res)).0 != 0 }
 }
@@ -251,7 +258,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_COPYDATA => {
             let Some(cds) = (lp.0 as *const COPYDATASTRUCT).as_ref() else { return LRESULT(0) };
-            if cds.dwData != wire::TAG_REMOVE || cds.lpData.is_null() || cds.cbData > 64 {
+            if cds.dwData != wire::TAG_REMOVE || cds.lpData.is_null() || cds.cbData > 72 {
                 return LRESULT(0);
             }
             // Only Aroot (the process that started us) may ask.
@@ -260,7 +267,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if pid != PARENT.load(std::sync::atomic::Ordering::Relaxed) {
                 return LRESULT(0);
             }
-            let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+            let sealed = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+            let Some(bytes) = wire::unseal(TOKEN.load(std::sync::atomic::Ordering::Relaxed), sealed) else { return LRESULT(0) };
             if let Some(id) = wire::decode_id(bytes) {
                 if let Ok(l) = UserNotificationListener::Current() {
                     let _ = l.RemoveNotification(id);
@@ -282,6 +290,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 static PARENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `pid` runs an `aroot.exe`, by the name in a Toolhelp snapshot (no handle is opened).
+fn is_aroot(pid: u32) -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut found = false;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut pe = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut pe).is_ok();
+        while more {
+            if pe.th32ProcessID == pid {
+                let n = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                found = String::from_utf16_lossy(&pe.szExeFile[..n]).eq_ignore_ascii_case("aroot.exe");
+                break;
+            }
+            more = Process32NextW(snap, &mut pe).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    pid != 0 && found
+}
 
 /// `--listen`: tell Aroot every toast until Aroot ends. Exit 3 = no identity, 4 = no access.
 fn listen(aroot: HWND, parent: u32) -> i32 {
@@ -325,7 +354,8 @@ fn listen(aroot: HWND, parent: u32) -> i32 {
         });
         let token = listener.NotificationChanged(&handler).ok();
         state(&format!("listening ({} toast(s) in Windows' center; background task {task})", seen.map(|n| n.to_string()).unwrap_or_else(|| "?".into())));
-        let parent_h = OpenProcess(PROCESS_SYNCHRONIZE, false, parent).ok();
+        // Only an aroot.exe is waited on (its name from a Toolhelp snapshot first, no handle).
+        let parent_h = if is_aroot(parent) { OpenProcess(PROCESS_SYNCHRONIZE, false, parent).ok() } else { None };
         let handles: Vec<HANDLE> = parent_h.into_iter().collect();
         'run: loop {
             let r = MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT);

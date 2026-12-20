@@ -1,7 +1,8 @@
 //! Which link carries the traffic to the internet: wired (Ethernet), Wi-Fi or something else
 //! (VPN tunnel, mobile broadband). From the routing table only (`GetBestRoute2`): no packet is
 //! sent. Read on network events (connectivity hint, interface, route and address changes) and
-//! after a resume, never polled.
+//! after a resume, never polled. The menu bar icon (`glyph`) also looks at which adapters have
+//! a link at all (`up`): a joined Wi-Fi without internet is still Wi-Fi, as on macOS.
 
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::*;
@@ -66,6 +67,95 @@ pub fn online(level: i32) -> bool {
 const IF_TYPE_WIFI: u32 = 71;
 const IF_TYPE_ETHERNET: u32 = 6;
 
+/// `InterfaceAndOperStatusFlags`: HardwareInterface and FilterInterface.
+const HARDWARE: u8 = 1;
+const FILTER: u8 = 2;
+
+fn kind_of(row: &MIB_IF_ROW2) -> Kind {
+    let medium = row.PhysicalMediumType;
+    if row.Type == IF_TYPE_WIFI || medium == NdisPhysicalMediumNative802_11 || medium == NdisPhysicalMediumWirelessLan {
+        Kind::Wireless
+    } else if row.Type == IF_TYPE_ETHERNET && medium == NdisPhysicalMedium802_3 && row.InterfaceAndOperStatusFlags._bitfield & HARDWARE != 0 {
+        // A real adapter (HardwareInterface), not a virtual switch or a VPN miniport.
+        Kind::Wired
+    } else {
+        Kind::Other
+    }
+}
+
+/// The adapter is up and has its medium (a cable in, a Wi-Fi network joined).
+fn connected(row: &MIB_IF_ROW2) -> bool {
+    row.OperStatus == IfOperStatusUp && row.MediaConnectState != MediaConnectStateDisconnected
+}
+
+/// Which kinds of physical link are up now, whatever carries the internet (one adapter table
+/// read, on network events only).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Up {
+    pub wifi: bool,
+    pub wired: bool,
+}
+
+pub fn up() -> Up {
+    let mut out = Up::default();
+    unsafe {
+        let mut t: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_err() || t.is_null() {
+            return out;
+        }
+        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+        for row in rows {
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            // Adapters only: no filter layers, virtual Wi-Fi Direct adapters or tunnels.
+            if flags & HARDWARE == 0 || flags & FILTER != 0 || row.MediaConnectState != MediaConnectStateConnected || !connected(row) {
+                continue;
+            }
+            match kind_of(row) {
+                Kind::Wireless => out.wifi = true,
+                Kind::Wired => out.wired = true,
+                Kind::Other => {}
+            }
+        }
+        FreeMibTable(t as *const _);
+    }
+    out
+}
+
+/// What the menu bar's network icon shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Glyph {
+    /// The Wi-Fi arcs lit: 1..=3 = how strong the joined network is, 0 = no link (all faded).
+    Wifi(u8),
+    /// Joined, but no internet: faded arcs behind an exclamation mark.
+    WifiAlert,
+    /// The Ethernet glyph; its dots lit with internet.
+    Wired(bool),
+}
+
+impl Default for Glyph {
+    fn default() -> Self {
+        Glyph::Wifi(3)
+    }
+}
+
+/// The icon from the link of the route to the internet (`route`: None = no route), the links
+/// that are up and the level. The route's own link first; a tunnel or no route at all shows the
+/// physical link under it (Wi-Fi before Ethernet, as the macOS menu bar's Wi-Fi item). `arcs` =
+/// how strong the joined Wi-Fi is (`wifisignal::arcs`).
+pub fn glyph(route: Option<Kind>, up: Up, level: i32, arcs: u8) -> Glyph {
+    let internet = route.is_some() && online(level);
+    let wifi = |arcs: u8| if internet { Glyph::Wifi(arcs) } else { Glyph::WifiAlert };
+    match route {
+        Some(Kind::Wired) => Glyph::Wired(internet),
+        Some(Kind::Wireless) => wifi(arcs),
+        _ if up.wifi => wifi(arcs),
+        _ if up.wired => Glyph::Wired(internet),
+        // Mobile broadband: no strength to show.
+        Some(Kind::Other) => wifi(3),
+        None => Glyph::Wifi(0),
+    }
+}
+
 /// The interface the route to a public address uses (IPv4 first, then IPv6).
 fn best_interface() -> Option<u32> {
     unsafe {
@@ -105,18 +195,10 @@ pub fn current() -> Option<Link> {
         }
         // A route can outlive its link for a moment (static addresses keep theirs): an adapter
         // that is down or has no carrier reaches nothing.
-        if row.OperStatus != IfOperStatusUp || row.MediaConnectState == MediaConnectStateDisconnected {
+        if !connected(&row) {
             return None;
         }
-        let medium = row.PhysicalMediumType;
-        let kind = if row.Type == IF_TYPE_WIFI || medium == NdisPhysicalMediumNative802_11 || medium == NdisPhysicalMediumWirelessLan {
-            Kind::Wireless
-        } else if row.Type == IF_TYPE_ETHERNET && medium == NdisPhysicalMedium802_3 && row.InterfaceAndOperStatusFlags._bitfield & 1 != 0 {
-            // A real adapter (HardwareInterface), not a virtual switch or a VPN miniport.
-            Kind::Wired
-        } else {
-            Kind::Other
-        };
+        let kind = kind_of(&row);
         let n = row.Alias.iter().position(|&c| c == 0).unwrap_or(row.Alias.len());
         Some(Link { kind, name: String::from_utf16_lossy(&row.Alias[..n]), speed: speed_text(row.ReceiveLinkSpeed) })
     }
@@ -132,6 +214,31 @@ mod tests {
         assert_eq!(speed_text(2_500_000_000), "2.5 Gbps");
         assert_eq!(speed_text(100_000_000), "100 Mbps");
         assert_eq!(speed_text(0), "");
+    }
+
+    #[test]
+    fn icon_follows_the_link() {
+        let none = Up::default();
+        let wifi = Up { wifi: true, wired: false };
+        let wired = Up { wifi: false, wired: true };
+        // Over Wi-Fi: lit with internet, the "no internet" look without.
+        assert_eq!(glyph(Some(Kind::Wireless), wifi, LEVEL_INTERNET, 3), Glyph::Wifi(3));
+        assert_eq!(glyph(Some(Kind::Wireless), wifi, LEVEL_LOCAL, 3), Glyph::WifiAlert);
+        // The arcs are the strength; without internet the mark says so, however strong it is.
+        assert_eq!(glyph(Some(Kind::Wireless), wifi, LEVEL_INTERNET, 1), Glyph::Wifi(1));
+        assert_eq!(glyph(Some(Kind::Other), wifi, LEVEL_INTERNET, 2), Glyph::Wifi(2));
+        assert_eq!(glyph(Some(Kind::Other), none, LEVEL_INTERNET, 1), Glyph::Wifi(3));
+        // Joined, but no route at all (no gateway): still Wi-Fi, not off.
+        assert_eq!(glyph(None, wifi, LEVEL_NONE, 3), Glyph::WifiAlert);
+        // A cable: the Ethernet glyph, also under a VPN tunnel.
+        assert_eq!(glyph(Some(Kind::Wired), wifi, LEVEL_INTERNET, 3), Glyph::Wired(true));
+        assert_eq!(glyph(Some(Kind::Other), wired, LEVEL_INTERNET, 3), Glyph::Wired(true));
+        assert_eq!(glyph(None, wired, LEVEL_NONE, 3), Glyph::Wired(false));
+        // A tunnel over Wi-Fi: Wi-Fi.
+        assert_eq!(glyph(Some(Kind::Other), wifi, LEVEL_INTERNET, 3), Glyph::Wifi(3));
+        // Nothing: off.
+        assert_eq!(glyph(None, none, LEVEL_NONE, 3), Glyph::Wifi(0));
+        assert_eq!(glyph(None, none, LEVEL_INTERNET, 3), Glyph::Wifi(0));
     }
 
     #[test]

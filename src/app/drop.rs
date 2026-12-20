@@ -281,9 +281,7 @@ impl App {
                                     // Open the files with this app (each quoted).
                                     Some(OpenWith::Exe(p)) => {
                                         let args = files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ");
-                                        defer(move || {
-                                            shell::shell_open(&p, Some(&args));
-                                        });
+                                        shell::open_async(&p, Some(&args));
                                     }
                                     Some(OpenWith::Aumid(a)) => shell::open_files_with_app(a, files),
                                     None => {}

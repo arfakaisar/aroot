@@ -35,6 +35,8 @@ const WM_TRAY_REASSERT: u32 = WM_APP + 1;
 const WM_TRAY_RESCALE: u32 = WM_APP + 2;
 /// Shell mode: the menu bar moved; take its rect (`place`).
 const WM_TRAY_PLACE: u32 = WM_APP + 3;
+/// Badges and progress for the Dock were turned on or off (`system::taskband`).
+const WM_TRAY_TASKBAND: u32 = WM_APP + 4;
 const TIMER_REBROADCAST: usize = 1;
 
 const NIM_ADD: u32 = 0;
@@ -139,6 +141,8 @@ unsafe impl Send for Shared {}
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared { icons: Vec::new(), next_id: 1, next_gen: 1 });
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// A host thread is starting and has no window yet (`start` doesn't wait for it long).
+static STARTING: AtomicBool = AtomicBool::new(false);
 static CTRL: AtomicIsize = AtomicIsize::new(0);
 static POSTED: AtomicBool = AtomicBool::new(false);
 static ICON_PX: AtomicI32 = AtomicI32::new(16);
@@ -278,7 +282,7 @@ fn find_explorer_tray() -> HWND {
 
 /// Start hosting (once). `icon_px` = icon size in pixels (16 DIP at the menu bar's scale).
 pub fn start(ctrl: HWND, icon_px: i32) {
-    if running() {
+    if running() || STARTING.swap(true, Ordering::AcqRel) {
         return;
     }
     CTRL.store(ctrl.0 as isize, Ordering::Relaxed);
@@ -308,17 +312,20 @@ pub fn start(ctrl: HWND, icon_px: i32) {
             Ok(h) => h,
             Err(e) => {
                 log(&format!("tray host: cannot create window: {e}"));
+                STARTING.store(false, Ordering::Release);
                 let _ = tx.send(false);
                 return;
             }
         };
         TRAY_HWND.store(h.0 as isize, Ordering::Relaxed);
+        STARTING.store(false, Ordering::Release);
         mirror_explorer_rect(h);
         take_first_place(h);
         if !we_are_first(h) {
             log("tray host: could not become the first Shell_TrayWnd");
         }
         let _ = tx.send(true);
+        crate::system::taskband::sync(h);
         // Apps (re)add their icons to whichever Shell_TrayWnd is first: now us.
         broadcast_created();
         let mut m = MSG::default();
@@ -334,11 +341,15 @@ pub fn start(ctrl: HWND, icon_px: i32) {
     });
     // `thread::spawn` would panic here (and a panic ends the shell): Explorer keeps the icons.
     if spawned.is_err() {
+        STARTING.store(false, Ordering::Release);
         log("tray host: cannot start its thread");
         return;
     }
-    if rx.recv().unwrap_or(false) {
-        log("tray host: running");
+    // Never wait long on the thread (its window setup touches Explorer's taskbar).
+    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(true) => log("tray host: running"),
+        Ok(false) => {}
+        Err(_) => log("tray host: still starting after 2 s; going on without waiting"),
     }
 }
 
@@ -395,6 +406,16 @@ pub fn place() {
     if !h.is_invalid() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_TRAY_PLACE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// `taskband::set_on` changed something: its window lives on the tray thread.
+pub fn sync_taskband() {
+    let h = tray_hwnd();
+    if !h.is_invalid() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_TRAY_TASKBAND, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -523,6 +544,26 @@ pub fn ack() {
     POSTED.store(false, Ordering::Relaxed);
 }
 
+/// Crash cleanup: will an `SHAppBarMessage` get an answer? It goes to the first `Shell_TrayWnd`:
+/// fine when that is not our host (none, or Explorer's back in front), or when the host's thread
+/// still answers (it may be the thread that crashed). Waits half a second at most, for Explorer
+/// to take its place in front again. No allocation.
+pub fn appbar_reachable() -> bool {
+    let host = HWND(TRAY_HWND.load(Ordering::Relaxed) as *mut _);
+    for _ in 0..5 {
+        unsafe {
+            if host.is_invalid() || !IsWindow(Some(host)).as_bool() || !we_are_first(host) {
+                return true;
+            }
+            let mut res = 0usize;
+            if SendMessageTimeoutW(host, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, Some(&mut res)).0 != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Is our window the one `Shell_NotifyIcon` finds (the first `Shell_TrayWnd`)?
 unsafe fn we_are_first(ours: HWND) -> bool {
     FindWindowW(w!("Shell_TrayWnd"), None).map(|h| h == ours).unwrap_or(false)
@@ -534,7 +575,8 @@ unsafe fn we_are_first(ours: HWND) -> bool {
 unsafe fn take_first_place(ours: HWND) {
     let ex = explorer_tray();
     if !ex.is_invalid() {
-        let _ = SetWindowPos(ex, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
+        // Asynchronous: a hung Explorer can't hold this thread (ours goes on top below anyway).
+        let _ = SetWindowPos(ex, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
     }
     let _ = SetWindowPos(ours, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
 }
@@ -653,8 +695,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // Explorer keeps the full state too (its answer is not what the app gets). The one
                 // change: a balloon Aroot shows as a banner reaches Explorer without its NIF_INFO
                 // flag, so it does not pop up twice (the icon itself is passed on as it is).
-                if let Some(copy) = without_balloon(data) {
-                    let c2 = COPYDATASTRUCT { dwData: cds.dwData, cbData: copy.len() as u32, lpData: copy.as_ptr() as *mut _ };
+                if let Some(mut copy) = without_balloon(data) {
+                    let c2 = COPYDATASTRUCT { dwData: cds.dwData, cbData: copy.len() as u32, lpData: copy.as_mut_ptr() as *mut _ };
                     let _ = forward(msg, wp, LPARAM(&c2 as *const _ as isize));
                 } else {
                     let _ = forward(msg, wp, lp);
@@ -705,7 +747,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             mirror_explorer_rect(hwnd);
             LRESULT(0)
         }
+        WM_TRAY_TASKBAND => {
+            // (A host that is stopping takes nothing new on.)
+            if hwnd == tray_hwnd() {
+                // Turned on: the apps hear TaskbarCreated and find it.
+                if crate::system::taskband::sync(hwnd) {
+                    broadcast_created();
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
+            crate::system::taskband::close(hwnd);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1021,7 +1074,7 @@ fn read_promoted() -> HashMap<String, bool> {
 
 /// HICON -> premultiplied BGRA at `size` px (alpha icons as they are; old mask icons get their
 /// alpha from the mask).
-fn icon_pixels(hicon: HICON, size: i32) -> Option<Pixels> {
+pub(crate) fn icon_pixels(hicon: HICON, size: i32) -> Option<Pixels> {
     unsafe {
         let mut ii = ICONINFO::default();
         GetIconInfo(hicon, &mut ii).ok()?;

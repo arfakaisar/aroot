@@ -328,15 +328,20 @@ impl Dlg {
         }
     }
 
+    /// The place of a dialog that opens: centred, a little above the middle (`paint` first).
+    pub(super) fn center(&mut self) {
+        let mw = self.mon.right - self.mon.left;
+        let mh = self.mon.bottom - self.mon.top;
+        self.gx = self.mon.left + ((mw as f32 - self.w) / 2.0).round() as i32;
+        let share = if self.alert_like() { 0.28 } else { 0.30 };
+        self.gy = (self.mon.top + ((mh as f32 - self.h) * share).round() as i32).max(self.mon.top + (40.0 * self.s) as i32);
+    }
+
     /// Lay out and draw, then place the window (centred the first time).
     pub(super) fn start(&mut self, center: bool) {
         self.paint(false);
         if center {
-            let mw = self.mon.right - self.mon.left;
-            let mh = self.mon.bottom - self.mon.top;
-            self.gx = self.mon.left + ((mw as f32 - self.w) / 2.0).round() as i32;
-            let share = if self.alert_like() { 0.28 } else { 0.30 };
-            self.gy = (self.mon.top + ((mh as f32 - self.h) * share).round() as i32).max(self.mon.top + (40.0 * self.s) as i32);
+            self.center();
         }
         self.shown = true;
         self.fade = Some(Instant::now());
@@ -401,5 +406,7 @@ impl Dlg {
                 let _ = DestroyWindow(bg);
             }
         }
+        // About's data that came for this window (closed before it was taken) goes with it.
+        forget_about_data(fg);
     }
 }

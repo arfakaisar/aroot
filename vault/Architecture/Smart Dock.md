@@ -39,7 +39,17 @@ reference recording `references/dockrefpc.mp4` (MyDockFinder on this PC, 46 s, 1
   gets the genie, the rest of the burst just goes (no UI freeze); they still pour back out on restore.
 - **Previews** (`window_previews`): glass card with live thumbnails of up to 5 windows, hovered thumbnail grows
   slightly, a close button per window, middle-click closes, sliding to another running app switches the card
-  instantly. Clicking a minimized window restores it with the reverse genie.
+  instantly. Clicking a minimized window restores it with the reverse genie. Closing one window keeps the card for the
+  others; it follows windows that open or close while it shows (with the Dock's own rescan, no polling) and goes with
+  the last one. "+N more" opens the list of all the app's windows.
+- **Recent documents** in an icon's menu, under its windows: up to 5 from the app's Jump List, through the documented
+  `IApplicationDocumentLists` (`src/system/jumplist.rs`). Read on a worker when the right button goes down; the menu
+  waits for them for at most 150 ms from then and opens without them otherwise. Never for games or listed exes. A list an
+  app builds itself (custom tasks) is not available through that interface.
+- **Badges and progress** (`dock_badges`, off by default): what apps show on the Windows taskbar
+  ([[ADR-027 Badges and progress on Dock icons]]).
+- **Icons** of Store apps are their logos without a plate; on a light tile the variant made for light backgrounds, if
+  the app has one.
 - Dock menu (right-click the dock background): Genie Effect, Window Previews, Smart Hide / Always Show / Auto-Hide.
 - **Other displays** (macOS: the Dock follows the pointer to a display's bottom edge): every monitor but the primary
   has an invisible trigger strip, the middle 40 % of its bottom edge (`app/dock_visit.rs`). Resting there for
@@ -75,6 +85,8 @@ reference recording `references/dockrefpc.mp4` (MyDockFinder on this PC, 46 s, 1
 - `src/ui/genie/`: genie animator (`mod.rs` state machine, `capture.rs`, `pixels.rs` matting, `warp.rs` CPU warp,
   `settle.rs`, `terminal.rs`); `src/ui/genie_gpu.rs`: GPU renderer
 - `src/ui/preview.rs`: preview card
+- `src/app/jump_glue.rs`, `src/system/jumplist.rs`: recent documents; `src/app/badge_glue.rs`,
+  `src/system/taskband.rs`, `src/ui/dockmark.rs`: badges and progress
 - `src/app/smart_dock.rs`: `compute_cover`, `update_dock_visibility`, reveal/conceal; `src/app/genie_glue.rs`:
   `on_minimize_event`, `restore_with_genie`; `src/app/hooks.rs`: the location hook
 

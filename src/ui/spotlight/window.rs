@@ -325,7 +325,13 @@ impl Spot {
         match under {
             Some((r, radius)) => {
                 let (x, y, w, h) = map(ox + r.left, oy + r.top, ox + r.right, oy + r.bottom);
-                self.host2.place(x, y, w, h, radius * k, true);
+                // Liquid Glass: the results come out of the field as one liquid and pinch off
+                // (a melting neck while the panel is short, gone at ~70 DIP; it forms again as the
+                // panel shrinks back). The field's own glass lies on top of its part.
+                let grown = (v.h / (200.0 * v.s)).clamp(0.0, 1.0);
+                let neck = 3.0 * GAP * (1.0 - grown);
+                let field_shape = (field.0, field.1, field.2, field.3, field_r * k);
+                self.host2.place_merged((x, y, w, h, radius * k), (neck > GAP).then_some(field_shape), neck * k, true);
                 if !self.panel_on {
                     self.panel_on = true;
                     unsafe {
@@ -469,7 +475,7 @@ impl Spot {
         if self.open && !reopen {
             return false;
         }
-        self.view.set_palette(*pal);
+        let _ = self.view.set_palette(*pal);
         self.view.card = None;
         self.set_hosts_dark();
         if (s - self.view.s).abs() >= 0.001 {
@@ -575,6 +581,11 @@ impl Spot {
         self.view.surf.release();
         self.icons = None;
         self.pending_icons.clear();
+        self.keep_listed_icons();
+    }
+
+    /// Drop every icon except those of the rows on the list.
+    fn keep_listed_icons(&mut self) {
         let px = self.view.icon_px();
         let keep: HashSet<String> = self
             .view
@@ -706,7 +717,8 @@ impl Spot {
     pub(super) fn take_icons(&mut self) {
         let rt: ID2D1RenderTarget = (*self.view.surf.rt).clone();
         if self.view.bitmaps.len() > 900 {
-            self.view.bitmaps.clear();
+            // The rows on screen keep theirs.
+            self.keep_listed_icons();
         }
         for r in self.icons.as_ref().map(|l| l.drain()).unwrap_or_default() {
             let Some((size, p)) = r.px.into_iter().next() else { continue };

@@ -59,7 +59,7 @@ pub unsafe fn draw(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D
     let cx = r.left + inset + kw / 2.0 + travel * k.clamp(-0.06, 1.06);
     let cy = r.top + h / 2.0;
     // Held: the knob grows (taller than the track) and clears into glass.
-    let (hw, hh) = (kw / 2.0 * (1.0 + 0.28 * p), kh / 2.0 * (1.0 + 0.42 * p));
+    let (hw, hh) = (kw / 2.0 * (1.0 + 0.45 * p), kh / 2.0 * (1.0 + 0.55 * p));
     let knob = rr(cx - hw, cy - hh, cx + hw, cy + hh, hh);
     // A soft shadow under the knob (two layers: contact and spread).
     let dy = (0.6 + 0.9 * p) * s;
@@ -68,7 +68,25 @@ pub unsafe fn draw(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D
     brush.SetColor(&col(0.0, 0.0, 0.0, (0.10 + 0.04 * p) * a));
     rt.FillRoundedRectangle(&rr(cx - hw, cy - hh + 0.5 * dy, cx + hw, cy + hh + 0.5 * dy, hh), brush);
     let knob_a = if !st.enabled { 0.6 } else if st.pending { 0.8 } else { 1.0 };
-    brush.SetColor(&col(1.0, 1.0, 1.0, knob_a * (1.0 - 0.65 * p)));
+    if p > 0.01 {
+        // The lens: the track under the knob, magnified around the knob's centre (its band
+        // swells inside the glass), clipped to the knob.
+        if let Ok(geom) = rt.GetFactory().and_then(|f| f.CreateRoundedRectangleGeometry(&knob)) {
+            let m = 1.0 + 0.1 * p;
+            let sc = |x: f32, c: f32| c + (x - c) * m;
+            let big = rr(sc(r.left, cx), sc(r.top, cy), sc(r.right, cx), sc(r.bottom, cy), h / 2.0 * m);
+            crate::ui::gfx::with_clip(rt, &geom, || {
+                brush.SetColor(&with_a(pal.track, pal.track.a * a * p));
+                rt.FillRoundedRectangle(&big, brush);
+                if kc > 0.001 {
+                    let acc = if st.pending { with_a(pal.accent, 0.5) } else { pal.accent };
+                    brush.SetColor(&with_a(acc, acc.a * kc * a * p));
+                    rt.FillRoundedRectangle(&big, brush);
+                }
+            });
+        }
+    }
+    brush.SetColor(&col(1.0, 1.0, 1.0, knob_a * (1.0 - 0.9 * p)));
     rt.FillRoundedRectangle(&knob, brush);
     if p > 0.01 {
         glass_rim_capsule(rt, brush, knob, s, p);

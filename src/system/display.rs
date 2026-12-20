@@ -449,6 +449,54 @@ unsafe fn hdr_info(adapter: LUID, id: u32) -> Option<(bool, bool, bool)> {
     Some((v & 1 != 0 && v & (1 << 3) == 0, v & 2 != 0, false))
 }
 
+/// SDR white of monitor `mon` in scRGB units (1.0 = 80 nits) while Windows composes it in
+/// advanced colour (HDR, or wide colour); `None` = a plain SDR display. Read-only and fast; Liquid
+/// Glass asks when it starts capturing a monitor.
+pub fn advanced_sdr_white(mon: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MONITORINFOEXW};
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let (paths, _, _) = query(QDC_ONLY_ACTIVE_PATHS)?;
+        for p in &paths {
+            let (src, t) = (&p.sourceInfo, &p.targetInfo);
+            let mut n = DISPLAYCONFIG_SOURCE_DEVICE_NAME { header: header::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, src.adapterId, src.id), ..Default::default() };
+            if DisplayConfigGetDeviceInfo(&mut n.header) != 0 || from_wide(&n.viewGdiDeviceName) != from_wide(&mi.szDevice) {
+                continue;
+            }
+            if !advanced_on(t.adapterId, t.id) {
+                continue;
+            }
+            let mut w = DISPLAYCONFIG_SDR_WHITE_LEVEL { header: header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, t.adapterId, t.id), ..Default::default() };
+            let level = if DisplayConfigGetDeviceInfo(&mut w.header) == 0 { w.SDRWhiteLevel } else { 0 };
+            return Some(white_scale(level));
+        }
+        None
+    }
+}
+
+/// `SDRWhiteLevel` (1000 = 80 nits) as a scRGB factor; unknown or absurd values count as 80 nits.
+fn white_scale(level: u32) -> f32 {
+    if (500..=10_000).contains(&level) {
+        level as f32 / 1000.0
+    } else {
+        1.0
+    }
+}
+
+/// Is this target composed in advanced colour now (active mode wide colour or HDR)?
+unsafe fn advanced_on(adapter: LUID, id: u32) -> bool {
+    let mut i2 = AdvancedColorInfo2 { header: header::<AdvancedColorInfo2>(GET_ADVANCED_COLOR_INFO_2, adapter, id), value: 0, color_encoding: 0, bits_per_channel: 0, active_mode: 0 };
+    if DisplayConfigGetDeviceInfo(&mut i2.header) == 0 {
+        // 0 = SDR, 1 = wide colour, 2 = HDR.
+        return i2.active_mode != 0;
+    }
+    hdr_info(adapter, id).is_some_and(|(_, on, _)| on)
+}
+
 /// Read the display layout (fast, read-only). `origin` = top-left of the monitor the panel is on
 /// (its HDR state is the one shown).
 pub fn displays_now(origin: (i32, i32)) -> Displays {
@@ -654,6 +702,15 @@ pub fn probe() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdr_white_levels() {
+        assert_eq!(white_scale(1000), 1.0);
+        assert_eq!(white_scale(2500), 2.5);
+        // Nothing known, or nonsense: 80 nits.
+        assert_eq!(white_scale(0), 1.0);
+        assert_eq!(white_scale(1_000_000), 1.0);
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect()

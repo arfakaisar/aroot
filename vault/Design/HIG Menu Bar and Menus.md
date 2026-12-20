@@ -239,7 +239,7 @@ Priority: **P1** = visible HIG break or blocker for other fixes; **P2** = clear 
 | P1 | **Unavailable items are dimmed instead of hidden** (Open/New Window when it can't launch; Show in Explorer for Store apps). (rule 24) | app.rs:2363, 2365 | Only add these rows when they apply. |
 | P2 | **The window list doesn't mark the current window**, has a 10-item cap with no hint, and may show empty titles. | app.rs:2346-2352 | ✓ on the window that is `last_fg`, ◆ on minimized ones (macOS Window menu convention). Use the app name when the title is empty. Truncate long titles in the middle. A long list may scroll (rule 27) once the menu engine scrolls. |
 | P2 | **Divider menu**: three items repeat "Glass:", the 3-way mode is a flat list of checks, and "Squircle Square Icons" is jargon. (rules 26, 28, 18) | app.rs:2383-2399 | Use the spec in D6 (Turn Magnification On/Off, Hiding ▸, Minimize Using ▸, Glass ▸, Icon Shape ▸). |
-| P3 | **No Jump List content** (the Windows equivalent of an app's custom Dock items and recent documents). (rule 37) | (none) | When the menu opens, read the app's Jump List (`IApplicationDocumentLists` / the AutomaticDestinations file) and show Tasks plus at most 5 recent items above Options. No background work. |
+| ✓ | Jump List: at most 5 recent documents under the window list (`src/system/jumplist.rs`, [[Smart Dock]]), done 2026-12-19. Custom tasks have no documented way to read them. (rule 37) | menus.rs | (done) |
 | P3 | **Divider menu has Quit Aroot** (macOS has none there). | app.rs:2398 | Optional: remove it once the logo menu's Aroot group exists (it's always reachable there). |
 
 ### C4. Menu bar extras (`features/mod.rs`, bar.rs:195-208)

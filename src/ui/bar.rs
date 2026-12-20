@@ -1,6 +1,6 @@
 //! macOS-style top menu bar: fully transparent (or glass), text adapts to the wallpaper.
 //! Left: logo, app name (bold), then the front app's menu titles (ui/appmenus.rs).
-//! Right: battery, Wi-Fi, Spotlight, Control Center, date & time.
+//! Right: Focus, input menu, battery, Wi-Fi, Spotlight, Control Center, privacy indicator, date & time.
 //! Event-driven: clock once per minute, battery/network via Windows notifications.
 
 use windows::core::*;
@@ -28,9 +28,14 @@ pub enum Seg {
     /// The Focus symbol, only while a Windows Focus session is on (macOS shows the active
     /// Focus left of the status items). Click: Control Center's Focus view.
     Focus,
+    /// The input menu: the front app's keyboard layout, only with more than one installed.
+    Input,
     Wifi,
     Search,
     Control,
+    /// The privacy indicator beside Control Center, only while the camera, the microphone or
+    /// the location is in use. Click: which apps.
+    Privacy,
     Clock,
     /// Workflow item `i` of `Bar::extras` (status items, a local extension's item).
     Extra(u8),
@@ -44,7 +49,7 @@ pub enum Seg {
 
 impl Seg {
     pub fn is_menu(self) -> bool {
-        matches!(self, Seg::Logo | Seg::App | Seg::Menu(_) | Seg::Extra(_))
+        matches!(self, Seg::Logo | Seg::App | Seg::Menu(_) | Seg::Extra(_) | Seg::Input | Seg::Privacy)
     }
 }
 
@@ -77,11 +82,16 @@ pub struct Bar {
     /// (percent, power state): see `draw_battery`.
     pub battery: Option<(u8, Power)>,
     pub net_level: i32,
-    /// What reaches the internet: Ethernet draws the wired glyph instead of the Wi‑Fi arcs.
-    pub link: crate::system::netlink::Kind,
+    /// The network icon: the Wi‑Fi arcs (how strong, without internet, off) or the Ethernet
+    /// glyph, from the link that is up (`netlink::glyph`).
+    pub glyph: crate::system::netlink::Glyph,
     pub show_percent: bool,
     /// A Windows Focus session is on: the moon shows left of the status items.
     pub focus: bool,
+    /// The input item's code ("EN"); None = one keyboard layout, no item.
+    pub input: Option<String>,
+    /// In use now: camera, microphone, location (the privacy indicator).
+    pub in_use: (bool, bool, bool),
     pub glass: bool,
     /// Workflow items shown left of the status icons (src/features).
     pub extras: Vec<crate::features::Extra>,
@@ -114,10 +124,22 @@ pub struct Bar {
     /// computed for, and a generation number so late answers of older requests are ignored.
     pub tone_key: String,
     pub tone_gen: isize,
+    /// Its place in `BAR_RECTS` and in tone answers: 0 = the main bar, 1.. = the bars of other
+    /// displays (`app/bars.rs`, ADR-028).
+    pub slot: usize,
+    /// With a bar on every display: the app window this bar is named after (0 = none yet).
+    pub front: isize,
+    /// Something it shows changed since it was drawn last.
+    pub stale: bool,
+    /// Another display is in use: the contents are dimmed (on a spring, 1 = full strength).
+    dim: bool,
+    dim_a: Spring,
     logo_px: Option<icons::Pixels>,
     logo_bmp: Option<ID2D1Bitmap>,
     fmt: IDWriteTextFormat,
     fmt_bold: IDWriteTextFormat,
+    /// The input item's letters.
+    fmt_code: IDWriteTextFormat,
     /// The highlight capsule (open menu / pressed item): its edges and opacity follow springs,
     /// so it glides from title to title while the pointer slides along the bar and fades in
     /// and out instead of blinking.
@@ -146,25 +168,49 @@ pub struct Bar {
     fill_t: Spring,
     /// The fade under way ends clear (drop the all-zero row when it arrives).
     fill_clear_after: bool,
+    /// Bumped whenever `fill_from` / `fill_to` change (with `fill_t`: what `fill_cache` shows).
+    fill_gen: u64,
+    /// The fill as last drawn: its key, the columns and their bitmap (None = nothing to draw).
+    /// Rebuilt only when the fill changes or fades, not on every render of the bar.
+    fill_cache: Option<FillCache>,
+    /// The clock's text and its measured width (measured again only when the text changes).
+    clock_w: (String, f32),
+}
+
+/// See `Bar::fill_cache`: (generation, fade position, contrast theme).
+struct FillCache {
+    key: (u64, u32, bool),
+    view: Vec<[f32; 4]>,
+    bmp: Option<ID2D1Bitmap>,
 }
 
 use crate::ui::motion::Spring;
 
-/// The menu bar's screen rect (left, top, right, bottom), for `over_bar`.
-static BAR_RECT: [std::sync::atomic::AtomicI32; 4] = [const { std::sync::atomic::AtomicI32::new(0) }; 4];
+/// How many bars there can be: the main one and those of other displays.
+pub const MAX_BARS: usize = 8;
 
-/// Is the screen point on the menu bar? Menus and panels hanging under the bar reach over it
+/// Every menu bar's screen rect (left, top, right, bottom) by `Bar::slot`, for `over_bar`.
+static BAR_RECTS: [[std::sync::atomic::AtomicI32; 4]; MAX_BARS] = [const { [const { std::sync::atomic::AtomicI32::new(0) }; 4] }; MAX_BARS];
+
+fn bar_rects() -> impl Iterator<Item = [i32; 4]> {
+    BAR_RECTS.iter().map(|b| b.each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed))).filter(|r| r[2] > r[0])
+}
+
+/// Is the screen point on a menu bar? Menus and panels hanging under the bar reach over it
 /// with their transparent shadow margin; there the bar must get the mouse (sliding from title to
 /// title, clicking the next title), not the menu window.
 pub fn over_bar(x: i32, y: i32) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let [l, t, r, b] = BAR_RECT.each_ref().map(|a| a.load(Relaxed));
-    r > l && x >= l && x < r && y >= t && y < b
+    bar_rects().any(|[l, t, r, b]| x >= l && x < r && y >= t && y < b)
 }
 
-/// Screen y of the menu bar's bottom edge (0 = no bar laid out yet).
-pub fn bar_bottom() -> i32 {
-    BAR_RECT[3].load(std::sync::atomic::Ordering::Relaxed)
+/// A window with rect `w` is on a menu bar's display and reaches up to that bar.
+pub fn reaches_bar(w: &RECT) -> bool {
+    bar_rects().any(|b| reaches(w, b))
+}
+
+/// `reaches_bar` for one bar `[l, t, r, b]`. Pure: unit tested.
+fn reaches(w: &RECT, [l, t, r, b]: [i32; 4]) -> bool {
+    w.top <= b + 8 && w.bottom > t && w.left < r && w.right > l
 }
 
 impl Bar {
@@ -187,9 +233,11 @@ impl Bar {
             titles: DEFAULT_TITLES.iter().map(|t| t.to_string()).collect(),
             battery: None,
             net_level: 0,
-            link: Default::default(),
+            glyph: Default::default(),
             show_percent: true,
             focus: false,
+            input: None,
+            in_use: (false, false, false),
             glass: false,
             extras: Vec::new(),
             tray: Vec::new(),
@@ -205,10 +253,16 @@ impl Bar {
             light_text: true,
             tone_key: String::new(),
             tone_gen: 0,
+            slot: 0,
+            front: 0,
+            stale: false,
+            dim: false,
+            dim_a: Spring::at(1.0),
             logo_px: None,
             logo_bmp: None,
             fmt: g.text_format(13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_bold: g.text_format(13.0, DWRITE_FONT_WEIGHT_BOLD)?,
+            fmt_code: g.text_format(CODE_TEXT, DWRITE_FONT_WEIGHT_BOLD)?,
             hl_x0: Spring::at(0.0),
             hl_x1: Spring::at(0.0),
             hl_a: Spring::at(0.0),
@@ -223,13 +277,61 @@ impl Bar {
             fill_to: Vec::new(),
             fill_t: Spring::at(1.0),
             fill_clear_after: false,
+            fill_gen: 0,
+            fill_cache: None,
+            clock_w: (String::new(), 0.0),
         })
     }
 
     /// Something in the bar is still moving (the next frame must render it).
     pub fn animating(&self) -> bool {
         let busy = |sp: &Spring| sp.x != sp.target || sp.v != 0.0;
-        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t) || busy(&self.tray_t)
+        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t) || busy(&self.tray_t) || busy(&self.dim_a)
+    }
+
+    /// One of this bar's windows.
+    pub fn owns(&self, h: HWND) -> bool {
+        h == self.bg || h == self.fg || h == self.travel_hwnd
+    }
+
+    /// What every bar shows alike (status items, tray icons, extras), from `o`. The front app's
+    /// name and menus are each bar's own. true = something changed.
+    pub fn share_from(&mut self, o: &Bar) -> bool {
+        let tray = |a: &[BarTray], b: &[BarTray]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.gen == y.gen);
+        let extras = |a: &[crate::features::Extra], b: &[crate::features::Extra]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.text == y.text && x.dot == y.dot && x.kind == y.kind);
+        let same = (self.battery, self.net_level, self.glyph, self.show_percent, self.focus, self.in_use, self.tray_more, self.tray_mono, self.clock_dot)
+            == (o.battery, o.net_level, o.glyph, o.show_percent, o.focus, o.in_use, o.tray_more, o.tray_mono, o.clock_dot)
+            && self.input == o.input
+            && tray(&self.tray, &o.tray)
+            && tray(&self.tray_hidden, &o.tray_hidden)
+            && extras(&self.extras, &o.extras);
+        if same {
+            return false;
+        }
+        (self.battery, self.net_level, self.glyph, self.show_percent, self.focus) = (o.battery, o.net_level, o.glyph, o.show_percent, o.focus);
+        (self.in_use, self.tray_more, self.tray_mono, self.clock_dot) = (o.in_use, o.tray_more, o.tray_mono, o.clock_dot);
+        self.input.clone_from(&o.input);
+        self.tray.clone_from(&o.tray);
+        self.tray_hidden.clone_from(&o.tray_hidden);
+        self.extras.clone_from(&o.extras);
+        self.stale = true;
+        true
+    }
+
+    /// Dimmed while another display is in use (macOS), or back to full strength: a short fade.
+    /// true = changed.
+    pub fn set_dim(&mut self, dim: bool) -> bool {
+        if self.dim == dim {
+            return false;
+        }
+        self.dim = dim;
+        self.stale = true;
+        if crate::ui::appearance::reduce_motion() {
+            self.dim_a = Spring::at(if dim { 0.0 } else { 1.0 });
+        } else {
+            self.dim_a.set(if dim { 0.0 } else { 1.0 });
+        }
+        true
     }
 
     /// Lay the hidden tray icons out in the bar (true) or fold them into the chevron (false):
@@ -333,6 +435,7 @@ impl Bar {
         if same {
             return false;
         }
+        self.fill_gen += 1;
         let blank = vec![[0.0f32; 4]; w];
         let mut from = self.fill_view();
         if from.len() != w {
@@ -375,12 +478,14 @@ impl Bar {
         moving |= self.hl_x1.step(glide, dt, 0.2 * s);
         moving |= self.hl_a.step(fade, dt, 0.004);
         moving |= self.left_a.step(crate::ui::motion::smooth(0.22), dt, 0.004);
+        moving |= self.dim_a.step(crate::ui::motion::smooth(0.22), dt, 0.004);
         // Overflow fold: a critically damped 0.28 s spring is the measured macOS 27 curve
         // (remaining distance 0.78, 0.61, 0.45 ... every 33 ms, done in ≈250 ms).
         moving |= self.tray_t.step(crate::ui::motion::smooth(0.28), dt, 0.002);
         // Unibody fill: the same 200 ms MyDockFinder uses, without its clear-frame flash.
         let filling = self.fill_t.step(crate::ui::motion::smooth(0.2), dt, 0.002);
         if !filling && self.fill_clear_after {
+            self.fill_gen += 1;
             self.fill_clear_after = false;
             self.fill_to.clear();
             self.fill_from.clear();
@@ -400,6 +505,9 @@ impl Bar {
         if let Ok(f) = g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_BOLD) {
             self.fmt_bold = f;
         }
+        if let Ok(f) = g.text_format(CODE_TEXT * s, DWRITE_FONT_WEIGHT_BOLD) {
+            self.fmt_code = f;
+        }
         let px = (self.h as f32 * 0.62).round() as u32;
         self.logo_px = if logo_path.is_empty() { None } else { icons::load_image(logo_path, px, px) };
         self.logo_bmp = None;
@@ -409,6 +517,9 @@ impl Bar {
             self.travel_empty = e;
         }
         self.travel_shown = true;
+        // New fonts and maybe a new width: measure and build the fill again.
+        self.clock_w = (String::new(), 0.0);
+        self.fill_gen += 1;
         if self.fill_to.len() != self.w.max(1) as usize {
             self.fill_to.clear();
             self.fill_from.clear();
@@ -473,6 +584,7 @@ impl Bar {
     }
 
     pub fn render(&mut self, g: &Gfx, pal: &Palette) {
+        self.stale = false;
         let s = self.s;
         let (w, h) = (self.w as f32, self.h as f32);
         let hpad = 10.0 * s;
@@ -480,12 +592,24 @@ impl Bar {
 
         // ---- right (laid out right to left)
         let clock = clock_text();
-        let clock_w = g.measure(&self.fmt, &clock);
+        if clock != self.clock_w.0 {
+            self.clock_w = (clock.clone(), g.measure(&self.fmt, &clock));
+        }
+        let clock_w = self.clock_w.1;
         let mut r = w - 10.0 * s;
         let clock_dot_w = if self.clock_dot.is_some() { 11.0 * s } else { 0.0 };
         let clock_x = r - clock_w - clock_dot_w - hpad * 2.0;
         segs.push((Seg::Clock, clock_x, r));
         r = clock_x;
+        // Privacy indicator: beside Control Center, towards the clock (macOS).
+        let (camera, mic, location) = self.in_use;
+        let dot_w = if camera || mic { 16.0 * s } else { 0.0 };
+        let arrow_w = if location { 16.0 * s } else { 0.0 };
+        let privacy_x = r - dot_w - arrow_w;
+        if privacy_x < r {
+            segs.push((Seg::Privacy, privacy_x, r));
+            r = privacy_x;
+        }
         // Status items (macOS 27): ~16 DIP symbols of one weight on an even pitch, tray icons
         // on the same pitch (`STATUS_SLOT`); the glyphs are drawn in an 18 DIP box.
         let icon_w = STATUS_SLOT * s;
@@ -509,14 +633,24 @@ impl Bar {
         } else {
             r
         };
+        // The input menu: a small plate with the layout's code.
+        let code_w = self.input.as_ref().map(|c| (g.measure(&self.fmt_code, c) + 8.0 * s).max(18.0 * s));
+        let input_x = match code_w {
+            Some(cw) => {
+                let x0 = batt_x - (cw + gpad * 2.0);
+                segs.push((Seg::Input, x0, batt_x));
+                x0
+            }
+            None => batt_x,
+        };
         // Focus: leftmost of the system status items.
         let focus_x = if self.focus {
-            segs.push((Seg::Focus, batt_x - icon_w, batt_x));
-            Some(batt_x - icon_w)
+            segs.push((Seg::Focus, input_x - icon_w, input_x));
+            Some(input_x - icon_w)
         } else {
             None
         };
-        let status_left = focus_x.unwrap_or(batt_x);
+        let status_left = focus_x.unwrap_or(input_x);
 
         // ---- tray icons (menu bar extras of other apps, ADR-009): right to left before the
         // status icons. They give way first when space is short (into the overflow menu).
@@ -675,8 +809,30 @@ impl Bar {
         }
         let left_a = if self.travel { 0.0 } else { self.left_a.x.clamp(0.0, 1.0) };
 
-        // Unibody fill (none in a contrast theme: its own colours rule there).
-        let view = if pal.hc { Vec::new() } else { self.fill_view() };
+        let rt: &ID2D1RenderTarget = &self.surf.rt;
+        // Unibody fill (none in a contrast theme: its own colours rule there): one row of
+        // colours, stretched over the bar's height when drawn.
+        let fill_key = (self.fill_gen, self.fill_t.x.to_bits(), pal.hc);
+        let fill = match self.fill_cache.take() {
+            Some(c) if c.key == fill_key => c,
+            _ => {
+                let view = if pal.hc { Vec::new() } else { self.fill_view() };
+                let bmp = if view.iter().any(|c| c[3] > 0.002) {
+                    let bytes: Vec<u8> = view.iter().flat_map(|c| [(c[2] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[0] * 255.0).round() as u8, (c[3] * 255.0).round() as u8]).collect();
+                    let props = D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    };
+                    let size = D2D_SIZE_U { width: view.len() as u32, height: 1 };
+                    unsafe { rt.CreateBitmap(size, Some(bytes.as_ptr() as *const _), view.len() as u32 * 4, &props).ok() }
+                } else {
+                    None
+                };
+                FillCache { key: fill_key, view, bmp }
+            }
+        };
+        let view = &fill.view;
         let (glass, light_wall) = (self.glass, self.light_text);
         // Text colours for the columns a..b: over the fill its own luminance decides and there is
         // no shadow (a flat title-bar colour needs none); over the wallpaper, the wallpaper tone.
@@ -715,7 +871,6 @@ impl Bar {
         };
         // Status colours follow the tone under them (white text = dark variants), not the theme.
         let status = |t: &Tone| crate::ui::gfx::Palette::new(t.light, 0.0, crate::config::Accent::Blue);
-        let rt: &ID2D1RenderTarget = &self.surf.rt;
         if self.logo_bmp.is_none() {
             if let Some(px) = &self.logo_px {
                 self.logo_bmp = icons::to_bitmap(rt, px);
@@ -734,20 +889,26 @@ impl Bar {
             }
             // Transparent, but still clickable (alpha 1/255).
             rt.FillRectangle(&rf(0.0, 0.0, w, h), &brush);
-            // Unibody fill: one row of colours stretched over the bar's height (nearest
-            // neighbour: exact columns, no fading at the top and bottom edges).
-            if view.iter().any(|c| c[3] > 0.002) {
-                let bytes: Vec<u8> = view.iter().flat_map(|c| [(c[2] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[0] * 255.0).round() as u8, (c[3] * 255.0).round() as u8]).collect();
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
+            // Unibody fill: the row stretched over the bar's height (nearest neighbour: exact
+            // columns, no fading at the top and bottom edges).
+            if let Some(bmp) = &fill.bmp {
+                rt.DrawBitmap(bmp, Some(&rf(0.0, 0.0, view.len() as f32, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&rf(0.0, 0.0, view.len() as f32, 1.0)));
+            }
+
+            // Another display is in use: everything on the bar at part strength (the fill and the
+            // glass keep theirs).
+            let strength = dim_strength(self.dim_a.x, pal.hc);
+            if strength < 1.0 {
+                let params = D2D1_LAYER_PARAMETERS {
+                    contentBounds: rf(0.0, 0.0, w, h),
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: windows_numerics::Matrix3x2::identity(),
+                    opacity: strength,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
                 };
-                let size = D2D_SIZE_U { width: view.len() as u32, height: 1 };
-                let made = rt.CreateBitmap(size, Some(bytes.as_ptr() as *const _), view.len() as u32 * 4, &props);
-                if let Ok(bmp) = made {
-                    rt.DrawBitmap(&bmp, Some(&rf(0.0, 0.0, view.len() as f32, h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&rf(0.0, 0.0, view.len() as f32, 1.0)));
-                }
+                rt.PushLayer(&params, None);
             }
 
             // Highlight capsule for the open / pressed menu (a full capsule, like the macOS menu
@@ -829,7 +990,35 @@ impl Bar {
 
             let cy = h / 2.0;
             let pair = |tn: &Tone| [(0.6 * s, tn.sh), (0.0, tn.fg)];
-            for (sh, c) in pair(&tone_for(cc_x, clock_x)) {
+            if privacy_x < clock_x {
+                let tn = tone_for(privacy_x, clock_x);
+                let st = status(&tn);
+                for (sh, c) in pair(&tn) {
+                    if location {
+                        brush.SetColor(&c);
+                        draw_location(rt, &brush, g, privacy_x + arrow_w / 2.0, cy + sh, s);
+                    }
+                    if camera || mic {
+                        // Both: the camera's, as macOS.
+                        let dot = if camera { st.green } else { st.orange };
+                        brush.SetColor(if sh > 0.0 { &c } else { &dot });
+                        let (x, rad) = (clock_x - dot_w / 2.0, 3.2 * s);
+                        if camera || !pal.hc {
+                            let dot = D2D1_ELLIPSE { point: pt(x, cy + sh), radiusX: rad, radiusY: rad };
+                            rt.FillEllipse(&dot, &brush);
+                            if sh == 0.0 {
+                                // A fine outline: the dot also stands out on a wallpaper of its colour.
+                                brush.SetColor(&with_a(c, c.a * 0.30));
+                                rt.DrawEllipse(&dot, &brush, 0.6 * s, None);
+                            }
+                        } else {
+                            // Contrast theme: told apart by shape too (macOS: a square).
+                            rt.FillRectangle(&rf(x - rad, cy + sh - rad, x + rad, cy + sh + rad), &brush);
+                        }
+                    }
+                }
+            }
+            for (sh, c) in pair(&tone_for(cc_x, privacy_x)) {
                 brush.SetColor(&c);
                 draw_control_center(rt, &brush, cc_x + gpad, cy + sh, s);
             }
@@ -839,19 +1028,30 @@ impl Bar {
             }
             for (sh, c) in pair(&tone_for(wifi_x, search_x)) {
                 brush.SetColor(&c);
-                let online = crate::system::netlink::online(self.net_level);
-                if self.link == crate::system::netlink::Kind::Wired {
-                    draw_ethernet(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, online, c);
-                } else {
-                    draw_wifi(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, if self.net_level == 1 { 0 } else if online { 3 } else { 1 }, c);
+                match self.glyph {
+                    crate::system::netlink::Glyph::Wired(online) => draw_ethernet(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, online, c),
+                    crate::system::netlink::Glyph::WifiAlert => draw_wifi_alert(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, c),
+                    crate::system::netlink::Glyph::Wifi(bars) => draw_wifi(rt, &brush, g, wifi_x + gpad + 9.0 * s, cy + sh, s, bars, c),
                 }
             }
 
             if let Some(fx) = focus_x {
-                for (sh, c) in pair(&tone_for(fx, batt_x)) {
+                for (sh, c) in pair(&tone_for(fx, input_x)) {
                     brush.SetColor(&c);
                     draw_moon(rt, &brush, g, fx + icon_w / 2.0, cy + sh, s);
                 }
+            }
+            if let (Some(code), Some(cw)) = (&self.input, code_w) {
+                let tn = tone_for(input_x, batt_x);
+                let (x0, hh) = (input_x + gpad, 7.0 * s);
+                let sw = (GLYPH_STROKE - 0.3) * s;
+                for (sh, c) in pair(&tn) {
+                    brush.SetColor(&c);
+                    let y = (cy - hh).round() + sh;
+                    rt.DrawRoundedRectangle(&rr(x0 + sw / 2.0, y + sw / 2.0, x0 + cw - sw / 2.0, y + hh * 2.0 - sw / 2.0, 3.6 * s), &brush, sw, None);
+                }
+                let tw = g.measure(&self.fmt_code, code);
+                text(&brush, code, &self.fmt_code, x0 + (cw - tw) / 2.0, &tn);
             }
             if let Some((p, power)) = self.battery {
                 let tn = tone_for(batt_x, wifi_x);
@@ -928,9 +1128,13 @@ impl Bar {
                 }
                 text(&brush, &e.text, &self.fmt, x0 + hpad + dot_w, &tn);
             }
+            if strength < 1.0 {
+                rt.PopLayer();
+            }
 
             let _ = rt.EndDraw(None, None);
         }
+        self.fill_cache = Some(fill);
         // While sliding only the travel copy shows (the bar itself is under the switcher; two
         // stacked copies would double every soft edge when it goes).
         self.surf.present(self.fg, self.x, self.y, if self.travel { 0 } else { 255 });
@@ -943,10 +1147,26 @@ impl Bar {
                 self.travel_shown = false;
             }
         }
-        for (a, v) in BAR_RECT.iter().zip([self.x, self.y, self.x + self.w, self.y + self.h]) {
+        // (Drawn while hidden, a fullscreen app in front: no bar there.)
+        self.publish_rect(unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.fg).as_bool() });
+    }
+
+    /// Set the bar's `BAR_RECTS` entry to its rect (`on`), or clear it while the bar's windows are hidden:
+    /// no click-through strip and no unibody checks for a bar nobody sees.
+    pub fn publish_rect(&self, on: bool) {
+        let r = if on { [self.x, self.y, self.x + self.w, self.y + self.h] } else { [0; 4] };
+        let Some(slot) = BAR_RECTS.get(self.slot) else { return };
+        for (a, v) in slot.iter().zip(r) {
             a.store(v, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// How strong a bar's contents are drawn: `x` = 1 in use, 0 = another display is (macOS: about
+/// half; a contrast theme keeps more).
+fn dim_strength(x: f32, hc: bool) -> f32 {
+    let low = if hc { 0.75 } else { 0.5 };
+    low + (1.0 - low) * x.clamp(0.0, 1.0)
 }
 
 /// A sample tray icon for the off-screen renders: a coloured shape, `n` × `n` pixels.
@@ -977,8 +1197,9 @@ fn sample_icon(n: u32, kind: u32, c: (f32, f32, f32)) -> icons::Pixels {
 
 /// `--bar-render <dir>`: the menu bar with sample tray icons as PNGs (light, warm and dark
 /// backgrounds, at 2x), no window: the overflow folded, laid out, folding (60 / 30 %) and
-/// unfolding (50 %), an open menu's highlight, a crowded bar with the overflow open, the
-/// battery states, and the Dock's name labels.
+/// unfolding (50 %), an open menu's highlight, the Wi-Fi strengths, the input menu and the
+/// privacy indicator, a crowded bar with the overflow open, the battery states, and the Dock's
+/// name labels.
 #[cfg(aroot_dev)]
 pub fn render_png(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
@@ -1034,7 +1255,22 @@ pub fn render_png(dir: &std::path::Path) {
             bar.focus = true;
             shot(&mut bar, "bar-focus");
             bar.focus = false;
-            bar.active = None;
+            // The Wi-Fi strengths, no internet, off; the input menu; the privacy indicator.
+            use crate::system::netlink::Glyph;
+            for (k, gl) in [Glyph::Wifi(1), Glyph::Wifi(2), Glyph::Wifi(3), Glyph::WifiAlert, Glyph::Wifi(0)].into_iter().enumerate() {
+                bar.glyph = gl;
+                shot(&mut bar, &format!("wifi-{k}"));
+            }
+            bar.glyph = Glyph::Wifi(2);
+            for (file, code, use_) in [("status-camera", "EN", (true, true, false)), ("status-mic", "ID", (false, true, false)), ("status-location", "EN2", (false, false, true)), ("status-all", "GB", (true, false, true))] {
+                bar.input = Some(code.into());
+                bar.in_use = use_;
+                shot(&mut bar, file);
+            }
+            bar.active = Some(Seg::Privacy);
+            shot(&mut bar, "status-privacy-open");
+            bar.active = Some(Seg::Input);
+            shot(&mut bar, "status-input-open");
         }
         // The battery glyph large (4x): 100 % plugged, 45 % charging, 76 %, 15 % on battery.
         let s4 = 4.0;
@@ -1057,6 +1293,43 @@ pub fn render_png(dir: &std::path::Path) {
         }
     }
     crate::ui::dock::render_label_png(&g, dir);
+}
+
+/// The menu bars of several displays (`(width, height, scale, dimmed, app)`) for the off-screen
+/// check of `app/bars.rs`, as `display<k>-<light|dark>.png`.
+#[cfg(aroot_dev)]
+pub fn render_displays(dir: &std::path::Path, bars: &[(i32, i32, f32, bool, &str)]) {
+    let Ok(g) = Gfx::new() else { return };
+    for (tag, dark, bg) in [("light", false, [0.93, 0.93, 0.95]), ("dark", true, [0.12, 0.13, 0.17])] {
+        let pal = Palette::new(dark, 0.25, crate::config::Accent::Blue);
+        let mut main: Option<Bar> = None;
+        for (k, &(w, h, s, dim, app)) in bars.iter().enumerate() {
+            let host = crate::ui::backdrop::GlassHost::new(None, HWND::default(), dark);
+            let Ok(mut bar) = Bar::new(&g, host, HWND::default()) else { return };
+            bar.slot = k;
+            bar.configure(&g, RECT { left: 0, top: 0, right: w, bottom: h }, s, 24.0, "");
+            bar.set_fill(Some(vec![[bg[0], bg[1], bg[2], 1.0]; w as usize]), true);
+            bar.light_text = dark;
+            bar.app_name = app.into();
+            match &main {
+                Some(m) => {
+                    bar.share_from(m);
+                }
+                None => {
+                    bar.battery = Some((76, Power::Battery));
+                    bar.input = Some("EN".into());
+                    bar.in_use = (true, false, false);
+                    bar.tray = (0..3).map(|i| BarTray { id: i + 1, gen: 1, px: std::sync::Arc::new(sample_icon(32, i as u32, (0.2, 0.6, 0.9))) }).collect();
+                    bar.tray_more = true;
+                }
+            }
+            bar.set_dim(dim);
+            bar.dim_a = Spring::at(bar.dim_a.target);
+            bar.render(&g, &pal);
+            let _ = bar.surf.save_png(&dir.join(format!("display{k}-{tag}.png")));
+            main.get_or_insert(bar);
+        }
+    }
 }
 
 /// Text and shadow colours for one part of the bar (see `Bar::render`).
@@ -1095,6 +1368,8 @@ const BATTERY_SLOT: f32 = 28.0;
 const STATUS_SLOT: f32 = 30.0;
 /// A tray icon's size in the bar (DIP), the same optical size as Aroot's own symbols.
 const TRAY_ICON: f32 = 16.0;
+/// Letters of the input item (DIP).
+const CODE_TEXT: f32 = 9.5;
 /// Line weight of every status symbol (DIP): SF Symbols *regular* at the bar's symbol size.
 const GLYPH_STROKE: f32 = 1.6;
 
@@ -1206,6 +1481,50 @@ pub unsafe fn draw_wifi(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g:
     }
 }
 
+/// Joined without internet (SF `wifi.exclamationmark`): faded arcs, open in the middle for a
+/// full-strength exclamation mark.
+unsafe fn draw_wifi_alert(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32, c: D2D1_COLOR_F) {
+    let base = cy + 5.5 * s;
+    brush.SetColor(&with_a(c, c.a * 0.30));
+    for r in [7.4f32, 11.8] {
+        let r = r * s;
+        // From 45 degrees to where the mark needs its room.
+        let a = (3.6 * s / r).asin();
+        for side in [-1.0f32, 1.0] {
+            let k = std::f32::consts::FRAC_1_SQRT_2;
+            let (from, to) = (pt(cx + side * r * k, base - r * k), pt(cx + side * r * a.sin(), base - r * a.cos()));
+            let Ok(path) = g.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(from, D2D1_FIGURE_BEGIN_HOLLOW);
+            let dir = if side < 0.0 { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE };
+            sink.AddArc(&D2D1_ARC_SEGMENT { point: to, size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: dir, arcSize: D2D1_ARC_SIZE_SMALL });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            rt.DrawGeometry(&path, brush, (GLYPH_STROKE + 0.3) * s, &g.round);
+        }
+    }
+    brush.SetColor(&c);
+    rt.DrawLine(pt(cx, base - 10.8 * s), pt(cx, base - 4.4 * s), brush, (GLYPH_STROKE + 0.4) * s, &g.round);
+    let d = 1.3 * s;
+    rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, base - 0.4 * s), radiusX: d, radiusY: d }, brush);
+}
+
+/// Location in use (SF `location.fill`): an arrowhead to the upper right.
+unsafe fn draw_location(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, g: &Gfx, cx: f32, cy: f32, s: f32) {
+    let Ok(path) = g.d2d.CreatePathGeometry() else { return };
+    let Ok(sink) = path.Open() else { return };
+    let p = |x: f32, y: f32| pt(cx + x * s, cy + y * s);
+    sink.BeginFigure(p(4.6, -4.6), D2D1_FIGURE_BEGIN_FILLED);
+    for (x, y) in [(0.7, 4.6), (-0.5, 0.5), (-4.6, -0.7)] {
+        sink.AddLine(p(x, y));
+    }
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    if sink.Close().is_ok() {
+        rt.FillGeometry(&path, brush, None);
+        rt.DrawGeometry(&path, brush, 1.0 * s, &g.round);
+    }
+}
+
 /// The wired-network glyph of the macOS menu bar (Ethernet: ‹•••›), centred on (cx, cy).
 /// Without internet the dots fade like unlit Wi‑Fi arcs.
 #[allow(clippy::too_many_arguments)]
@@ -1288,13 +1607,36 @@ unsafe fn arc(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, cx:
     rt.DrawGeometry(&path, brush, width, &g.round);
 }
 
-/// "Sat 28 Nov  19:00": English day/month names, time in the user's regional format.
+/// "Sat 28 Nov  19:00": day and month names in Windows' display language (as macOS: an English
+/// Windows keeps English names), time in the user's regional format (12 or 24 hours).
 pub fn clock_text() -> String {
-    let mut d = [0u16; 64];
     let mut t = [0u16; 32];
     unsafe {
-        GetDateFormatEx(w!("en-US"), ENUM_DATE_FORMATS_FLAGS(0), None, w!("ddd d MMM"), Some(&mut d), PCWSTR::null());
         GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, None, PCWSTR::null(), Some(&mut t));
     }
-    format!("{}  {}", from_wide(&d), from_wide(&t))
+    format!("{}  {}", crate::system::locale::clock_date(), from_wide(&t))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_reach_only_the_bar_of_their_display() {
+        // The bars of a 1080p display and of a 200 % one to its right, 297 px higher.
+        let (main, other) = ([0, 0, 1920, 24], [1920, -297, 4480, -249]);
+        let w = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        assert!(reaches(&w(0, 24, 1920, 1080), main) && !reaches(&w(0, 24, 1920, 1080), other));
+        assert!(reaches(&w(1920, -249, 4480, 1303), other) && !reaches(&w(1920, -249, 4480, 1303), main));
+        assert!(!reaches(&w(100, 300, 900, 900), main), "floating below it");
+        assert!(reaches(&w(1000, -200, 3000, 900), main), "dragged across both");
+    }
+
+    #[test]
+    fn a_dimmed_bar_stays_readable() {
+        assert_eq!(dim_strength(1.0, false), 1.0);
+        assert_eq!(dim_strength(0.0, false), 0.5);
+        assert!(dim_strength(0.0, true) > dim_strength(0.0, false), "contrast themes keep more");
+        assert_eq!(dim_strength(1.2, true), 1.0);
+    }
 }

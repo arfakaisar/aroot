@@ -351,12 +351,18 @@ pub struct Meter {
     /// (pid, fps) last asked for; samples since the permission was last looked at.
     want: (u32, bool),
     looks: u32,
+    /// This meter's turn as the trace session's owner (`etw::claim`), and when its session
+    /// last started.
+    turn: u64,
+    started: Option<std::time::Instant>,
 }
 
 impl Meter {
     /// Open the counters (and, with `fps`, the present trace for the game `pid`).
     pub fn new(pid: u32, fps: bool) -> Meter {
-        let mut m = Meter { times: system_times(), pdh: Pdh::open(), kmt: Kmt::open(), acpi: None, cpu_source: CpuTempSource::None, presents: None, fps_state: Fps::Off, want: (0, false), looks: 0 };
+        // The newest meter owns the session from now on (an older panel's may still be ending).
+        let turn = etw::claim(None).unwrap_or(0);
+        let mut m = Meter { times: system_times(), pdh: Pdh::open(), kmt: Kmt::open(), acpi: None, cpu_source: CpuTempSource::None, presents: None, fps_state: Fps::Off, want: (0, false), looks: 0, turn, started: None };
         m.set_pid(pid, fps);
         m
     }
@@ -377,17 +383,33 @@ impl Meter {
             }
             self.presents = None;
         }
+        self.open(pid, None);
+    }
+
+    /// Start the trace for `pid`: on a new turn (`after` None), or as a retry only while no
+    /// newer meter claimed the session since this one's turn.
+    fn open(&mut self, pid: u32, after: Option<u64>) {
         match etw::permission() {
-            etw::Permission::Granted => match etw::Presents::start(pid) {
-                Ok(p) => {
-                    self.presents = Some(p);
-                    self.fps_state = Fps::Waiting;
+            etw::Permission::Granted => {
+                let Some(turn) = etw::claim(after) else {
+                    // A newer panel's meter has the session: this one is on its way out.
+                    self.fps_state = Fps::Off;
+                    return;
+                };
+                self.turn = turn;
+                match etw::Presents::start(pid, turn) {
+                    Ok(p) => {
+                        self.presents = Some(p);
+                        self.fps_state = Fps::Waiting;
+                        self.started = Some(std::time::Instant::now());
+                    }
+                    Err(e) if e == ERROR_BUSY => self.fps_state = Fps::Off,
+                    Err(e) => {
+                        self.fps_state = if e == ERROR_ACCESS_DENIED { Fps::NeedsPermission } else { Fps::Off };
+                        crate::util::log(&format!("perf: present trace not started: {}", e.0));
+                    }
                 }
-                Err(e) => {
-                    self.fps_state = if e == ERROR_ACCESS_DENIED { Fps::NeedsPermission } else { Fps::Off };
-                    crate::util::log(&format!("perf: present trace not started: {}", e.0));
-                }
-            },
+            }
             etw::Permission::AfterSignOut => self.fps_state = Fps::AfterSignOut,
             etw::Permission::Missing => self.fps_state = Fps::NeedsPermission,
         }
@@ -395,13 +417,25 @@ impl Meter {
 
     /// One reading (call about once a second).
     pub fn sample(&mut self, pid: u32) -> Sample {
-        // Waiting for the permission (granted meanwhile, or a new sign-in): look every 5 s.
-        if self.presents.is_none() && matches!(self.fps_state, Fps::NeedsPermission | Fps::AfterSignOut) {
+        // The session ended under us (stopped from outside, ETW's session limit): start it
+        // again, at once the first time, then every 5 s while it keeps ending.
+        if self.presents.as_ref().is_some_and(|p| p.ended()) {
+            self.presents = None;
+            self.fps_state = Fps::Waiting;
+            let lived = self.started.map_or(std::time::Duration::MAX, |t| t.elapsed());
+            let once = lived > std::time::Duration::from_secs(10);
+            self.looks = if once { 4 } else { 0 };
+            if once {
+                crate::util::log("perf: the present trace ended; starting it again");
+            }
+        }
+        // Waiting for the permission (granted meanwhile, or a new sign-in) or for a restart:
+        // look every 5 s.
+        if self.presents.is_none() && self.want.1 && self.want.0 != 0 && matches!(self.fps_state, Fps::NeedsPermission | Fps::AfterSignOut | Fps::Waiting) {
             self.looks += 1;
             if self.looks >= 5 {
                 self.looks = 0;
-                let (p, f) = self.want;
-                self.set_pid(p, f);
+                self.open(self.want.0, Some(self.turn));
             }
         }
         let t = system_times();

@@ -99,10 +99,11 @@ and Explorer's desktop stays.
   (names, folders, attributes), lets a burst settle for 250 ms and posts one message; the folders are then read on a
   short-lived thread. No polling, no timers.
 - **Right-click**: Aroot's own menu, never shell extensions. On items: Open, Move to Trash, Get Info
-  (`SHObjectProperties`), Rename, Show in File Explorer (`explorer.exe /select,<path>`). On the desktop: New Folder,
+  (`SHObjectProperties`, in a helper process: [[ADR-030 Taskbar guard and helper processes]]), Rename, Show in File Explorer (`explorer.exe /select,<path>`). On the desktop: New Folder,
   Get Info (the Desktop folder), Change Wallpaper… (Settings > Appearance, the macOS look), Edit Widgets…, Clean Up.
-- **Show Desktop**: `desktop::show_desktop(true)` minimizes the app windows (no activation) and puts the desktop in
-  front; `false` restores them, the old front window last. `showing_desktop()` tells Win+D which way to go.
+- **Show Desktop**: Win+D is the app's (`App::show_desktop`, `app/shell_glue.rs`): it minimizes the Dock's shown
+  windows, listed games left alone, and Win+D again restores the ones still minimized, the old front window last.
+  The desktop component has no Show Desktop of its own.
 - **Game mode / `--ui-hide`**: hidden, nothing drawn; a wallpaper or folder change meanwhile is looked at when it
   shows again.
 - Check by eye: `aroot --desktop-render <dir>` ([[Configuration]]).
@@ -110,7 +111,7 @@ and Explorer's desktop stays.
 ### Wiring for the shell-mode core
 - `src/app/desktop_glue.rs`: `shell_mode()` returns `crate::shell::is_shell()`; `announce_desktop(h)` calls
   `set_desktop_hwnd(h)` (`desktop::primary_hwnd()`, for `SetShellWindow`; `None` when the desktop closes).
-- Win+D: `desktop::show_desktop(!desktop::showing_desktop())`.
+- Win+D: `App::show_desktop` (see Show Desktop above).
 - Fullscreen detection: skip windows of class `arootDesktop` / `arootDesktopEdge` (`sysinfo::is_desktop_class`), or
   `desktop::owns(h)`.
 

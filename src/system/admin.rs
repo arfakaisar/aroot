@@ -17,6 +17,10 @@
 //!
 //! The UI starts it with `ShellExecuteExW` verb `runas` (one UAC prompt per change) and waits for
 //! the exit code on a worker thread (`start`). Every run is logged.
+//!
+//! Per-user values (`explorer-policy`, and `--tune`'s backup) also get `--for <SID> <folder>`:
+//! with a standard account, UAC runs the helper as an administrator's account, whose HKCU and
+//! %APPDATA% are not the user's (`for_user`).
 
 use std::net::IpAddr;
 
@@ -256,6 +260,11 @@ impl Op {
         }
     }
 
+    /// It writes the caller's own HKCU (gets `--for`).
+    fn per_user(&self) -> bool {
+        matches!(self, Op::ExplorerPolicy(..))
+    }
+
     pub fn key(&self) -> Key {
         match self {
             Op::Dns { .. } => Key::Dns,
@@ -275,9 +284,12 @@ impl Op {
 
 /// `aroot --admin …`: run one operation, log it, return the exit code.
 pub fn cli(args: &[String]) -> i32 {
-    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let op = match parse(&a) {
-        Ok(op) => op,
+    let checked = split_for(args).and_then(|(rest, who)| {
+        let a: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
+        parse(&a).map(|op| (op, who))
+    });
+    let (op, who) = match checked {
+        Ok(v) => v,
         Err(e) => {
             log(&format!("admin: refused ({e})"));
             return EXIT_BAD_ARGS as i32;
@@ -287,6 +299,12 @@ pub fn cli(args: &[String]) -> i32 {
     if !elevated() {
         log(&format!("admin: {line}: not running as administrator"));
         return EXIT_NOT_ADMIN as i32;
+    }
+    if let Some((sid, dir)) = who {
+        if let Err(e) = set_for(&sid, &dir) {
+            log(&format!("admin: {line}: refused ({e})"));
+            return EXIT_BAD_ARGS as i32;
+        }
     }
     let r = run(&op);
     match &r {
@@ -352,9 +370,10 @@ fn run(op: &Op) -> Result<u32, String> {
         Op::UpdateInstall => install_updates(),
         Op::PerfUsers(sid) => crate::system::perf::etw::add_to_group(sid).map(|_| EXIT_OK),
         Op::ExplorerPolicy(v, on) => {
-            // The elevated process runs as the same user (an administrator account): HKCU is theirs.
+            // The caller's own HKCU: this process's, or `HKEY_USERS\<SID>` when UAC ran it as
+            // another account (`for_user`).
             let e = crate::system::look::entry_for_policy(v.value(), *on);
-            if crate::system::look::write(&e) {
+            if crate::system::reg::write_in(hkcu(), &e.key, &e.name, &e.data) {
                 Ok(EXIT_OK)
             } else {
                 Err(format!("{} could not be written", v.value()))
@@ -582,9 +601,14 @@ fn run_elevated(op: &Op) -> Done {
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     let Ok(exe) = std::env::current_exe() else { return Done::Failed(EXIT_FAILED) };
     // Every argument is a fixed word, a number or a validated address list: no quoting needed.
+    // Only the `--for` folder may hold spaces (it never holds a quote or ends in a backslash).
     let mut args = vec!["--admin".to_string()];
     args.extend(op.args());
-    let (file, params) = (HSTRING::from(exe.as_os_str()), HSTRING::from(args.join(" ")));
+    if op.per_user() {
+        args.extend(for_args());
+    }
+    let params = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+    let (file, params) = (HSTRING::from(exe.as_os_str()), HSTRING::from(params));
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -606,6 +630,164 @@ fn run_elevated(op: &Op) -> Done {
         let _ = GetExitCodeProcess(sei.hProcess, &mut code);
         let _ = CloseHandle(sei.hProcess);
         Done::from_exit(code)
+    }
+}
+
+// ---------------------------------------------------------------- for another account
+
+/// The account an elevated run works for when UAC ran it as another account (a standard user
+/// approving with an administrator's password): per-user values go to `HKEY_USERS\<sid>` and
+/// backups into the user's Aroot folder, never into the administrator's own.
+pub(crate) struct ForUser {
+    pub sid: String,
+    /// `HKEY_USERS\<sid>`, open for the rest of the run.
+    hive: isize,
+    /// The user's Aroot folder (checked, canonical).
+    pub dir: std::path::PathBuf,
+}
+
+static FOR: std::sync::OnceLock<ForUser> = std::sync::OnceLock::new();
+
+/// Set by `set_for` when the caller is another account (None: this process's own account).
+pub(crate) fn for_user() -> Option<&'static ForUser> {
+    FOR.get()
+}
+
+/// The caller's HKCU: its hive under `HKEY_USERS` for another account, else `HKEY_CURRENT_USER`.
+pub(crate) fn hkcu() -> windows::Win32::System::Registry::HKEY {
+    for_user().map(|u| windows::Win32::System::Registry::HKEY(u.hive as *mut _)).unwrap_or(windows::Win32::System::Registry::HKEY_CURRENT_USER)
+}
+
+/// The caller's Aroot folder (`config::dir` for this process's own account).
+pub(crate) fn user_dir() -> std::path::PathBuf {
+    for_user().map(|u| u.dir.clone()).unwrap_or_else(crate::config::dir)
+}
+
+/// The UI side: `--for <SID> <Aroot folder>` for an elevated command line. Empty when the SID is
+/// unknown or the folder can't be passed as one argument (the helper then uses its own account).
+pub(crate) fn for_args() -> Vec<String> {
+    let Some(sid) = crate::system::perf::etw::user_sid() else { return Vec::new() };
+    let dir = crate::config::dir().to_string_lossy().into_owned();
+    if dir.is_empty() || dir.contains('"') || dir.ends_with('\\') {
+        return Vec::new();
+    }
+    vec!["--for".into(), sid, dir]
+}
+
+/// `--for`'s SID and folder, as given.
+pub(crate) type ForArgs = (String, String);
+
+/// The elevated side, before anything else: `args` without `--for <SID> <folder>`, and those two
+/// (format checked only; `set_for` checks the rest once elevated).
+pub(crate) fn split_for(args: &[String]) -> Result<(Vec<String>, Option<ForArgs>), String> {
+    let Some(i) = args.iter().position(|a| a == "--for") else { return Ok((args.to_vec(), None)) };
+    let (Some(sid), Some(dir)) = (args.get(i + 1), args.get(i + 2)) else { return Err("--for: expected <SID> <folder>".into()) };
+    if !crate::system::perf::etw::valid_user_sid(sid) {
+        return Err(format!("--for: not a user SID {sid:?}"));
+    }
+    let who = (sid.clone(), dir.clone());
+    let mut rest = args.to_vec();
+    rest.drain(i..i + 3);
+    if rest.iter().any(|a| a == "--for") {
+        return Err("--for given twice".into());
+    }
+    Ok((rest, Some(who)))
+}
+
+/// Check the account and folder `--for` named and, when it is not this process's own account,
+/// work for it from now on. Strict: its hive must be loaded (it is signed in), and the folder
+/// must be an existing, plain (no link) folder named `aroot` in that account's roaming AppData,
+/// owned by that account. Err = refuse the whole run.
+pub(crate) fn set_for(sid: &str, dir: &str) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::*;
+    if !crate::system::perf::etw::valid_user_sid(sid) {
+        return Err(format!("--for: not a user SID {sid:?}"));
+    }
+    let own = crate::system::perf::etw::user_sid().ok_or("--for: this process's account is unknown")?;
+    if own.eq_ignore_ascii_case(sid) {
+        return Ok(());
+    }
+    let mut h = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_USERS, &HSTRING::from(sid), None, KEY_READ | KEY_WRITE, &mut h) } != ERROR_SUCCESS {
+        return Err(format!("--for: {sid} is not signed in"));
+    }
+    match check_user_dir(sid, h, std::path::Path::new(dir)) {
+        Ok(dir) => {
+            log(&format!("admin: working for {sid} (UAC ran this as {own}), folder {}", dir.display()));
+            let _ = FOR.set(ForUser { sid: sid.into(), hive: h.0 as isize, dir });
+            Ok(())
+        }
+        Err(e) => {
+            let _ = unsafe { RegCloseKey(h) };
+            Err(e)
+        }
+    }
+}
+
+fn check_user_dir(sid: &str, hive: windows::Win32::System::Registry::HKEY, dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, PathBuf};
+    use crate::system::reg::{read_exact_in, Data};
+    let bad = |why: &str| Err(format!("--for: {} {why}", dir.display()));
+    if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return bad("is not a plain absolute path");
+    }
+    if !dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("aroot")) {
+        return bad("is not an Aroot folder");
+    }
+    let Ok(md) = std::fs::symlink_metadata(dir) else { return bad("does not exist") };
+    // 0x400 = FILE_ATTRIBUTE_REPARSE_POINT (a link or junction).
+    if !md.is_dir() || md.file_attributes() & 0x400 != 0 {
+        return bad("is not a plain folder");
+    }
+    let Ok(real) = std::fs::canonicalize(dir) else { return bad("can't be resolved") };
+    // That account's roaming AppData: its own shell folder, and its profile's default.
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Ok(Data::Sz(s)) = read_exact_in(hive, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "AppData") {
+        homes.push(PathBuf::from(s));
+    }
+    let list = format!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\{sid}");
+    if let Ok(Data::Sz(s) | Data::ExpandSz(s)) = read_exact_in(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, &list, "ProfileImagePath") {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let p = s.replace("%SystemDrive%", &drive).replace("%SYSTEMDRIVE%", &drive);
+        if !p.contains('%') {
+            homes.push(PathBuf::from(p).join("AppData").join("Roaming"));
+        }
+    }
+    let same = |a: &std::path::Path| a.to_string_lossy().to_lowercase() == real.to_string_lossy().to_lowercase();
+    if !homes.iter().any(|h| std::fs::canonicalize(h.join("aroot")).is_ok_and(|c| same(&c))) {
+        return bad("is not that account's Aroot folder");
+    }
+    if owner_sid(&real).is_none_or(|o| !o.eq_ignore_ascii_case(sid)) {
+        return bad("is not owned by that account");
+    }
+    Ok(real)
+}
+
+/// A file or folder's owner as a SID string.
+fn owner_sid(p: &std::path::Path) -> Option<String> {
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    unsafe {
+        let mut owner = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        if GetNamedSecurityInfoW(&HSTRING::from(p.as_os_str()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, &mut sd) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut s = PWSTR::null();
+        let out = if !owner.is_invalid() && ConvertSidToStringSidW(owner, &mut s).is_ok() {
+            let t = s.to_string().ok();
+            let _ = LocalFree(Some(HLOCAL(s.0 as *mut _)));
+            t
+        } else {
+            None
+        };
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        out
     }
 }
 
@@ -720,6 +902,25 @@ mod tests {
         assert!(parse_servers("").is_err());
         assert!(parse_servers(" , ").is_err());
         assert!(parse_servers("1.1.1.1 router").is_err());
+    }
+
+    #[test]
+    fn for_is_taken_out_and_checked() {
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let (rest, who) = split_for(&v("explorer-policy control-center on --for S-1-5-21-1-2-3-1001 C:\\Users\\x\\AppData\\Roaming\\aroot")).unwrap();
+        assert_eq!(rest, v("explorer-policy control-center on"));
+        assert_eq!(who, Some(("S-1-5-21-1-2-3-1001".into(), "C:\\Users\\x\\AppData\\Roaming\\aroot".into())));
+        assert_eq!(split_for(&v("time-sync")).unwrap(), (v("time-sync"), None));
+        assert!(split_for(&v("time-sync --for S-1-5-21-1-2-3-1001")).is_err());
+        assert!(split_for(&v("time-sync --for S-1-5-32-544 C:\\x\\aroot")).is_err());
+        assert!(split_for(&v("time-sync --for S-1-5-21-1-2-3-1001 a --for S-1-5-21-1-2-3-1001 b")).is_err());
+        // This process's own account: nothing changes.
+        let me = crate::system::perf::etw::user_sid().unwrap();
+        assert!(set_for(&me, "anything").is_ok());
+        assert!(for_user().is_none());
+        // A folder that isn't that account's is refused.
+        let tmp = std::env::temp_dir();
+        assert!(check_user_dir(&me, windows::Win32::System::Registry::HKEY_CURRENT_USER, &tmp).is_err());
     }
 
     #[test]

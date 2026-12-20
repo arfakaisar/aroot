@@ -9,6 +9,10 @@ impl App {
     /// colours are known (an app repaints after activation, theme changes). Event-driven only;
     /// nothing in game mode, no process handles (z-order walk + one BitBlt of one row).
     pub(super) fn bar_fill(&mut self, sample: bool) {
+        // Every display's bar in turn (ADR-028).
+        if self.bar_at.is_none() && !self.bars.is_empty() {
+            return self.fill_bars(sample);
+        }
         let Some((bx, bw, bottom)) = self.bar.as_ref().map(|b| (b.x, b.w, b.y + b.h)) else { return };
         // While desktops slide the bar stays clear (see `start_vd_switch`).
         // (No screen reads while a game runs on another display either, ADR-026.)
@@ -111,9 +115,7 @@ impl App {
         // Both desktops slide with the travel copy (one window, the same pixels on both): no app
         // menus on it; it keeps the colour of the desktop being left (Arfa's choice 2026-12-03),
         // and the new desktop's colour fades in on arrival.
-        if let Some(b) = &mut self.bar {
-            b.set_travel(true);
-        }
+        self.each_bar(|b| b.set_travel(true));
         self.render_bar();
         self.start_anim();
         self.one_shot(TIMER_VDSWITCH, 100);
@@ -128,10 +130,8 @@ impl App {
         if crate::util::debug() {
             log("desktop switcher gone: the bar takes over from its travel copy");
         }
-        if let Some(b) = &mut self.bar {
-            b.set_travel(false);
-        }
-        self.fill.sig.clear();
+        self.each_bar(|b| b.set_travel(false));
+        self.forget_fills();
         self.bar_fill(true);
         self.render_bar();
         self.start_anim();
@@ -147,6 +147,13 @@ impl App {
         let Some((bx, bw, bottom)) = self.bar.as_ref().map(|b| (b.x, b.w, b.y + b.h)) else { return };
         if h.is_invalid() {
             return;
+        }
+        // The bar of the display it was dropped on.
+        if self.bar_at.is_none() && !self.bars.is_empty() {
+            let k = self.bar_under(h);
+            self.with_bar(k, |a| a.on_move_end(h));
+            // (The display it came from too.)
+            return self.bar_fill(false);
         }
         unsafe {
             let root = GetAncestor(h, GA_ROOT);

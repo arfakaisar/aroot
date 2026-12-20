@@ -156,3 +156,24 @@ made the refracted copy stutter next to the real wallpaper.
   (≈+0.3 % GPU over the still phase for ≈99 renders/s). Far under the 2 % budget, so there is **no
   `glass_motion` setting**: smooth always. The saver path stays in `liquid.rs` (`set_motion(false)`) only so the
   bench can compare against the old rates.
+
+## Amendment (2026-12-17): display cadence up to 90 Hz, early full rate, blurred copy reused
+- **Rate.** `glass_fps` now goes up to 90 (default 90; config v9 moves the old default 60 to 90). A monitor at or
+  under the cap gets its own refresh (75 Hz → 75, so the refracted copy no longer steps 60-in-75 next to the real
+  content). A faster one gets a whole fraction of its refresh, so every glass frame lands on a display frame:
+  165 Hz → 82.5, 144 → 72, 120 → 60. A fraction far below the cap is not taken (75 Hz with `glass_fps=60` stays 60,
+  not 37.5). Cost scales with the ADR's measurement: about +0.02 % of the machine for 75 instead of 60.
+- **Early full rate.** A window starting to move (`EVENT_SYSTEM_MOVESIZESTART`) or a foreground change calls
+  `liquid::hurry()`: captures that had slowed to 4 frames/s go back to full rate at once instead of up to 250 ms
+  later, when their next slow frame first showed the window. The same WinEvent hooks as before; nothing in game mode.
+- **Blurred copy reused.** A glass that only moves or resizes while the held frame stays the same (Dock
+  magnification, a panel blooming open, Spotlight's morph) runs the glass pass alone; the region copy, its mips and
+  both blur passes run only for a new frame, a new blur, or an area outside the last copy. A fingerprint read or a
+  hidden glass drops the copy.
+- **Interactive light and merged shapes.** The pointer over a panel's glass re-renders that glass (the glass pass
+  alone, at most one per timer step, only while the light changes); two shapes can share one glass (Spotlight).
+  The surface of a hidden glass is kept 2 s, then freed. Still GPU work only for visible glass, never in game mode.
+
+## Amendment (2026-12-19)
+The fingerprint read that made the UI thread wait for the GPU is gone, the device is created on the GPU that drives the
+display, and HDR displays are captured in half floats: [[ADR-029 Glass that follows its backdrop]].

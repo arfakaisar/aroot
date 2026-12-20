@@ -329,8 +329,8 @@ pub fn set_login_item(item: &LoginItem, on: bool) -> std::result::Result<(), Str
     };
     let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
     let ft = (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64;
-    let e = crate::system::look::Entry { key: format!("{APPROVED}{sub}"), name: item.name.clone(), data: crate::system::look::Data::Binary(approved_data(on, ft)) };
-    if crate::system::look::write(&e) {
+    let e = crate::system::reg::Entry { key: format!("{APPROVED}{sub}"), name: item.name.clone(), data: crate::system::reg::Data::Binary(approved_data(on, ft)) };
+    if crate::system::reg::write(&e) {
         log(&format!("login items: {} {}", item.label, if on { "on" } else { "off" }));
         Ok(())
     } else {
@@ -369,7 +369,7 @@ fn delete_run_once(name: &str) {
     }
 }
 
-fn start(it: &Item) -> bool {
+fn start(it: &Item) -> windows::core::Result<()> {
     let file = HSTRING::from(it.file.as_str());
     let args = HSTRING::from(it.args.as_str());
     // Programs start in their own folder (as Explorer does); shortcuts carry their own.
@@ -388,7 +388,7 @@ fn start(it: &Item) -> bool {
         sei.lpParameters = if it.args.is_empty() { PCWSTR::null() } else { PCWSTR(args.as_ptr()) };
         sei.lpDirectory = dir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null());
         sei.nShow = SW_SHOWNORMAL.0;
-        ShellExecuteExW(&mut sei).is_ok()
+        ShellExecuteExW(&mut sei)
     }
 }
 
@@ -412,13 +412,21 @@ pub fn run_at_logon(games: Vec<String>, all: bool) {
                 log(&format!("startup items: skipped {} ({}: {})", it.name, it.source.label(), if it.disabled { "off in Task Manager" } else { it.skip.unwrap_or("") }));
                 continue;
             }
-            if it.source == Source::HkcuRunOnce {
+            // RunOnce: deleted before it starts, as Windows does; a '!' name only once it has
+            // started (a failed start keeps an installer's next step for the next logon).
+            let once = it.source == Source::HkcuRunOnce;
+            let after = once && it.name.trim_start_matches('*').starts_with('!');
+            if once && !after {
                 delete_run_once(&it.name);
             }
-            if start(it) {
-                started += 1;
-            } else {
-                log(&format!("startup items: could not start {} ({})", it.name, it.file));
+            match start(it) {
+                Ok(()) => {
+                    started += 1;
+                    if after {
+                        delete_run_once(&it.name);
+                    }
+                }
+                Err(e) => log(&format!("startup items: could not start {} ({}): {e}", it.name, it.file)),
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
         }

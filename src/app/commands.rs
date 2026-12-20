@@ -20,22 +20,22 @@ pub(super) fn global_command(cmd: u32) {
         // aroot's own windows (ui/dialog.rs); the Windows UI only if they can't open.
         CMD_ABOUT => {
             if !crate::ui::dialog::request(crate::ui::dialog::DLG_ABOUT) {
-                shell::shell_open("ms-settings:about", None);
+                shell::open_async("ms-settings:about", None);
             }
         }
         CMD_FORCE_QUIT => {
             if !crate::ui::dialog::request(crate::ui::dialog::DLG_FORCE_QUIT) {
-                shell::shell_open("taskmgr.exe", None);
+                shell::open_async("taskmgr.exe", None);
             }
         }
         CMD_SETTINGS => {
-            shell::shell_open("ms-settings:", None);
+            shell::open_async("ms-settings:", None);
         }
         CMD_STORE => {
-            shell::shell_open("ms-windows-store:", None);
+            shell::open_async("ms-windows-store:", None);
         }
         CMD_TASKMGR => {
-            shell::shell_open("taskmgr.exe", None);
+            shell::open_async("taskmgr.exe", None);
         }
         CMD_SLEEP => shell::sleep(),
         // aroot's alert with a 60 s countdown (the task dialog only as a fallback).
@@ -45,7 +45,7 @@ pub(super) fn global_command(cmd: u32) {
         CMD_LOGOFF => crate::ui::dialog::confirm_exit(EWX_LOGOFF),
         CMD_EDIT_CONFIG_FILE => {
             let p = crate::config::path().to_string_lossy().into_owned();
-            shell::shell_open("notepad.exe", Some(&format!("\"{p}\"")));
+            shell::open_async("notepad.exe", Some(&format!("\"{p}\"")));
         }
         CMD_AUTOSTART => shell::set_autostart(!shell::autostart_enabled()),
         _ => {}
@@ -259,9 +259,7 @@ impl App {
             }
             appmenus::CMD_APP_OPEN => {
                 if let Some(t) = appmenus::target(data) {
-                    defer(move || {
-                        shell::shell_open(&t, None);
-                    });
+                    shell::open_async(&t, None);
                 }
                 return;
             }
@@ -281,7 +279,7 @@ impl App {
             self.one_shot(TIMER_KEYS, 70);
             return;
         }
-        if self.desk_command(cmd, data) || self.desktop_command(cmd) {
+        if self.desk_command(cmd, data) || self.desktop_command(cmd) || self.status_command(cmd, data) {
             return;
         }
         let item = match ctx {
@@ -316,9 +314,7 @@ impl App {
                 let real = item.and_then(|i| self.item_exe(i));
                 if let Some(Launch::Path(p)) = item.map(|i| self.dock.items[i].launch.clone()) {
                     let p = real.unwrap_or(p);
-                    defer(move || {
-                        shell::shell_open("explorer.exe", Some(&format!("/select,\"{p}\"")));
-                    });
+                    shell::open_async("explorer.exe", Some(&format!("/select,\"{p}\"")));
                 }
             }
             CMD_APP_ABOUT => {
@@ -391,28 +387,22 @@ impl App {
                 self.hide_windows(wins);
             }
             CMD_RECENT => {
-                if let Some(p) = self.recent.get(data.max(0) as usize).cloned() {
-                    defer(move || {
-                        shell::shell_open(&p, None);
-                    });
+                if let Some(p) = self.recent.get(data.max(0) as usize) {
+                    shell::open_async(p, None);
                 }
             }
+            CMD_JUMP => self.jump_open(item, data.max(0) as usize),
             CMD_RECENT_CLEAR => defer(shell::clear_recent),
             CMD_EDIT_CONFIG => self.open_settings(crate::ui::settings::Pane::General),
             CMD_SETTINGS => self.open_settings(crate::ui::settings::Pane::General),
             CMD_SETTINGS_PICK => self.settings_pick(data),
             CMD_STACK_OPEN => {
-                if let Some(p) = self.stack.paths.get(data.max(0) as usize).cloned() {
-                    defer(move || {
-                        shell::shell_open(&p, None);
-                    });
+                if let Some(p) = self.stack.paths.get(data.max(0) as usize) {
+                    shell::open_async(p, None);
                 }
             }
             CMD_STACK_FOLDER => {
-                let d = self.stack.dir.clone();
-                defer(move || {
-                    shell::shell_open(&d, None);
-                });
+                shell::open_async(&self.stack.dir, None);
             }
             CMD_DOCK_SETTINGS => self.open_settings(crate::ui::settings::Pane::Desktop),
             CMD_ADD_GAME => {

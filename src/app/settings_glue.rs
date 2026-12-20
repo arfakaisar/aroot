@@ -44,7 +44,41 @@ impl App {
         if self.game_mode || dpi == 0 {
             return;
         }
-        match crate::ui::settings::Settings::open(&self.gfx, pane, dpi as f32 / 96.0, self.pal.dark) {
+        self.settings_rebuild(pane, dpi as f32 / 96.0, at, true);
+    }
+
+    /// Windows' text size changed while Settings is open: a new window at the new size in the
+    /// same place. It doesn't take the focus (the user is moving the slider in Windows' own
+    /// settings).
+    pub(super) fn settings_text_size(&mut self) {
+        let Some((pane, h)) = self.settings.as_ref().map(|s| (s.pane, s.hwnd)) else { return };
+        let mut at = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(h, &mut at);
+        }
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) };
+        if !self.game_mode && dpi != 0 {
+            self.settings_rebuild(pane, dpi as f32 / 96.0, at, false);
+            // Larger now: back inside its display.
+            let Some(h) = self.settings.as_ref().map(|s| s.hwnd) else { return };
+            let mon = crate::ui::textsize::monitor_of(h);
+            let mut r = RECT::default();
+            unsafe {
+                if GetWindowRect(h, &mut r).is_ok() {
+                    let x = r.left.min(mon.right - (r.right - r.left)).max(mon.left);
+                    let y = r.top.min(mon.bottom - (r.bottom - r.top)).max(mon.top);
+                    if (x, y) != (r.left, r.top) {
+                        let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+            }
+        }
+    }
+
+    fn settings_rebuild(&mut self, pane: Pane, s: f32, at: RECT, focus: bool) {
+        // The display it is on: what its text size may grow to.
+        let mon = crate::ui::textsize::monitor_at(POINT { x: (at.left + at.right) / 2, y: at.top });
+        match crate::ui::settings::Settings::open_on(&self.gfx, pane, s, mon) {
             Ok(mut st) => {
                 let h = st.hwnd;
                 // The live values move over (watchers keep running for the same pane).
@@ -55,9 +89,11 @@ impl App {
                 self.refresh_settings(false);
                 unsafe {
                     let _ = SetWindowPos(h, None, at.left, at.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    let _ = ShowWindow(h, SW_SHOWNORMAL);
+                    let _ = ShowWindow(h, if focus { SW_SHOWNORMAL } else { SW_SHOWNOACTIVATE });
                 }
-                self.activate(h);
+                if focus {
+                    self.activate(h);
+                }
                 if let Some(mut old) = old {
                     old.close();
                 }
@@ -67,6 +103,18 @@ impl App {
     }
 
     pub(super) fn close_settings(&mut self) {
+        // A slider still being dragged (Esc, Ctrl+W, Alt+F4 mid-drag): its value is applied and
+        // saved like a release.
+        let fin = match self.settings.as_mut().map(|st| st.capture_lost()) {
+            Some(crate::ui::settings::Outcome::Set(a, true)) => Some(a),
+            _ => None,
+        };
+        if let Some(a) = fin {
+            self.pending_setting = None;
+            if !self.game_mode {
+                self.apply_setting(a, true);
+            }
+        }
         // A slider step still waiting for its frame: the window is going.
         if let Some(a) = self.pending_setting.take() {
             if !self.game_mode {
@@ -83,9 +131,21 @@ impl App {
     }
 
     pub(super) fn refresh_settings(&mut self, center: bool) {
-        if let Some(st) = &mut self.settings {
-            st.set_frame(&self.pal);
-            st.refresh(&self.gfx, &self.cfg, self.mon, center);
+        let dropped = match &mut self.settings {
+            Some(st) => {
+                st.set_frame(&self.pal);
+                st.refresh(&self.gfx, &self.cfg, self.mon, center);
+                st.take_dropped()
+            }
+            None => None,
+        };
+        // A slider drag the layout ended (typing into search mid-drag): saved like a release.
+        if let Some(a) = dropped {
+            self.pending_setting = None;
+            if !self.game_mode {
+                self.apply_setting(a, true);
+                self.refresh_settings(false);
+            }
         }
     }
 
@@ -103,15 +163,24 @@ impl App {
     /// notifications they need (only while this pane is open; `settings_leave` stops them).
     pub(super) fn settings_enter(&mut self) {
         let origin = self.settings_origin();
+        crate::ui::settings::panes::forget_permission();
+        // The gallery's previews (the caller lays the pane out after this).
+        let desk = self.settings.as_ref().is_some_and(|s| s.pane == Pane::Widgets).then(|| crate::ui::desk::Preview::read(self.cfg.widget_style, self.wf.calendar_events()));
         let Some(st) = &mut self.settings else { return };
         let l = &mut st.live;
+        if let Some(d) = desk {
+            (l.desk, l.desk_full) = (d, None);
+        }
         l.autostart = shell::autostart_enabled();
         l.input = prefs::read();
         l.touchpad = prefs::touchpad();
         l.battery = controls::battery();
         l.power_mode = controls::power_mode();
         l.link = crate::system::netlink::current();
-        let hwnd = st.hwnd;
+        // Workers report to the app's own window, not to Settings': a DPI change rebuilds the
+        // Settings window, and a VPN connect or padlock action still running would post to the
+        // old one (its row spinning for good).
+        let hwnd = self.dock.fg;
         match st.pane {
             Pane::Wifi => controls::wifi_watch(true),
             Pane::Bluetooth => {
@@ -187,6 +256,7 @@ impl App {
         if results.is_empty() {
             return;
         }
+        self.desk_results(results);
         // The menu bar's Focus item follows Windows Focus (an event, `focus_watch_bar`).
         let focus = results.iter().rev().find_map(|r| match r {
             controls::Res::Focus(f) | controls::Res::FocusSet(f) => Some(f.unwrap_or(false)),
@@ -218,6 +288,7 @@ impl App {
             changed = true;
         }
         if !done.is_empty() {
+            crate::ui::settings::panes::forget_permission();
             for (k, d) in done {
                 if st.live.admin_busy == Some(k) {
                     st.live.admin_busy = None;
@@ -225,7 +296,7 @@ impl App {
                 st.live.admin_note = d.note().map(|n| (k, n));
             }
             // What the helper changed: read again.
-            crate::ui::settings::live::spawn_slow(st.hwnd);
+            crate::ui::settings::live::spawn_slow(self.dock.fg);
             changed = true;
         }
         for m in news {
@@ -492,6 +563,11 @@ impl App {
             }
             Act::Minimize(k) => self.command(if k == 0 { CMD_TOGGLE_GENIE } else { CMD_SCALE_EFFECT }, 0, &MenuCtx::DockBg),
             Act::Previews => self.command(CMD_TOGGLE_PREVIEWS, 0, &MenuCtx::DockBg),
+            Act::DockBadges => {
+                self.cfg.dock_badges = !self.cfg.dock_badges;
+                self.save_cfg();
+                self.sync_badges();
+            }
             Act::Mission => {
                 let on = crate::ui::mission::hotkey_label(&self.cfg.mission_hotkey).is_some();
                 self.cfg.mission_hotkey = if on { "off".into() } else { crate::ui::mission::DEFAULT_HOTKEY.into() };
@@ -531,6 +607,11 @@ impl App {
                 self.retarget_location_hook();
                 self.bar_fill(true);
             }
+            Act::BarDisplays(k) => {
+                self.cfg.menubar_displays = if k == 1 { crate::config::BarDisplays::All } else { crate::config::BarDisplays::Main };
+                self.save_cfg();
+                self.bar_displays_changed();
+            }
             Act::BarGlass => {
                 self.cfg.menubar_glass = !self.cfg.menubar_glass;
                 self.save_cfg();
@@ -548,7 +629,8 @@ impl App {
                 self.render_bar();
             }
             Act::Widgets => self.desk_toggle_all(),
-            Act::Widget(k) => self.desk_toggle(k),
+            Act::WidgetAdd(k, size) => self.desk_add(k, size),
+            Act::WidgetRemove(k) => self.desk_remove(k),
             Act::WidgetStyle(k) => self.desk_style(k),
             Act::DesktopIcons => self.desktop_toggle_icons(),
             Act::GameOtherDisplay => {
@@ -674,7 +756,10 @@ impl App {
     }
 
     fn tune_elevated(&mut self, verb: &'static str, ids: Vec<&'static str>) {
-        let Some(h) = self.settings.as_ref().map(|s| s.hwnd.0 as isize) else { return };
+        if self.settings.is_none() {
+            return;
+        }
+        let h = self.dock.fg.0 as isize;
         crate::system::tune::run_elevated(verb, ids, move || crate::ui::settings::live::spawn_slow(HWND(h as *mut _)));
         self.refresh_settings(false);
     }
@@ -684,6 +769,7 @@ impl App {
     /// follows through the result queue where Windows reports back.
     fn apply_windows_setting(&mut self, a: Act, fin: bool) {
         let origin = self.settings_origin();
+        let to = self.dock.fg;
         let Some(st) = &mut self.settings else { return };
         let l = &mut st.live;
         match a {
@@ -857,7 +943,7 @@ impl App {
                     },
                     Key::Dns | Key::ExplorerPolicy => return,
                 };
-                start_admin(st, op);
+                start_admin(st, to, op);
             }
             Act::DnsMode(i, mode) => {
                 let Some(a) = st.live.slow.as_ref().and_then(|s| s.adapters.get(i as usize)).cloned() else { return };
@@ -865,7 +951,7 @@ impl App {
                     st.dns_for = None;
                     let _ = st.take_password();
                     if a.dns_manual {
-                        start_admin(st, crate::system::admin::Op::Dns { luid: a.luid, servers: Vec::new() });
+                        start_admin(st, to, crate::system::admin::Op::Dns { luid: a.luid, servers: Vec::new() });
                     }
                 } else if st.dns_for != Some(a.luid) {
                     st.dns_for = Some(a.luid);
@@ -879,7 +965,7 @@ impl App {
                 match crate::system::admin::parse_servers(&text) {
                     Ok(servers) => {
                         st.dns_for = None;
-                        start_admin(st, crate::system::admin::Op::Dns { luid, servers });
+                        start_admin(st, to, crate::system::admin::Op::Dns { luid, servers });
                     }
                     Err(_) => {
                         st.set_field(text);
@@ -896,7 +982,7 @@ impl App {
                 if st.live.vpn_busy.is_none() {
                     st.live.vpn_busy = Some(e.name.clone());
                     st.live.vpn_error = None;
-                    crate::system::vpn::set(e.name, !e.connected, st.hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA);
+                    crate::system::vpn::set(e.name, !e.connected, to, crate::ui::settings::live::WM_APP_SETTINGS_DATA);
                 }
             }
             Act::ScreenSaver(k) => {
@@ -914,13 +1000,13 @@ impl App {
 }
 
 /// Start a padlock action unless one is running; the row shows a spinner until it ends.
-fn start_admin(st: &mut crate::ui::settings::Settings, op: crate::system::admin::Op) {
+fn start_admin(st: &mut crate::ui::settings::Settings, to: HWND, op: crate::system::admin::Op) {
     if st.live.admin_busy.is_some() {
         return;
     }
     let key = op.key();
     st.live.admin_note = None;
-    if crate::system::admin::start(op, st.hwnd, crate::ui::settings::live::WM_APP_SETTINGS_DATA) {
+    if crate::system::admin::start(op, to, crate::ui::settings::live::WM_APP_SETTINGS_DATA) {
         st.live.admin_busy = Some(key);
     }
 }

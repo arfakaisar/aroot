@@ -30,10 +30,12 @@ impl App {
             return;
         }
         match id {
-            HOTKEY_MENUBAR if self.bar.is_some() && self.full_app.is_none() => {
+            HOTKEY_MENUBAR if self.key_bar().is_some() => {
                 self.update_app_name();
-                self.open_bar_menu(Seg::Logo);
-                self.menu.on_key(&self.gfx, &self.pal, VK_HOME);
+                self.with_bar(self.key_bar().unwrap_or(0), |a| {
+                    a.open_bar_menu(Seg::Logo);
+                    a.menu.on_key(&a.gfx, &a.pal, VK_HOME);
+                });
             }
             HOTKEY_DOCK => self.dock_keyboard(true),
             crate::ui::spotlight::HOTKEY_ID => self.toggle_spotlight(),
@@ -48,6 +50,7 @@ impl App {
     pub(super) fn on_foreground(&mut self) {
         self.screens_foreground();
         let fg = unsafe { GetForegroundWindow() };
+        self.glass_foreground(fg);
         // A drag whose window lost the front without a MOVESIZEEND (it died, a hung app).
         let m = MOVING.load(Ordering::Relaxed);
         if m != 0 && m != fg.0 as isize && unsafe { GetAncestor(fg, GA_ROOT) }.0 as isize != m {
@@ -62,7 +65,7 @@ impl App {
         }
         // The app switcher's most-recently-used order.
         self.switcher_front(fg);
-        if self.cfg.hide_taskbar && shell::taskbar_visible() {
+        if self.cfg.hide_taskbar && shell::taskbar_needs_hiding() {
             shell::hide_taskbar();
         }
         let was_game = self.game_mode;
@@ -80,6 +83,9 @@ impl App {
         if was_game {
             // Leaving game mode just did the full pass (tray, liquid edge, fill, app name).
             self.check_flyout();
+            if self.update_input() {
+                self.render_bar();
+            }
             self.one_shot(TIMER_FILL, 90);
             return;
         }
@@ -89,7 +95,7 @@ impl App {
         self.evaluate_cover();
         self.lens_check(true);
         self.check_flyout();
-        if self.update_app_name() {
+        if self.update_app_name() | self.update_input() {
             self.render_bar();
         }
         // Active and inactive title bars differ: look again once the new front app repainted.
@@ -104,12 +110,14 @@ impl App {
             1 | 2 | 13 => {
                 // The fullscreen app closed while a window on another display was in front
                 // (nothing else looks then): the menu bar comes back.
-                if code == 2 && self.full_app == Some(hwnd.0 as isize) {
+                if code == 2 && (self.full_app == Some(hwnd.0 as isize) || self.bars.iter().any(|e| e.full == Some(hwnd.0 as isize))) {
                     self.evaluate_game_mode();
                 }
                 self.one_shot(TIMER_RESCAN, 100);
                 self.one_shot(TIMER_RESCAN_LATE, 1500);
             }
+            // The keyboard language changed (Win+Space, an app): the input menu follows.
+            crate::system::inputlang::HSHELL_LANGUAGE => self.input_changed(),
             // No bounce over a game.
             0x8006 if self.game_mode => {}
             // HSHELL_FLASH: repeats while the window flashes; the dock bounces once per request.
@@ -180,6 +188,7 @@ impl App {
                 self.kill(id);
                 let h = std::mem::take(&mut self.fill.move_end);
                 self.on_move_end(HWND(h as *mut _));
+                self.bars_moved();
             }
             TIMER_GPU_IDLE => {
                 self.kill(id);
@@ -217,10 +226,14 @@ impl App {
                 }
                 // Explorer shows its taskbars again on its own after AppBar changes (our start, a
                 // display change): hide them once things settled.
-                if self.cfg.hide_taskbar && shell::taskbar_visible() {
+                if self.cfg.hide_taskbar && shell::taskbar_needs_hiding() {
                     shell::hide_taskbar();
                 }
                 self.rescan();
+                // The app a bar of another display is named after may be gone.
+                if self.name_idle_bars() {
+                    self.render_bar();
+                }
                 // Traffic light plates for the windows there are now (cloaked, restored, new).
                 self.traffic_update(false);
                 // Newly listed windows (just opened apps): get the capture view ready for them.
@@ -291,7 +304,8 @@ impl App {
             }
             TIMER_PANEL_WATCH => {
                 // Only runs while a panel is open but could not be activated (see open_panel).
-                let bar = self.bar.as_ref().map(|b| RECT { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h });
+                let k = self.open_bar();
+                let bar = self.with_bar(k, |a| a.bar.as_ref().map(|b| RECT { left: b.x, top: b.y, right: b.x + b.w, bottom: b.y + b.h }));
                 match self.panel.focus_tick(bar) {
                     crate::ui::panel::FocusTick::Keep => {}
                     crate::ui::panel::FocusTick::Stop => self.kill(id),
@@ -302,6 +316,12 @@ impl App {
                 }
             }
             TIMER_VISIT => self.on_visit_timer(),
+            status_glue::TIMER_INPUT => {
+                self.kill(id);
+                if self.update_input() {
+                    self.render_bar();
+                }
+            }
             id if shell_glue::is_shell_timer(id) => self.shell_timer(id),
             TIMER_NETIF => {
                 self.kill(id);
@@ -396,17 +416,36 @@ impl App {
         }
     }
 
+    /// Windows' text size changed (`ui::textsize`): what is open is laid out again, the rest
+    /// takes it when it opens. In game mode nothing is open, so only the banners' place is noted.
+    fn text_size_changed(&mut self) {
+        self.notify_layout();
+        if self.game_mode {
+            return;
+        }
+        self.close_menu(false);
+        if let Some(s) = self.panel_seg.filter(|_| self.panel.open) {
+            let k = self.open_bar();
+            self.with_bar(k, |a| a.open_panel(s));
+        }
+        crate::ui::dialog::text_size_changed();
+        self.settings_text_size();
+    }
+
     /// Resolution, DPI, refresh rate or monitor set changed (also after resume / DWM restart).
     pub(super) fn on_display_change(&mut self) {
         set_frame_period(self.cfg.max_fps);
         // A monitor plugged in or a new primary: Explorer shows its taskbars again (until the
         // next focus change otherwise), now and once more after our AppBars moved.
-        if self.cfg.hide_taskbar && shell::taskbar_visible() {
+        if self.cfg.hide_taskbar && shell::taskbar_needs_hiding() {
             shell::hide_taskbar();
         }
         self.one_shot(TIMER_RESCAN_LATE, 1500);
         // A new display / adapter state: the GPU genie gets another chance.
         self.genie.reset_gpu_failures();
+        // Snapshots of minimized windows pour back to the rects they were taken at: a monitor
+        // that went or moved makes those wrong (and a new scale, their pixels).
+        self.genie.clear_cache();
         // Menus and previews are anchored to the old geometry: close them.
         self.close_menu(false);
         self.menu.hide_now();
@@ -414,7 +453,7 @@ impl App {
         self.close_preview();
         self.layout_all();
         // Tray icons are copied at the bar's pixel size: a new scale asks the apps again.
-        crate::system::tray::set_icon_px((16.0 * self.scale).round() as i32);
+        crate::system::tray::set_icon_px(self.tray_px());
         // Composition visuals can come back empty after a display or DWM reset.
         if let Some(b) = self._backdrop.as_ref() {
             b.rebuild_effects();
@@ -426,7 +465,8 @@ impl App {
         }
         if let Some(s) = self.panel_seg.filter(|_| self.panel.open) {
             // Re-anchor the open panel under its menu-bar icon at the new size.
-            self.open_panel(s);
+            let k = self.open_bar();
+            self.with_bar(k, |a| a.open_panel(s));
         }
         self.update_wallpaper_tone();
         self.cover = self.compute_cover();
@@ -486,12 +526,22 @@ impl App {
             self.edge_mouse(hwnd, msg);
             return Some(LRESULT(0));
         }
+        // An app in full screen on another display: only a reason to look (its bar's AppBar
+        // hears of it), never the report about the main bar's display.
+        if msg == WM_APP_APPBAR && wp.0 as u32 == ABN_FULLSCREENAPP && self.bar_of(hwnd) != 0 {
+            if self.genie.active() {
+                self.genie.defer_fullscreen();
+            } else {
+                self.evaluate_game_mode();
+            }
+            return Some(LRESULT(0));
+        }
         match msg {
             WM_APP..=0xBFFF => self.on_app_message(msg, wp, lp),
-            WM_HOTKEY | WM_TIMER | WM_POWERBROADCAST | WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_ENDSESSION => {
+            WM_HOTKEY | WM_TIMER | WM_POWERBROADCAST | WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_ENDSESSION | WM_DWMCOMPOSITIONCHANGED => {
                 self.on_system_message(hwnd, role, msg, wp, lp)
             }
-            _ => self.on_window_message(role, msg, wp, lp),
+            _ => self.on_window_message(hwnd, role, msg, wp, lp),
         }
     }
 
@@ -510,6 +560,7 @@ impl App {
                     self.render_bar();
                 }
             }
+            crate::system::taskband::WM_APP_TASKBAND => self.on_taskband(),
             // IPC events: always taken from the queue (status text is kept); what they ask for
             // passes the game-mode gate in `apply_wf`.
             crate::features::WM_APP_WORKFLOW => {
@@ -533,15 +584,7 @@ impl App {
             }
             // Wallpaper tone computed off-thread: wParam = luminance x 1000, lParam = generation.
             crate::ui::icons::WM_APP_TONE => {
-                if let Some(b) = &mut self.bar {
-                    if !b.glass && lp.0 == b.tone_gen {
-                        let light = crate::ui::bar::light_text_for(wp.0 as f32 / 1000.0, Some(b.light_text));
-                        if b.light_text != light {
-                            b.light_text = light;
-                            self.render_bar();
-                        }
-                    }
-                }
+                self.tone_answer(wp.0 as f32 / 1000.0, lp.0);
             }
             crate::ui::desk::WM_APP_DESK => self.desk_message(wp.0, lp.0),
             crate::ui::desktop::WM_APP_DESKTOP => self.desktop_message(wp.0, lp.0),
@@ -559,6 +602,7 @@ impl App {
                 self.render_all();
                 self.start_anim();
             }
+            WM_APP_GLASS_TONE => self.glass_tone(HWND(lp.0 as *mut _)),
             WM_APP_LIQUID_LOST => {
                 log("liquid glass: device lost, restarting");
                 // Same recovery as a display reset: new engine, fresh visuals, everything redrawn.
@@ -686,7 +730,11 @@ impl App {
             crate::system::tray::WM_APP_BALLOON => self.on_balloons(),
             crate::ui::notify::WM_APP_NOTIFY => self.on_notify_message(wp.0, lp.0),
             crate::ui::perf::WM_APP_PERF => self.on_perf_message(wp.0),
+            crate::ui::textsize::WM_APP_TEXT_SIZE => self.text_size_changed(),
             WM_APP_NET => self.update_link(),
+            // The Wi-Fi strength crossed a step; a camera, microphone or location use began or ended.
+            crate::system::wifisignal::WM_APP_SIGNAL => self.update_link(),
+            crate::system::inuse::WM_APP_INUSE => self.on_inuse(),
             WM_APP_NETIF => self.one_shot(TIMER_NETIF, 400),
             _ => return None,
         }
@@ -702,17 +750,21 @@ impl App {
                 crate::system::tray::ack();
                 self.pend.tray = true;
             }
+            // The icons take it in with the rescan after the game.
+            crate::system::taskband::WM_APP_TASKBAND => crate::system::taskband::ack(),
             // Finished background work waits in its slot until the game is gone.
             crate::ui::lens::WM_APP_LENS => self.pend.lens = true,
             crate::ui::dock::WM_APP_ICONS => self.pend.icons = true,
             // The GPU device went away (driver reset/update). Never acted on in game mode: the
             // engine is off there, and leaving it starts and recovers everything anyway.
-            WM_APP_LIQUID_LOST => {}
+            WM_APP_LIQUID_LOST | WM_APP_GLASS_TONE => {}
             // Command-line requests (scripts, tests) never show or grab anything over a game.
             WM_APP_SHOT | WM_APP_PANEL | WM_APP_MENU | WM_APP_TEST | crate::ui::dialog::WM_APP_DIALOG | crate::ui::mission::WM_APP_MISSION => {
                 log("command ignored: game mode");
             }
             WM_APP_RESCAN => self.pend.rescan = true,
+            // The menu bar is hidden: read the link once, when it shows again.
+            WM_APP_NET | WM_APP_NETIF | crate::system::wifisignal::WM_APP_SIGNAL => self.pend.net = true,
             // Widgets are hidden: no menu, nothing to open (a drag ended with the hiding).
             crate::ui::desk::WM_APP_DESK => {}
             crate::ui::desktop::WM_APP_DESKTOP => {}
@@ -782,6 +834,19 @@ impl App {
                 return Some(LRESULT(1));
             }
             WM_SETTINGCHANGE => {
+                if role == ROLE_DOCK_FG {
+                    // The taskbar's auto-hide may have been changed in Settings: asked again
+                    // the next time it is hidden.
+                    shell::forget_taskbar_state();
+                    // Regional format or display language: the clock's and calendar's names
+                    // and the time format are read again (the bar draws when it can).
+                    if lp.0 != 0 && unsafe { PCWSTR(lp.0 as *const u16).to_string() }.is_ok_and(|s| s == "intl") {
+                        crate::system::locale::refresh();
+                        if !self.game_mode {
+                            self.render_bar();
+                        }
+                    }
+                }
                 if role == ROLE_DOCK_FG && self.game_mode {
                     // Looked at once the game is gone (no decode, no palette mid-game).
                     if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 {
@@ -828,7 +893,8 @@ impl App {
                 // A window of ours that moved to a monitor of another scale (Settings, a genie
                 // overlay over another monitor's window, the Dock visiting the laptop) changes
                 // nothing else: lay out again only when the primary's scale changed.
-                if msg == WM_DPICHANGED && (home_monitor().1 - self.scale).abs() < 0.01 {
+                // (Or that of another display with a menu bar.)
+                if msg == WM_DPICHANGED && (home_monitor().1 - self.scale).abs() < 0.01 && !self.bars_outdated() {
                     return Some(LRESULT(0));
                 }
                 // Exclusive-fullscreen games switch the resolution: lay out once they are gone.
@@ -842,6 +908,15 @@ impl App {
                 self.one_shot(TIMER_GAME1, 500);
                 return Some(LRESULT(0));
             }
+            // DWM restarted: every composition object is gone, as after a display reset.
+            WM_DWMCOMPOSITIONCHANGED => {
+                if role == ROLE_DOCK_FG && self.game_mode {
+                    self.pend.display = true;
+                } else if role == ROLE_DOCK_FG {
+                    self.one_shot(TIMER_RELAYOUT, 400);
+                }
+                return None;
+            }
             WM_ENDSESSION => {
                 if wp.0 != 0 {
                     self.cleanup();
@@ -854,7 +929,7 @@ impl App {
     }
 
     /// Input and window messages, by the role of the window that got them.
-    fn on_window_message(&mut self, role: isize, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    fn on_window_message(&mut self, hwnd: HWND, role: isize, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let x = (lp.0 & 0xFFFF) as i16 as f32;
         let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
         match msg {
@@ -947,8 +1022,10 @@ impl App {
             WM_KEYDOWN if role == ROLE_SETTINGS => {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                // Bit 30: the key was already down (auto-repeat).
+                let repeat = lp.0 & (1 << 30) != 0;
                 if let Some(st) = &mut self.settings {
-                    let out = st.on_key(wp.0 as u16, ctrl, shift);
+                    let out = st.on_key(wp.0 as u16, ctrl, shift, repeat);
                     self.settings_outcome(out);
                 }
             }
@@ -979,7 +1056,7 @@ impl App {
             WM_CLOSE => return Some(LRESULT(0)),
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONUP => match role {
                 ROLE_DOCK_FG => self.dock_mouse(msg, x, y),
-                ROLE_BAR_FG => self.bar_mouse(msg, x),
+                ROLE_BAR_FG => self.with_bar(self.bar_of(hwnd), |a| a.bar_mouse(msg, x)),
                 ROLE_MENU_FG => self.popup_mouse(Which::Root, msg, x, y),
                 ROLE_SUBMENU_FG => self.popup_mouse(Which::Sub, msg, x, y),
                 ROLE_PANEL_FG => self.panel_mouse(msg, x, y),

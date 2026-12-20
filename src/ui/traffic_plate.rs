@@ -253,7 +253,7 @@ pub fn restore_marked() -> usize {
     }
     unsafe extern "system" fn child(h: HWND, lp: LPARAM) -> BOOL {
         if !GetPropW(h, PROP_CAPTION).is_invalid() {
-            show_caption(h);
+            show_caption(h, None);
             *(lp.0 as *mut usize) += 1;
         }
         TRUE
@@ -310,22 +310,30 @@ const PROP_CAPTION: PCWSTR = w!("ArootCaptionHidden");
 /// itself above our plate and showed through it during drags (seen live, Apple Music). An empty
 /// window region (plain user32, nothing injected) keeps it from being drawn or clicked while the
 /// plate covers that spot; the app's buttons work again the moment the region is taken off.
-fn hide_caption(target: HWND) -> Option<HWND> {
+/// Only while the plate shows (`me`, the plate, is kept in the mark): with the plate away the
+/// app's own buttons are its only ones.
+fn hide_caption(target: HWND, me: HWND) -> Option<HWND> {
     unsafe {
+        // A hung window would block this thread in `SetWindowRgn`.
+        if IsHungAppWindow(target).as_bool() {
+            return None;
+        }
         let c = FindWindowExW(Some(target), None, w!("ReunionWindowingCaptionControls"), None).ok().filter(|c| !c.is_invalid())?;
         let rgn = CreateRectRgn(0, 0, 0, 0);
         if SetWindowRgn(c, Some(rgn), true) == 0 {
             let _ = DeleteObject(rgn.into());
             return None;
         }
-        let _ = SetPropW(c, PROP_CAPTION, Some(HANDLE(std::ptr::without_provenance_mut(1))));
+        let _ = SetPropW(c, PROP_CAPTION, Some(HANDLE(me.0)));
         Some(c)
     }
 }
 
-fn show_caption(c: HWND) {
+/// The caption buttons back. `owner` = only if that plate hid them last (an old plate going
+/// must not undo a new one's); None = whoever did (`--restore-shell`).
+fn show_caption(c: HWND, owner: Option<HWND>) {
     unsafe {
-        if IsWindow(Some(c)).as_bool() {
+        if IsWindow(Some(c)).as_bool() && owner.is_none_or(|o| GetPropW(c, PROP_CAPTION).0 == o.0) {
             let _ = SetWindowRgn(c, None, true);
             let _ = RemovePropW(c, PROP_CAPTION);
         }
@@ -420,6 +428,8 @@ struct Plate {
     self_move: bool,
     /// The plate is moving the window: the pointer's offset from the window's top left.
     drag: Option<POINT>,
+    /// The WinUI 3 caption buttons hidden while the plate shows.
+    caption: Option<HWND>,
 }
 
 thread_local! {
@@ -431,6 +441,42 @@ thread_local! {
     /// This thread's plate is a child of its window (raised again when the window's children
     /// change order: WinUI 3 caption buttons raise themselves above it).
     static IS_CHILD: Cell<bool> = const { Cell::new(false) };
+    /// This thread's WinEvent hooks: none while the plate is suspended (game mode: nothing of
+    /// ours wakes for a background window's moves).
+    static HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Hook the target's window events (out-of-context, that window's thread only, delivered to
+/// this thread's queue), or unhook them.
+fn set_hooks(target: HWND, on: bool) {
+    HOOKS.with(|c| {
+        let mut hooks = c.borrow_mut();
+        if !on {
+            for h in hooks.drain(..) {
+                if !h.is_invalid() {
+                    unsafe {
+                        let _ = UnhookWinEvent(h);
+                    }
+                }
+            }
+            return;
+        }
+        if !hooks.is_empty() {
+            return;
+        }
+        let mut pid = 0u32;
+        let tid = unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+        if pid == 0 || tid == 0 {
+            return;
+        }
+        let ranges = [
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        *hooks = ranges.iter().map(|&(a, b)| unsafe { SetWinEventHook(a, b, None, Some(on_event), pid, tid, WINEVENT_OUTOFCONTEXT) }).collect();
+    });
 }
 
 fn with<R>(f: impl FnOnce(&mut Plate) -> R) -> Option<R> {
@@ -468,23 +514,13 @@ fn run(target: HWND, kind: Kind, sh: Arc<Shared>) {
         TARGET.with(|c| c.set(target.0 as isize));
         ME.with(|c| c.set(hwnd.0 as isize));
         IS_CHILD.with(|c| c.set(child));
-        let caption = hide_caption(target);
         sh.hwnd.store(hwnd.0 as isize, SeqCst);
         // An older Aroot tinted this window's caption: its own colours back.
         if !GetPropW(target, PROP).is_invalid() {
             untint(target);
         }
-        let mut pid = 0u32;
-        let tid = GetWindowThreadProcessId(target, Some(&mut pid));
-        // Out-of-context, that window's thread only, delivered to this thread's queue.
-        let ranges = [
-            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
-        ];
-        let hooks: Vec<HWINEVENTHOOK> = if pid != 0 && tid != 0 { ranges.iter().map(|&(a, b)| SetWinEventHook(a, b, None, Some(on_event), pid, tid, WINEVENT_OUTOFCONTEXT)).collect() } else { Vec::new() };
         let want = sh.want.lock().map(|g| *g).unwrap_or_default();
+        set_hooks(target, !want.suspended);
         PLATE.with(|c| {
             *c.borrow_mut() = Some(Plate {
                 hwnd,
@@ -527,6 +563,7 @@ fn run(target: HWND, kind: Kind, sh: Arc<Shared>) {
                 through: false,
                 self_move: no_handoff(target),
                 drag: None,
+                caption: None,
             })
         });
         if !sh.quit.load(SeqCst) {
@@ -542,16 +579,13 @@ fn run(target: HWND, kind: Kind, sh: Arc<Shared>) {
                 DispatchMessageW(&msg);
             }
         }
-        for h in hooks {
-            if !h.is_invalid() {
-                let _ = UnhookWinEvent(h);
-            }
-        }
+        set_hooks(target, false);
         crate::ui::liquid::watch(hwnd, None, 0);
-        if let Some(c) = caption {
-            show_caption(c);
+        if let Some(c) = PLATE.with(|c| c.try_borrow_mut().ok().and_then(|mut o| o.take())).and_then(|p| p.caption) {
+            show_caption(c, Some(hwnd));
         }
-        let _ = PLATE.with(|c| c.try_borrow_mut().ok().and_then(|mut o| o.take()));
+        // Nothing posts to the handle once the window is gone (its value can be reused).
+        sh.hwnd.store(0, SeqCst);
         let _ = DestroyWindow(hwnd);
         sh.done.store(true, SeqCst);
     }
@@ -634,8 +668,10 @@ fn to_owned(p: &mut Plate) {
     p.cpos = None;
     p.drawn = None;
     unsafe {
+        // An always-on-top window's owned plate is always on top too (as in `run`).
+        let topmost = if GetWindowLongW(p.target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
         SetWindowLongW(p.hwnd, GWL_STYLE, WS_POPUP.0 as i32);
-        SetWindowLongW(p.hwnd, GWL_EXSTYLE, (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as i32);
+        SetWindowLongW(p.hwnd, GWL_EXSTYLE, (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | topmost).0 as i32);
         let _ = SetParent(p.hwnd, None);
         SetWindowLongPtrW(p.hwnd, GWLP_HWNDPARENT, p.target.0 as isize);
         let _ = SetWindowPos(p.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -693,6 +729,13 @@ fn hide(p: &mut Plate) {
         unsafe {
             let _ = ShowWindow(p.hwnd, SW_HIDE);
         }
+    }
+}
+
+/// The app's own caption buttons back (the plate is away for a while).
+fn release_caption(p: &mut Plate) {
+    if let Some(c) = p.caption.take() {
+        show_caption(c, Some(p.hwnd));
     }
 }
 
@@ -905,13 +948,12 @@ fn update() {
     with(update_plate);
 }
 
-/// Covers its monitor (full screen): never a plate.
+/// Covers its monitor (full screen): never a plate. A maximized window with a caption is an
+/// ordinary window (it overhangs its monitor by its resize borders); a maximized frameless one
+/// counts only when it reaches the edges exactly (the game rule, on its own monitor).
 fn fills_monitor(h: HWND) -> bool {
-    unsafe {
-        let mut r = RECT::default();
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetWindowRect(h, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom
-    }
+    use crate::system::fullscreen as fs;
+    fs::geometry(h).is_some_and(|g| fs::fills(&g, &g.monitor))
 }
 
 fn frame_rect(h: HWND) -> Option<RECT> {
@@ -983,6 +1025,12 @@ fn geometry(p: &mut Plate) -> Option<(t::Patch, Layout, RECT)> {
                 _ if carried.is_some() && in_motion(p) => {
                     p.stale = true;
                     carried
+                }
+                // Never found and in motion (a live resize of a window that answers HTCLIENT
+                // everywhere): not asked per frame either, only at rest.
+                _ if in_motion(p) => {
+                    p.stale = true;
+                    None
                 }
                 _ => {
                     let b = probe_buttons(p, &frame, l.scale);
@@ -1236,9 +1284,17 @@ fn sample(p: &mut Plate, patch: &t::Patch, l: &Layout) {
 fn update_plate(p: &mut Plate) {
     let h = p.target;
     let alive = unsafe { IsWindow(Some(h)).as_bool() };
-    let away = !alive || p.want.suspended || p.settling || unsafe { !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() } || crate::system::sysinfo::is_cloaked(h) || fills_monitor(h);
+    // Away for a moment (the window's animation, minimized, hidden, another desktop): nobody
+    // sees its caption buttons meanwhile, they stay as they are.
+    let brief = alive && (p.settling || unsafe { !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() } || crate::system::sysinfo::is_cloaked(h));
+    let away = !alive || p.want.suspended || brief || fills_monitor(h);
     let Some((patch, layout, frame)) = (if away { None } else { geometry(p) }) else {
         hide(p);
+        // Away for good or for a while (game mode, a full-screen app, no buttons found, too
+        // narrow): the app's own buttons are its only ones then.
+        if !brief {
+            release_caption(p);
+        }
         return;
     };
     let size = (patch.rect.right - patch.rect.left, patch.rect.bottom - patch.rect.top);
@@ -1345,6 +1401,9 @@ fn update_plate(p: &mut Plate) {
     }
     if !p.shown {
         p.shown = true;
+        if p.caption.is_none() {
+            p.caption = hide_caption(h, p.hwnd);
+        }
         unsafe {
             let _ = ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1625,8 +1684,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // The app repaints its title bar for the new state: read it again then.
                     resample(p, 50, 130);
                 }
+                if w.suspended && !p.want.suspended {
+                    // Away (game mode, Mission Control, a full-screen app): no hooks and no
+                    // timers, so nothing of ours runs or posts until it comes back.
+                    set_hooks(p.target, false);
+                    for id in [T_SETTLE, T_SAMPLE, T_SAMPLE_LATE, T_LIVE, T_REST, T_THROUGH] {
+                        let _ = KillTimer(Some(hwnd), id);
+                    }
+                    EVENTS.with(|c| c.set(0));
+                    p.settling = false;
+                    p.moving = false;
+                }
                 if !w.suspended && p.want.suspended {
+                    set_hooks(p.target, true);
+                    // Whatever the window did meanwhile went unseen: its state, buttons and
+                    // title bar are read again.
                     p.sampled = false;
+                    p.probe = None;
+                    p.zoomed = IsZoomed(p.target).as_bool();
+                    p.arranged = IsWindowArranged(p.target).as_bool();
                 }
                 p.want = w;
                 update_plate(p);

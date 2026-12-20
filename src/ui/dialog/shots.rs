@@ -42,7 +42,7 @@ pub fn render_png(dir: &std::path::Path) {
         let pal = Palette::new(dark, cfg.glass_tint, cfg.accent);
         let mut shots: Vec<(String, Dlg)> = Vec::new();
         let alert = |e: Exit, secs: u64| Body::Alert { exit: e, deadline: Instant::now(), frozen: Some(secs) };
-        let mk = |b: Body| Dlg::new(pal, s, b);
+        let mk = |b: Body| Dlg::new(pal, text_zoomed(s, &RECT { left: 0, top: 0, right: 3840, bottom: 2400 }), b);
         let force = |sel: Option<usize>, confirm: bool| Body::Force { rows: fq_rows(), sel, scroll: 0, confirm, guard: Guard::default(), procs: ProcCache::default(), loader: None, pending: Vec::new() };
         for (name, body, kbd) in [
             ("alert-shutdown-60", alert(Exit::ShutDown, 60), false),

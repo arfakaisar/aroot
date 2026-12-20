@@ -103,7 +103,8 @@ pub fn render_png(dir: &std::path::Path) {
         for (name, notes) in [("one", &one), ("stack", &stack), ("long", &long)] {
             for s in [1.0f32, 2.0] {
                 let path = dir.join(format!("banner-{name}-{theme}{}.png", if s == 1.0 { "-1x" } else { "" }));
-                match sheet(&g, &pal, s, notes, &path) {
+                let z = text_zoom(s, &RECT { left: 0, top: 0, right: 3840, bottom: 2400 });
+                match sheet(&g, &pal, s * z, notes, &path) {
                     Ok(()) => report.push(format!("wrote {}", path.display())),
                     Err(e) => report.push(format!("failed {}: {e}", path.display())),
                 }

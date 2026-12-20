@@ -60,6 +60,8 @@ pub enum Act {
     Reveal(f32),
     Minimize(u8),
     Previews,
+    /// Badges and progress on Dock icons (`dock_badges`).
+    DockBadges,
     /// Games: the menu bar and Dock move to a free display while a game fills one (ADR-026).
     GameOtherDisplay,
     /// Games: the game stats panel there.
@@ -75,11 +77,15 @@ pub enum Act {
     BarSize(u8),
     BarGlass,
     BarMatch,
+    /// Which displays have a menu bar: 0 = the main one, 1 = all (ADR-028).
+    BarDisplays(u8),
     BatteryPct,
     /// Desktop widgets: all of them on or off.
     Widgets,
-    /// One widget on or off (its index in `DeskKind::ALL`).
-    Widget(u8),
+    /// The gallery: a widget (its index in `DeskKind::ALL`) on the desktop in a size (its index in
+    /// `DeskSize::ALL`), and off it.
+    WidgetAdd(u8, u8),
+    WidgetRemove(u8),
     /// The widgets' style (its index in `WidgetStyle::ALL`).
     WidgetStyle(u8),
     /// App icon style (its index in `WidgetStyle::ALL`).
@@ -162,6 +168,7 @@ impl Act {
             Act::DockMode(_) => Act::DockMode(k),
             Act::Minimize(_) => Act::Minimize(k),
             Act::BarSize(_) => Act::BarSize(k),
+            Act::BarDisplays(_) => Act::BarDisplays(k),
             Act::Squircle(_) => Act::Squircle(k),
             Act::WidgetStyle(_) => Act::WidgetStyle(k),
             Act::IconStyle(_) => Act::IconStyle(k),
@@ -201,7 +208,8 @@ impl Act {
     pub fn same(self, o: Act) -> bool {
         std::mem::discriminant(&self) == std::mem::discriminant(&o)
             && match (self, o) {
-                (Act::Widget(a), Act::Widget(b)) => a == b,
+                (Act::WidgetAdd(a, x), Act::WidgetAdd(b, y)) => (a, x) == (b, y),
+                (Act::WidgetRemove(a), Act::WidgetRemove(b)) => a == b,
                 (Act::RemoveGame(a), Act::RemoveGame(b)) | (Act::WifiJoin(a), Act::WifiJoin(b)) | (Act::BtConnect(a), Act::BtConnect(b)) => a == b,
                 (Act::Go(a), Act::Go(b)) => a == b,
                 (Act::Win(a), Act::Win(b)) => a == b,
@@ -350,6 +358,9 @@ pub enum Block {
     Glass(f32),
     /// The games list as chips, then "Add Running App…".
     Chips(Vec<String>),
+    /// The widget gallery: one widget's card with a preview per size. `on` = the size it has on
+    /// the desktop, `key` = what its previews show (`desk::Preview::key`).
+    Widget { kind: crate::config::DeskKind, note: String, on: Option<crate::config::DeskSize>, key: u64 },
 }
 
 /// Collects a pane's blocks.
@@ -398,8 +409,9 @@ mod tests {
         assert_eq!(Act::Output(0).with_index(3), Act::Output(3));
         assert_eq!(Act::Mute.with_index(1), Act::Mute);
         assert_eq!(Act::Reveal(0.0).with_value(0.5), Act::Reveal(1000.0));
-        assert!(Act::Widget(1).same(Act::Widget(1)));
-        assert!(!Act::Widget(1).same(Act::Widget(2)));
+        assert!(Act::WidgetAdd(1, 0).same(Act::WidgetAdd(1, 0)));
+        assert!(!Act::WidgetAdd(1, 0).same(Act::WidgetAdd(1, 2)));
+        assert!(!Act::WidgetRemove(1).same(Act::WidgetRemove(2)));
         assert!(Act::Volume(0.2).same(Act::Volume(0.9)));
         assert!(Act::Admin(Key::TimeAuto, true).same(Act::Admin(Key::TimeAuto, false)));
         assert!(!Act::Admin(Key::Privacy(Device::Camera), true).same(Act::Admin(Key::Privacy(Device::Location), true)));

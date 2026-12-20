@@ -19,7 +19,7 @@ uneven steps (judder) and about twice the render work for nothing.
   fastest) nothing changes.
 - The wait runs on a helper thread (`aroot-vblank`) that signals an event. The UI thread waits on it with the
   usual 40 ms timeout, so a display that never signals (off, output gone) can't freeze it. On a timeout, or when
-  the wait keeps returning at once, pacing falls back to the compositor clock until the next display change.
+  the wait keeps returning at once, pacing falls back to the compositor clock and recovers by itself (amendment below).
 - The helper only exists while frames run: frames stop → it parks, and exits 2 s later, dropping the output.
 - The genie paces the same way in that case (its swap chain would follow the 165 Hz clock too).
 
@@ -41,6 +41,24 @@ uneven steps (judder) and about twice the render work for nothing.
     display change) hides them once more.
   - Game mode: a maximized window on a monitor other than the dock's never counts as covering its monitor. There
     Aroot reserves no space, so the work area is the whole monitor and a maximized frameless app fills it exactly.
+
+## Amendment 2026-12-19: the fallback recovers
+One late vblank used to end the pacing until the next display change (log: "no vblank from the primary display").
+Found in the code, and the first one measured:
+- The helper ran under the process's EcoQoS at normal priority while the UI thread was HighQoS. Under load it was
+  woken too late: with builds running, 3 of 2400 waits took over 40 ms (max 76 ms) under EcoQoS, 0 of 2400 under
+  HighQoS (max 19 ms, p99 18 ms; 60 Hz display).
+- The vblank counted as available as soon as the output was found, before it had delivered one, and a helper of the
+  displays before a change could mark the new ones as failed.
+
+Now (`src/ui/motion/vblank.rs`):
+- The helper is HighQoS with raised priority while the UI thread is (only while frames run, never in game mode).
+- It belongs to one display generation and says whether it has ticked. The UI waits only for one that has; until then,
+  and after a miss, frames run on the compositor clock, so nothing freezes or stops.
+- One miss costs one frame: the next vblank takes over again. Three misses without 240 good vblanks in between, no
+  first vblank within 1 s, or a wait that keeps returning at once: it is left alone for 2 s, doubling up to 64 s, and
+  a later animation frame tries again. No timer, nothing at rest. A display change starts afresh.
+- The decisions (`Pacer`, `Spin`) are plain state machines with unit tests. The log has one line each way.
 
 ## Rejected
 - **Skipping compositor ticks** (render every 2nd/3rd): 165/75 is not a whole number, the steps stay uneven.

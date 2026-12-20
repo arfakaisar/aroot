@@ -32,15 +32,16 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
   ([[ADR-018 Fullscreen report needs a window]]); a bug pass over menus, Dock keyboard, tray strip, panels, glass.
 
 ## Still open (next)
-- Widgets: medium / large sizes, a gallery, Bluetooth device batteries, Now Playing; Wi‑Fi signal strength in the
-  menu bar icon (needs the WLAN signal notification, which fires often: weigh against rule 6).
+- ~~Widgets: medium / large sizes, a gallery, Bluetooth device batteries, Now Playing; Wi‑Fi signal strength in the
+  menu bar icon.~~ Built 2026-12-19.
 - Vanguard/Valorant session with the tray host on ([[ADR-009 Tray host]]).
-- Camera/mic privacy indicator and input-language indicator in the menu bar (area 3).
-- Control Center: Bluetooth device list in place, Now Playing artwork, height animation; Wi-Fi/Battery/Calendar
-  loading and error states with Retry; TaskDialog confirmations instead of MessageBox (area 4).
-- Windows text-size scaling (area 5). Not wanted: Narrator / UI Automation (Arfa, 2026-12-01).
-- Jump Lists in dock menus; multi-monitor menu bar (the Dock visits other displays since 2026-12-07, see [[Smart Dock]]); virtual desktops; genie fixes (Mica windows, transparency
-  off, two monitors) (area 6). Not wanted: a Downloads stack.
+- ~~Camera/mic privacy indicator and input-language indicator in the menu bar (area 3).~~ Built 2026-12-19 (no location
+  arrow on Windows builds that no longer record its use).
+- ~~Control Center: Bluetooth device list in place, Now Playing artwork, height animation; Wi-Fi/Battery/Calendar
+  loading and error states with Retry; own alerts instead of MessageBox (area 4).~~ Built, the last part 2026-12-19.
+- ~~Windows text-size scaling (area 5).~~ Built 2026-12-19. Not wanted: Narrator / UI Automation (Arfa, 2026-12-01).
+- ~~Jump Lists in dock menus~~ (recent documents, built 2026-12-19); ~~multi-monitor menu bar~~ (built 2026-12-19, [[ADR-028 Menu bar on every display]]; the Dock visits other displays since 2026-12-07, see [[Smart Dock]]); virtual desktops; ~~genie fixes (Mica windows, transparency
+  off, two monitors)~~ (fixed 2026-12-05) (area 6). Not wanted: a Downloads stack.
 
 ## Still to verify by hand
 - [ ] Bug-fix pass of 2026-11-30 (see [[Testing Checklist]])
@@ -50,11 +51,12 @@ Areas go one at a time: finished, checked by eye, shown to Arfa, then the next.
 
 ## Later
 - [ ] Per-app menu bar menus (classic Win32 `GetMenu`, otherwise UI Automation)
-- [ ] App badges (notification counts) from the shell
+- [x] App badges and progress on Dock icons, off by default until a Vanguard session
+  ([[ADR-027 Badges and progress on Dock icons]]) — 2026-12-19
 - [x] Release pipeline: GitHub Actions CI (build, test, clippy) and a tag-driven draft release with checksum — 2026-12-05
 - [ ] Code signing for the release exe (SmartScreen)
 - [x] Split `app.rs`, `genie.rs`, `panel.rs`, `spotlight.rs`, `dialog.rs` into modules; one JSON reader; shared widgets — 2026-12-05
-- [ ] Dock: present only the changed area during animation (`UpdateLayeredWindowIndirect` dirty rect)
+- [x] Dock: present only the changed area during animation (`UpdateLayeredWindowIndirect` dirty rect; 2026-12-17)
 
 ## Done
 - [x] Smart hide, genie, live window previews ([[Smart Dock]])

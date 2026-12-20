@@ -15,16 +15,20 @@
 //! A backup that can't be read is never overwritten. `--tune restore`, `--restore-shell` and the
 //! uninstaller restore; machine values are kept (and reported) when the restoring process is not
 //! elevated.
+//!
+//! The elevated run gets the user's account and Aroot folder (`--for`, `admin::for_user`): when
+//! UAC ran it as another account, HKCU means the user's hive and the backup is the user's file,
+//! and a restore writes only values the catalog lists for that tweak.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 
-use crate::system::look::{self, Data, Entry};
-use crate::util::{log, wide};
+use crate::system::backup;
+use crate::system::reg::{self, Data, Entry};
+use crate::util::log;
 
 /// Who a tweak is for, and so who may write it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -310,7 +314,7 @@ pub fn validate<S: AsRef<str>>(ids: &[S]) -> std::result::Result<Vec<&'static Tw
 
 fn root_of(key: &str) -> Option<(HKEY, &str)> {
     if let Some(k) = key.strip_prefix("HKCU\\") {
-        Some((HKEY_CURRENT_USER, k))
+        Some((crate::system::admin::hkcu(), k))
     } else {
         key.strip_prefix("HKLM\\").map(|k| (HKEY_LOCAL_MACHINE, k))
     }
@@ -320,91 +324,24 @@ fn read(key: &str, name: &str) -> Data {
     read_exact(key, name).unwrap_or(Data::None)
 }
 
-/// A value as it is: `Some(Data::None)` = missing; `None` = it could not be read (access, a
-/// value that changed size twice): nothing may be backed up from that.
-fn read_exact(key: &str, name: &str) -> Option<Data> {
-    let (root, sub) = root_of(key)?;
-    let (k, n) = (wide(sub), wide(name));
-    let mut ty = REG_VALUE_TYPE(0);
-    let mut buf = vec![0u8; 64];
-    for _ in 0..3 {
-        let mut size = buf.len() as u32;
-        let r = unsafe { RegGetValueW(root, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_ANY | RRF_NOEXPAND, Some(&mut ty), Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
-        if r == ERROR_FILE_NOT_FOUND {
-            return Some(Data::None);
-        }
-        if r == ERROR_MORE_DATA {
-            buf.resize(size as usize + 2, 0);
-            continue;
-        }
-        if r != ERROR_SUCCESS {
-            return None;
-        }
-        buf.truncate(size as usize);
-        let text = || {
-            let w: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
-            crate::util::from_wide(&w)
-        };
-        return Some(match ty {
-            REG_DWORD if buf.len() >= 4 => Data::Dword(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
-            REG_SZ => Data::Sz(text()),
-            REG_EXPAND_SZ => Data::ExpandSz(text()),
-            _ => Data::Binary(buf),
-        });
-    }
-    None
+/// A value as it is (`Data::None` = missing); nothing may be backed up from an error.
+fn read_exact(key: &str, name: &str) -> std::result::Result<Data, WIN32_ERROR> {
+    let (root, sub) = root_of(key).ok_or(ERROR_INVALID_PARAMETER)?;
+    reg::read_exact_in(root, sub, name)
 }
 
 fn write(key: &str, name: &str, data: &Data) -> bool {
-    let Some((root, sub)) = root_of(key) else { return false };
-    if root == HKEY_CURRENT_USER {
-        return look::write(&Entry { key: sub.into(), name: name.into(), data: data.clone() });
-    }
-    let (k, n) = (wide(sub), wide(name));
-    unsafe {
-        let set = |ty: REG_VALUE_TYPE, bytes: &[u8]| RegSetKeyValueW(root, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), ty.0, Some(bytes.as_ptr() as *const _), bytes.len() as u32) == ERROR_SUCCESS;
-        let text = |s: &str| -> Vec<u8> { wide(s).iter().flat_map(|c| c.to_le_bytes()).collect() };
-        match data {
-            Data::None => {
-                let r = RegDeleteKeyValueW(root, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()));
-                r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND
-            }
-            Data::Dword(x) => set(REG_DWORD, &x.to_le_bytes()),
-            Data::Sz(s) => set(REG_SZ, &text(s)),
-            Data::ExpandSz(s) => set(REG_EXPAND_SZ, &text(s)),
-            Data::Binary(b) => set(REG_BINARY, b),
-        }
-    }
+    root_of(key).is_some_and(|(root, sub)| reg::write_in(root, sub, name, data))
 }
 
 fn key_exists(key: &str) -> bool {
-    let Some((root, sub)) = root_of(key) else { return false };
-    let k = wide(sub);
-    let mut h = HKEY::default();
-    unsafe {
-        let ok = RegOpenKeyExW(root, PCWSTR(k.as_ptr()), None, KEY_READ, &mut h) == ERROR_SUCCESS;
-        if ok {
-            let _ = RegCloseKey(h);
-        }
-        ok
-    }
+    root_of(key).is_some_and(|(root, sub)| reg::key_exists(root, sub))
 }
 
 /// Delete `key` if it has no values and no subkeys left (a key Aroot created).
 fn remove_if_empty(key: &str) {
-    let Some((root, sub)) = root_of(key) else { return };
-    let k = wide(sub);
-    let mut h = HKEY::default();
-    unsafe {
-        if RegOpenKeyExW(root, PCWSTR(k.as_ptr()), None, KEY_READ, &mut h) != ERROR_SUCCESS {
-            return;
-        }
-        let (mut subkeys, mut values) = (0u32, 0u32);
-        let r = RegQueryInfoKeyW(h, None, None, None, Some(&mut subkeys), None, None, Some(&mut values), None, None, None, None);
-        let _ = RegCloseKey(h);
-        if r == ERROR_SUCCESS && subkeys == 0 && values == 0 {
-            let _ = RegDeleteKeyW(root, PCWSTR(k.as_ptr()));
-        }
+    if let Some((root, sub)) = root_of(key) {
+        reg::remove_if_empty(root, sub);
     }
 }
 
@@ -485,7 +422,7 @@ pub struct Saved {
 }
 
 pub fn backup_path() -> PathBuf {
-    crate::config::dir().join("tune-backup.json")
+    crate::system::admin::user_dir().join("tune-backup.json")
 }
 
 /// The backup: `{"version":1,"tweaks":[{"id","created":[...],"values":[...]}]}`; the values
@@ -493,8 +430,8 @@ pub fn backup_path() -> PathBuf {
 pub fn render(b: &[Saved]) -> String {
     let mut s = String::from("{\n  \"version\": 1,\n  \"tweaks\": [\n");
     for (i, t) in b.iter().enumerate() {
-        let created = t.created.iter().map(|k| format!("\"{}\"", look::esc(k))).collect::<Vec<_>>().join(", ");
-        s.push_str(&format!("  {{\"id\": \"{}\", \"created\": [{created}], \"values\": [\n{}  ]}}", look::esc(&t.id), look::render_entries(&t.values)));
+        let created = t.created.iter().map(|k| format!("\"{}\"", backup::esc(k))).collect::<Vec<_>>().join(", ");
+        s.push_str(&format!("  {{\"id\": \"{}\", \"created\": [{created}], \"values\": [\n{}  ]}}", backup::esc(&t.id), backup::render_entries(&t.values)));
         s.push_str(if i + 1 < b.len() { ",\n" } else { "\n" });
     }
     s.push_str("  ]\n}\n");
@@ -510,34 +447,22 @@ pub fn parse(text: &str) -> Option<Vec<Saved>> {
         for k in t.get("created")?.arr()? {
             created.push(k.str()?.to_string());
         }
-        out.push(Saved { id, values: look::parse_entries(t)?, created });
+        out.push(Saved { id, values: backup::parse_entries(t, "values")?, created });
     }
     Some(out)
 }
 
 /// Missing file = nothing saved; a file that can't be read is an error (never overwritten).
 fn load(path: &Path) -> std::result::Result<Vec<Saved>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(t) => parse(&t).ok_or_else(|| format!("{} is unreadable; fix or remove it first", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    backup::load(path, parse).map(Option::unwrap_or_default)
 }
 
 fn save(path: &Path, b: &[Saved]) -> std::result::Result<(), String> {
     if b.is_empty() {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
-        };
+        backup::remove(path)
+    } else {
+        backup::save(path, &render(b))
     }
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, render(b)).map_err(|e| format!("cannot save {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot save {}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------- apply / restore
@@ -552,7 +477,7 @@ pub fn apply_at(tweaks: &[&Tweak], path: &Path) -> std::result::Result<(), Strin
         }
         let mut s = Saved { id: t.id.into(), ..Default::default() };
         for v in t.vals {
-            let data = read_exact(v.key, v.name).ok_or_else(|| format!("{}\\{} could not be read; nothing changed", v.key, v.name))?;
+            let data = read_exact(v.key, v.name).map_err(|e| format!("{}\\{} could not be read ({}); nothing changed", v.key, v.name, e.0))?;
             s.values.push(Entry { key: v.key.into(), name: v.name.into(), data });
             if !key_exists(v.key) && !s.created.iter().any(|k| k == v.key) {
                 s.created.push(v.key.into());
@@ -592,8 +517,16 @@ pub fn restore_at(ids: Option<&[&str]>, path: &Path, machine_ok: bool) -> std::r
     let b = load(path)?;
     let mut keep = Vec::new();
     let mut out = Restored::default();
+    // Working for another account, its backup file is the user's: only the catalog's values.
+    let strict = crate::system::admin::for_user().is_some();
     for s in b {
         if ids.is_some_and(|ids| !ids.iter().any(|i| i.eq_ignore_ascii_case(&s.id))) {
+            keep.push(s);
+            continue;
+        }
+        if strict && !listed(&s) {
+            log(&format!("tune: restore {}: the backup names values this tweak doesn't set; kept", s.id));
+            out.failed.push(s.id.clone());
             keep.push(s);
             continue;
         }
@@ -612,7 +545,7 @@ pub fn restore_at(ids: Option<&[&str]>, path: &Path, machine_ok: bool) -> std::r
             for k in &s.created {
                 remove_if_empty(k);
             }
-            out.done.push(s.id.clone());
+            out.done.push(s.id);
         } else {
             out.failed.push(s.id.clone());
             keep.push(s);
@@ -620,6 +553,13 @@ pub fn restore_at(ids: Option<&[&str]>, path: &Path, machine_ok: bool) -> std::r
     }
     save(path, &keep)?;
     Ok(out)
+}
+
+/// Every value and created key of a saved tweak is one the catalog lists for it.
+fn listed(s: &Saved) -> bool {
+    let Some(t) = find(&s.id) else { return false };
+    let has = |k: &str, n: Option<&str>| t.vals.iter().any(|v| v.key.eq_ignore_ascii_case(k) && n.is_none_or(|n| v.name.eq_ignore_ascii_case(n)));
+    s.values.iter().all(|e| has(&e.key, Some(&e.name))) && s.created.iter().all(|k| has(k, None))
 }
 
 /// Apply `ids` (validated). Machine tweaks need this process to be elevated.
@@ -634,7 +574,8 @@ pub fn apply<S: AsRef<str>>(ids: &[S]) -> std::result::Result<(), String> {
         }
     }
     let r = apply_at(&tweaks, &backup_path());
-    log(&format!("tune: apply {} -> {}", tweaks.iter().map(|t| t.id).collect::<Vec<_>>().join(" "), r.as_ref().err().map(|e| e.as_str()).unwrap_or("ok")));
+    let who = crate::system::admin::for_user().map(|u| format!(" for {}", u.sid)).unwrap_or_default();
+    log(&format!("tune: apply {}{who} -> {}", tweaks.iter().map(|t| t.id).collect::<Vec<_>>().join(" "), r.as_ref().err().map(|e| e.as_str()).unwrap_or("ok")));
     r
 }
 
@@ -673,8 +614,10 @@ pub fn run_elevated(verb: &'static str, ids: Vec<&'static str>, done: impl FnOnc
         return;
     }
     let r = std::thread::Builder::new().name("aroot-tune".into()).spawn(move || {
+        let who = crate::system::admin::for_args();
         let mut args = vec!["--tune", verb];
         args.extend(ids.iter().copied());
+        args.extend(who.iter().map(|s| s.as_str()));
         if let Err(e) = crate::system::identity::elevated(&args) {
             log(&format!("tune: {verb}: {e}"));
         }
@@ -698,6 +641,18 @@ fn state_name(s: State) -> &'static str {
 
 /// `aroot --tune list | status | apply <ids…> | restore [ids…]`.
 pub fn cli(args: &[String]) -> i32 {
+    // `--for <SID> <folder>`: the account an elevated run works for (`admin::for_user`).
+    let args = match crate::system::admin::split_for(args).and_then(|(rest, who)| match who {
+        Some((sid, dir)) => crate::system::admin::set_for(&sid, &dir).map(|_| rest),
+        None => Ok(rest),
+    }) {
+        Ok(a) => a,
+        Err(e) => {
+            log(&format!("tune: refused ({e})"));
+            println!("error: {e}");
+            return 2;
+        }
+    };
     let verb = args.first().map(|s| s.as_str()).unwrap_or("status");
     let rest: Vec<&str> = args.iter().skip(1).map(|s| s.as_str()).take_while(|a| !a.starts_with("--")).collect();
     match verb {
@@ -815,9 +770,9 @@ mod tests {
     };
 
     fn drop_key() {
+        use windows::core::w;
         unsafe {
-            let k = wide("Software\\Aroot-test\\tune-roundtrip");
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()));
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, w!("Software\\Aroot-test\\tune-roundtrip"));
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, w!("Software\\Aroot-test"));
         }
     }

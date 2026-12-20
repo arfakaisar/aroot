@@ -63,7 +63,8 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let s = (wp.0 & 0xFFFF) as f32 / 96.0;
             let r = *(lp.0 as *const RECT);
             with_dlg(hwnd, |d| {
-                d.set_scale(s);
+                let mon = textsize::monitor_at(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
+                d.set_scale(text_zoomed(s, &mon));
                 d.gx = r.left + d.m as i32;
                 d.gy = r.top + d.m as i32;
                 d.redraw();

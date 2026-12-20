@@ -1,4 +1,4 @@
-//! Desktop widgets, small size (vault: HIG Widgets): Clock, Calendar, Month, Batteries. They
+//! Desktop widgets (vault: HIG Widgets): Clock, Calendar, Month, Batteries, Now Playing. They
 //! lie on the desktop under every window, like macOS desktop widgets: full colour while the
 //! desktop is in front, one colour and dimmed while an app is.
 //!
@@ -10,7 +10,8 @@
 //!
 //! Safety (vault: Game and Anti-cheat Safety): nothing here polls. A widget is drawn when its
 //! own content changed, on events the app already has: the clock's minute tick, the power
-//! notifications, a foreground change. Covered by the front window, it is not drawn at all
+//! notifications, a foreground change, a media session or Bluetooth device event (subscribed only
+//! while a widget that shows it is on screen: `sources`). Covered by the front window, it is not drawn at all
 //! until that changes. The only timer runs for the frames of a fade or of a dropped widget
 //! sliding into its cell. The wallpaper's colour (Tinted, dimmed) is decoded once per wallpaper
 //! change on a short-lived thread (`tint`). Hidden in game mode with everything else. Nothing is
@@ -33,6 +34,8 @@ use windows_numerics::Matrix3x2;
 
 use crate::config::{DeskItem, DeskKind, DeskSize, WidgetStyle};
 use crate::features::CalEvent;
+use crate::system::btbattery::{self, BtBattery};
+use crate::system::controls::{self, MediaCmd, MediaInfo};
 use crate::system::{shell, sysinfo};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::bar::Power;
@@ -40,12 +43,19 @@ use crate::ui::gfx::*;
 use crate::util::log;
 
 mod draw; // what each widget shows
+mod gallery; // the previews in Settings > Widgets
+mod grid; // cells, places, who gives way to whom
 mod look; // plate, colours and glass per style and tone
 mod tint; // the wallpaper's colour under a widget
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--desk-render)
 
 use draw::Fonts;
+pub use gallery::Preview;
+use grid::*;
+pub use grid::{free_place, resize, Mon};
+#[cfg_attr(not(aroot_dev), allow(unused_imports))] // the off-screen desktop render
+pub use grid::layout;
 #[cfg(aroot_dev)]
 pub use shots::{draw_layout, render_liquid, render_png};
 
@@ -58,12 +68,10 @@ pub const DESK_MOVED: usize = 1;
 pub const DESK_MENU: usize = 2;
 /// Click: open what the widget stands for.
 pub const DESK_OPEN: usize = 3;
+/// The Bluetooth batteries changed (`btbattery::latest`; no widget in lParam).
+pub const DESK_BT: usize = 4;
 
 const CLASS: PCWSTR = w!("arootDesk");
-/// A small macOS widget: 164 pt square, 16 pt between widgets and to the screen edges
-/// (measured, vault: HIG Widgets).
-pub(crate) const SIZE: f32 = 164.0;
-const GAP: f32 = 16.0;
 /// Continuous corner of a widget under Liquid Glass.
 const RADIUS: f32 = crate::ui::radii::WIDGET;
 /// Room around the body for the glass shadow.
@@ -85,14 +93,6 @@ const OUTLINE_DARK_A: f32 = 0.22;
 const OUTLINE_PAD: f32 = 4.0;
 /// The wallpaper's colour before it is known.
 const WALL_UNKNOWN: tint::Rgb = [0.45, 0.47, 0.50];
-
-/// A monitor the widgets can be on: the area their grid fills (on the primary: under the menu
-/// bar, above the Dock) and its scale.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Mon {
-    pub area: RECT,
-    pub s: f32,
-}
 
 /// What the app hands over: the widgets to show (none = widgets off) and where they may be.
 pub struct Spec<'a> {
@@ -126,10 +126,11 @@ struct Data {
     events: Vec<CalEvent>,
     /// This PC's battery (percent, power state); None = no battery.
     battery: Option<(u8, Power)>,
+    /// Connected Bluetooth devices that report their level.
+    bt: Vec<BtBattery>,
+    /// The current media session; None = nothing is playing.
+    media: Option<MediaInfo>,
 }
-
-/// (monitor, column from the right edge, row from the top).
-type Cell = (usize, i32, i32);
 
 struct Drag {
     /// Pointer and body origin at the press (screen pixels).
@@ -143,6 +144,7 @@ struct Drag {
 
 struct Widget {
     kind: DeskKind,
+    /// The size it has (config.ini's, `want`, or the largest that fits on its monitor).
     size: DeskSize,
     /// The cell config.ini holds, and the one it is in now (on a monitor and in a grid that
     /// exist; two widgets never share one).
@@ -159,6 +161,8 @@ struct Widget {
     /// What the pixels show (`sig`); None = never drawn at this size and look.
     sig: Option<u64>,
     drag: Option<Drag>,
+    /// A transport button held down (its index), and whether the pointer is still on it.
+    button: Option<(usize, bool)>,
     /// Sliding to its cell: since when, from where.
     slide: Option<(Instant, (i32, i32))>,
     /// The wallpaper's colour under its cell.
@@ -225,116 +229,6 @@ fn with<R>(f: impl FnOnce(&mut Desk) -> R) -> Option<R> {
     })
 }
 
-// ---------------------------------------------------------------- the grid
-
-/// Widget size and gap in pixels at scale `s`.
-fn unit(s: f32) -> (i32, i32) {
-    ((SIZE * s).round() as i32, (GAP * s).round() as i32)
-}
-
-/// Columns and rows that fit on `m` (at least one cell).
-fn grid(m: &Mon) -> (i32, i32) {
-    let (sz, gap) = unit(m.s);
-    let fit = |len: i32| ((len - gap) / (sz + gap)).max(1);
-    (fit(m.area.right - m.area.left), fit(m.area.bottom - m.area.top))
-}
-
-/// Top-left of a cell: columns from the right edge, rows from the top (macOS fills the
-/// desktop from the top right).
-fn origin(m: &Mon, col: i32, row: i32) -> (i32, i32) {
-    let (sz, gap) = unit(m.s);
-    (m.area.right - gap - sz - col * (sz + gap), m.area.top + gap + row * (sz + gap))
-}
-
-/// Top-left of a widget `span` cells wide whose right-hand cell is (col, row).
-fn place(m: &Mon, col: i32, row: i32, span: i32) -> (i32, i32) {
-    origin(m, col + span - 1, row)
-}
-
-/// Width of a widget `span` cells wide, pixels.
-fn width(s: f32, span: i32) -> i32 {
-    let (sz, gap) = unit(s);
-    span * sz + (span - 1) * gap
-}
-
-/// The cell whose middle is nearest to (cx, cy).
-fn nearest(m: &Mon, cx: i32, cy: i32) -> (i32, i32) {
-    let (sz, gap) = unit(m.s);
-    let (cols, rows) = grid(m);
-    let step = (sz + gap) as f32;
-    let col = ((m.area.right - gap - sz / 2 - cx) as f32 / step).round() as i32;
-    let row = ((cy - (m.area.top + gap + sz / 2)) as f32 / step).round() as i32;
-    (col.clamp(0, cols - 1), row.clamp(0, rows - 1))
-}
-
-/// Where a widget is: its right-hand cell and how many cells it spans.
-type Spot = (Cell, i32);
-
-/// Two widgets would share a cell.
-fn overlaps(a: Spot, b: Spot) -> bool {
-    let ((am, ac, ar), aw) = a;
-    let ((bm, bc, br), bw) = b;
-    am == bm && ar == br && ac < bc + bw && bc < ac + aw
-}
-
-/// (col, row) moved into the grid of `m` for a widget `span` cells wide.
-fn clamp_to(m: &Mon, col: i32, row: i32, span: i32) -> (i32, i32) {
-    let (cols, rows) = grid(m);
-    (col.min(cols - span).max(0), row.clamp(0, rows - 1))
-}
-
-/// The first free place of monitor `m` for a widget `span` cells wide: down the right-hand
-/// column, then the next one.
-fn free(m: usize, span: i32, taken: &[Spot], mons: &[Mon]) -> Option<Cell> {
-    let (cols, rows) = grid(&mons[m]);
-    (0..=(cols - span).max(0)).flat_map(|c| (0..rows).map(move |r| (m, c, r))).find(|c| !taken.iter().any(|t| overlaps((*c, span), *t)))
-}
-
-/// Where each widget goes: its cell from config.ini, moved onto a monitor that exists and
-/// into its grid; a taken cell gives way to the next free place. config.ini keeps what it
-/// says (a monitor that comes back gets its widgets back).
-fn resolve(wants: &[DeskItem], mons: &[Mon]) -> Vec<Cell> {
-    let mut out: Vec<Spot> = Vec::with_capacity(wants.len());
-    for w in wants {
-        let span = w.size.span();
-        let m = if (w.mon as usize) < mons.len() { w.mon as usize } else { 0 };
-        let (col, row) = clamp_to(&mons[m], w.col as i32, w.row as i32, span);
-        let mut c = (m, col, row);
-        if out.iter().any(|t| overlaps((c, span), *t)) {
-            c = free(m, span, &out, mons).unwrap_or(c);
-        }
-        out.push((c, span));
-    }
-    out.into_iter().map(|(c, _)| c).collect()
-}
-
-/// Where each widget's body is on screen (its monitor's index and rect), as the live widgets
-/// are laid out: the off-screen desktop render places them with it.
-#[cfg_attr(not(aroot_dev), allow(dead_code))]
-pub fn layout(items: &[DeskItem], mons: &[Mon]) -> Vec<(usize, RECT)> {
-    if mons.is_empty() {
-        return Vec::new();
-    }
-    resolve(items, mons)
-        .into_iter()
-        .zip(items)
-        .map(|((m, col, row), w)| {
-            let span = w.size.span();
-            let (x, y) = place(&mons[m], col, row, span);
-            (m, RECT { left: x, top: y, right: x + width(mons[m].s, span), bottom: y + unit(mons[m].s).0 })
-        })
-        .collect()
-}
-
-/// Where a small widget added now would go on the primary monitor: (column, row).
-pub fn free_cell(items: &[DeskItem], mons: &[Mon]) -> (u16, u16) {
-    if mons.is_empty() {
-        return (0, 0);
-    }
-    let taken: Vec<Spot> = resolve(items, mons).into_iter().zip(items.iter().map(|w| w.size.span())).collect();
-    free(0, 1, &taken, mons).map(|(_, c, r)| (c as u16, r as u16)).unwrap_or((0, 0))
-}
-
 // ---------------------------------------------------------------- data
 
 fn now() -> Now {
@@ -360,9 +254,10 @@ fn read_battery() -> Option<(u8, Power)> {
     Some((st.BatteryLifePercent, power))
 }
 
-/// The desktop is the front window (None: nothing or another window of ours is, which says
-/// nothing). Aroot's own desktop (shell mode) counts as the desktop.
-fn desktop_front() -> Option<bool> {
+/// The desktop is the front window (None: nothing, or a surface of ours such as a menu, the
+/// Dock or a widget (`ours`), which says nothing). Aroot's own desktop (shell mode) counts as the
+/// desktop; Aroot's ordinary windows (Settings, a Properties sheet) count as an app.
+fn desktop_front(ours: impl Fn(HWND) -> bool) -> Option<bool> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -371,7 +266,7 @@ fn desktop_front() -> Option<bool> {
         if is_desktop(fg) {
             return Some(true);
         }
-        if sysinfo::window_pid(fg) == GetCurrentProcessId() {
+        if sysinfo::window_pid(fg) == GetCurrentProcessId() && (ours(fg) || crate::ui::desktop::owns(fg) || GetWindowLongW(fg, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0) {
             return None;
         }
         Some(false)
@@ -392,17 +287,33 @@ fn sig(kind: DeskKind, data: &Data, look: u64) -> u64 {
         DeskKind::Clock => (n.hour % 12, n.minute).hash(&mut h),
         DeskKind::Calendar => {
             (n.year, n.month, n.day).hash(&mut h);
-            for e in data.events.iter().take(4) {
+            for e in data.events.iter().take(draw::LIST_MAX) {
                 (&e.what, &e.label, e.days, e.approx).hash(&mut h);
             }
+            data.events.len().hash(&mut h);
         }
-        DeskKind::Month => (n.year, n.month, n.day).hash(&mut h),
-        DeskKind::Batteries => data.battery.map(|(p, w)| (p, w as u8)).hash(&mut h),
+        DeskKind::Month => {
+            (n.year, n.month, n.day).hash(&mut h);
+            for e in data.events.iter().filter(|e| !e.approx) {
+                e.day.hash(&mut h);
+            }
+        }
+        DeskKind::Batteries => {
+            data.battery.map(|(p, w)| (p, w as u8)).hash(&mut h);
+            for b in &data.bt {
+                (&b.name, b.kind as u8, b.level).hash(&mut h);
+            }
+        }
+        DeskKind::NowPlaying => {
+            if let Some(m) = &data.media {
+                (&m.title, &m.artist, &m.app, m.playing, m.art.as_ref().map(|a| std::sync::Arc::as_ptr(&a.px) as usize)).hash(&mut h);
+            }
+        }
     }
     h.finish()
 }
 
-fn kind_index(k: DeskKind) -> isize {
+pub fn kind_index(k: DeskKind) -> isize {
     DeskKind::ALL.iter().position(|x| *x == k).unwrap_or(0) as isize
 }
 
@@ -451,7 +362,7 @@ unsafe fn create(gfx: &Gfx, pal: &Palette, bd: Option<&Backdrop>, want: DeskItem
     shell::exclude_from_peek(bg);
     shell::exclude_from_peek(fg);
     let host = GlassHost::new_under(bd, bg, pal.dark);
-    Ok(Widget { kind: want.kind, size: want.size, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, slide: None, wall: WALL_UNKNOWN, glass: None })
+    Ok(Widget { kind: want.kind, size: want.size, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, button: None, slide: None, wall: WALL_UNKNOWN, glass: None })
 }
 
 /// The outline's window: layered, click-through, never activated, not topmost.
@@ -483,11 +394,11 @@ impl Widget {
 
     /// The body on screen.
     fn body(&self) -> RECT {
-        let sz = unit(self.s).0;
-        RECT { left: self.x, top: self.y, right: self.x + width(self.s, self.span()), bottom: self.y + sz }
+        let (w, h) = extent(self.s, self.span());
+        RECT { left: self.x, top: self.y, right: self.x + w, bottom: self.y + h }
     }
 
-    fn span(&self) -> i32 {
+    fn span(&self) -> Span {
         self.size.span()
     }
 
@@ -519,7 +430,7 @@ unsafe fn draw_outline(g: &Gfx, rt: &ID2D1RenderTarget, body: D2D_RECT_F, s: f32
 
 impl Desk {
     fn new(pal: &Palette) -> Result<Desk> {
-        let front = desktop_front().unwrap_or(true);
+        let front = desktop_front(|_| false).unwrap_or(true);
         Ok(Desk {
             gfx: crate::ui::dialog::shared_gfx()?,
             pal: *pal,
@@ -576,15 +487,15 @@ impl Desk {
     fn move_to(&mut self, i: usize, x: i32, y: i32) {
         let w = &mut self.items[i];
         (w.x, w.y) = (x, y);
-        let (sz, m) = (unit(w.s).0, (MARGIN * w.s).ceil() as i32);
-        w.host.place(x, y, width(w.s, w.span()), sz, RADIUS * w.s, false);
+        let ((wd, ht), m) = (extent(w.s, w.span()), (MARGIN * w.s).ceil() as i32);
+        w.host.place(x, y, wd, ht, RADIUS * w.s, false);
         unsafe {
             let _ = SetWindowPos(w.fg, None, x - m, y - m, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 
-    /// The front window's rect while an app is in front: a widget wholly under it is not
-    /// drawn (nobody sees it) until the front window changes or the next event looks again.
+    /// The front window's rect while an app is in front: a widget wholly under it skips the
+    /// frames of a fade (nobody sees them); the fade's last frame draws every widget.
     fn cover(&self) -> Option<RECT> {
         if self.front {
             return None;
@@ -608,7 +519,7 @@ impl Desk {
         // The wallpaper's colour: every look over clear glass takes it (the plate keeps the
         // content legible over it); an opaque surface (transparency off, contrast) doesn't.
         let wall = if pal.opaque.is_none() && !pal.hc { w.wall } else { WALL_UNKNOWN };
-        let look = pal.look_key() ^ ((tone.to_bits() as u64) << 32) ^ w.s.to_bits() as u64 ^ look::key(*style, wall, glass, drag).rotate_left(13) ^ (w.span() as u64) << 61;
+        let look = pal.look_key() ^ ((tone.to_bits() as u64) << 32) ^ w.s.to_bits() as u64 ^ look::key(*style, wall, glass, drag).rotate_left(13) ^ (w.size as u64) << 61 ^ draw::held(w.button).rotate_left(47);
         let key = sig(w.kind, data, look);
         if w.sig == Some(key) {
             return;
@@ -617,16 +528,17 @@ impl Desk {
         if w.sig.is_some() && cover.is_some_and(|c| c.left <= b.left && c.top <= b.top && c.right >= b.right && c.bottom >= b.bottom) {
             return;
         }
-        let (s, sz, wd) = (w.s, unit(w.s).0 as f32, width(w.s, w.span()) as f32);
+        let (s, (wd, ht)) = (w.s, extent(w.s, w.span()));
+        let (wd, ht) = (wd as f32, ht as f32);
         let m = (MARGIN * s).ceil();
-        if w.surf.resize((wd + 2.0 * m) as i32, (sz + 2.0 * m) as i32).is_err() {
+        if w.surf.resize((wd + 2.0 * m) as i32, (ht + 2.0 * m) as i32).is_err() {
             return;
         }
         let rt: ID2D1RenderTarget = (*w.surf.rt).clone();
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            let body = rf(m, m, m + wd, m + sz);
+            let body = rf(m, m, m + wd, m + ht);
             let lk = look::look(pal, dark_pal, *style, *tone, wall, glass, drag);
             // The chrome (rim, contour, shadow) of the glass the window shows.
             let gp = if glass.dark && !pal.dark { &*dark_pal } else { &*pal };
@@ -645,14 +557,16 @@ impl Desk {
             if !under {
                 draw::plate(gfx, &rt, &lk, s, body);
             }
-            draw::widget(gfx, &rt, &w.fonts, pal, s, w.kind, w.size, data, &lk, body);
+            draw::widget(gfx, &rt, &w.fonts, pal, s, w.kind, w.size, data, w.button, &lk, body);
             let _ = rt.EndDraw(None, None);
         }
         w.surf.present(w.fg, w.x - m as i32, w.y - m as i32, 255);
         w.sig = Some(key);
     }
 
-    /// Draw what changed (and is not covered).
+    /// Draw what changed. Only a fade's frames leave out covered widgets: a window that later
+    /// uncovers one without the front window changing (restored from maximized, snapped by
+    /// keyboard) would otherwise show a picture that is minutes old.
     fn refresh(&mut self) {
         if !self.visible {
             return;
@@ -662,7 +576,7 @@ impl Desk {
         for w in &self.items {
             w.host.shown();
         }
-        let cover = self.cover();
+        let cover = if self.fade.is_some() { self.cover() } else { None };
         for i in 0..self.items.len() {
             self.draw(i, cover);
         }
@@ -759,9 +673,9 @@ impl Desk {
     fn retint(&mut self, i: usize) {
         let (m, _, _) = self.items[i].at;
         let (x, y) = self.target(i);
-        let (sz, wd) = (unit(self.mons[m].s).0, width(self.mons[m].s, self.items[i].span()));
+        let (wd, ht) = extent(self.mons[m].s, self.items[i].span());
         let full = self.full.get(m).copied().unwrap_or(self.mons[m].area);
-        let r = RECT { left: x, top: y, right: x + wd, bottom: y + sz };
+        let r = RECT { left: x, top: y, right: x + wd, bottom: y + ht };
         self.items[i].wall = self.wall.as_ref().map(|wl| wl.under(full, r)).unwrap_or(WALL_UNKNOWN);
     }
 
@@ -872,7 +786,7 @@ impl Desk {
         if on {
             self.data.now = now();
             self.data.battery = read_battery();
-            if let Some(f) = desktop_front() {
+            if let Some(f) = desktop_front(|h| self.owns(h)) {
                 self.front = f;
             }
             self.tone = if self.front { 0.0 } else { 1.0 };
@@ -903,6 +817,7 @@ impl Desk {
                 let w = &mut self.items[i];
                 let dragged = w.dragged();
                 let moving = w.slide.take().is_some() | w.drag.take().is_some();
+                w.button = None;
                 if dragged {
                     w.host.set_opacity(1.0);
                     w.sig = None;
@@ -948,7 +863,6 @@ impl Desk {
             match self.items.iter_mut().find(|w| w.kind == it.kind) {
                 Some(w) => {
                     w.want = *it;
-                    w.size = it.size;
                 }
                 None => match unsafe { create(&self.gfx, &self.pal, spec.bd, *it) } {
                     Ok(w) => self.items.push(w),
@@ -963,6 +877,8 @@ impl Desk {
         for (i, at) in cells.into_iter().enumerate() {
             let w = &mut self.items[i];
             w.at = at;
+            w.size = largest_fit(w.kind, w.want.size, &self.mons[at.0]);
+            w.button = None;
             if w.dragged() {
                 w.host.set_opacity(1.0);
             }
@@ -996,6 +912,14 @@ impl Desk {
             return false;
         }
         let w = &mut self.items[i];
+        // A transport button: no drag starts on it, it acts when let go over it.
+        if w.kind == DeskKind::NowPlaying && w.slide.is_none() {
+            if let Some(k) = draw::button_at(w.size, (p.x - w.x) as f32 / w.s, (p.y - w.y) as f32 / w.s).filter(|_| self.data.media.is_some()) {
+                w.button = Some((k, true));
+                self.draw(i, None);
+                return true;
+            }
+        }
         // Caught while sliding: it goes on from where it is.
         w.slide = None;
         w.drag = Some(Drag { px: p.x, py: p.y, ox: w.x, oy: w.y, moved: false });
@@ -1005,6 +929,14 @@ impl Desk {
     fn drag_to(&mut self, fg: HWND, p: POINT) {
         let Some(i) = self.find(fg) else { return };
         let w = &mut self.items[i];
+        if let Some((k, on)) = w.button {
+            let now = draw::button_at(w.size, (p.x - w.x) as f32 / w.s, (p.y - w.y) as f32 / w.s) == Some(k);
+            if now != on {
+                w.button = Some((k, now));
+                self.draw(i, None);
+            }
+            return;
+        }
         let Some(d) = &mut w.drag else { return };
         let (dx, dy) = (p.x - d.px, p.y - d.py);
         let mut start = false;
@@ -1044,7 +976,7 @@ impl Desk {
     }
 
     /// The place widget `i` would land in: the nearest one of the monitor under its middle
-    /// (for a medium widget, its right-hand cell nearest to its right half).
+    /// (for a medium or large widget, the cell nearest to its top right one).
     fn cell_under(&self, i: usize) -> Cell {
         let w = &self.items[i];
         let b = w.body();
@@ -1056,15 +988,21 @@ impl Desk {
         };
         let m = (0..self.mons.len()).min_by_key(|&k| dist(&self.mons[k])).unwrap_or(0);
         let half = unit(self.mons[m].s).0 / 2;
-        let (col, row) = nearest(&self.mons[m], b.right - half, cy);
-        let (col, row) = clamp_to(&self.mons[m], col, row, w.span());
+        let (col, row) = nearest(&self.mons[m], b.right - half, b.top + half);
+        let (col, row) = clamp_to(&self.mons[m], col, row, self.size_on(i, m).span());
         (m, col, row)
+    }
+
+    /// The size widget `i` has on monitor `m`.
+    fn size_on(&self, i: usize, m: usize) -> DeskSize {
+        largest_fit(self.items[i].kind, self.items[i].want.size, &self.mons[m])
     }
 
     /// The outline at `cell`, right under the dragged widget `i` (made the first time).
     fn show_outline(&mut self, i: usize, cell: Cell) {
         let mon = self.mons[cell.0];
-        let key = (cell, mon.s.to_bits() ^ (self.items[i].span() as u32) << 30);
+        let size = self.size_on(i, cell.0);
+        let key = (cell, mon.s.to_bits() ^ (size as u32) << 30);
         if self.outline.as_ref().is_some_and(|o| o.at == Some(key)) {
             return;
         }
@@ -1077,19 +1015,19 @@ impl Desk {
                 }
             }
         }
-        let (below, span) = (self.items[i].host.hwnd, self.items[i].span());
+        let (below, span) = (self.items[i].host.hwnd, size.span());
         let Desk { gfx, outline, .. } = self;
         let Some(o) = outline.as_mut() else { return };
-        let (sz, s, wd) = (unit(mon.s).0, mon.s, width(mon.s, span));
+        let (s, (wd, ht)) = (mon.s, extent(mon.s, span));
         let pad = (OUTLINE_PAD * s).ceil() as i32;
-        if o.surf.resize(wd + 2 * pad, sz + 2 * pad).is_err() {
+        if o.surf.resize(wd + 2 * pad, ht + 2 * pad).is_err() {
             return;
         }
         let rt: ID2D1RenderTarget = (*o.surf.rt).clone();
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            draw_outline(gfx, &rt, rf(pad as f32, pad as f32, (pad + wd) as f32, (pad + sz) as f32), s);
+            draw_outline(gfx, &rt, rf(pad as f32, pad as f32, (pad + wd) as f32, (pad + ht) as f32), s);
             let _ = rt.EndDraw(None, None);
         }
         let (x, y) = place(&mon, cell.1, cell.2, span);
@@ -1114,6 +1052,13 @@ impl Desk {
     /// nearest cell, anything else was a click.
     fn release(&mut self, fg: HWND, lost: bool) -> Option<usize> {
         let i = self.find(fg)?;
+        if let Some((k, on)) = self.items[i].button.take() {
+            if on && !lost {
+                self.transport(k);
+            }
+            self.draw(i, None);
+            return None;
+        }
         let d = self.items[i].drag.take()?;
         if d.moved {
             self.drop_at(i);
@@ -1125,33 +1070,44 @@ impl Desk {
         }
     }
 
-    /// Widget `i` was let go: into the nearest place of the monitor it is over. A widget
-    /// already there takes the place this one came from if it fits there (same size), else the
-    /// first free place.
+    /// A transport button of the Now Playing widget: sent to the media session on a worker (the
+    /// front app keeps the focus). Play / pause shows at once; the session's own event follows
+    /// and corrects it if the app did something else.
+    fn transport(&mut self, k: usize) {
+        let cmd = [MediaCmd::Prev, MediaCmd::PlayPause, MediaCmd::Next][k.min(2)];
+        if cmd == MediaCmd::PlayPause {
+            if let Some(m) = &mut self.data.media {
+                m.playing = !m.playing;
+            }
+        }
+        controls::media_cmd(cmd);
+    }
+
+    /// Widget `i` was let go: into the nearest place of the monitor it is over. Widgets already
+    /// there give way (`rearrange`); with no room for them it goes back where it came from.
     fn drop_at(&mut self, i: usize) {
         // Solid again at once (macOS: within two frames), the outline goes.
         self.items[i].host.set_opacity(1.0);
         self.hide_outline();
-        let (old, new) = (self.items[i].at, self.cell_under(i));
-        self.items[i].at = new;
+        let new = self.cell_under(i);
+        let size = self.size_on(i, new.0);
+        let spots: Vec<Spot> = self.items.iter().map(|w| w.spot()).collect();
         let mut moved = vec![i];
-        let hit: Vec<usize> = (0..self.items.len()).filter(|&j| j != i && overlaps(self.items[j].spot(), self.items[i].spot())).collect();
-        for j in hit {
-            let span = self.items[j].span();
-            let taken: Vec<Spot> = (0..self.items.len()).filter(|&k| k != j).map(|k| self.items[k].spot()).collect();
-            let m = &self.mons[old.0];
-            let (col, row) = clamp_to(m, old.1, old.2, span);
-            let back = (old.0, col, row);
-            let to = if !taken.iter().any(|t| overlaps((back, span), *t)) { Some(back) } else { free(old.0, span, &taken, &self.mons).or_else(|| free(self.items[j].at.0, span, &taken, &self.mons)) };
-            if let Some(c) = to {
-                self.items[j].at = c;
-                moved.push(j);
+        if let Some(cells) = rearrange(&spots, i, (new, size.span()), &self.mons) {
+            self.items[i].size = size;
+            for (j, at) in cells.into_iter().enumerate() {
+                if at != self.items[j].at {
+                    self.items[j].at = at;
+                    if j != i {
+                        moved.push(j);
+                    }
+                }
             }
         }
         let still = crate::ui::appearance::reduce_motion();
         for k in moved {
             let w = &mut self.items[k];
-            w.want = DeskItem { kind: w.kind, mon: w.at.0 as u8, col: w.at.1 as u16, row: w.at.2 as u16, size: w.size };
+            w.want = DeskItem { kind: w.kind, mon: w.at.0 as u8, col: w.at.1 as u16, row: w.at.2 as u16, size: w.want.size };
             let from = (w.x, w.y);
             // Another monitor may have another scale: redrawn at it, where it is (and in the
             // wallpaper's colour of its new cell).
@@ -1189,6 +1145,58 @@ pub fn sync(spec: Spec) {
             d.apply(spec);
         }
     });
+    sources();
+}
+
+thread_local! {
+    /// What the widgets on screen are subscribed to: media session, Bluetooth batteries.
+    static SOURCES: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// Subscribe to what the widgets on screen show, and to nothing else: the media session only
+/// while a Now Playing widget shows, the Bluetooth devices only while a Batteries one does
+/// (hidden, removed, game mode: released).
+fn sources() {
+    let want = DESK.with(|c| {
+        c.try_borrow().ok().map(|d| {
+            let on = |k| d.as_ref().is_some_and(|d| d.visible && d.items.iter().any(|w| w.kind == k));
+            (on(DeskKind::NowPlaying), on(DeskKind::Batteries))
+        })
+    });
+    let Some(want) = want else { return };
+    let was = SOURCES.replace(want);
+    if want.0 != was.0 {
+        controls::media_watch(controls::MediaUser::Widget, want.0);
+        if !want.0 {
+            with(|d| d.data.media = None);
+        }
+    }
+    if want.1 != was.1 {
+        btbattery::watch((crate::app::ctrl_hwnd().0 as isize, WM_APP_DESK, DESK_BT), want.1);
+        if !want.1 {
+            with(|d| d.data.bt.clear());
+        }
+    }
+}
+
+/// News from the media session (`None` = nothing is playing).
+pub fn media(m: Option<MediaInfo>) {
+    with(|d| {
+        if d.visible && d.data.media != m {
+            d.data.media = m;
+            d.refresh();
+        }
+    });
+}
+
+/// The Bluetooth batteries changed (`DESK_BT`).
+pub fn bluetooth() {
+    with(|d| {
+        if d.visible {
+            d.data.bt = btbattery::latest();
+            d.refresh();
+        }
+    });
 }
 
 /// Close every widget (widgets off, quitting).
@@ -1205,6 +1213,7 @@ pub fn close() {
             }
         }
     }
+    sources();
 }
 
 /// One of the widgets' windows (the app treats them as its own, not as a front app).
@@ -1220,12 +1229,13 @@ pub fn has(kind: DeskKind) -> bool {
 /// Game mode, `--ui-hide`: hidden with everything else (no timer, no drawing), then back.
 pub fn show(on: bool) {
     with(|d| d.show(on));
+    sources();
 }
 
 /// The front window changed (the app's foreground event): full colour for the desktop,
 /// dimmed for an app; and whatever the old front window covered is drawn if it is behind.
 pub fn foreground() {
-    let Some(desktop) = desktop_front() else { return };
+    let Some(desktop) = desktop_front(owns) else { return };
     with(|d| {
         if d.visible {
             // Show Desktop (Win+D): above the raised desktop while it lasts.
@@ -1249,6 +1259,11 @@ pub fn minute(events: Option<Vec<CalEvent>>) {
         }
         d.refresh();
     });
+    // Bluetooth levels have no change event: read on this tick, on a worker, and only with a
+    // device connected.
+    if SOURCES.get().1 {
+        btbattery::refresh();
+    }
 }
 
 /// A power notification (battery level, adapter): the Batteries widget.
@@ -1264,6 +1279,10 @@ pub fn power() {
             d.refresh();
         }
     });
+    // Also after sleep: what is connected may report another level.
+    if SOURCES.get().1 {
+        btbattery::refresh();
+    }
 }
 
 /// Something may have uncovered a widget that was not drawn meanwhile (a window was moved).
@@ -1391,105 +1410,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 mod tests {
     use super::*;
 
-    fn mon(w: i32, h: i32, s: f32) -> Mon {
-        Mon { area: RECT { left: 0, top: 24, right: w, bottom: h }, s }
-    }
-
-    #[test]
-    fn cells_fill_from_the_top_right() {
-        let m = mon(1920, 1080, 1.0);
-        assert_eq!(origin(&m, 0, 0), (1920 - 16 - 164, 24 + 16));
-        assert_eq!(origin(&m, 1, 2), (1920 - 16 - 164 - 180, 24 + 16 + 360));
-        // 1920 wide: 10 columns of 180 after the first gap; 1056 high: 5 rows.
-        assert_eq!(grid(&m), (10, 5));
-        // A screen smaller than a widget still has one cell.
-        assert_eq!(grid(&mon(120, 100, 1.0)), (1, 1));
-    }
-
-    #[test]
-    fn a_dropped_widget_lands_in_the_nearest_cell() {
-        for s in [1.0, 1.25, 1.5, 2.0] {
-            let m = mon(2560, 1440, s);
-            let (sz, _) = unit(s);
-            let (cols, rows) = grid(&m);
-            for (c, r) in [(0, 0), (1, 0), (2, 3.min(rows - 1)), (cols - 1, rows - 1)] {
-                let (x, y) = origin(&m, c, r);
-                assert_eq!(nearest(&m, x + sz / 2, y + sz / 2), (c, r));
-                // A third of a cell off is still that cell.
-                assert_eq!(nearest(&m, x + sz / 2 + sz / 3, y + sz / 2 - sz / 3), (c, r));
-            }
-            // Past the edges: the outermost cell.
-            assert_eq!(nearest(&m, 5000, -300), (0, 0));
-            assert_eq!(nearest(&m, -300, 5000), (cols - 1, rows - 1));
-        }
-    }
-
-    #[test]
-    fn widgets_never_share_a_cell_and_stay_on_a_monitor() {
-        let mons = [mon(1920, 1080, 1.0), mon(1280, 720, 1.0)];
-        let it = |kind, m, col, row| DeskItem { kind, mon: m, col, row, size: DeskSize::Small };
-        let wants = [
-            it(DeskKind::Clock, 0, 0, 0),
-            it(DeskKind::Calendar, 0, 0, 0), // taken: the next free cell
-            it(DeskKind::Month, 3, 1, 1),    // no such monitor: the primary
-            it(DeskKind::Batteries, 1, 40, 40), // past the grid: its last cell
-        ];
-        let cells = resolve(&wants, &mons);
-        assert_eq!(cells[0], (0, 0, 0));
-        assert_eq!(cells[1], (0, 0, 1));
-        assert_eq!(cells[2], (0, 1, 1));
-        let (cols, rows) = grid(&mons[1]);
-        assert_eq!(cells[3], (1, cols - 1, rows - 1));
-        // A new widget goes under the last one of the first column.
-        assert_eq!(free_cell(&wants[..2], &mons), (0, 2));
-        assert_eq!(free_cell(&[], &mons), (0, 0));
-    }
-
-    #[test]
-    fn widgets_from_another_display_land_on_the_main_one() {
-        // The widgets of a config that had them on display 1, after the move to the main display
-        // (config.ini sets `mon` 0): their cells kept, nothing shared, all on the main display.
-        let main = [mon(1920, 1080, 1.0)];
-        let it = |kind, col, row, size| DeskItem { kind, mon: 0, col, row, size };
-        let wants = [it(DeskKind::Clock, 0, 0, DeskSize::Small), it(DeskKind::Calendar, 1, 0, DeskSize::Small), it(DeskKind::Batteries, 0, 1, DeskSize::Medium)];
-        assert_eq!(resolve(&wants, &main), vec![(0, 0, 0), (0, 1, 0), (0, 0, 1)]);
-        let rects = layout(&wants, &main);
-        assert!(rects.iter().all(|(m, r)| *m == 0 && r.right <= 1920 && r.left >= 0 && r.bottom <= 1080));
-        assert_eq!(rects[2].1.right - rects[2].1.left, width(1.0, 2));
-        // Only the main display handed over (widgets_display=main): a stale index lands there too.
-        let stale = [DeskItem { mon: 1, ..wants[0] }];
-        assert_eq!(resolve(&stale, &main), vec![(0, 0, 0)]);
-    }
-
-    #[test]
-    fn medium_widgets_take_two_cells() {
-        let mons = [mon(1920, 1080, 1.0)];
-        let m = &mons[0];
-        let it = |kind, col, row, size| DeskItem { kind, mon: 0, col, row, size };
-        // Its cell is the right-hand one; it reaches one column further left.
-        assert_eq!(place(m, 0, 0, 2), origin(m, 1, 0));
-        assert_eq!(width(1.0, 2), 344);
-        assert_eq!(width(2.0, 2), 688);
-        let wants = [
-            it(DeskKind::Batteries, 0, 0, DeskSize::Medium),
-            // Wants a cell the medium one covers: the next free place.
-            it(DeskKind::Clock, 1, 0, DeskSize::Small),
-            // A medium one at the left edge is moved in so both its cells fit.
-            it(DeskKind::Calendar, 40, 1, DeskSize::Medium),
-        ];
-        let cells = resolve(&wants, &mons);
-        assert_eq!(cells[0], (0, 0, 0));
-        assert_eq!(cells[1], (0, 0, 1));
-        let (cols, _) = grid(m);
-        assert_eq!(cells[2], (0, cols - 2, 1));
-        // A medium widget looking for room skips a column with no room next to it.
-        let taken = [((0, 1, 0), 1)];
-        assert_eq!(free(0, 2, &taken, &mons), Some((0, 0, 1)));
-        // A small widget added goes under the medium one.
-        assert_eq!(free_cell(&wants[..1], &mons), (0, 1));
-        assert!(overlaps(((0, 0, 0), 2), ((0, 1, 0), 1)) && !overlaps(((0, 0, 0), 2), ((0, 2, 0), 1)) && !overlaps(((0, 0, 0), 2), ((0, 1, 1), 1)));
-    }
-
     #[test]
     fn a_widget_is_redrawn_only_for_its_own_content() {
         let mut d = Data { now: Now { year: 2026, month: 12, day: 12, weekday: 6, hour: 10, minute: 9 }, ..Default::default() };
@@ -1501,10 +1421,20 @@ mod tests {
         assert!(a[0] != b[0] && a[1..] == b[1..]);
         d.battery = Some((80, Power::Battery));
         let c = all(&d);
-        assert!(b[..3] == c[..3] && b[3] != c[3]);
+        assert!(b[..3] == c[..3] && b[3] != c[3] && b[4] == c[4]);
         d.now.day = 13;
         let e = all(&d);
-        assert!(c[0] == e[0] && c[1] != e[1] && c[2] != e[2] && c[3] == e[3]);
+        assert!(c[0] == e[0] && c[1] != e[1] && c[2] != e[2] && c[3..] == e[3..]);
+        // A headset's level: Batteries. The track, then pausing it: Now Playing.
+        d.bt = vec![BtBattery { name: "Headset".into(), kind: crate::system::devices::BtKind::Headphones, level: 70 }];
+        let f = all(&d);
+        assert!(e[..3] == f[..3] && e[3] != f[3] && e[4] == f[4]);
+        d.media = Some(MediaInfo { title: "Song".into(), playing: true, ..Default::default() });
+        let g = all(&d);
+        assert!(f[..4] == g[..4] && f[4] != g[4]);
+        d.media.as_mut().unwrap().playing = false;
+        let e = all(&d);
+        assert!(e[..4] == g[..4] && e[4] != g[4]);
         // Another look (theme, tone, scale): everything.
         assert!(DeskKind::ALL.iter().zip(e).all(|(k, s)| sig(*k, &d, 8) != s));
     }

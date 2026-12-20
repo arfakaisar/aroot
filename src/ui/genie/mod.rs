@@ -38,6 +38,11 @@ use warp::{build_mips, lerp, render_warp, to_f, warp_vertices, Anim, Canvas, Kin
 
 use crate::ui::motion::ease_in_out;
 
+/// The screen area an animation between `from` (window) and `icon` covers.
+pub fn area(from: RECT, icon: RECT) -> RECT {
+    anim_area(from, icon)
+}
+
 /// Most CPU warp threads while a game runs on another display (it keeps the rest).
 const CPU_ONLY_THREADS: usize = 4;
 /// Minimize events closer than this (message time) belong to one burst (Win+M, "Hide Others").
@@ -140,6 +145,9 @@ pub struct Genie {
     threads: usize,
     /// A game runs on another display: the CPU warp only, no GPU device (ADR-026).
     cpu_only: bool,
+    /// Restores cut short before they landed: their windows still come forward, through the
+    /// app (it knows when a game is in front and must not be pushed aside).
+    wake: Vec<HWND>,
 }
 
 impl Genie {
@@ -180,6 +188,7 @@ impl Genie {
             settle: Settle::default(),
             threads,
             cpu_only: false,
+            wake: Vec::new(),
         }
     }
 
@@ -199,6 +208,14 @@ impl Genie {
 
     pub fn active(&self) -> bool {
         self.anim.is_some() || self.hold > 0
+    }
+
+    /// The front window can't use the genie: drop the view prepared behind an earlier one (it
+    /// would flash at that window's old place). Nothing while an animation uses it.
+    pub fn unprepare(&mut self) {
+        if self.prepared.is_some() && !self.active() {
+            self.hide_snap();
+        }
     }
 
     /// An animation of `src` is under way (a restore that already landed and only lingers over
@@ -511,9 +528,10 @@ impl Genie {
         }
     }
 
-    /// Advance one frame. Returns the windows whose restore just landed (the caller shows them).
+    /// Advance one frame. Returns the windows whose restore just landed or was cut short (the
+    /// caller shows them).
     pub fn step(&mut self) -> Vec<HWND> {
-        let mut landed = Vec::new();
+        let mut landed = std::mem::take(&mut self.wake);
         if let Some((h, n)) = self.pending_min.take() {
             if n <= 1 {
                 crate::system::shell::minimize_window(h);
@@ -579,6 +597,7 @@ impl Genie {
         } else if !held {
             self.draw();
         }
+        landed.append(&mut self.wake);
         landed
     }
 
@@ -613,8 +632,10 @@ impl Genie {
         }
         if let Some(a) = self.anim.take() {
             if !a.minimize {
+                // Never activated from here: activation may inject input or share input state
+                // with the foreground thread, which the app refuses while a game is in front.
                 if !a.landed && activate && unsafe { IsWindow(Some(a.src)).as_bool() } {
-                    crate::system::shell::activate_window(a.src);
+                    self.wake.push(a.src);
                 }
                 self.forget(a.src);
             }
@@ -799,17 +820,27 @@ impl Genie {
         unsafe { DwmFlush().is_ok() }
     }
 
-    /// End everything now (a restore that hasn't landed still brings its window back).
+    /// Windows of restores cut short since the last call (the caller activates them).
+    pub fn take_wake(&mut self) -> Vec<HWND> {
+        std::mem::take(&mut self.wake)
+    }
+
+    /// End everything now (a restore that hasn't landed still brings its window back, with the
+    /// plain restore request only: no foreground tricks outside the app's game check).
     pub fn cancel_all(&mut self) {
         self.end_anim(true);
         self.hold = 0;
         self.hide_snap();
+        for h in std::mem::take(&mut self.wake) {
+            crate::system::shell::restore_window(h);
+        }
     }
 
     /// End everything now without bringing any window forward (game mode: never pull a window
     /// in front of a game).
     pub fn abort(&mut self) {
         self.end_anim(false);
+        self.wake.clear();
         self.hold = 0;
         self.hide_snap();
     }

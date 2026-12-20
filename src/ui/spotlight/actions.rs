@@ -94,10 +94,11 @@ pub(super) fn wt_available() -> bool {
 pub(super) fn terminal(dir: &str, cmd: Option<&str>) {
     let ps = |c: &str| format!("-NoExit -Command \"{}\"", c.replace('"', "\\\""));
     if wt_available() {
+        let d = quote_dir(dir);
         let args = match cmd {
             // In wt's command line `;` separates wt commands: escape it.
-            Some(c) => format!("-w new -d \"{dir}\" pwsh {}", ps(c).replace(';', "\\;")),
-            None => format!("-w new -d \"{dir}\""),
+            Some(c) => format!("-w new -d {d} pwsh {}", ps(c).replace(';', "\\;")),
+            None => format!("-w new -d {d}"),
         };
         if exec(None, "wt.exe", Some(&args), Some(dir)) {
             return;
@@ -107,6 +108,13 @@ pub(super) fn terminal(dir: &str, cmd: Option<&str>) {
     if !exec(None, "pwsh.exe", Some(&args), Some(dir)) {
         exec(None, "powershell.exe", Some(&args), Some(dir));
     }
+}
+
+/// `dir` in quotes for a command line: backslashes before the closing quote are doubled, or
+/// a drive root (`D:\`) would escape it (`"D:\"`).
+fn quote_dir(dir: &str) -> String {
+    let trail = dir.len() - dir.trim_end_matches('\\').len();
+    format!("\"{dir}{}\"", "\\".repeat(trail))
 }
 
 pub(super) fn home() -> String {
@@ -175,9 +183,7 @@ pub(super) fn perform(h: &Hit, action: Action) {
         }
         Action::Properties => {
             if let Some(p) = path {
-                unsafe {
-                    let _ = SHObjectProperties(None, SHOP_FILEPATH, &HSTRING::from(p), PCWSTR::null());
-                }
+                crate::system::properties::open(vec![p], None);
             }
         }
         Action::Terminal => {
@@ -197,5 +203,16 @@ pub(super) fn perform(h: &Hit, action: Action) {
             }
         }
         Action::Copy => search::copy_text(&h.copy),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_dir;
+
+    #[test]
+    fn quoted_dir_keeps_its_closing_quote() {
+        assert_eq!(quote_dir("D:\\"), "\"D:\\\\\"");
+        assert_eq!(quote_dir("C:\\Users\\me"), "\"C:\\Users\\me\"");
     }
 }

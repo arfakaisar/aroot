@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 use crate::ui::icons::Pixels;
+use crate::ui::textsize;
 use crate::ui::widgets::fade::{self, Fade as Anim};
 use crate::ui::widgets::outside::OutsideWatch;
 
@@ -457,7 +458,7 @@ impl Popup {
                 let ok = SetForegroundWindow(self.fg).as_bool() && GetForegroundWindow() == self.fg;
                 let _ = SetFocus(Some(self.fg));
                 if ok {
-                    let _ = KillTimer(Some(self.fg), WATCH_TIMER);
+                    WATCH.stop(self.fg);
                 } else if !self.open || !WATCH.watching_focus() {
                     // No focus -> no WA_INACTIVE will ever close us: watch clicks / focus changes.
                     WATCH.start(self.fg, Some(before), Some(watch_proc));
@@ -907,6 +908,12 @@ pub struct Menu {
     pub switching: bool,
 }
 
+/// Windows' text size for a menu on display `mon` (a menu taller than the display scrolls, a long
+/// label is cut: only so far that a wide menu and about 15 rows still fit).
+fn menu_zoom(s: f32, mon: &RECT) -> f32 {
+    textsize::zoom(s, textsize::size(mon), (500.0, 360.0))
+}
+
 impl Menu {
     pub fn new(root: Popup, sub: Popup) -> Menu {
         Menu {
@@ -942,6 +949,7 @@ impl Menu {
         self.root.alt = alt;
         self.sub.alt = alt;
         let searching = items.first().is_some_and(|f| f.search.is_some() && !f.label.is_empty());
+        let s = s * menu_zoom(s, &mon);
         let (mw, mh) = self.root.layout(g, expand_search(items), mon, s);
         let x = if center { anchor.0 as f32 - mw / 2.0 } else { anchor.0 as f32 };
         let top = if up { anchor.1 as f32 - mh } else { anchor.1 as f32 };
@@ -1001,6 +1009,9 @@ impl Menu {
         // An empty menu (an app's separators-only popup, a menu title without items) shows a
         // disabled "No Items" row, as macOS does, instead of an empty glass.
         let items = if items.iter().all(|i| i.sep) { vec![MenuItem::new("No Items", 0).enabled(false)] } else { items };
+        // Windows' text size: the menu grows as a whole (submenus and searches take this scale
+        // from the root).
+        let s = s * menu_zoom(s, &mon);
         let (mw, mh) = self.root.layout(g, expand_search(items), mon, s);
         let x = if center { anchor.0 as f32 - mw / 2.0 } else { anchor.0 as f32 };
         let top = if up { anchor.1 as f32 - mh } else { anchor.1 as f32 };
@@ -1044,9 +1055,12 @@ impl Menu {
         (0..p.items.len()).map(|i| p.shown_item(i).map(|it| it.label.clone()).unwrap_or_default()).collect()
     }
 
-    /// Width the root menu would have (for aligning before showing).
+    /// How far in the root menu's labels start, less the 5 DIP the caller takes off itself (for
+    /// lining them up with a menu bar title before showing; those menus are on the primary
+    /// display). With a larger text size the whole inset grows, the caller's part included.
     pub fn label_inset(&self, s: f32) -> f32 {
-        22.0 * s
+        let z = menu_zoom(s, &textsize::monitor_at(POINT { x: 0, y: 0 }));
+        22.0 * s + 27.0 * s * (z - 1.0)
     }
 
     /// Hide everything at once (game mode, display change).

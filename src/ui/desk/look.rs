@@ -53,6 +53,10 @@ pub(super) struct Ink {
     /// The clock's face and its hairline edge.
     pub face: D2D1_COLOR_F,
     pub face_edge: D2D1_COLOR_F,
+    /// Artwork: its opacity (0 = only its shape, for the shadow) and how grey it is drawn (the
+    /// one-colour looks desaturate pictures, like WidgetKit's).
+    pub art: f32,
+    pub art_grey: f32,
 }
 
 const CLEAR_C: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
@@ -90,6 +94,8 @@ impl Ink {
             face: if p.dark { col(0.0, 0.0, 0.0, 0.78) } else { col(1.0, 1.0, 1.0, 1.0) },
             // White on the nearly white plate: a hairline keeps the face's edge.
             face_edge: if p.dark { CLEAR_C } else { col(0.0, 0.0, 0.0, 0.09) },
+            art: 1.0,
+            art_grey: 0.0,
         }
     }
 
@@ -109,6 +115,8 @@ impl Ink {
             track: a(0.24),
             face: a(0.14),
             face_edge: CLEAR_C,
+            art: 0.92 * k,
+            art_grey: 1.0,
         }
     }
 
@@ -120,7 +128,7 @@ impl Ink {
     /// Every colour black at `a`: the soft shadow under white content.
     pub(super) fn shadow(a: f32) -> Ink {
         let k = col(0.0, 0.0, 0.0, a);
-        Ink { text: k, text2: k, text3: k, red: k, green: k, orange: k, accent: k, on_mark: CLEAR_C, track: with_a(k, a * 0.5), face: CLEAR_C, face_edge: CLEAR_C }
+        Ink { text: k, text2: k, text3: k, red: k, green: k, orange: k, accent: k, on_mark: CLEAR_C, track: with_a(k, a * 0.5), face: CLEAR_C, face_edge: CLEAR_C, art: 0.0, art_grey: 0.0 }
     }
 
     fn lerp(&self, o: &Ink, t: f32) -> Ink {
@@ -136,6 +144,8 @@ impl Ink {
             track: lerp(self.track, o.track, t),
             face: mix(self.face, o.face, t),
             face_edge: mix(self.face_edge, o.face_edge, t),
+            art: self.art + (o.art - self.art) * t,
+            art_grey: self.art_grey + (o.art_grey - self.art_grey) * t,
         }
     }
 }
@@ -149,7 +159,6 @@ pub(super) struct Look {
     /// Strength (0..1) of the soft shadow under the content (white content over see-through glass).
     pub shadow: f32,
     /// The glass under it: clear (as the Dock) or regular, and dark or light.
-    #[cfg_attr(not(any(test, aroot_dev)), allow(dead_code))] // read by the legibility checks
     pub glass: Glass,
 }
 
@@ -400,8 +409,8 @@ fn tinted_ink_colour(plate: Rgb) -> Rgb {
     over([1.0; 3], t.min(1.0), c)
 }
 
-/// What lies behind the content, as seen (for the legibility checks): the plate over its glass.
-#[cfg(any(test, aroot_dev))]
+/// What lies behind the content, as seen: the plate over its glass (the gallery's previews and
+/// the legibility checks).
 pub(super) fn behind(lk: &Look, wall: Rgb, pal: &Palette) -> Rgb {
     let g = match pal.opaque {
         Some(o) => rgb(o),

@@ -39,8 +39,12 @@ impl Panel {
             }
             None => {
                 y += 30.0 * s;
-                self.text(rf(p, y, wr, y + 17.0 * s), "No battery", Font::Small, true, Align::Left);
+                let msg = if self.batt_failed { "Couldn’t read the battery" } else { "No battery" };
+                self.text(rf(p, y, wr, y + 17.0 * s), msg, Font::Small, true, Align::Left);
                 y += 18.0 * s;
+                if self.batt_failed {
+                    y = self.row(y + 4.0 * s, w, G_RETRY, "Try Again", A_RETRY);
+                }
             }
         }
         y += 8.0 * s;

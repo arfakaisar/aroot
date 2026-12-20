@@ -34,6 +34,9 @@ thread_local! {
     static TOAST_ICONS: RefCell<HashMap<String, Option<Arc<crate::ui::icons::Pixels>>>> = RefCell::new(HashMap::new());
 }
 
+/// Turning the notification takeover on and off, in the order asked (both write the same backup).
+static TAKEOVER_LANE: crate::system::Serial = crate::system::Serial::new("aroot-takeover", false);
+
 fn day_file() -> std::path::PathBuf {
     crate::config::dir().join("notified-day.txt")
 }
@@ -55,7 +58,8 @@ impl App {
 
     /// Notification takeover on or off (the Settings switch, `aroot --notify-takeover`). On runs
     /// on a worker (identity, Windows' consent prompt, banners) and finishes in
-    /// `NOTIFY_TAKEOVER_DONE`; off stops the helper and puts Windows' banners back at once.
+    /// `NOTIFY_TAKEOVER_DONE`; off stops the helper at once and puts Windows' banners back on
+    /// the same worker, after an "on" still running.
     pub fn set_notify_takeover(&mut self, on: bool) {
         let gen = TAKEOVER_GEN.with(|g| {
             g.set((g.get() + 1) & 0xFFFF);
@@ -66,7 +70,7 @@ impl App {
                 return;
             }
             let ctrl = ctrl_hwnd().0 as isize;
-            let _ = crate::system::spawn_com("aroot-takeover", false, move || {
+            TAKEOVER_LANE.run(move || {
                 let ok = toasts::set_takeover(true).is_ok();
                 unsafe {
                     let _ = PostMessageW(Some(HWND(ctrl as *mut _)), notify::WM_APP_NOTIFY, WPARAM(NOTIFY_TAKEOVER_DONE), LPARAM(gen * 2 + ok as isize));
@@ -76,7 +80,9 @@ impl App {
         }
         toasts::stop();
         toasts::set_on(false);
-        let _ = toasts::set_takeover(false);
+        TAKEOVER_LANE.run(|| {
+            let _ = toasts::set_takeover(false);
+        });
         if self.cfg.notify_takeover {
             self.cfg.notify_takeover = false;
             self.save_cfg();
@@ -239,10 +245,9 @@ impl App {
                     toasts::start(ctrl_hwnd());
                     // Windows must keep the toasts it reads: the Notification Center part goes.
                     self.takeover_parts_changed();
-                } else if arg & 1 != 0 && !self.cfg.notify_takeover {
-                    // Turned off while turning on: what the late "on" wrote goes back too.
-                    let _ = toasts::set_takeover(false);
                 }
+                // Turned off while turning on: the "off" queued behind it already put back
+                // what the late "on" wrote.
             }
             notify::NOTIFY_OPEN => self.notify_open(arg as u64),
             notify::NOTIFY_CLOSE => {
@@ -337,7 +342,7 @@ impl App {
         // Next to Explorer the apps' own toasts are in Windows' center: linked at the bottom.
         // With the takeover on, every toast is in ours already.
         self.panel.nc_windows_link = !notify::shell_mode() && !self.cfg.notify_takeover;
-        self.open_panel_as(Seg::Clock, PanelKind::Notifications);
+        self.with_bar(self.key_bar().unwrap_or(0), |a| a.open_panel_as(Seg::Clock, PanelKind::Notifications));
     }
 
     /// The list changed: an open Notification Center shows it.

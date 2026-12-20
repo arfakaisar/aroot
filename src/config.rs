@@ -128,7 +128,7 @@ pub enum Tri {
     Off,
 }
 
-/// A desktop widget (`ui/desk`), small size.
+/// A desktop widget (`ui/desk`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeskKind {
     Clock,
@@ -137,10 +137,12 @@ pub enum DeskKind {
     /// The month grid.
     Month,
     Batteries,
+    /// The media session's artwork, title and transport buttons.
+    NowPlaying,
 }
 
 impl DeskKind {
-    pub const ALL: [DeskKind; 4] = [DeskKind::Clock, DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries];
+    pub const ALL: [DeskKind; 5] = [DeskKind::Clock, DeskKind::Calendar, DeskKind::Month, DeskKind::Batteries, DeskKind::NowPlaying];
 
     /// The name in config.ini.
     pub fn key(self) -> &'static str {
@@ -149,14 +151,17 @@ impl DeskKind {
             DeskKind::Calendar => "calendar",
             DeskKind::Month => "month",
             DeskKind::Batteries => "batteries",
+            DeskKind::NowPlaying => "nowplaying",
         }
     }
 
-    /// The sizes it comes in (macOS: Batteries and Calendar also come in medium).
+    /// The sizes it comes in, smallest first (only those with a layout of their own).
     pub fn sizes(self) -> &'static [DeskSize] {
         match self {
-            DeskKind::Calendar | DeskKind::Batteries => &[DeskSize::Small, DeskSize::Medium],
-            DeskKind::Clock | DeskKind::Month => &[DeskSize::Small],
+            DeskKind::Calendar | DeskKind::Batteries => &[DeskSize::Small, DeskSize::Medium, DeskSize::Large],
+            DeskKind::Month => &[DeskSize::Small, DeskSize::Large],
+            DeskKind::NowPlaying => &[DeskSize::Small, DeskSize::Medium],
+            DeskKind::Clock => &[DeskSize::Small],
         }
     }
 
@@ -167,24 +172,38 @@ impl DeskKind {
             DeskKind::Calendar => "Calendar",
             DeskKind::Month => "Month",
             DeskKind::Batteries => "Batteries",
+            DeskKind::NowPlaying => "Now Playing",
         }
     }
 }
 
-/// A widget's size: small (one cell) or medium (two cells side by side, 2:1).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// A widget's size: small (one cell), medium (two cells side by side, 2:1) or large (2 x 2).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub enum DeskSize {
     #[default]
     Small,
     Medium,
+    Large,
 }
 
 impl DeskSize {
-    /// Grid cells it spans across.
-    pub fn span(self) -> i32 {
+    pub const ALL: [DeskSize; 3] = [DeskSize::Small, DeskSize::Medium, DeskSize::Large];
+
+    /// Grid cells it covers: across, down.
+    pub fn span(self) -> (i32, i32) {
         match self {
-            DeskSize::Small => 1,
-            DeskSize::Medium => 2,
+            DeskSize::Small => (1, 1),
+            DeskSize::Medium => (2, 1),
+            DeskSize::Large => (2, 2),
+        }
+    }
+
+    /// The name in config.ini.
+    pub fn key(self) -> &'static str {
+        match self {
+            DeskSize::Small => "small",
+            DeskSize::Medium => "medium",
+            DeskSize::Large => "large",
         }
     }
 
@@ -192,6 +211,7 @@ impl DeskSize {
         match self {
             DeskSize::Small => "Small",
             DeskSize::Medium => "Medium",
+            DeskSize::Large => "Large",
         }
     }
 }
@@ -226,7 +246,7 @@ impl WidgetStyle {
 
 /// One widget on the desktop: its kind, its grid cell and its size. `mon` 0 = the primary
 /// monitor; columns count from the right edge, rows from the top (under the menu bar), like
-/// macOS fills the desktop. A medium widget's cell is its right-hand one.
+/// macOS fills the desktop. A medium or large widget's cell is its top right one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DeskItem {
     pub kind: DeskKind,
@@ -238,22 +258,51 @@ pub struct DeskItem {
 
 impl DeskItem {
     /// "clock,0,0,1" or "batteries,0,0,2,medium": kind, monitor, column, row (missing numbers
-    /// = 0), then the size if it is not small (one the kind does not come in = small).
+    /// = 0), then the size if it is not small (one the kind does not come in = the next smaller).
     fn parse(v: &str) -> Option<DeskItem> {
         let mut parts = v.split(',').map(str::trim);
         let name = parts.next()?.to_ascii_lowercase();
         let kind = DeskKind::ALL.into_iter().find(|k| k.key() == name)?;
         let mut n = || parts.next().and_then(|p| p.parse::<u16>().ok()).unwrap_or(0).min(63);
         let (mon, col, row) = (n() as u8, n(), n());
-        let medium = parts.next().is_some_and(|p| p.eq_ignore_ascii_case("medium"));
-        let size = if medium && kind.sizes().contains(&DeskSize::Medium) { DeskSize::Medium } else { DeskSize::Small };
+        let want = parts.next().and_then(|p| DeskSize::ALL.into_iter().find(|s| s.key().eq_ignore_ascii_case(p))).unwrap_or_default();
+        let size = kind.sizes().iter().copied().rfind(|s| *s <= want).unwrap_or_default();
         Some(DeskItem { kind, mon, col, row, size })
     }
 
     /// The config.ini value (`parse` reads it back).
     fn render(&self) -> String {
-        let size = if self.size == DeskSize::Medium { ",medium" } else { "" };
-        format!("{},{},{},{}{size}", self.kind.key(), self.mon, self.col, self.row)
+        let at = format!("{},{},{},{}", self.kind.key(), self.mon, self.col, self.row);
+        match self.size {
+            DeskSize::Small => at,
+            size => format!("{at},{}", size.key()),
+        }
+    }
+}
+
+/// Which displays have a menu bar (`menubar_displays`, ADR-028): the main one, or every display
+/// (macOS with "Displays have separate Spaces").
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BarDisplays {
+    #[default]
+    Main,
+    All,
+}
+
+impl BarDisplays {
+    pub fn parse(v: &str) -> Option<BarDisplays> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "main" | "primary" => Some(BarDisplays::Main),
+            "all" => Some(BarDisplays::All),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            BarDisplays::Main => "main",
+            BarDisplays::All => "all",
+        }
     }
 }
 
@@ -306,6 +355,8 @@ pub struct Config {
     pub menubar_glass: bool,
     /// Unibody menu bar: takes the top-edge colour of a maximized or snapped window under it.
     pub menubar_match: bool,
+    /// Which displays have a menu bar.
+    pub menubar_displays: BarDisplays,
     pub hide_taskbar: bool,
     pub dock_mode: DockMode,
     /// Pointer dwell at the bottom edge before a hidden dock slides up (ms).
@@ -314,14 +365,18 @@ pub struct Config {
     pub genie: bool,
     /// Live window previews when hovering a running app.
     pub window_previews: bool,
+    /// Badges and progress bars on Dock icons, from what apps send the Windows taskbar
+    /// (ADR-027; needs the tray host).
+    pub dock_badges: bool,
     /// Liquid edge on the dock: a refracted band baked from the wallpaper (CPU, on events
     /// only), shown while nothing but the wallpaper is under the dock.
     pub dock_lens: bool,
     /// Liquid Glass: the glass refracts and lightly blurs a live copy of what is behind it
     /// (screen capture + a small shader; off = DWM's blurred glass).
     pub liquid_glass: bool,
-    /// Most frames per second the liquid glass follows moving content behind it (15-60, key
-    /// `glass_fps`; never more than the monitor's refresh). The old key `liquid_fps` (default
+    /// Most frames per second the liquid glass follows moving content behind it (15-90, key
+    /// `glass_fps`; never more than the monitor's refresh, and on a faster monitor a whole
+    /// fraction of its refresh: 165 Hz -> 82.5, 144 -> 72). The old key `liquid_fps` (default
     /// 30, which made the glass stutter next to a 60 fps animated wallpaper) is ignored.
     pub liquid_fps: u32,
     /// Minutes a screen other than the primary may go unused before it turns black (0 = never).
@@ -335,7 +390,7 @@ pub struct Config {
     /// Where the game stats panel was dragged to: its top left from the display's top left
     /// (DIP). None = under the menu bar at the left.
     pub game_stats_at: Option<(f32, f32)>,
-    /// Widgets on the desktop (macOS desktop widgets, small size), and which ones where.
+    /// Widgets on the desktop (macOS desktop widgets), and which ones where.
     pub widgets: bool,
     pub widget_items: Vec<DeskItem>,
     pub widget_style: WidgetStyle,
@@ -433,7 +488,7 @@ pub struct Config {
 /// v5: menu bar 26 -> 24 DIP (Apple HIG), if it still had the old default.
 /// v6: the Downloads folder joined the Dock as a stack; v7: taken out again (Arfa doesn't want it).
 /// v8: Spotlight's shortcut alt+space -> ctrl+space (it replaces PowerToys Command Palette).
-const CONFIG_VERSION: u32 = 8;
+const CONFIG_VERSION: u32 = 9;
 
 pub const DEFAULT_GAMES: &[&str] = &[
     "VALORANT-Win64-Shipping.exe",
@@ -534,14 +589,16 @@ impl Default for Config {
             menubar_height: 24.0,
             menubar_glass: false,
             menubar_match: true,
+            menubar_displays: BarDisplays::Main,
             hide_taskbar: true,
             dock_mode: DockMode::Smart,
             reveal_delay_ms: 120,
             genie: true,
             window_previews: true,
+            dock_badges: false,
             dock_lens: true,
             liquid_glass: true,
-            liquid_fps: 60,
+            liquid_fps: 90,
             screen_off_min: 5,
             game_other_display: true,
             game_stats: true,
@@ -715,6 +772,7 @@ impl Config {
                 "menubar_height" => c.menubar_height = f(c.menubar_height, 20.0, 48.0),
                 "menubar_glass" => c.menubar_glass = parse_bool(v).unwrap_or(c.menubar_glass),
                 "menubar_match" => c.menubar_match = parse_bool(v).unwrap_or(c.menubar_match),
+                "menubar_displays" => c.menubar_displays = BarDisplays::parse(v).unwrap_or(c.menubar_displays),
                 "hide_taskbar" => c.hide_taskbar = parse_bool(v).unwrap_or(c.hide_taskbar),
                 "dock_mode" => {
                     c.dock_mode = match v.to_ascii_lowercase().as_str() {
@@ -726,9 +784,10 @@ impl Config {
                 "reveal_delay_ms" => c.reveal_delay_ms = v.parse::<u32>().map(|x| x.min(2000)).unwrap_or(c.reveal_delay_ms),
                 "genie" => c.genie = parse_bool(v).unwrap_or(c.genie),
                 "window_previews" => c.window_previews = parse_bool(v).unwrap_or(c.window_previews),
+                "dock_badges" => c.dock_badges = parse_bool(v).unwrap_or(c.dock_badges),
                 "dock_lens" => c.dock_lens = parse_bool(v).unwrap_or(c.dock_lens),
                 "liquid_glass" => c.liquid_glass = parse_bool(v).unwrap_or(c.liquid_glass),
-                "glass_fps" => c.liquid_fps = v.trim().parse::<u32>().map(|x| x.clamp(15, 60)).unwrap_or(c.liquid_fps),
+                "glass_fps" => c.liquid_fps = v.trim().parse::<u32>().map(|x| x.clamp(15, 90)).unwrap_or(c.liquid_fps),
                 "screen_off_min" => c.screen_off_min = v.trim().parse::<u32>().map(|x| x.min(240)).unwrap_or(c.screen_off_min),
                 "game_other_display" => c.game_other_display = parse_bool(v).unwrap_or(c.game_other_display),
                 "game_stats" => c.game_stats = parse_bool(v).unwrap_or(c.game_stats),
@@ -863,6 +922,11 @@ impl Config {
         if version < 8 && c.spotlight_hotkey.eq_ignore_ascii_case("alt+space") {
             c.spotlight_hotkey = "ctrl+space".into();
         }
+        if version < 9 && c.liquid_fps == 60 {
+            // The old default capped the glass at 60 Hz: on a 75 Hz display it stepped unevenly
+            // next to the content it shows.
+            c.liquid_fps = 90;
+        }
         if version < 5 && (c.menubar_height - 26.0).abs() < 0.01 {
             c.menubar_height = 24.0;
         }
@@ -962,13 +1026,14 @@ impl Config {
         ));
         s.push_str("# Traffic lights (close / minimize / zoom): macOS lights in place of each window's own\r\n# caption buttons (top right), drawn by Aroot on a patch coloured like the window's title bar;\r\n# never on games or full-screen apps. traffic_lights_selfdrawn: also on apps that draw their\r\n# own title bar (browsers, Explorer, Terminal).\r\n");
         s.push_str(&format!("traffic_lights={}\r\ntraffic_lights_selfdrawn={}\r\n\r\n", b(self.traffic_lights), b(self.traffic_lights_selfdrawn)));
-        s.push_str("# Top menu bar (transparent like macOS; menubar_glass=true for a glass background;\r\n# menubar_match=true: takes the colour of a maximized or snapped window that meets it)\r\n");
+        s.push_str("# Top menu bar (transparent like macOS; menubar_glass=true for a glass background;\r\n# menubar_match=true: takes the colour of a maximized or snapped window that meets it;\r\n# menubar_displays = main | all: the menu bar on the main display or on every display)\r\n");
         s.push_str(&format!(
-            "menubar={}\r\nmenubar_height={}\r\nmenubar_glass={}\r\nmenubar_match={}\r\nbattery_percent={}\r\n",
+            "menubar={}\r\nmenubar_height={}\r\nmenubar_glass={}\r\nmenubar_match={}\r\nmenubar_displays={}\r\nbattery_percent={}\r\n",
             b(self.menubar),
             self.menubar_height,
             b(self.menubar_glass),
             b(self.menubar_match),
+            self.menubar_displays.key(),
             b(self.battery_percent)
         ));
         s.push_str("# Top-left logo: path to your own PNG file (empty = built-in logo)\r\n");
@@ -1023,6 +1088,8 @@ impl Config {
         s.push_str(&format!("genie={}\r\n", b(self.genie)));
         s.push_str("# Live window previews when hovering a running app\r\n");
         s.push_str(&format!("window_previews={}\r\n", b(self.window_previews)));
+        s.push_str("# Badges and progress bars on Dock icons, from what apps send the Windows taskbar (needs tray_host)\r\n");
+        s.push_str(&format!("dock_badges={}\r\n", b(self.dock_badges)));
         s.push_str("# Liquid edge: the dock's rim refracts the wallpaper while no window is under the dock\r\n");
         s.push_str(&format!("dock_lens={}\r\n", b(self.dock_lens)));
         s.push_str("# Liquid Glass: the glass refracts a live copy of what is behind it (off = DWM blur)\r\n");
@@ -1037,9 +1104,9 @@ impl Config {
         s.push_str(&format!("game_stats={}\r\n", b(self.game_stats)));
         s.push_str("# Where the panel was dragged: x,y from the display's top left (pt); empty = under the menu bar\r\n");
         s.push_str(&format!("game_stats_at={}\r\n\r\n", self.game_stats_at.map(|(x, y)| format!("{x:.0},{y:.0}")).unwrap_or_default()));
-        s.push_str("# Desktop widgets (small, like macOS): on the desktop, under every window.\r\n");
-        s.push_str("# widget = clock | calendar | month | batteries, then monitor (0 = primary), column from the\r\n");
-        s.push_str("# right edge, row from the top, and \"medium\" for a medium one (batteries, calendar). Drag a\r\n");
+        s.push_str("# Desktop widgets (like macOS): on the desktop, under every window.\r\n");
+        s.push_str("# widget = clock | calendar | month | batteries | nowplaying, then monitor (0 = primary), column from the\r\n");
+        s.push_str("# right edge, row from the top, and \"medium\" or \"large\" for those that come in it. Drag a\r\n");
         s.push_str("# widget to move it, right-click it for its size; Settings > Widgets adds and removes.\r\n");
         s.push_str(&format!("widgets={}\r\n", b(self.widgets)));
         s.push_str("# Look on the desktop: default | dark | clear | tinted (behind apps they all dim)\r\n");
@@ -1168,6 +1235,18 @@ mod tests {
     }
 
     #[test]
+    fn menubar_displays_round_trip() {
+        assert_eq!(Config::default().menubar_displays, BarDisplays::Main);
+        assert_eq!(Config::parse("menubar_match=off\r\n").0.menubar_displays, BarDisplays::Main, "an older file");
+        for d in [BarDisplays::Main, BarDisplays::All] {
+            let c = Config { menubar_displays: d, ..Config::default() };
+            assert_eq!(Config::parse(&c.render()).0.menubar_displays, d);
+        }
+        assert_eq!(Config::parse("menubar_displays=ALL\r\n").0.menubar_displays, BarDisplays::All);
+        assert_eq!(Config::parse("menubar_displays=both\r\n").0.menubar_displays, BarDisplays::Main);
+    }
+
+    #[test]
     fn widgets_display_and_migration() {
         let small = DeskSize::Small;
         // Before `widgets_display`: widgets on another display move to the main one once, cells kept.
@@ -1212,6 +1291,18 @@ mod tests {
         let (c, _) = Config::parse("widget=batteries,0,1,2,medium\r\nwidget=clock,0,0,0,Medium\r\nwidget=calendar,0,0,1,small\r\n");
         assert_eq!(c.widget_items.iter().map(|w| w.size).collect::<Vec<_>>(), vec![DeskSize::Medium, small, small]);
         assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
+        // Large, and what a kind doesn't come in: the next smaller size it has.
+        let (c, _) = Config::parse("widget=calendar,0,0,0,large\r\nwidget=nowplaying,0,0,2,large\r\nwidget=month,0,2,0,medium\r\nwidget=batteries,0,2,1,huge\r\n");
+        assert_eq!(c.widget_items.iter().map(|w| w.size).collect::<Vec<_>>(), vec![DeskSize::Large, DeskSize::Medium, small, small]);
+        assert!(c.render().contains("widget=calendar,0,0,0,large\r\nwidget=nowplaying,0,0,2,medium\r\nwidget=month,0,2,0\r\n"));
+        assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
+        for kind in DeskKind::ALL {
+            assert!(kind.sizes().first() == Some(&small) && kind.sizes().windows(2).all(|w| w[0] < w[1]), "{kind:?}");
+            for &size in kind.sizes() {
+                let c = Config { widget_items: vec![DeskItem { kind, mon: 0, col: 1, row: 2, size }], ..Config::default() };
+                assert_eq!(Config::parse(&c.render()).0.widget_items, c.widget_items);
+            }
+        }
         // The style: default unless set, and it round-trips.
         assert_eq!(c.widget_style, WidgetStyle::Default);
         for st in WidgetStyle::ALL {
@@ -1259,6 +1350,13 @@ mod tests {
         let d = Config::parse(&format!("version={CONFIG_VERSION}\r\n")).0;
         assert!(!d.takeover && !d.win_key_spotlight, "Take over Windows and the lone Win key stay off unless chosen");
         assert!(!d.takeover_quick_settings && !d.takeover_notification_center);
+    }
+
+    #[test]
+    fn dock_badges_default_off_and_round_trip() {
+        assert!(!Config::default().dock_badges);
+        let c = Config { dock_badges: true, ..Config::default() };
+        assert!(Config::parse(&c.render()).0.dock_badges);
     }
 
     #[test]

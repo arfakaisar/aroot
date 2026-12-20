@@ -70,6 +70,9 @@ unsafe fn gpu() -> Result<Gpu> {
 }
 
 /// One glass shape on the test image (px).
+/// One shape of a merged glass: x, y (from the bounds), w, h, radius.
+type Part = (i32, i32, u32, u32, f32);
+
 struct Shape {
     look: Look,
     kind: Option<Glass>,
@@ -79,19 +82,38 @@ struct Shape {
     h: u32,
     radius: f32,
     labels: &'static [&'static str],
+    /// Two shapes melted together (each rect relative to x, y, then the radius; blend width DIP):
+    /// the bounds are x, y, w, h.
+    merge: Option<(Part, Part, f32)>,
+    /// The pointer over interactive glass (relative to x, y), hover, press, press spread.
+    ptr: Option<(f32, f32, f32, f32, f32)>,
 }
 
 /// Render one glass through the live shader: `img` = the whole background (BGRA, opaque),
 /// returns the w x h face (BGRA).
 unsafe fn face(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, sh: &Shape, dark: bool, s: f32) -> Result<Vec<u8>> {
-    let Plan { mut cb, level, margin } = plan(sh.look, dark, sh.w, sh.h, sh.radius, s);
+    let Plan { mut cb, level, margin } = match sh.merge {
+        Some(((ax, ay, aw, ah, ar), (bx, by, bw, bh, br), k)) => {
+            let mut p = plan(sh.look, dark as u8 as f32, aw, ah, ar, s);
+            let (bwf, bhf) = (bw as f32, bh as f32);
+            p.cb.cen = [ax as f32 + aw as f32 / 2.0, ay as f32 + ah as f32 / 2.0, bx as f32 + bwf / 2.0, by as f32 + bhf / 2.0];
+            p.cb.two = [bwf / 2.0, bhf / 2.0, crate::ui::gfx::glass_corner(br, bwf, bhf), crate::ui::gfx::glass_exponent(br, bwf, bhf)];
+            p.cb.misc[0] = k * s;
+            p
+        }
+        None => plan(sh.look, dark as u8 as f32, sh.w, sh.h, sh.radius, s),
+    };
+    if let Some((px, py, hover, press, spread)) = sh.ptr {
+        cb.ptr = [px, py, hover, press];
+        cb.misc[2] = spread;
+    }
     let (x0, y0) = ((sh.x - margin).max(0), (sh.y - margin).max(0));
     let x1 = (sh.x + sh.w as i32 + margin).min(iw as i32);
     let y1 = (sh.y + sh.h as i32 + margin).min(ih as i32);
     let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
     let mut src: Option<Tex> = None;
     let mut tmp: Option<Tex> = None;
-    ensure(&g.dev, &mut src, cw, ch, mip_count(level, cw, ch))?;
+    ensure(&g.dev, &mut src, cw, ch, mip_count(level.max(cb.adapt[0] as u32), cw, ch))?;
     let (lw, lh) = ((cw >> level).max(1), (ch >> level).max(1));
     ensure(&g.dev, &mut tmp, lw, lh, 1)?;
     let out_level = some(src.as_mut())?.level_rtv(&g.dev, level)?;
@@ -128,7 +150,7 @@ unsafe fn face(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, sh: &Shape, dar
     cb.blur = [0.0, 1.0 / lh as f32, cb.blur[2], 0.0];
     upload(&cb)?;
     pass(&out_level, &tmp.srv, &g.blur, lw, lh);
-    cb.blur[3] = level as f32;
+    cb.blur = [lw as f32, lh as f32, 0.0, level as f32];
     upload(&cb)?;
     pass(&dst.rtv, &src.srv, &g.glass, sh.w, sh.h);
     // Read back.
@@ -164,8 +186,8 @@ fn shapes(w: u32, h: u32, s: f32) -> Vec<Shape> {
     let dh = base + (base * 0.075).round() + (base * 0.10).round();
     let dw = ((base * 0.10).round() * 2.0 + 11.0 * base + 10.0 * (base * 0.035).round() + (base * 0.28).round()) as u32;
     let mut v = vec![
-        Shape { look: Look::Bar, kind: None, x: 0, y: 0, w, h: r(30.0) as u32, radius: 0.0, labels: &[] },
-        Shape { look: Look::Dock, kind: Some(Glass::Clear), x: (w as i32 - dw as i32) / 2, y: h as i32 - r(6.0) as i32 - dh as i32, w: dw, h: dh as u32, radius: (dh * 0.34).round(), labels: &[] },
+        Shape { look: Look::Bar, kind: None, x: 0, y: 0, w, h: r(30.0) as u32, radius: 0.0, labels: &[], merge: None, ptr: None },
+        Shape { look: Look::Dock, kind: Some(Glass::Clear), x: (w as i32 - dw as i32) / 2, y: h as i32 - r(6.0) as i32 - dh as i32, w: dw, h: dh as u32, radius: (dh * 0.34).round(), labels: &[], merge: None, ptr: None },
         Shape {
             look: Look::Regular,
             kind: Some(Glass::Regular),
@@ -174,8 +196,7 @@ fn shapes(w: u32, h: u32, s: f32) -> Vec<Shape> {
             w: r(250.0) as u32,
             h: r(200.0) as u32,
             radius: r(crate::ui::menu::MENU_RADIUS),
-            labels: &["Battery", "Power Source: Power Adapter", "Energy Mode", "Low Power", "Battery Settings…"],
-        },
+            labels: &["Battery", "Power Source: Power Adapter", "Energy Mode", "Low Power", "Battery Settings…"], merge: None, ptr: None },
         Shape {
             look: Look::Regular,
             kind: Some(Glass::Regular),
@@ -184,20 +205,40 @@ fn shapes(w: u32, h: u32, s: f32) -> Vec<Shape> {
             w: r(300.0) as u32,
             h: r(150.0) as u32,
             radius: r(24.0),
-            labels: &["Wi-Fi", "Bluetooth", "Focus"],
-        },
-        Shape { look: Look::Large, kind: Some(Glass::Regular), x: (w as i32 - r(560.0) as i32) / 2, y: (h as f32 * 0.42) as i32, w: r(560.0) as u32, h: r(54.0) as u32, radius: r(27.0), labels: &["Spotlight Search"] },
+            labels: &["Wi-Fi", "Bluetooth", "Focus"], merge: None, ptr: None },
+        Shape { look: Look::Large, kind: Some(Glass::Regular), x: (w as i32 - r(560.0) as i32) / 2, y: (h as f32 * 0.42) as i32, w: r(560.0) as u32, h: r(54.0) as u32, radius: r(27.0), labels: &["Spotlight Search"], merge: None, ptr: None },
     ];
+    // Spotlight's results coming out of its field (Liquid Glass melts the two), and a pressed
+    // panel (interactive glass: the light turns toward the pointer, a press blooms).
+    let (fw, fh, gap) = (r(560.0) as u32, r(54.0) as u32, r(5.0) as i32);
+    let (pw, ph) = (r(520.0) as u32, r(46.0) as u32);
+    let fy = (h as f32 * 0.62) as i32;
+    v.push(Shape {
+        look: Look::Large,
+        kind: Some(Glass::Regular),
+        x: (w as i32 - fw as i32) / 2,
+        y: fy,
+        w: fw,
+        h: fh + gap as u32 + ph,
+        radius: r(27.0),
+        labels: &["Spotlight results melting out"],
+        merge: Some(((0, 0, fw, fh, r(27.0)), (((fw - pw) / 2) as i32, fh as i32 + gap, pw, ph, r(22.0)), 26.0)),
+        ptr: None,
+    });
+    v.push(Shape {
+        look: Look::Regular,
+        kind: Some(Glass::Regular),
+        x: (w as f32 * 0.70) as i32,
+        y: (h as f32 * 0.2) as i32,
+        w: r(240.0) as u32,
+        h: r(150.0) as u32,
+        radius: r(24.0),
+        labels: &["Pressed"],
+        merge: None,
+        ptr: Some((r(150.0), r(60.0), 1.0, 1.0, 0.6)),
+    });
     v.retain(|s| s.x >= 0 && s.y >= 0 && s.x as u32 + s.w <= w && s.y as u32 + s.h <= h);
     v
-}
-
-/// Squircle-ish coverage of a pixel centre inside a `w` x `h` rounded rect (the live sprite clips
-/// with the squircle outline; the chrome drawn over it hides the 1 px difference).
-fn cover(px: f32, py: f32, w: f32, h: f32, r: f32) -> f32 {
-    let (qx, qy) = ((px - w / 2.0).abs() - w / 2.0 + r, (py - h / 2.0).abs() - h / 2.0 + r);
-    let d = qx.max(qy).min(0.0) + (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() - r;
-    (0.5 - d).clamp(0.0, 1.0)
 }
 
 unsafe fn one(g: &Gpu, gx: &Gfx, path: &Path, out: &Path, dark: bool, tint: f32, s: f32) -> Result<String> {
@@ -226,13 +267,15 @@ unsafe fn one(g: &Gpu, gx: &Gfx, path: &Path, out: &Path, dark: bool, tint: f32,
         let mut sum = [0f64; 3];
         for y in 0..sh.h {
             for x in 0..sh.w {
-                let c = cover(x as f32 + 0.5, y as f32 + 0.5, sh.w as f32, sh.h as f32, sh.radius);
+                let si = ((y * sh.w + x) * 4) as usize;
+                // The glass's own coverage; its colour is premultiplied by it.
+                let c = f[si + 3] as f32 / 255.0;
                 if c <= 0.0 {
                     continue;
                 }
-                let (si, di) = (((y * sh.w + x) * 4) as usize, (((sh.y as u32 + y) * iw + sh.x as u32 + x) * 4) as usize);
+                let di = (((sh.y as u32 + y) * iw + sh.x as u32 + x) * 4) as usize;
                 for k in 0..3 {
-                    let v = f[si + k] as f32 * c + img[di + k] as f32 * (1.0 - c);
+                    let v = f[si + k] as f32 + img[di + k] as f32 * (1.0 - c);
                     img[di + k] = v.round() as u8;
                     sum[k] += f[si + k] as f64;
                 }
@@ -254,13 +297,32 @@ unsafe fn one(g: &Gpu, gx: &Gfx, path: &Path, out: &Path, dark: bool, tint: f32,
     for sh in &list {
         let rect = gfx::rf(sh.x as f32, sh.y as f32, (sh.x + sh.w as i32) as f32, (sh.y + sh.h as i32) as f32);
         if let Some(kind) = sh.kind {
-            gfx::draw_glass_uncached(kind, gx, rt, rect, sh.radius, s, &pal, gfx::col(0.0, 0.0, 0.0, 0.0), true);
+            match sh.merge {
+                // Each shape's own chrome (the neck has none, as live).
+                Some((a, b, _)) => {
+                    for (px, py, pw, ph, pr) in [a, b] {
+                        let r = gfx::rf((sh.x + px) as f32, (sh.y + py) as f32, (sh.x + px + pw as i32) as f32, (sh.y + py + ph as i32) as f32);
+                        gfx::draw_glass_uncached(kind, gx, rt, r, pr, s, &pal, gfx::col(0.0, 0.0, 0.0, 0.0), true);
+                    }
+                }
+                None => gfx::draw_glass_uncached(kind, gx, rt, rect, sh.radius, s, &pal, gfx::col(0.0, 0.0, 0.0, 0.0), true),
+            }
         }
         for (k, t) in sh.labels.iter().enumerate() {
             let w: Vec<u16> = t.encode_utf16().collect();
             let ty = sh.y as f32 + (14.0 + 34.0 * k as f32) * s;
             let ty = if sh.h < (80.0 * s) as u32 { sh.y as f32 + (sh.h as f32 - 18.0 * s) / 2.0 } else { ty };
             rt.DrawText(&w, &fmt, &gfx::rf(sh.x as f32 + 16.0 * s, ty, (sh.x + sh.w as i32) as f32 - 12.0 * s, ty + 20.0 * s), &ink, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+    // Switches on the pressed panel: off, on, and held (the knob a lens over the track).
+    if let Some(sh) = list.iter().find(|sh| sh.ptr.is_some()) {
+        let brush = rt.CreateSolidColorBrush(&pal.text, None)?;
+        for (k, (on, press)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
+            let x = sh.x as f32 + 16.0 * s + k as f32 * 52.0 * s;
+            let y = sh.y as f32 + sh.h as f32 - 44.0 * s;
+            let st = crate::ui::widgets::switch::State { on, press, pending: false, enabled: true };
+            crate::ui::widgets::switch::draw(rt, &brush, &gfx::rf(x, y, x + 40.0 * s, y + 22.0 * s), st, &pal, s);
         }
     }
     rt.EndDraw(None, None)?;

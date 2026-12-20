@@ -12,9 +12,9 @@ mod system; // Windows integration
 mod ui; // everything visible
 mod util; // logging & string helpers
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
 
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
@@ -28,6 +28,17 @@ fn running_instance() -> Option<HWND> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--guard") {
+        // The taskbar's guard (ADR-030): waits for that Aroot to end. First here: it needs
+        // nothing that follows.
+        system::guard::cli(&args[2..]);
+        return;
+    }
+    if args.get(1).is_some_and(|a| a == "--properties") {
+        // Get Info: Windows' Properties sheet, in a process of its own (ADR-030).
+        system::properties::cli(&args[2..]);
+        return;
+    }
     // Workflow flags (--event, --status, --focus, --ui-hide, --capture, --which-terminal) talk to the running instance.
     if features::ipc::run_cli(&args) {
         return;
@@ -221,9 +232,11 @@ fn main() {
     ui::notify::set_shell_mode(shell::is_shell());
     // Even on a crash, the Windows taskbar is restored (shell mode: Explorer takes over).
     std::panic::set_hook(Box::new(|info| {
+        // The taskbars before anything that takes memory (the log line).
+        let done = system::shell::emergency_restore();
+        system::perf::etw::stop_stale();
         util::log(&format!("PANIC: {info}"));
-        system::shell::emergency_restore();
-        shell::emergency();
+        crash_restore(done);
     }));
     install_crash_handler();
     features::ext::startup();
@@ -283,23 +296,56 @@ fn notify_takeover_cli(verb: Option<&str>) -> i32 {
     }
 }
 
+/// The crash cleanup thread, started with the process and blocked on `CRASH_GO` until a hard
+/// crash sets it (no work, no wake-ups before that). A crash then needs no new thread, and the
+/// taskbars come back before anything takes memory from the heap: the crash may have happened
+/// while the heap's lock was held.
+static CRASH_GO: AtomicIsize = AtomicIsize::new(0);
+static CRASH_THREAD: AtomicIsize = AtomicIsize::new(0);
+/// The crash's `EXCEPTION_POINTERS`, for the log line after the taskbars.
+static CRASH_INFO: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
 /// Hard crashes (access violation, stack overflow, ...) never reach the panic hook: restore the
 /// taskbar from an unhandled-exception filter too, then let Windows end the process as usual.
 fn install_crash_handler() {
+    util::prepare_crash_log();
     type Filter = unsafe extern "system" fn(*const core::ffi::c_void) -> i32;
     // kernel32 export; declared here because the crate's Diagnostics_Debug feature isn't enabled.
     windows_core::link!("kernel32.dll" "system" fn SetUnhandledExceptionFilter(filter: Option<Filter>) -> Option<Filter>);
     unsafe {
+        if let Ok(go) = CreateEventW(None, true, false, PCWSTR::null()) {
+            CRASH_GO.store(go.0 as isize, Ordering::Release);
+            match CreateThread(None, 0, Some(crash_waiter), None, THREAD_CREATION_FLAGS(0), None) {
+                Ok(t) => CRASH_THREAD.store(t.0 as isize, Ordering::Release),
+                Err(_) => {
+                    CRASH_GO.store(0, Ordering::Release);
+                    let _ = CloseHandle(go);
+                }
+            }
+        }
         SetUnhandledExceptionFilter(Some(on_crash));
     }
+}
+
+unsafe extern "system" fn crash_waiter(_: *mut core::ffi::c_void) -> u32 {
+    let go = CRASH_GO.load(Ordering::Acquire);
+    if go == 0 || WaitForSingleObject(HANDLE(go as *mut _), INFINITE) != WAIT_OBJECT_0 {
+        return 0;
+    }
+    crash_cleanup(CRASH_INFO.load(Ordering::Acquire))
 }
 
 unsafe extern "system" fn on_crash(info: *const core::ffi::c_void) -> i32 {
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::SeqCst) {
         // The crashing thread may be out of stack or hold a lock (heap, log file): clean up on
-        // a fresh thread and never wait more than a moment for it.
-        if let Ok(t) = CreateThread(None, 0, Some(crash_cleanup), Some(info), THREAD_CREATION_FLAGS(0), None) {
+        // the waiting thread (a fresh one if it never started) and never wait more than a
+        // moment for it.
+        CRASH_INFO.store(info as *mut _, Ordering::Release);
+        let (go, t) = (CRASH_GO.load(Ordering::Acquire), CRASH_THREAD.load(Ordering::Acquire));
+        if go != 0 && t != 0 && SetEvent(HANDLE(go as *mut _)).is_ok() {
+            WaitForSingleObject(HANDLE(t as *mut _), 3000);
+        } else if let Ok(t) = CreateThread(None, 0, Some(crash_cleanup), Some(info), THREAD_CREATION_FLAGS(0), None) {
             WaitForSingleObject(t, 3000);
             let _ = CloseHandle(t);
         }
@@ -308,16 +354,38 @@ unsafe extern "system" fn on_crash(info: *const core::ffi::c_void) -> i32 {
 }
 
 unsafe extern "system" fn crash_cleanup(info: *mut core::ffi::c_void) -> u32 {
+    // First, with nothing from the heap: the taskbar and what else Windows needs back.
+    let done = system::shell::emergency_restore();
+    system::perf::etw::stop_stale();
     // EXCEPTION_POINTERS -> EXCEPTION_RECORD { ExceptionCode: u32, flags: u32, record: ptr, address: ptr }
     let rec = if info.is_null() { std::ptr::null() } else { *(info as *const *const u32) };
     if !rec.is_null() {
         let code = *rec;
         let addr = *(rec.add(2) as *const *const u32).add(1);
-        util::log(&format!("CRASH: exception {code:#010x} at {addr:?}"));
+        util::log_crash(format_args!("CRASH: exception {code:#010x} at {addr:?}{}", if done { "" } else { " (taskbar auto-hide still to restore)" }));
     }
-    system::shell::emergency_restore();
-    shell::emergency();
+    // What takes memory, last: should the heap be locked, the crashing thread stops waiting and
+    // the process ends all the same.
+    crash_restore(done);
     0
+}
+
+/// Panic hook and crash filter, after the steps that need no memory (the taskbar, then the
+/// frame-rate trace session, ADR-026): a shell for the session (shell mode), the taskbar's
+/// auto-hide if it is not back yet (`taskbar_done`), other apps' windows as they were (ADR-021;
+/// if the record is busy, the next start does it), last the traffic light plates' marks on them
+/// (ADR-024).
+fn crash_restore(taskbar_done: bool) {
+    shell::emergency();
+    if !taskbar_done && system::tray::appbar_reachable() {
+        system::shell::restore_taskbar();
+    }
+    system::winstyle::emergency_revert();
+    // A hung app must not keep a dying Aroot alive: a second at most.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new().spawn(move || tx.send(ui::traffic_plate::restore_marked())).is_ok() {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
+    }
 }
 
 // ---------------------------------------------------------------- developer tooling
@@ -416,6 +484,7 @@ fn dev_command(args: &[String]) -> bool {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         }
         ui::bar::render_png(&dir);
+        app::render_displays(&dir);
         return true;
     }
     if let Some(i) = args.iter().position(|a| a == "--cc-render") {

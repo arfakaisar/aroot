@@ -207,7 +207,7 @@ fn render(g: &Gfx, pal: &Palette, mon: RECT, s: f32, pic: &wall::Picture, list: 
             }
         }
         let licons = draw::Icons { bitmaps: &lbitmaps, ..icons };
-        let scene = draw::Scene { origin: (0, 0), wall: None, bg: SEE_THROUGH, icons: Some(licons) };
+        let scene = draw::Scene { origin: (0, 0), wall: None, bg: SEE_THROUGH, icons: Some(licons), clip: None };
         unsafe {
             lrt.BeginDraw();
             draw::scene(lrt, &scene);
@@ -232,7 +232,7 @@ fn render(g: &Gfx, pal: &Palette, mon: RECT, s: f32, pic: &wall::Picture, list: 
             rt.EndDraw(None, None)?;
         }
     } else {
-        let scene = draw::Scene { origin: (0, 0), wall: wall_bmp.as_ref(), bg: NO_WALL, icons: Some(icons) };
+        let scene = draw::Scene { origin: (0, 0), wall: wall_bmp.as_ref(), bg: NO_WALL, icons: Some(icons), clip: None };
         unsafe {
             rt.BeginDraw();
             draw::scene(rt, &scene);

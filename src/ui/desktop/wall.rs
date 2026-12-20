@@ -10,7 +10,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_DESKTOP};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -99,13 +99,8 @@ fn colorref_rgb(c: u32) -> u32 {
     (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF)
 }
 
-fn reg_string(name: PCWSTR) -> Option<String> {
-    unsafe {
-        let mut buf = [0u16; 520];
-        let mut size = (buf.len() * 2) as u32;
-        let r = RegGetValueW(HKEY_CURRENT_USER, w!("Control Panel\\Desktop"), name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size));
-        (r == ERROR_SUCCESS).then(|| crate::util::from_wide(&buf))
-    }
+fn reg_string(name: &str) -> Option<String> {
+    crate::system::reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", name)
 }
 
 fn take_pwstr(p: PWSTR) -> String {
@@ -175,8 +170,8 @@ pub fn resolve(mons: &[RECT]) -> Vec<Source> {
     match api {
         Ok(v) => v,
         Err(_) => {
-            let style = reg_string(w!("WallpaperStyle")).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(10);
-            let tile = reg_string(w!("TileWallpaper")).is_some_and(|v| v.trim() == "1");
+            let style = reg_string("WallpaperStyle").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(10);
+            let tile = reg_string("TileWallpaper").is_some_and(|v| v.trim() == "1");
             let fit = Fit::from_registry(style, tile);
             let paths = if spi.trim().is_empty() { Vec::new() } else { with_fallbacks(spi.clone()) };
             mons.iter().map(|&m| Source { paths: paths.clone(), fit, bg: sys_bg, mon: m, area: if fit == Fit::Span { all } else { m } }).collect()
@@ -234,13 +229,16 @@ unsafe fn draw_file(path: &str, src: &Source, px: &mut [u32], w: i32, h: i32) ->
     let conv = wic.CreateFormatConverter()?;
     conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
     if src.fit == Fit::Tile {
-        // One tile, repeated from the monitor's top-left corner.
-        let mut tile = vec![0u32; (dw * dh) as usize];
-        conv.CopyPixels(std::ptr::null(), (dw * 4) as u32, std::slice::from_raw_parts_mut(tile.as_mut_ptr() as *mut u8, tile.len() * 4))?;
+        // One tile, repeated from the monitor's top-left corner. Only the part of it the
+        // monitor shows is copied (a huge picture would need gigabytes whole).
+        let (tw, th) = (dw.min(w), dh.min(h));
+        let mut tile = vec![0u32; (tw * th) as usize];
+        let rect = WICRect { X: 0, Y: 0, Width: tw, Height: th };
+        conv.CopyPixels(&rect, (tw * 4) as u32, std::slice::from_raw_parts_mut(tile.as_mut_ptr() as *mut u8, tile.len() * 4))?;
         for y in 0..h {
-            let row = &tile[((y % dh) * dw) as usize..][..dw as usize];
+            let row = &tile[((y % th) * tw) as usize..][..tw as usize];
             for x in 0..w {
-                px[(y * w + x) as usize] = opaque(row[(x % dw) as usize], src.bg);
+                px[(y * w + x) as usize] = opaque(row[(x % tw) as usize], src.bg);
             }
         }
         return Ok(());
@@ -282,21 +280,29 @@ fn opaque(p: u32, bg: u32) -> u32 {
 /// A finished decode: (generation, key, pictures in monitor order).
 type Done = (u64, String, Vec<Picture>);
 static DONE: Mutex<Option<Done>> = Mutex::new(None);
+/// The latest decode asked for: an older one still running (a wallpaper change sends several
+/// messages) stops, and never overwrites the newer one's result.
+static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Resolve and decode on a short-lived thread; `notify` gets `msg` when there is something new.
 /// Nothing is decoded (and nothing posted) when the key is still `last`.
 pub fn spawn(gen: u64, mons: Vec<RECT>, last: String, notify: HWND, msg: u32) {
+    use std::sync::atomic::Ordering::SeqCst;
     let target = notify.0 as isize;
+    let me = LATEST.fetch_add(1, SeqCst) + 1;
     let _ = crate::system::spawn_com("aroot-desktop-wall", false, move || {
         let srcs = resolve(&mons);
         let k = key(&srcs);
-        if k == last {
+        if k == last || LATEST.load(SeqCst) != me {
             return;
         }
         let pics = srcs.iter().map(compose).collect();
-        if let Ok(mut d) = DONE.lock() {
-            *d = Some((gen, k, pics));
+        let Ok(mut d) = DONE.lock() else { return };
+        if LATEST.load(SeqCst) != me {
+            return;
         }
+        *d = Some((gen, k, pics));
+        drop(d);
         unsafe {
             let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
         }

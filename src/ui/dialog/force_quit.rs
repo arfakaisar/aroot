@@ -101,7 +101,8 @@ pub(super) fn build_rows(apps: Vec<RunningApp>, guard: &Guard, procs: &mut ProcC
             }
             let lname = name.to_lowercase();
             // Windows on our desktop are in our session: no per-process query (no handle) needed.
-            if pid <= 4 || pid == me || SYSTEM_EXES.contains(&lname.as_str()) || guard.protect(&lname) {
+            // Never a game, listed or detected by its window (ADR-026).
+            if pid <= 4 || pid == me || SYSTEM_EXES.contains(&lname.as_str()) || guard.protect(&lname) || sysinfo::is_game_pid(pid) {
                 continue;
             }
             wins.push(h);
@@ -125,8 +126,18 @@ pub(super) fn terminate(row: &FqRow, guard: &Guard) -> usize {
     procs.begin_pass();
     let mut n = 0;
     for (pid, lname) in &row.pids {
+        if guard.protect(lname) || SYSTEM_EXES.contains(&lname.as_str()) || crate::system::sysinfo::is_game_pid(*pid) {
+            log(&format!("force quit: skipped pid {pid} ({lname}): protected"));
+            continue;
+        }
+        // Still the same process: the same exe, and one of the row's windows still belongs to
+        // it (another instance of the exe that got the pid since has none of them).
         let now = procs.name(*pid).map(|s| s.to_lowercase());
-        if now.as_deref() != Some(lname.as_str()) || guard.protect(lname) || SYSTEM_EXES.contains(&lname.as_str()) || crate::system::sysinfo::is_game_pid(*pid) {
+        let owns = row.windows.iter().any(|&h| unsafe { IsWindow(Some(h)).as_bool() } && {
+            let wp = sysinfo::window_pid(h);
+            wp == *pid || core_window_pid(h, wp) == Some(*pid)
+        });
+        if now.as_deref() != Some(lname.as_str()) || !owns {
             log(&format!("force quit: skipped pid {pid} ({lname}): no longer the same process"));
             continue;
         }
@@ -333,8 +344,9 @@ impl Dlg {
         let Body::Force { rows, sel, scroll, confirm, guard, .. } = &mut self.body else { return };
         *confirm = false;
         if let Some(i) = *sel {
-            if i < rows.len() {
-                terminate(&rows[i], guard);
+            // The row stays when nothing ended (an elevated app, access denied), unless its
+            // windows are gone anyway.
+            if i < rows.len() && (terminate(&rows[i], guard) > 0 || rows[i].windows.iter().all(|&h| unsafe { !IsWindow(Some(h)).as_bool() })) {
                 rows.remove(i);
                 *sel = if rows.is_empty() { None } else { Some(i.min(rows.len() - 1)) };
                 *scroll = clamp_scroll(*scroll, rows.len(), *sel);

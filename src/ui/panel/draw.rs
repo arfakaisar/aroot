@@ -132,6 +132,8 @@ impl Panel {
             };
             // While the view changes, content is clipped to the (moving) glass.
             let clip = if self.hanim.is_some() || self.xfade.is_some() { g.rounded(glass, rad) } else { None };
+            // The views are drawn inside the glass: their layers need no more room than it.
+            let bounds = rf(glass.left - 1.0, glass.top - 1.0, glass.right + 1.0, glass.bottom + 1.0);
             match &self.xfade {
                 Some((t, prev, dir)) => {
                     let e = Self::anim_t(*t);
@@ -139,11 +141,11 @@ impl Panel {
                     // Old view out in the first half, new view in from a quarter on: little overlap.
                     let raw = t.elapsed().as_secs_f32() / VIEW_ANIM_SECS;
                     let (a_old, a_new) = (1.0 - ease_out(raw * 2.0), ease_out((raw - 0.25) / 0.75));
-                    with_layer(rt, clip.as_ref(), a_old, || {
+                    with_layer(rt, clip.as_ref(), bounds, a_old, || {
                         rt.SetTransform(&(Matrix3x2::translation(m - dir * slide * e, m) * bloom));
                         self.draw_els(g, rt, &brush, pal, prev, false);
                     });
-                    with_layer(rt, clip.as_ref(), a_new, || {
+                    with_layer(rt, clip.as_ref(), bounds, a_new, || {
                         rt.SetTransform(&(Matrix3x2::translation(m + dir * slide * (1.0 - e), m) * bloom));
                         self.draw_els(g, rt, &brush, pal, &self.els, true);
                     });
@@ -172,7 +174,7 @@ impl Panel {
                         }
                     }
                 }
-                None => with_layer(rt, clip.as_ref(), 1.0, || {
+                None => with_layer(rt, clip.as_ref(), bounds, 1.0, || {
                     rt.SetTransform(&(Matrix3x2::translation(m, m) * bloom));
                     self.draw_els(g, rt, &brush, pal, &self.els, true);
                 }),
@@ -180,6 +182,8 @@ impl Panel {
             rt.SetTransform(&Matrix3x2::identity());
             let _ = rt.EndDraw(None, None);
         }
+        // Icons no longer listed go.
+        self.nc_icons.sweep();
         if !self.offscreen {
             let (a, _) = self.fade_now();
             self.surf.present(self.fg, self.sx, self.sy, (a * 255.0) as u8);
@@ -336,12 +340,17 @@ impl Panel {
                     let y = y.round() + 0.5;
                     rt.DrawLine(pt(*l, y), pt(*r, y), brush, 1.0, None);
                 }
-                El::Day { r, n, today, mark, dim } => {
+                El::Day { r, n, today, mark, dim, sel } => {
                     let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0 - 1.0 * s);
                     let rad = ((r.right - r.left).min(r.bottom - r.top) / 2.0 - 2.5 * s).max(4.0);
                     if *today {
                         brush.SetColor(if pal.hc { &pal.accent } else { &pal.red });
                         rt.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: rad, radiusY: rad }, brush);
+                    }
+                    if *sel && !*today {
+                        brush.SetColor(if pal.hc { &pal.accent } else { &pal.red });
+                        let k = rad - 0.75 * s;
+                        rt.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: k, radiusY: k }, brush, 1.5 * s, None);
                     }
                     let tc = if *today {
                         pal.on_accent
@@ -422,7 +431,7 @@ impl Panel {
                 El::Icon { r, icon } => {
                     let key = (notifications::icon_glyph_size(r) * 10.0) as u32;
                     let f = self.glyphs.iter().find(|(k, _)| *k == key).map(|(_, f)| f);
-                    crate::ui::notify::draw_icon_tiled(g, rt, brush, pal, icon, *r, f);
+                    crate::ui::notify::draw_icon_cached(&self.nc_icons, g, rt, brush, pal, icon, *r, f);
                 }
             }
         }
@@ -500,8 +509,9 @@ pub(super) unsafe fn platter(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1Solid
 }
 
 /// Run `f` inside a layer: an optional clip geometry and a group opacity (1.0 and no clip =
-/// no layer at all). The world transform is reset first, so the clip is in surface pixels.
-pub(super) unsafe fn with_layer(rt: &ID2D1RenderTarget, clip: Option<&ID2D1Geometry>, opacity: f32, f: impl FnOnce()) {
+/// no layer at all). The world transform is reset first, so the clip and `bounds` (where the
+/// content can be: the layer is only that big) are in surface pixels.
+pub(super) unsafe fn with_layer(rt: &ID2D1RenderTarget, clip: Option<&ID2D1Geometry>, bounds: D2D_RECT_F, opacity: f32, f: impl FnOnce()) {
     rt.SetTransform(&Matrix3x2::identity());
     if clip.is_none() && opacity >= 0.999 {
         f();
@@ -511,7 +521,7 @@ pub(super) unsafe fn with_layer(rt: &ID2D1RenderTarget, clip: Option<&ID2D1Geome
         return;
     }
     let params = D2D1_LAYER_PARAMETERS {
-        contentBounds: rf(-1e6, -1e6, 1e6, 1e6),
+        contentBounds: bounds,
         geometricMask: std::mem::ManuallyDrop::new(clip.cloned()),
         maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         maskTransform: Matrix3x2::identity(),

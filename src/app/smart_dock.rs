@@ -58,9 +58,10 @@ impl App {
             // went into it (F11, a game going borderless after its splash screen): own
             // fullscreen detection, needed where the shell sends no report (shell mode).
             // (A window moving on another display leaves that app in full screen.)
-            if self.full_app_on_front_display() || self.fullscreen_changed() {
+            if self.full_app_on_front_display() || self.fullscreen_changed() || self.extra_fullscreen_changed() {
                 self.evaluate_game_mode();
             }
+            self.bars_follow();
             self.evaluate_cover();
             self.lens_check(false);
             self.bar_fill(false);
@@ -111,6 +112,8 @@ impl App {
             if self.genie_enabled() && !self.game_mode && in_dock && !moving() && !beside_game {
                 let radius = self.corner_radius(root, fr);
                 self.genie.prepare(root, wr, fr, radius);
+            } else {
+                self.genie.unprepare();
             }
             if self.cfg.dock_mode != DockMode::Smart || self.flyout_place(root).is_some() {
                 return false;
@@ -159,6 +162,7 @@ impl App {
             || self.cfg.genie
             || self.dock.lens.enabled()
             || (self.bar.is_some() && self.cfg.menubar_match)
+            || !self.bars.is_empty()
             || crate::ui::notify::shell_mode();
         // Never on a game's process (game mode, or a game on another display: ADR-026).
         let pid = if self.game_mode || !wanted || fg.is_invalid() || self.is_own(fg) || sysinfo::is_game_window(fg) {

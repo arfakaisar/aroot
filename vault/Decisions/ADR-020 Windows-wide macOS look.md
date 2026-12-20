@@ -47,7 +47,7 @@ to `%APPDATA%\aroot\look-backup.json` (key, value name, type, data; a value that
 the backup always holds what Windows had before Aroot's first change. Restore writes everything back, reloads the
 cursors and the wallpaper with the same two calls, broadcasts "ImmersiveColorSet" and deletes the backup. The same
 happens from `aroot --restore-look`, which `scripts\uninstall.ps1` runs. Restore is greyed out while there is no
-backup.
+backup. A backup file that can't be read is never overwritten: Apply refuses and says so (it may hold the only copy).
 
 **No background work.** Apply and Restore run once, on a short worker thread (the broadcasts must not block the
 UI). One follow-up uses an event that already arrives: when Windows switches between light and dark

@@ -3,7 +3,7 @@ tags: [architecture]
 ---
 # Architecture Overview
 
-Single process, single UI thread, no async runtime. Everything is owned by one `App` struct
+One main process, single UI thread, no async runtime (helper processes: below). Everything is owned by one `App` struct
 (`src/app/`) stored in a thread-local and driven by the Win32 message loop.
 
 ## Modules
@@ -16,6 +16,7 @@ Single process, single UI thread, no async runtime. Everything is owned by one `
 | `src/ui/` | everything visible — see [[Rendering and Glass]] and [[Status Panels]]. Big surfaces are folders: `panel/`, `spotlight/`, `dialog/` (all process-ending code in `dialog/force_quit.rs`), `appmenus/`, `genie/`, `desk/` (desktop widgets, [[HIG Widgets]]; app side in `app/desk_glue.rs`) |
 | `src/ui/widgets/` | shared controls drawn the same everywhere (HIG consistency): switch, slider, segmented, buttons, focus ring, spinner, text field, fades, outside-click watch, micro-animation springs |
 | `src/system/json.rs` | the one JSON reader (Windows Terminal settings, workflow events) |
+| `src/system/reg.rs`, `backup.rs` | the one registry reader/writer (missing and unreadable are different answers) and the shared part of every registry backup file; `backup_fixtures.rs` keeps the formats on disk readable |
 | `src/system/` | Windows integration — see [[System Controls]] and [[Flyout Repositioning]] |
 
 ## Windows (all class `arootWnd`)
@@ -37,6 +38,14 @@ The role is stored in `GWLP_USERDATA`, and `wndproc` dispatches on it.
 `App` lives in a `RefCell`. Win32 sometimes re-enters the window procedure synchronously (e.g. `SetWindowPos`).
 When the cell is already borrowed, our own `WM_APP+` messages are re-posted, and actions that need the app
 (closing a menu on deactivate, confirmation dialogs) are queued with `defer()` and run after the handler.
+
+## Helper processes
+All are our own exe, started by Aroot ([[ADR-030 Taskbar guard and helper processes]]):
+- `--guard <pid>`: while the taskbar is hidden, waits for Aroot to end and gives the taskbar back if Aroot could not.
+- `--properties <pid> <page|-> <path>...`: shows "Get Info" (the Windows Properties sheet, which loads other
+  programs' code) and ends with the sheet or with Aroot.
+
+A crash restores the taskbar first, from statics, then logs, then does what needs the heap.
 
 ## Builds
 `build.rs` sets two cfgs. `aroot_local`: machine-local extensions are compiled in when present. `aroot_dev`:

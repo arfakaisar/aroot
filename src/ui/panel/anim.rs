@@ -185,7 +185,7 @@ impl Panel {
             next = Some(next.map_or(ms, |n| n.min(ms)));
         };
         let mut wifi = -1;
-        if !self.offscreen && self.connecting.is_some() && self.wifi_shown() && self.els.iter().any(|e| matches!(e, El::Wifi(wifi::WEl::Spinner { .. }))) {
+        if !self.offscreen && (self.connecting.is_some() || self.wifi_waiting()) && self.wifi_shown() && self.els.iter().any(|e| matches!(e, El::Wifi(wifi::WEl::Spinner { .. }))) {
             if let Some(t) = self.wfx.spin {
                 let e = t.elapsed().as_secs_f32();
                 if e < 10.0 {
@@ -226,6 +226,12 @@ impl Panel {
             self.relayout(g, pal);
             return false;
         }
+        if self.wifi_shown() && self.wifi_waiting() && self.wfx.spin.is_some_and(|t| t.elapsed().as_secs_f32() >= 10.0) {
+            // No answer about the Wi‑Fi status: say so, with "Try Again" (a late one still counts).
+            self.wifi.failed = true;
+            self.relayout(g, pal);
+            return false;
+        }
         let changed = self.spin_now().0 != self.spin_drawn;
         self.arm_spin();
         changed
@@ -239,6 +245,7 @@ impl Panel {
         unsafe {
             let _ = KillTimer(Some(self.fg), SPIN_TIMER);
             let _ = KillTimer(Some(self.fg), DRAG_TIMER);
+            let _ = KillTimer(Some(self.fg), FORGET_TIMER);
         }
     }
 

@@ -11,7 +11,13 @@
 //!   0 GPU here) and reports which rectangles changed: a glass surface re-renders only when
 //!   content inside its own sampling area changed, when it moves or when its style changes;
 //! - one render = a copy of the region under the glass, a separable Gaussian at 1/2^L size and
-//!   one full-size pass. Well under a millisecond of GPU for a dock or a menu.
+//!   one full-size pass. Well under a millisecond of GPU for a dock or a menu;
+//! - nothing waits for the GPU: what is read back (did the content change, how bright is it) is
+//!   copied now and picked up a frame or a one-shot timer later (`probe`).
+//!
+//! ADR-029: small glass turns light or dark with its backdrop (`tone`), the GPU is the one that
+//! drives the display (`adapter`), frames of HDR displays are converted to SDR (`to_sdr`), and
+//! everything starts afresh after an unlock (`rearm`).
 //!
 //! Our own glass and content windows are excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), so
 //! the glass never sees itself. Side effect: screen captures by other apps don't show them.
@@ -47,6 +53,14 @@ use windows::UI::Composition::*;
 
 use crate::ui::backdrop::{self, Look};
 
+mod adapter; // which GPU renders
+mod probe; // asynchronous readback: did what is under a glass change, how bright is it
+mod tone; // small glass turning light or dark with what is behind it
+
+pub(crate) use adapter::create_device;
+use probe::{Ask, Probe, Reading, Track, READ_WAIT};
+use tone::{Tone, Turn};
+
 // ---------------------------------------------------------------- optics
 
 /// How one kind of glass bends, blurs and catches light (DIP). Apple (reverse-engineered and
@@ -68,17 +82,24 @@ struct Optics {
     glow_w: f32,
     /// Inner shade along the lower edge (multiplies the face; 0 = none).
     shade: f32,
+    /// Share of the unblurred backdrop at the rim, falling to none at the inner end of the lens
+    /// band: the bent content is crisp at the edge, the centre stays soft.
+    sharp: f32,
+    /// Over bright backdrops: share of a coarser blur (more diffusion) ...
+    diffuse: f32,
+    /// ... and, on light glass, how much a hairline just inside the rim darkens.
+    hair: f32,
 }
 
 /// One material (macOS 27 Liquid Glass): the Dock, widgets, menus, panels and Spotlight share
 /// the lens, the glow and the shade; only the blur differs (the clear variant keeps the backdrop
 /// sharp, regular glass that holds text frosts it a little).
 fn optics(look: Look) -> Optics {
-    let lit = Optics { blur: 3.0, zone: 0.0, amount: 0.0, glow: 0.26, glow_w: 4.0, shade: 0.05 };
+    let lit = Optics { blur: 3.0, zone: 0.0, amount: 0.0, glow: 0.26, glow_w: 4.0, shade: 0.05, sharp: 0.75, diffuse: 0.5, hair: 0.18 };
     match look {
         Look::Dock => Optics { blur: 1.0, ..lit },
         Look::Large => Optics { blur: 3.5, ..lit },
-        Look::Bar => Optics { blur: 3.5, zone: 4.0, amount: 6.0, glow: 0.0, glow_w: 1.0, shade: 0.0 },
+        Look::Bar => Optics { blur: 3.5, zone: 4.0, amount: 6.0, glow: 0.0, glow_w: 1.0, shade: 0.0, sharp: 0.0, hair: 0.0, ..lit },
         _ => lit,
     }
 }
@@ -98,8 +119,16 @@ const GLOW_FILL: f32 = 0.55;
 /// Dark glass: light gathers along the lower edge too (macOS 27 dark glass glows at the bottom).
 const GLOW_FILL_DARK: f32 = 0.9;
 /// Mip level whose texels average what lies under the content for the adaptive legibility
-/// (2^5 = 32 px squares: about one line of menu text plus its padding).
+/// at 100% (2^5 = 32 px squares: about one line of menu text plus its padding); one level more
+/// per doubling of the display scale, so the square stays about 32 DIP (`adapt_level`).
 const ADAPT_LEVEL: u32 = 5;
+
+/// The smallest blur (px) that goes to a coarser level so that the rim can stay sharp.
+const SHARP_SIGMA: f32 = 2.0;
+
+fn adapt_level(s: f32) -> u32 {
+    ADAPT_LEVEL + s.max(1.0).log2().round() as u32
+}
 
 /// Everything one glass render needs besides the source texture: the constant buffer (`dst.xy`
 /// and `src.xy` are filled in by the caller), the blur's mip level, the margin of backdrop
@@ -111,8 +140,32 @@ struct Plan {
 }
 
 /// The shader constants for a `w` x `h` px glass of `look` at DPI scale `s` (shared by the live
-/// render and `--liquid-render`, so the PNGs show exactly what the screen shows).
-fn plan(look: Look, dark: bool, w: u32, h: u32, radius: f32, s: f32) -> Plan {
+/// render and `--liquid-render`, so the PNGs show exactly what the screen shows). `tone`: 0 = the
+/// light look, 1 = the dark one, between = turning from one to the other (`tone::Tone::mix`).
+fn plan(look: Look, tone: f32, w: u32, h: u32, radius: f32, s: f32) -> Plan {
+    if tone <= 0.0 || tone >= 1.0 {
+        return plan_for(look, tone >= 1.0, w, h, radius, s);
+    }
+    let (a, b) = (plan_for(look, false, w, h, radius, s), plan_for(look, true, w, h, radius, s));
+    let (l, d) = (a.cb, b.cb);
+    let mix = |x: [f32; 4], y: [f32; 4]| std::array::from_fn(|k| x[k] + (y[k] - x[k]) * tone);
+    // The adaptive fill whitens one look and darkens the other: it steps back half way.
+    let side = if tone < 0.5 { l.adapt } else { d.adapt };
+    let cb = Cb {
+        refr: mix(l.refr, d.refr),
+        mr: mix(l.mr, d.mr),
+        mg: mix(l.mg, d.mg),
+        mb: mix(l.mb, d.mb),
+        fill: mix(l.fill, d.fill),
+        lit: mix(l.lit, d.lit),
+        edge: mix(l.edge, d.edge),
+        adapt: [side[0], side[1], side[2], side[3] * (2.0 * tone - 1.0).abs()],
+        ..l
+    };
+    Plan { cb, ..a }
+}
+
+fn plan_for(look: Look, dark: bool, w: u32, h: u32, radius: f32, s: f32) -> Plan {
     let o = optics(look);
     let half = w.min(h) as f32 / 2.0;
     let radius = radius.clamp(0.0, half);
@@ -127,29 +180,40 @@ fn plan(look: Look, dark: bool, w: u32, h: u32, radius: f32, s: f32) -> Plan {
         (zone, zone * LENS_PULL)
     };
     let sigma = o.blur * s;
-    let level: u32 = if sigma > 3.0 { ((sigma / 1.5).log2().floor() as u32).min(4) } else { 0 };
+    // (The blur writes into its level, so a glass with a sharp rim blurs a coarser one as soon as
+    // the blur is wide enough for it: level 0 then keeps the backdrop as it is.)
+    let level: u32 = if sigma > 3.0 || (o.sharp > 0.0 && sigma >= SHARP_SIGMA) { ((sigma / 1.5).log2().floor() as u32).clamp(1, 4) } else { 0 };
+    // The glass reads a blurred level above 0 through a cubic B-spline, which adds its own
+    // spread (variance 1/3 texel²): the Gaussian makes up only the rest.
+    let at_level = sigma / (1u32 << level) as f32;
+    let at_level = if level > 0 { (at_level * at_level - 1.0 / 3.0).max(0.1).sqrt() } else { at_level };
     let margin = (amount + 3.0 * sigma + 2.0).ceil() as i32;
     let fx = backdrop::liquid_face(look, dark);
     let col = |c: usize| [fx.face[c], fx.face[4 + c], fx.face[8 + c], fx.face[16 + c]];
     let glow = if dark { o.glow * 0.6 } else { o.glow };
     let cb = Cb {
         dst: [0.0, 0.0, w as f32, h as f32],
-        shape: [w as f32 / 2.0, h as f32 / 2.0, radius, (radius * 1.5).min(half)],
+        shape: [w as f32 / 2.0, h as f32 / 2.0, crate::ui::gfx::glass_corner(radius, w as f32, h as f32), crate::ui::gfx::glass_exponent(radius, w as f32, h as f32)],
         refr: [zone, amount, glow, o.glow_w * s],
         src: [0.0; 4],
         mr: col(0),
         mg: col(1),
         mb: col(2),
         fill: [fx.fill.r, fx.fill.g, fx.fill.b, fx.fill.a],
-        blur: [0.0, 0.0, sigma / (1u32 << level) as f32, level as f32],
-        adapt: [ADAPT_LEVEL as f32, fx.target, if fx.darken { 1.0 } else { 0.0 }, fx.adapt],
+        blur: [0.0, 0.0, at_level, level as f32],
+        adapt: [adapt_level(s) as f32, fx.target, if fx.darken { 1.0 } else { 0.0 }, fx.adapt],
         lit: [if dark { o.shade * 0.5 } else { o.shade }, 2.0 * o.glow_w * s, if dark { GLOW_FILL_DARK } else { GLOW_FILL }, 0.0],
+        cen: [w as f32 / 2.0, h as f32 / 2.0, 0.0, 0.0],
+        two: [0.0; 4],
+        ptr: [0.0; 4],
+        misc: [0.0, s, 0.0, 0.0],
+        edge: [if level > 0 { o.sharp } else { 0.0 }, o.diffuse, if dark { 0.0 } else { o.hair }, 0.0],
     };
     Plan { cb, level, margin }
 }
 
-/// Mip levels a `w` x `h` copy needs: the blur's level, the fingerprint's and the adaptive
-/// average's, never more than the texture can have.
+/// Mip levels a `w` x `h` copy needs: down to `level` (the blur's and the adaptive average's,
+/// whichever is deeper) and the readings', never more than the texture can have.
 fn mip_count(level: u32, w: u32, h: u32) -> u32 {
     let full = 32 - w.max(h).max(1).leading_zeros();
     (level.max(print_level(w, h)).max(ADAPT_LEVEL) + 1).min(full)
@@ -163,14 +227,19 @@ fn mip_count(level: u32, w: u32, h: u32) -> u32 {
 const SHADER: &str = r#"
 cbuffer C : register(b0) {
     float4 dst;   // viewport x, y; glass w, h (px)
-    float4 shape; // half w, half h, corner radius, gradient radius
+    float4 shape; // half w, half h, corner size, superellipse exponent
     float4 refr;  // zone, amount, glow, glow width (px)
     float4 src;   // glass origin in source texels; 1/source w, 1/source h
     float4 mr; float4 mg; float4 mb; // face matrix, one output channel each (w = offset)
     float4 fill;  // straight-alpha fill
-    float4 blur;  // texel step (uv), sigma (texels), source mip level (glass: the blurred level)
+    float4 blur;  // blur: texel step (uv), sigma (texels), source mip; glass: blurred level's size, -, its mip
     float4 adapt; // mip of the local average, target luminance, 1 = darken / 0 = lighten, strength
     float4 lit;   // inner shade, its width (px), fill light / key light, unused
+    float4 cen;   // centre of the shape; centre of the second shape (px from the glass origin)
+    float4 two;   // second shape: half w, half h, corner size, superellipse exponent (x 0 = none)
+    float4 ptr;   // pointer (px from the glass origin), hover, press (0..1)
+    float4 misc;  // blend width of the two shapes (px), DIP scale, press spread (0..1), unused
+    float4 edge;  // sharp share at the rim; over bright backdrops: extra diffusion, dark hairline; unused
 };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
@@ -197,17 +266,84 @@ float4 blur1(VO i) : SV_TARGET {
     return acc / ws;
 }
 
-float sdf(float2 q, float2 h, float r) {
-    float2 d = abs(q) - h + r;
-    return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - r;
+// Distance to the glass outline (negative inside) and its outward normal. The outline is the
+// one the composition clip, the rim and the contour use (gfx::glass_outline): every corner a
+// superellipse quadrant |x|^n + |y|^n = r^n (n 4.6, continuous corners; n 2 for capsules).
+// Inside a corner the distance is the superellipse's level set over its gradient length, a close
+// estimate; its curvature starts at 0 where the straight edge ends, so the band bends without a
+// seam there and follows the rim all the way round.
+float outline(float2 q, float4 sh, out float2 n) {
+    float2 sg = float2(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0);
+    float r = max(sh.z, 1e-3);
+    float e = sh.w;
+    float2 d = abs(q) - sh.xy + r;
+    if (d.x > 0.0 && d.y > 0.0) {
+        float2 u = d / r;
+        float2 p = pow(u, e);
+        float k = max(p.x + p.y, 1e-12);
+        float s = pow(k, 1.0 / e);
+        float2 g = pow(u, e - 1.0) * pow(k, 1.0 / e - 1.0);
+        float gl = max(length(g), 1e-4);
+        n = g / gl * sg;
+        return (s - 1.0) * r / gl;
+    }
+    n = (d.x > d.y ? float2(1.0, 0.0) : float2(0.0, 1.0)) * sg;
+    return max(d.x, d.y) - r;
 }
 
-// Outward normal of a rounded rect with a larger radius (Kyant: 1.5x removes the seam where a
-// straight edge meets the corner).
-float2 nrm(float2 q, float2 h, float r) {
-    float2 d = abs(q) - h + r;
-    float2 n = (d.x > 0.0 && d.y > 0.0) ? normalize(d) : (d.x > d.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
-    return n * float2(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0);
+// The glass's distance field: its shape, or two shapes melted together where they come within
+// `misc.x` of each other (a polynomial smooth minimum: the neck of two drops of liquid). The
+// normal blends the two by how much each one shapes the outline there.
+float field(float2 p, out float2 n) {
+    float d1 = outline(p - cen.xy, shape, n);
+    if (two.x <= 0.0) {
+        return d1;
+    }
+    float2 n2;
+    float d2 = outline(p - cen.zw, two, n2);
+    float k = max(misc.x, 1e-3);
+    float h = max(k - abs(d1 - d2), 0.0) / k;
+    float a = saturate(0.5 + 0.5 * (d2 - d1) / k);
+    float2 m = lerp(n2, n, a);
+    n = m / max(length(m), 1e-4);
+    return min(d1, d2) - h * h * k * 0.25;
+}
+
+// Cubic B-spline weights of the four texels around fraction v.
+float4 bsw(float v) {
+    float4 n = float4(1.0, 2.0, 3.0, 4.0) - v;
+    float4 s = n * n * n;
+    float x = s.x;
+    float y = s.y - 4.0 * s.x;
+    float z = s.z - 4.0 * s.y + 6.0 * s.x;
+    return float4(x, y, z, 6.0 - x - y - z) / 6.0;
+}
+
+// Mip `lvl` (`size` texels) at uv, upsampled with a cubic B-spline in four bilinear taps:
+// a coarse level magnified bilinearly shows a faint grid of diamonds; this is smooth.
+float3 smooth(float2 uv, float2 size, float lvl) {
+    float2 t = uv * size - 0.5;
+    float2 f = frac(t);
+    t -= f;
+    float4 xw = bsw(f.x);
+    float4 yw = bsw(f.y);
+    float4 c = t.xxyy + float2(-0.5, 1.5).xyxy;
+    float4 s = float4(xw.xz + xw.yw, yw.xz + yw.yw);
+    float4 o = (c + float4(xw.yw, yw.yw) / s) / size.xxyy;
+    float3 s0 = tex.SampleLevel(smp, o.xz, lvl).rgb;
+    float3 s1 = tex.SampleLevel(smp, o.yz, lvl).rgb;
+    float3 s2 = tex.SampleLevel(smp, o.xw, lvl).rgb;
+    float3 s3 = tex.SampleLevel(smp, o.yw, lvl).rgb;
+    float sx = s.x / (s.x + s.y);
+    float sy = s.z / (s.z + s.w);
+    return lerp(lerp(s3, s2, sx), lerp(s1, s0, sx), sy);
+}
+
+// The backdrop at uv (source texels' uv) from mip `lvl`. Filtered on encoded values, as Core
+// Animation blends (blurring in linear light washes dark text on white out to a pale grey that
+// macOS glass doesn't show).
+float3 backdrop(float2 uv, float lvl, float2 size) {
+    return lvl > 0.5 ? smooth(uv, size, lvl) : tex.SampleLevel(smp, uv, lvl).rgb;
 }
 
 // The face: luma remap + saturation (one matrix), then the variant's fill.
@@ -225,26 +361,75 @@ float need(float3 o) {
     return saturate(a) * adapt.w;
 }
 
+// Advanced colour displays only (HDR, wide colour): a capture frame there is linear scRGB with
+// 1.0 = 80 nits. Turned into what a plain SDR display would hold: SDR white (1 / blur.x) = 1, sRGB
+// encoded; highlights above SDR white and colours outside sRGB are clipped. src.xy = the copy's
+// origin in the frame.
+float4 sdr(VO i) : SV_TARGET {
+    float3 c = saturate(tex.Load(int3(i.pos.xy + src.xy, 0)).rgb * blur.x);
+    float3 e = c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return float4(e, 1.0);
+}
+
 float4 glass(VO i) : SV_TARGET {
     float2 p = i.pos.xy - dst.xy;
-    float2 q = p - dst.zw * 0.5;
-    float din = -sdf(q, shape.xy, shape.z);
-    float2 n = nrm(q, shape.xy, shape.w);
+    // The shape may run past the bottom of the glass (`shape_h`); outside it the glass is clear,
+    // antialiased over one pixel (the glass draws its own outline: no clip path to rebuild).
+    float2 n;
+    float din = -field(p, n);
+    float cover = saturate(din + 0.5);
+    if (cover <= 0.0) {
+        return 0.0;
+    }
     // Quarter-circle lens profile: 0 at the inner end of the zone, the full amount at the edge.
     float t = saturate(1.0 - din / refr.x);
     float2 off = refr.y * (1.0 - sqrt(1.0 - t * t)) * n;
-    float3 c = tex.SampleLevel(smp, (p + off + src.xy) * src.zw, blur.w).rgb;
-    float3 avg = tex.SampleLevel(smp, (p + src.xy) * src.zw, adapt.x).rgb;
+    // blur.xy = size of the blurred level; the adaptive level's size follows from it.
+    float2 uv = (p + off + src.xy) * src.zw;
+    float3 c = backdrop(uv, blur.w, blur.xy);
+    float3 avg = backdrop((p + src.xy) * src.zw, adapt.x, blur.xy * exp2(blur.w - adapt.x));
+    // Bright backdrops (a white page): more diffusion, so dark text behind turns into soft shade.
+    float bright = smoothstep(0.6, 0.95, dot(avg, float3(0.2126, 0.7152, 0.0722)));
+    [branch] if (edge.y * bright > 0.0) {
+        float wide = min(blur.w + 2.0, adapt.x);
+        c = lerp(c, smooth(uv, blur.xy * exp2(blur.w - wide), wide), edge.y * bright);
+    }
+    // The rim bends the backdrop as it is, the blur takes over toward the centre. The squeezed
+    // content is read between levels 0 and 1, or thin lines would shimmer.
+    [branch] if (edge.x * t > 0.0) {
+        c = lerp(c, tex.SampleLevel(smp, uv, 0.5).rgb, edge.x * t * t);
+    }
     float3 o = lerp(face(c), fill.rgb, need(face(avg)));
     // Inner glow: a key light from the upper left and a weaker fill light on the opposite
     // diagonal, strongest at the edge and fading inward (the thin rim line is drawn in software).
-    float d = dot(n, float2(-0.70710678, -0.70710678));
+    // The pointer over interactive glass turns the light toward itself (at most ~15 degrees)
+    // and lights the rim near it; a press blooms from the press point and spreads.
+    float2 key = float2(-0.70710678, -0.70710678);
+    float2 to = ptr.xy - cen.xy;
+    if (ptr.z > 0.0 && dot(to, to) > 1.0) {
+        key = normalize(key + 0.27 * ptr.z * normalize(to));
+    }
+    float d = dot(n, key);
     float e = max(din, 0.0);
-    float l = refr.z * (d > 0.0 ? d : -lit.z * d) * exp(-e / refr.w);
-    o = 1.0 - (1.0 - o) * (1.0 - l);
+    float band = exp(-e / refr.w);
+    float l = refr.z * (d > 0.0 ? d : -lit.z * d) * band;
+    float2 pp = p - ptr.xy;
+    float r2 = dot(pp, pp);
+    float hs = 40.0 * misc.y;
+    l += ptr.z * 0.10 * exp(-r2 / (2.0 * hs * hs)) * (0.3 + 0.7 * band);
+    float ps = (24.0 + 24.0 * misc.z) * misc.y;
+    l += ptr.w * 0.16 * exp(-r2 / (2.0 * ps * ps));
+    o = 1.0 - (1.0 - o) * (1.0 - saturate(l));
     // Inner shade: the lower edge turns away from the light.
     o *= 1.0 - lit.x * saturate(n.y) * exp(-e / lit.y);
-    return float4(o, 1.0);
+    // Where the backdrop is bright, a dark hairline that starts at the rim and fades inward: white
+    // glass on a white window keeps an edge. (A line of its own further in reads as a double
+    // border.)
+    o *= 1.0 - edge.z * bright * exp(-e / (2.0 * misc.y));
+    // Half a code value of noise (interleaved gradient): soft glows and blurred gradients
+    // don't band in 8 bits.
+    o += (frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+    return float4(saturate(o) * cover, cover);
 }
 "#;
 
@@ -262,6 +447,11 @@ struct Cb {
     blur: [f32; 4],
     adapt: [f32; 4],
     lit: [f32; 4],
+    cen: [f32; 4],
+    two: [f32; 4],
+    ptr: [f32; 4],
+    misc: [f32; 4],
+    edge: [f32; 4],
 }
 
 /// FNV-1a 64 of a shader source: tells whether a precompiled blob was built from it.
@@ -323,17 +513,19 @@ const PRECOMPILED: bool = fnv1a(SHADER) == hex64(include_str!("shaders/liquid.fn
 const VS: &[u8] = include_bytes!("shaders/liquid_vs.dxbc");
 const PS_BLUR: &[u8] = include_bytes!("shaders/liquid_blur1.dxbc");
 const PS_GLASS: &[u8] = include_bytes!("shaders/liquid_glass.dxbc");
+const PS_SDR: &[u8] = include_bytes!("shaders/liquid_sdr.dxbc");
 // Release builds never fall back to the runtime compile (d3dcompiler_47.dll, ~100 ms): after
 // editing SHADER, run `python -I scripts/build-shaders.py`.
 #[cfg(not(debug_assertions))]
-const _: () = assert!(PRECOMPILED && is_dxbc(VS) && is_dxbc(PS_BLUR) && is_dxbc(PS_GLASS), "stale src/ui/shaders/liquid_*: run python -I scripts/build-shaders.py");
-static BLOBS: [OnceLock<Vec<u8>>; 3] = [const { OnceLock::new() }; 3];
+const _: () = assert!(PRECOMPILED && is_dxbc(VS) && is_dxbc(PS_BLUR) && is_dxbc(PS_GLASS) && is_dxbc(PS_SDR), "stale src/ui/shaders/liquid_*: run python -I scripts/build-shaders.py");
+static BLOBS: [OnceLock<Vec<u8>>; 4] = [const { OnceLock::new() }; 4];
 
-/// Bytecode of `vs`, `blur1` or `glass` (vs_4_0 / ps_4_0, optimization level 3).
+/// Bytecode of `vs`, `blur1`, `sdr` or `glass` (vs_4_0 / ps_4_0, optimization level 3).
 fn blob(entry: &str) -> Result<&'static [u8]> {
     let (k, pre, e, t): (usize, &'static [u8], PCSTR, PCSTR) = match entry {
         "vs" => (0, VS, s!("vs"), s!("vs_4_0")),
         "blur1" => (1, PS_BLUR, s!("blur1"), s!("ps_4_0")),
+        "sdr" => (3, PS_SDR, s!("sdr"), s!("ps_4_0")),
         _ => (2, PS_GLASS, s!("glass"), s!("ps_4_0")),
     };
     shader_blob(PRECOMPILED.then_some(pre), &BLOBS[k], || unsafe { compile(e, t) })
@@ -459,6 +651,34 @@ struct Cap {
     /// Frame interval while glass here follows the screen (100 ns units): the monitor's own
     /// refresh, at most `glass_fps` (`full_interval`).
     full: i64,
+    /// SDR white in scRGB units while Windows composes this monitor in advanced colour: frames
+    /// come as half floats then (8 bytes a pixel) and `Engine::copy` turns them into SDR. None =
+    /// a plain SDR display (BGRA frames, copied as they are). Read when the capture is made,
+    /// so again after every display change.
+    white: Option<f32>,
+    /// Number of the held frame (unique over all captures, `next_seq`): a glass whose blurred
+    /// copy came from it doesn't copy and blur again while it only moves or resizes.
+    seq: u64,
+}
+
+/// A new number for a held frame.
+fn next_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a glass's `src` holds after a render: the blurred copy of frame `seq`'s area
+/// `ox, oy, w, h` (monitor px) at mip `level` with blur `sigma` (bits). A later render of
+/// the same frame whose area lies inside it only runs the glass pass.
+#[derive(Clone, Copy, PartialEq)]
+struct Blurred {
+    seq: u64,
+    ox: i32,
+    oy: i32,
+    w: u32,
+    h: u32,
+    level: u32,
+    sigma: u32,
 }
 
 const SLOW_AFTER: u32 = 8;
@@ -470,17 +690,31 @@ const SLOW: i64 = 2_500_000;
 /// what it shows. A still wallpaper sends no changes, so no renders either way.
 const UNDER_FRAME: Duration = Duration::from_millis(100);
 /// The most a smooth glass follows the screen (Hz), whatever the monitor runs at.
-const SMOOTH_HZ: u32 = 60;
+const SMOOTH_HZ: u32 = 90;
+/// Rate used when the monitor's refresh is unknown.
+const DEFAULT_HZ: u32 = 60;
 /// Saver: the rate the glass followed the screen at before (wave 10), kept for measurements.
 const SAVER_HZ: u32 = 30;
 
 /// The capture interval (100 ns units) for a monitor at `hz`: smooth = its refresh, at most
-/// `fps` (config `glass_fps`, 15..=60); saver = at most `SAVER_HZ` too.
+/// `fps` (config `glass_fps`, 15..=90); saver = at most `SAVER_HZ` too. Above the cap the glass
+/// takes a whole fraction of the refresh (165 Hz -> 82.5, 144 -> 72, 120 -> 60), so every
+/// glass frame lands on a display frame, unless that fraction falls far below the cap (75 Hz
+/// capped at 60 stays 60, not 37.5).
 fn full_interval(hz: u32, smooth: bool, fps: u32) -> i64 {
-    let hz = if hz > 1 { hz } else { SMOOTH_HZ };
-    let cap = fps.clamp(15, SMOOTH_HZ);
-    let rate = hz.min(if smooth { cap } else { cap.min(SAVER_HZ) });
-    10_000_000 / rate.max(1) as i64
+    let hz = if hz > 1 { hz } else { DEFAULT_HZ };
+    let cap = if smooth { fps.clamp(15, SMOOTH_HZ) } else { fps.clamp(15, SMOOTH_HZ).min(SAVER_HZ) };
+    let rate = if hz <= cap || !smooth {
+        hz.min(cap) as f64
+    } else {
+        let even = hz as f64 / hz.div_ceil(cap) as f64;
+        if even * 3.0 >= cap as f64 * 2.0 {
+            even
+        } else {
+            cap as f64
+        }
+    };
+    (10_000_000.0 / rate.max(1.0)).round() as i64
 }
 
 /// The refresh rate of monitor `mon` (Hz; 0 if unknown).
@@ -528,8 +762,8 @@ fn slow_next(any: bool, slow: bool, misses: u32, quiet: Duration) -> bool {
 
 /// Changed rectangles that cover (nearly) the whole `w` x `h` monitor (DWM reports the full
 /// monitor every frame while e.g. Windows Terminal animates a spinner): they say nothing about
-/// what is under the glass, so the glass compares a fingerprint instead (`Engine::print`).
-/// Overlaps count twice: a false "wide" only costs a fingerprint, never a missed change.
+/// what is under the glass, so the glass goes by its readings instead (`probe::Track`).
+/// Overlaps count twice: a false "wide" only costs a reading, never a missed change.
 fn wide(dirty: &[RECT], w: i32, h: i32) -> bool {
     let area: i64 = dirty
         .iter()
@@ -541,10 +775,10 @@ fn wide(dirty: &[RECT], w: i32, h: i32) -> bool {
     w > 0 && h > 0 && area * 10 >= w as i64 * h as i64 * 9
 }
 
-/// Most texels read back per fingerprint (4 bytes each).
+/// Most texels per reading (4 bytes each).
 const PRINT_TEXELS: u32 = 2048;
 
-/// The mip level a glass's fingerprint reads from a `w` x `h` copy: the finest of 2..=6 (each
+/// The mip level a glass's reading takes from a `w` x `h` copy: the finest of 2..=6 (each
 /// texel the average of a 4..64 px square) with at most `PRINT_TEXELS` texels, and never past
 /// the last level of the texture.
 fn print_level(w: u32, h: u32) -> u32 {
@@ -561,6 +795,14 @@ fn fnv_bytes(mut h: u64, b: &[u8]) -> u64 {
 }
 
 impl Cap {
+    fn format(&self) -> DirectXPixelFormat {
+        if self.white.is_some() {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        }
+    }
+
     /// End the session only (rate switch, test freeze): the held frame stays usable.
     fn stop(&mut self) {
         if let Some(s) = self.session.take() {
@@ -633,10 +875,11 @@ struct Surf {
     hwnd: HWND,
     sprite: SpriteVisual,
     look: Look,
-    dark: bool,
     /// Screen pixels.
     rect: (i32, i32, i32, i32),
     radius: f32,
+    /// Height of the shape: the window shows its top `rect.3` pixels (`GlassHost::place_cut`).
+    shape_h: i32,
     opacity: f32,
     mon: Option<HMONITOR>,
     surface: Option<(CompositionDrawingSurface, ICompositionDrawingSurfaceInterop, u32, u32)>,
@@ -646,6 +889,8 @@ struct Surf {
     /// and Spotlight keep nothing on the GPU.
     src: Option<Tex>,
     tmp1: Option<Tex>,
+    /// What `src` holds blurred (None after a reading alone overwrote it or after `free`).
+    blurred: Option<Blurred>,
     /// Something under it changed while its window was hidden (renders were skipped): render
     /// before it is seen again (`place`, `opacity`, or the next frame once it is visible).
     stale: bool,
@@ -663,9 +908,16 @@ struct Surf {
     /// Size of the region copied last time: it only grows (until it is far too big), so glass
     /// that resizes every frame (dock magnification, a panel opening) keeps its textures.
     region: (u32, u32),
-    /// Fingerprint (`Engine::print`) of what the last render sampled, when that render came
-    /// from a full-monitor dirty frame; any other render clears it.
-    print: Option<u64>,
+    /// Asynchronous readbacks of what it samples, and what they say on frames where Windows
+    /// reports the whole monitor as changed.
+    probe: Probe,
+    watch: Track,
+    /// The next render's content is watched (it came from such a frame).
+    track: bool,
+    /// The captured frame it was last rendered from.
+    seen: u64,
+    /// Light or dark: the theme's, or (`adaptive`) what suits the backdrop.
+    tone: Tone,
     /// Desktop glass (`set_under`): it lies under other apps' windows, which the capture shows
     /// in its place. It renders at most every `UNDER_FRAME`, never while another window covers
     /// it (`covered`: the last picture stays), and its renders don't hold the capture at full rate.
@@ -674,6 +926,64 @@ struct Surf {
     /// When it last rendered, and a change it has not rendered yet (`UNDER_FRAME` not over).
     last_render: Option<Instant>,
     pending: bool,
+    /// Two shapes melted into one glass (`place_merged`); None = the window's own shape.
+    merge: Option<Merge>,
+    /// Interactive glass: the pointer's light (`pointer`).
+    ptr: Ptr,
+    /// Faded out at: its GPU resources are freed `KEEP_HIDDEN` later unless it shows again first
+    /// (a menu or panel opened again right away doesn't build its surface and textures anew).
+    hidden_at: Option<Instant>,
+}
+
+/// How long a faded-out glass keeps its surface and textures.
+const KEEP_HIDDEN: Duration = Duration::from_secs(2);
+
+/// Two glass shapes in one window, melting together where they come within `k` DIP of each
+/// other (a shape coming out of another one: Spotlight's results out of its field). Screen
+/// pixels and corner radius.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Merge {
+    pub a: (i32, i32, i32, i32, f32),
+    pub b: (i32, i32, i32, i32, f32),
+    pub k: f32,
+}
+
+/// The pointer over interactive glass: where (screen pixels; the last place while fading out),
+/// how much it hovers and presses (eased toward the targets on `Engine::ptr_timer`), and how far
+/// a press has spread.
+#[derive(Clone, Copy, Default)]
+struct Ptr {
+    at: Option<(i32, i32)>,
+    hover: f32,
+    hover_to: f32,
+    press: f32,
+    press_to: f32,
+    spread: f32,
+    moved: bool,
+}
+
+impl Ptr {
+    fn busy(&self) -> bool {
+        self.moved || self.hover != self.hover_to || self.press != self.press_to || (self.press > 0.0 && self.spread < 1.0)
+    }
+
+    /// One step of `dt` seconds toward the targets: hover eases in 120 ms, a press lands in
+    /// 60 ms and lets go in 250 ms while it spreads over 350 ms.
+    fn step(&mut self, dt: f32) {
+        let ease = |v: &mut f32, to: f32, tau: f32| {
+            *v += (to - *v) * (1.0 - (-dt / tau).exp());
+            if (*v - to).abs() < 0.01 {
+                *v = to;
+            }
+        };
+        ease(&mut self.hover, self.hover_to, 0.12);
+        let tau = if self.press_to > self.press { 0.06 } else { 0.25 };
+        ease(&mut self.press, self.press_to, tau);
+        if self.press > 0.0 {
+            self.spread = (self.spread + dt / 0.35).min(1.0);
+        }
+        self.moved = false;
+    }
 }
 
 impl Surf {
@@ -681,11 +991,61 @@ impl Surf {
     /// drawing surface with its view. Made again on the next show, whose render draws it whole.
     fn free(&mut self) {
         (self.src, self.tmp1) = (None, None);
+        self.blurred = None;
+        self.probe = Probe::default();
+        self.watch.reset();
         self.view = None;
         if self.surface.take().is_some() {
             let _ = self.sprite.SetBrush(None::<&CompositionBrush>);
         }
     }
+}
+
+/// What one glass samples and how it is drawn (`Engine::area`).
+struct Area {
+    /// The capture it reads, that capture's held frame, and SDR white if it is a half-float one.
+    ci: usize,
+    ftex: ID3D11Texture2D,
+    white: Option<f32>,
+    /// The glass (px) and its place on the monitor.
+    w: u32,
+    h: u32,
+    at: (i32, i32),
+    cb: Cb,
+    level: u32,
+    mips: u32,
+    /// The monitor px it samples (not clipped to the monitor).
+    need: RECT,
+    seq: u64,
+    /// The last render's blurred copy covers it; the copy's origin and size (monitor px).
+    reuse: bool,
+    copy: (i32, i32, u32, u32),
+}
+
+/// Draw the part of the half-float capture frame `frame` at `origin` into level 0 of `out` as SDR
+/// pixels (`sdr` in SHADER): `white` = SDR white in scRGB units.
+unsafe fn to_sdr(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, (vs, ps, cbuf): (&ID3D11VertexShader, &ID3D11PixelShader, &ID3D11Buffer), frame: &ID3D11Texture2D, out: &Tex, origin: (i32, i32), white: f32) -> Result<()> {
+    let mut srv = None;
+    dev.CreateShaderResourceView(frame, None, Some(&mut srv))?;
+    let cb = Cb { src: [origin.0 as f32, origin.1 as f32, 0.0, 0.0], blur: [1.0 / white.max(0.1), 0.0, 0.0, 0.0], ..Cb::default() };
+    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+    ctx.Map(cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+    std::ptr::copy_nonoverlapping(&cb as *const Cb, m.pData as *mut Cb, 1);
+    ctx.Unmap(cbuf, 0);
+    ctx.RSSetState(None);
+    ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx.IASetInputLayout(None);
+    ctx.VSSetShader(vs, None);
+    ctx.PSSetShader(ps, None);
+    ctx.PSSetConstantBuffers(0, Some(&[Some(cbuf.clone())]));
+    ctx.PSSetShaderResources(0, Some(&[srv]));
+    ctx.OMSetBlendState(None, None, 0xffff_ffff);
+    ctx.OMSetRenderTargets(Some(&[Some(out.rtv.clone())]), None);
+    ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: out.w as f32, Height: out.h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+    ctx.Draw(3, 0);
+    ctx.PSSetShaderResources(0, Some(&[None]));
+    ctx.OMSetRenderTargets(None, None);
+    Ok(())
 }
 
 struct Engine {
@@ -697,6 +1057,8 @@ struct Engine {
     vs: ID3D11VertexShader,
     ps_blur: ID3D11PixelShader,
     ps_glass: ID3D11PixelShader,
+    /// Half-float frames into SDR (made on first use: advanced colour displays only).
+    ps_sdr: Option<ID3D11PixelShader>,
     smp: ID3D11SamplerState,
     cbuf: ID3D11Buffer,
     caps: Vec<Cap>,
@@ -715,15 +1077,19 @@ struct Engine {
     recording: bool,
     /// Diagnostics (`AROOT_DEBUG=1` "liquid stats" line).
     stats: Stats,
-    /// CPU-readable texture for fingerprints (grows only; a few KB).
-    probe: Option<(ID3D11Texture2D, u32, u32)>,
-    /// The one-shot thread timer that renders desktop glass whose change came within
-    /// `UNDER_FRAME` of its last render (0 = none set).
+    /// The one-shot thread timer (`schedule`) that renders desktop glass whose change came within
+    /// `UNDER_FRAME` of its last render, takes finished readbacks, and looks whether a backdrop
+    /// stayed dark or bright (0 = none set).
     pend_timer: usize,
+    pend_due: Option<Instant>,
+    /// Eases the pointer light of interactive glass and the light/dark change of small glass
+    /// (runs only while one of them changes) and when it last stepped.
+    ptr_timer: usize,
+    ptr_last: Option<Instant>,
 }
 
-/// Capture frames, renders, full-monitor dirty frames and renders skipped there because the
-/// fingerprint was unchanged, since the last report (`at`); a sample of dirty rects.
+/// Capture frames, renders, full-monitor dirty frames and renders put off there because the
+/// last fingerprints were unchanged, since the last report (`at`); a sample of dirty rects.
 #[derive(Default)]
 struct Stats {
     frames: u32,
@@ -758,6 +1124,21 @@ const FAIL_MAX: u32 = 5;
 pub const LOST_RESTART: usize = 0;
 /// `app::WM_APP_LIQUID_LOST` WPARAM: only recover the glass hosts (DWM glass), no restart.
 pub const LOST_RECOVER: usize = 1;
+
+/// A window starts moving or another app comes to the front: what lies under the glass is about
+/// to change. Captures that slowed to `SLOW` (4 frames a second after 1.5 s of quiet) go back to
+/// the full rate now, instead of up to a quarter second late, when their next slow frame
+/// first shows the window. Nothing to do while every capture already runs at full rate.
+pub fn hurry() {
+    with(|e| e.hurry());
+}
+
+/// The session was unlocked: captures can have ended or hold a black frame, and the device can be
+/// gone without any render having noticed. Every capture starts again and all glass is drawn from
+/// its first frame. Event-driven only (`app::glass_glue`).
+pub fn rearm() {
+    with(|e| e.rearm());
+}
 
 fn with<R>(f: impl FnOnce(&mut Engine) -> R) -> Option<R> {
     let r = ENGINE.with(|e| match e.try_borrow_mut() {
@@ -922,7 +1303,7 @@ pub fn shutdown() {
 }
 
 /// Show `sprite` (the glass host's visual) as liquid glass. false = not running: use DWM.
-pub fn attach(hwnd: HWND, sprite: &SpriteVisual, look: Look, dark: bool, rect: Option<(i32, i32, i32, i32, f32)>, opacity: f32) -> bool {
+pub fn attach(hwnd: HWND, sprite: &SpriteVisual, look: Look, dark: bool, rect: Option<(i32, i32, i32, i32, f32, i32)>, opacity: f32) -> bool {
     with(|e| e.attach(hwnd, sprite, look, dark, rect, opacity)).unwrap_or(false)
 }
 
@@ -930,12 +1311,13 @@ pub fn detach(hwnd: HWND) {
     with(|e| e.detach(hwnd));
 }
 
-pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, radius: f32) {
+pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, radius: f32, shape_h: i32) {
     with(|e| {
         if let Some(i) = e.find(hwnd) {
             let s = &mut e.surfs[i];
             s.rect = (x, y, w, h);
             s.radius = radius;
+            s.shape_h = shape_h.max(h);
             // Placed again: a glass that gave up after failed renders tries again.
             s.fails = 0;
             e.locate(i);
@@ -953,9 +1335,11 @@ pub fn opacity(hwnd: HWND, a: f32) {
             if (was <= 0.0) != (a <= 0.0) {
                 e.sync_caps();
                 if a > 0.0 {
+                    e.surfs[i].hidden_at = None;
                     e.render(i);
                 } else {
-                    e.surfs[i].free();
+                    e.surfs[i].hidden_at = Some(Instant::now());
+                    e.schedule(KEEP_HIDDEN);
                 }
             } else if a > 0.0 {
                 e.revisit(i);
@@ -983,6 +1367,37 @@ pub fn set_under(hwnd: HWND, on: bool) {
             e.surfs[i].under = on;
         }
     });
+}
+
+/// `hwnd`'s glass turns light or dark with what is behind it (`GlassHost::set_adaptive`).
+pub fn set_adaptive(hwnd: HWND, on: bool) {
+    with(|e| {
+        let Some(i) = e.find(hwnd) else { return };
+        let s = &mut e.surfs[i];
+        if s.tone.adaptive() == on {
+            return;
+        }
+        let theme = s.tone.theme();
+        s.tone.set(theme, on);
+        // The first reading comes with this render.
+        s.blurred = None;
+        e.render(i);
+    });
+}
+
+/// The look adaptive glass has right now: true = dark. None = not Liquid Glass.
+pub fn is_dark(hwnd: HWND) -> Option<bool> {
+    with(|e| e.find(hwnd).map(|i| e.surfs[i].tone.is_dark())).flatten()
+}
+
+/// Adaptive glass took the other look: its owner draws the content to match.
+fn tell_tone(hwnd: HWND, dark: bool) {
+    let ctrl = crate::app::ctrl_hwnd();
+    if !ctrl.is_invalid() {
+        unsafe {
+            let _ = PostMessageW(Some(ctrl), crate::app::WM_APP_GLASS_TONE, WPARAM(dark as usize), LPARAM(hwnd.0 as isize));
+        }
+    }
 }
 
 /// Does another app's window above `hwnd` in the window order hide all of `r` (screen pixels)?
@@ -1029,8 +1444,60 @@ unsafe extern "system" fn pend_tick(_: HWND, _: u32, id: usize, _: u32) {
     with(|e| {
         if e.pend_timer == id {
             e.pend_timer = 0;
+            e.pend_due = None;
         }
         e.flush_pending();
+    });
+}
+
+/// The pointer-light timer fired (`Engine::ptr_timer`).
+unsafe extern "system" fn ptr_tick(_: HWND, _: u32, id: usize, _: u32) {
+    with(|e| {
+        if e.ptr_timer == id {
+            e.step_pointers();
+        } else {
+            let _ = KillTimer(None, id);
+        }
+    });
+}
+
+/// The pointer over interactive glass (`hwnd`'s): at `at` (screen pixels; None = it left),
+/// pressed or not. The light eases in and out on its own; each change renders the glass pass
+/// alone (the blurred copy is reused), at most once per timer step.
+pub fn pointer(hwnd: HWND, at: Option<(i32, i32)>, press: bool) {
+    with(|e| {
+        let Some(i) = e.find(hwnd) else { return };
+        let p = &mut e.surfs[i].ptr;
+        if at.is_some() && at != p.at {
+            p.moved = true;
+        }
+        if press && p.press_to == 0.0 {
+            p.spread = 0.0;
+        }
+        if at.is_some() {
+            p.at = at;
+        }
+        p.hover_to = if at.is_some() { 1.0 } else { 0.0 };
+        p.press_to = if press && at.is_some() { 1.0 } else { 0.0 };
+        if p.busy() {
+            e.start_steps();
+        }
+    });
+}
+
+/// Two shapes in one glass (see `Merge`); the window is placed by the caller around both (a
+/// `GlassHost::place_merged`). None = the window's own shape again.
+/// `render` = draw it now (when nothing else will: the window didn't move).
+pub fn merge(hwnd: HWND, m: Option<Merge>, render: bool) {
+    with(|e| {
+        if let Some(i) = e.find(hwnd) {
+            if e.surfs[i].merge != m {
+                e.surfs[i].merge = m;
+                if render {
+                    e.render(i);
+                }
+            }
+        }
     });
 }
 
@@ -1124,25 +1591,13 @@ impl Engine {
         // whole UI at start (seen once the exe got its Windows 10 manifest). A background MTA
         // thread asks; until it is answered the session may draw its border for a moment.
         ask_borderless();
-        let (mut device, mut ctx) = (None, None);
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut ctx),
-        )?;
-        let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (some(device)?, some(ctx)?);
+        let (device, ctx) = create_device()?;
         if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(true);
         }
         let dxgi: IDXGIDevice = device.cast()?;
         let wdev: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-        let interval = 10_000_000 / fps.clamp(15, 60) as i64;
+        let interval = 10_000_000 / fps.clamp(15, SMOOTH_HZ) as i64;
         match capture_ok() {
             Some(true) => {}
             Some(false) => return Err(Error::new(E_NOTIMPL, "capture reports no changed regions (Windows 11 before 24H2)")),
@@ -1187,6 +1642,7 @@ impl Engine {
             vs: some(vs)?,
             ps_blur: some(pb)?,
             ps_glass: some(pg)?,
+            ps_sdr: None,
             smp: some(smp)?,
             cbuf: some(cbuf)?,
             caps: Vec::new(),
@@ -1198,15 +1654,19 @@ impl Engine {
             hold: false,
             recording: false,
             stats: Stats::default(),
-            probe: None,
             pend_timer: 0,
+            pend_due: None,
+            ptr_timer: 0,
+            ptr_last: None,
         })
     }
 
     fn close(mut self) {
-        if self.pend_timer != 0 {
-            unsafe {
-                let _ = KillTimer(None, self.pend_timer);
+        for t in [self.pend_timer, self.ptr_timer] {
+            if t != 0 {
+                unsafe {
+                    let _ = KillTimer(None, t);
+                }
             }
         }
         for s in &self.surfs {
@@ -1229,7 +1689,7 @@ impl Engine {
         self.surfs.iter().position(|s| s.hwnd == hwnd)
     }
 
-    fn attach(&mut self, hwnd: HWND, sprite: &SpriteVisual, look: Look, dark: bool, rect: Option<(i32, i32, i32, i32, f32)>, opacity: f32) -> bool {
+    fn attach(&mut self, hwnd: HWND, sprite: &SpriteVisual, look: Look, dark: bool, rect: Option<(i32, i32, i32, i32, f32, i32)>, opacity: f32) -> bool {
         if self.failed {
             return false;
         }
@@ -1237,7 +1697,8 @@ impl Engine {
             Some(i) => {
                 let s = &mut self.surfs[i];
                 s.look = look;
-                s.dark = dark;
+                let a = s.tone.adaptive();
+                s.tone.set(dark, a);
                 if s.sprite != *sprite {
                     s.sprite = sprite.clone();
                 }
@@ -1248,14 +1709,15 @@ impl Engine {
                     hwnd,
                     sprite: sprite.clone(),
                     look,
-                    dark,
                     rect: (0, 0, 0, 0),
                     radius: 0.0,
+                    shape_h: 0,
                     opacity,
                     mon: None,
                     surface: None,
                     src: None,
                     tmp1: None,
+                    blurred: None,
                     stale: false,
                     fails: 0,
                     need: RECT::default(),
@@ -1263,11 +1725,18 @@ impl Engine {
                     owned: Vec::new(),
                     view: None,
                     region: (0, 0),
-                    print: None,
+                    probe: Probe::default(),
+                    watch: Track::default(),
+                    track: false,
+                    seen: 0,
+                    tone: Tone::new(dark),
                     under: false,
                     covered: false,
                     last_render: None,
                     pending: false,
+                    merge: None,
+                    ptr: Ptr::default(),
+                    hidden_at: None,
                 });
                 self.exclude(hwnd);
                 self.surfs.len() - 1
@@ -1282,16 +1751,22 @@ impl Engine {
             // Nothing drawn yet: show nothing rather than the old DWM face.
             let _ = self.surfs[i].sprite.SetBrush(None::<&CompositionBrush>);
         }
-        if let Some((x, y, w, h, r)) = rect {
+        if let Some((x, y, w, h, r, sh)) = rect {
             let s = &mut self.surfs[i];
             s.rect = (x, y, w, h);
             s.radius = r;
+            s.shape_h = sh.max(h);
             s.opacity = opacity;
             s.fails = 0;
             self.locate(i);
         }
         self.sync_caps();
         self.render(i);
+        // A new theme, the same backdrop: its content follows the backdrop, not the theme.
+        let tone = &self.surfs[i].tone;
+        if tone.is_dark() != tone.theme() {
+            tell_tone(hwnd, tone.is_dark());
+        }
         // The device can be lost in that very render: then DWM glass for this host.
         !self.failed
     }
@@ -1455,6 +1930,71 @@ impl Engine {
         }
     }
 
+    /// Content is about to move (`hurry`): every capture that slowed down follows the screen at
+    /// full rate again, as after a change under its glass.
+    fn hurry(&mut self) {
+        if self.freeze {
+            return;
+        }
+        for ci in 0..self.caps.len() {
+            self.full_rate(ci);
+        }
+    }
+
+    /// Capture `ci`, if it slowed down, runs at full rate again (a new session: the rate is fixed
+    /// per session).
+    fn full_rate(&mut self, ci: usize) {
+        let c = &mut self.caps[ci];
+        c.misses = 0;
+        c.last_hit = Instant::now();
+        if !c.slow || c.session.is_none() {
+            return;
+        }
+        c.slow = false;
+        c.stop();
+        if let Err(e) = self.start_cap(ci) {
+            crate::util::log(&format!("liquid glass: capture restart failed: {e:?}"));
+        }
+    }
+
+    /// See the free `rearm`.
+    fn rearm(&mut self) {
+        if self.freeze || self.failed {
+            return;
+        }
+        if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+            crate::util::log(&format!("liquid glass: device lost: {e:?}"));
+            self.failed = true;
+            LOST.with(|l| l.set(true));
+            return;
+        }
+        for s in &mut self.surfs {
+            s.stale = true;
+            s.blurred = None;
+            s.fails = 0;
+            s.watch.reset();
+        }
+        for ci in 0..self.caps.len() {
+            if self.caps[ci].session.is_none() {
+                continue;
+            }
+            // The old item may belong to a display path that is gone.
+            let fresh = unsafe { self.new_cap(self.caps[ci].mon) };
+            let c = &mut self.caps[ci];
+            c.stop();
+            c.slow = false;
+            if let Ok(mut f) = fresh {
+                std::mem::swap(&mut c.item, &mut f.item);
+                (c.origin, c.full, c.white) = (f.origin, f.full, f.white);
+            }
+            if let Err(e) = self.start_cap(ci) {
+                crate::util::log(&format!("liquid glass: capture restart failed: {e:?}"));
+            }
+        }
+        // One that had stopped (its start failed on the way down) gets another try.
+        self.sync_caps();
+    }
+
     /// The motion changed: every running capture restarts at its new rate.
     #[cfg(aroot_dev)]
     fn retime(&mut self) {
@@ -1491,11 +2031,18 @@ impl Engine {
             under_busy: false,
             under_at: Instant::now(),
             full: full_interval(monitor_hz(mon), smooth(), self.fps),
+            white: crate::system::display::advanced_sdr_white(mon),
+            seq: 0,
         })
     }
 
     fn start_cap(&mut self, ci: usize) -> Result<()> {
         let c = &mut self.caps[ci];
+        // The SDR brightness slider sends no event: read again with every new session (advanced
+        // colour displays only).
+        if c.white.is_some() {
+            c.white = crate::system::display::advanced_sdr_white(c.mon);
+        }
         // The rate is fixed per session (changing it on a running session has no effect).
         let interval = match (c.slow, c.under_busy) {
             (true, false) => SLOW,
@@ -1504,7 +2051,7 @@ impl Engine {
         };
         c.size = c.item.Size()?;
         // A new pool each time (the old one may still hold the last frame, which stays valid).
-        let pool = Direct3D11CaptureFramePool::Create(&self.wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, c.size)?;
+        let pool = Direct3D11CaptureFramePool::Create(&self.wdev, c.format(), 3, c.size)?;
         let key = c.mon.0 as isize;
         pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
             on_frame(key);
@@ -1601,7 +2148,7 @@ impl Engine {
             self.stats.dirty = format!("{:?} own {:?}", dirty.iter().take(3).map(|d| (d.left, d.top, d.right, d.bottom)).collect::<Vec<_>>(), own.iter().map(|d| (d.left, d.top, d.right, d.bottom)).collect::<Vec<_>>());
         }
         dirty.retain(|d| !own.iter().any(|o| d.left >= o.left && d.top >= o.top && d.right <= o.right && d.bottom <= o.bottom));
-        // No rectangles, or (nearly) the whole monitor: the glass compares fingerprints.
+        // No rectangles, or (nearly) the whole monitor: the glass goes by its readings (`Track`).
         let size = self.caps[ci].size;
         let wide = full || wide(&dirty, size.Width, size.Height);
         // Plates over translucent title bars read them again where the screen changed.
@@ -1626,20 +2173,28 @@ impl Engine {
         if let Some((Some(old), _)) = self.caps[ci].frame.replace((Some(f.clone()), tex)) {
             let _ = old.Close();
         }
+        self.caps[ci].seq = next_seq();
         // Resolution changed: a pool of the new size from the next frame on.
         if let Ok(sz) = f.ContentSize() {
             let c = &mut self.caps[ci];
             if sz != c.size {
                 c.size = sz;
-                let _ = pool.Recreate(&self.wdev, DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, sz);
+                let _ = pool.Recreate(&self.wdev, c.format(), 3, sz);
             }
         }
         if self.freeze {
             self.caps[ci].stop();
         }
-        let mon = self.caps[ci].mon;
+        let (mon, seq) = (self.caps[ci].mon, self.caps[ci].seq);
         let smooth = smooth() || self.freeze;
         let mut any = false;
+        // Readings of earlier frames that are back: glass that waited for one draws this frame.
+        for i in self.collect() {
+            match self.surfs[i].mon.and_then(|m| self.cap_index(m)) {
+                Some(c) if c != ci => self.full_rate(c),
+                _ => any = true,
+            }
+        }
         let mut under_hit = false;
         let mut visible = false;
         for i in 0..self.surfs.len() {
@@ -1685,11 +2240,17 @@ impl Engine {
                     continue;
                 }
             }
-            // Wide dirty: render only when the pixels this glass samples changed. A skip counts
-            // as a miss below, so the slow rate still comes.
-            let print = if wide && !self.freeze { unsafe { self.print(ci, i) } } else { None };
-            if !must && print.is_some() && print == self.surfs[i].print {
+            // Drawn from this very frame already (see `collect` above).
+            if !must && s.seen == seq {
+                continue;
+            }
+            // Wide dirty says nothing about this glass: while its content keeps changing it draws
+            // every frame; once its readings stay the same it only reads (nothing waits for the
+            // GPU) and draws when one differs. That counts as a miss below, so the slow rate
+            // still comes.
+            if wide && !must && !self.freeze && s.watch.quiet() {
                 self.stats.same += 1;
+                self.check(i);
                 continue;
             }
             if under {
@@ -1697,10 +2258,8 @@ impl Engine {
             } else {
                 any = true;
             }
+            self.surfs[i].track = wide && !self.freeze;
             self.render(i);
-            if self.surfs[i].fails == 0 {
-                self.surfs[i].print = print;
-            }
         }
         if !visible && !self.freeze {
             // Every glass here was hidden with ShowWindow at its opacity (the smart dock): the
@@ -1738,15 +2297,194 @@ impl Engine {
         }
     }
 
-    /// Render the pending desktop glass in `wait` (one thread timer; one already set stays).
+    /// Look at pending desktop glass, hidden glass, readings under way and backdrops that may
+    /// turn a glass light or dark in `wait` (one thread timer; one set to fire sooner stays).
     fn schedule(&mut self, wait: Duration) {
-        if self.pend_timer == 0 {
-            self.pend_timer = unsafe { SetTimer(None, 0, (wait.as_millis() as u32).max(1), Some(pend_tick)) };
+        let due = Instant::now() + wait;
+        if self.pend_timer != 0 {
+            if self.pend_due.is_some_and(|d| d <= due) {
+                return;
+            }
+            unsafe {
+                let _ = KillTimer(None, self.pend_timer);
+            }
+        }
+        self.pend_due = Some(due);
+        self.pend_timer = unsafe { SetTimer(None, 0, (wait.as_millis() as u32).max(1), Some(pend_tick)) };
+    }
+
+    /// Take the readings that are back. Returns the glass it drew because of them. Looks again
+    /// soon while some are still under way.
+    fn collect(&mut self) -> Vec<usize> {
+        let mut drawn = Vec::new();
+        let mut wait = false;
+        for i in 0..self.surfs.len() {
+            if !self.surfs[i].probe.busy() {
+                continue;
+            }
+            match unsafe { self.surfs[i].probe.collect(&self.ctx) } {
+                Ok(v) => {
+                    for r in v {
+                        if self.reading(i, &r) {
+                            drawn.push(i);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.surfs[i].probe = Probe::default();
+                    self.surfs[i].watch.reset();
+                    self.note_lost(&e);
+                }
+            }
+            let s = &mut self.surfs[i];
+            if s.probe.again && s.probe.free() && s.opacity > 0.0 {
+                s.probe.again = false;
+                self.check(i);
+            }
+            wait |= self.surfs[i].probe.busy();
+        }
+        if wait && !self.failed {
+            self.schedule(READ_WAIT);
+        }
+        drawn
+    }
+
+    /// A reading of glass `i` is back. true = it waited for it and what is behind it did change:
+    /// drawn now, from the newest frame.
+    fn reading(&mut self, i: usize, r: &Reading) -> bool {
+        let seen = self.seen(i);
+        let s = &mut self.surfs[i];
+        let changed = s.watch.read(r);
+        let turn = s.tone.reading(r.luma, Instant::now());
+        self.turn(i, turn);
+        let s = &mut self.surfs[i];
+        if !changed || !r.ask.waits || r.ask.seq <= s.seen {
+            return false;
+        }
+        if !seen {
+            s.stale = true;
+            return false;
+        }
+        s.track = true;
+        self.render(i);
+        true
+    }
+
+    /// Is glass `i` on screen (as far as we know without walking the window list)?
+    fn seen(&self, i: usize) -> bool {
+        let s = &self.surfs[i];
+        s.opacity > 0.0 && !s.covered && unsafe { IsWindowVisible(s.hwnd).as_bool() }
+    }
+
+    /// What `Tone` decided for glass `i`.
+    fn turn(&mut self, i: usize, t: Turn) {
+        match t {
+            Turn::Stay => {}
+            Turn::Wait(d) => self.schedule(d),
+            Turn::Fade if self.seen(i) => self.start_steps(),
+            Turn::Fade | Turn::Now => {
+                let seen = self.seen(i);
+                let s = &mut self.surfs[i];
+                s.tone.snap();
+                s.stale |= !seen;
+                tell_tone(s.hwnd, s.tone.is_dark());
+                if seen {
+                    self.render(i);
+                }
+            }
         }
     }
 
-    /// Desktop glass with a change not rendered yet: rendered now if still seen and not covered.
+    /// Read what glass `i` would sample in the held frame without drawing it.
+    fn check(&mut self, i: usize) {
+        if !self.surfs[i].probe.free() {
+            self.surfs[i].probe.again = true;
+            return;
+        }
+        let r = unsafe {
+            match self.area(i) {
+                Some(a) => self.copy(i, &a, true).map(|_| self.ctx.Flush()),
+                None => Ok(()),
+            }
+        };
+        if r.is_err() {
+            // Drawing it instead finds out (and reports) what is wrong.
+            self.surfs[i].watch.reset();
+            self.render(i);
+        }
+    }
+
+    /// Run `step_pointers` until everything it eases is still.
+    fn start_steps(&mut self) {
+        if self.ptr_timer == 0 {
+            self.ptr_last = Some(Instant::now());
+            self.ptr_timer = unsafe { SetTimer(None, 0, 8, Some(ptr_tick)) };
+        }
+    }
+
+    /// One step of every pointer light and light/dark change under way; the timer stops once all
+    /// are still.
+    fn step_pointers(&mut self) {
+        let now = Instant::now();
+        let dt = self.ptr_last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.016).clamp(0.001, 0.1);
+        self.ptr_last = Some(now);
+        let mut busy = false;
+        for i in 0..self.surfs.len() {
+            let s = &mut self.surfs[i];
+            let (lit, fade) = (s.ptr.busy(), s.tone.fading());
+            if !lit && !fade {
+                continue;
+            }
+            if lit {
+                s.ptr.step(dt);
+                if s.ptr.hover == 0.0 && s.ptr.press == 0.0 {
+                    s.ptr.at = None;
+                }
+            }
+            if fade && s.tone.step(dt) {
+                tell_tone(s.hwnd, s.tone.is_dark());
+            }
+            busy |= s.ptr.busy() || s.tone.fading();
+            if self.surfs[i].opacity > 0.0 {
+                self.render(i);
+            }
+        }
+        if !busy && self.ptr_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, self.ptr_timer);
+            }
+            self.ptr_timer = 0;
+        }
+    }
+
+    /// The one-shot timer (`schedule`): readings that are back, backdrops that stayed dark or
+    /// bright long enough, hidden glass to free, and desktop glass with a change not rendered
+    /// yet (rendered now if still seen and not covered).
     fn flush_pending(&mut self) {
+        for i in self.collect() {
+            // A change reached this glass: follow it at full rate.
+            if let Some(ci) = self.surfs[i].mon.and_then(|m| self.cap_index(m)) {
+                self.full_rate(ci);
+            }
+        }
+        for i in 0..self.surfs.len() {
+            if self.surfs[i].tone.waiting() {
+                let t = self.surfs[i].tone.check(Instant::now());
+                self.turn(i, t);
+            }
+        }
+        for s in self.surfs.iter_mut() {
+            let Some(t) = s.hidden_at else { continue };
+            if s.opacity > 0.0 {
+                s.hidden_at = None;
+            } else if t.elapsed() >= KEEP_HIDDEN {
+                s.hidden_at = None;
+                s.free();
+            }
+        }
+        if let Some(wait) = self.surfs.iter().filter_map(|s| s.hidden_at).map(|t| KEEP_HIDDEN.saturating_sub(t.elapsed())).min() {
+            self.schedule(wait.max(Duration::from_millis(50)));
+        }
         for i in 0..self.surfs.len() {
             let s = &self.surfs[i];
             if !s.pending || s.opacity <= 0.0 {
@@ -1770,11 +2508,13 @@ impl Engine {
             return;
         }
         self.stats.renders += 1;
-        // Whatever this render samples, the stored fingerprint no longer describes it.
-        self.surfs[i].print = None;
-        match crate::ui::motion::prof_phase(crate::ui::motion::PH_LIQUID, || unsafe { self.render_inner(i) }) {
+        let seq = self.surfs[i].mon.and_then(|m| self.cap_index(m)).map_or(0, |ci| self.caps[ci].seq);
+        let r = crate::ui::motion::prof_phase(crate::ui::motion::PH_LIQUID, || unsafe { self.render_inner(i) });
+        self.surfs[i].track = false;
+        match r {
             Ok(()) => {
                 let s = &mut self.surfs[i];
+                s.seen = seq;
                 s.last_render = Some(Instant::now());
                 s.pending = false;
                 if s.fails > 0 {
@@ -1783,12 +2523,7 @@ impl Engine {
                 }
             }
             Err(e) => {
-                let lost = e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET || unsafe { self.device.GetDeviceRemovedReason() }.is_err();
-                if lost {
-                    // Shut down as soon as the engine is free (`with` → `device_lost`).
-                    crate::util::log(&format!("liquid glass: device lost: {e:?}"));
-                    self.failed = true;
-                    LOST.with(|l| l.set(true));
+                if self.note_lost(&e) {
                     return;
                 }
                 // Logged once per run of failures, not every frame.
@@ -1804,78 +2539,27 @@ impl Engine {
         }
     }
 
-    /// Fingerprint of the pixels glass `i` samples in the held frame of capture `ci`: its `need`
-    /// area (kept inside the frame) copied into its own `src`, mipmapped, and mip `print_level`
-    /// (at most `PRINT_TEXELS` texels, each the average of a 4..64 px square) read back and
-    /// hashed with that area. A partial last row/column of squares is left out. `None` when it
-    /// can't be taken (no `src` yet, area off screen, readback failed): the caller renders.
-    /// The read waits for the GPU's copy (a few KB); only used for full-monitor dirty frames.
-    unsafe fn print(&mut self, ci: usize, i: usize) -> Option<u64> {
-        let (_, ftex) = self.caps[ci].frame.clone()?;
-        let mut fd = D3D11_TEXTURE2D_DESC::default();
-        ftex.GetDesc(&mut fd);
-        let size = self.caps[ci].size;
-        let (mw, mh) = ((size.Width.max(1) as u32).min(fd.Width) as i32, (size.Height.max(1) as u32).min(fd.Height) as i32);
-        let n = self.surfs[i].need;
-        let (x0, y0, x1, y1) = (n.left.max(0), n.top.max(0), n.right.min(mw), n.bottom.min(mh));
-        if x1 <= x0 || y1 <= y0 {
-            return None;
+    /// Is `e` the device going away? Then shut down as soon as the engine is free (`with` ->
+    /// `device_lost`).
+    fn note_lost(&mut self, e: &Error) -> bool {
+        let lost = e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET || unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+        if lost {
+            crate::util::log(&format!("liquid glass: device lost: {e:?}"));
+            self.failed = true;
+            LOST.with(|l| l.set(true));
         }
-        let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
-        let src = self.surfs[i].src.as_ref()?;
-        let k = print_level(src.w, src.h);
-        let (pw, ph) = (bw >> k, bh >> k);
-        if src.mips <= k || bw > src.w || bh > src.h || pw == 0 || ph == 0 {
-            return None;
-        }
-        if !matches!(self.probe, Some((_, w, h)) if w >= pw && h >= ph) {
-            let (w, h) = self.probe.as_ref().map_or((pw, ph), |p| (p.1.max(pw), p.2.max(ph)));
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: FORMAT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut t = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut t)).ok()?;
-            self.probe = Some((t?, w, h));
-        }
-        let probe = &self.probe.as_ref()?.0;
-        let ctx = &self.ctx;
-        let bx = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 };
-        ctx.CopySubresourceRegion(&src.tex, 0, 0, 0, 0, &ftex, 0, Some(&bx));
-        ctx.GenerateMips(&src.srv);
-        let pb = D3D11_BOX { left: 0, top: 0, front: 0, right: pw, bottom: ph, back: 1 };
-        ctx.CopySubresourceRegion(probe, 0, 0, 0, 0, &src.tex, k, Some(&pb));
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        ctx.Map(probe, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
-        let mut h = 0xcbf2_9ce4_8422_2325;
-        for v in [x0, y0, x1, y1] {
-            h = fnv_bytes(h, &v.to_le_bytes());
-        }
-        for y in 0..ph as usize {
-            let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), pw as usize * 4);
-            h = fnv_bytes(h, row);
-        }
-        ctx.Unmap(probe, 0);
-        Some(h)
+        lost
     }
 
-    unsafe fn render_inner(&mut self, i: usize) -> Result<()> {
+    /// What glass `i` samples in its monitor's held frame now. None = nothing to render (no size,
+    /// no capture or no frame yet).
+    unsafe fn area(&mut self, i: usize) -> Option<Area> {
         let (x, y, w, h) = self.surfs[i].rect;
         if w < 2 || h < 2 {
-            return Ok(());
+            return None;
         }
-        let Some(mon) = self.surfs[i].mon else { return Ok(()) };
-        let Some(ci) = self.cap_index(mon) else { return Ok(()) };
-        let Some((_, ftex)) = self.caps[ci].frame.clone() else { return Ok(()) };
-        self.exclude_owned(i);
+        let ci = self.cap_index(self.surfs[i].mon?)?;
+        let (_, ftex) = self.caps[ci].frame.clone()?;
         let (w, h) = (w as u32, h as u32);
         // The copy stays inside the frame's own texture: right after a resolution change the
         // held frame still comes from the old pool, while `size` already has the new content size.
@@ -1884,43 +2568,148 @@ impl Engine {
         let (mw, mh) = ((self.caps[ci].size.Width.max(1) as u32).min(fd.Width).max(1), (self.caps[ci].size.Height.max(1) as u32).min(fd.Height).max(1));
         let (mx, my) = (x - self.caps[ci].origin.0, y - self.caps[ci].origin.1);
         let s = GetDpiForWindow(self.surfs[i].hwnd).max(96) as f32 / 96.0;
-        let Plan { mut cb, level, margin } = plan(self.surfs[i].look, self.surfs[i].dark, w, h, self.surfs[i].radius, s);
+        let shape_h = (self.surfs[i].shape_h.max(h as i32)) as u32;
+        let (look, tone) = (self.surfs[i].look, self.surfs[i].tone.mix());
+        let Plan { mut cb, level, margin } = match self.surfs[i].merge {
+            // The lens and light follow the first shape; the second melts into it.
+            Some(m) => {
+                let (ax, ay, aw, ah, ar) = m.a;
+                let (bx, by, bw, bh, br) = m.b;
+                let mut p = plan(look, tone, aw.max(1) as u32, ah.max(1) as u32, ar, s);
+                let (bwf, bhf) = (bw.max(0) as f32, bh.max(0) as f32);
+                p.cb.cen = [(ax - x) as f32 + aw as f32 / 2.0, (ay - y) as f32 + ah as f32 / 2.0, (bx - x) as f32 + bwf / 2.0, (by - y) as f32 + bhf / 2.0];
+                if bw > 0 && bh > 0 {
+                    p.cb.two = [bwf / 2.0, bhf / 2.0, crate::ui::gfx::glass_corner(br, bwf, bhf), crate::ui::gfx::glass_exponent(br, bwf, bhf)];
+                    p.cb.misc[0] = m.k * s;
+                }
+                p
+            }
+            None => plan(look, tone, w, shape_h, self.surfs[i].radius, s),
+        };
+        let ptr = self.surfs[i].ptr;
+        if let Some((px, py)) = ptr.at {
+            cb.ptr = [(px - x) as f32, (py - y) as f32, ptr.hover, ptr.press];
+            cb.misc[2] = ptr.spread;
+        }
 
         // Region to copy: the glass plus the margin it samples, padded to a multiple of 64
         // and kept inside the monitor (every texel of the copy is real screen content).
         let (nx0, ny0) = (mx - margin, my - margin);
         let (nw, nh) = (w + 2 * margin as u32, h + 2 * margin as u32);
-        let keep = |last: u32, need: u32| if last >= need && last <= need + need / 2 + 128 { last } else { up(need, 64) };
-        let (lw0, lh0) = self.surfs[i].region;
-        let cw = keep(lw0, nw).min(mw);
-        let ch = keep(lh0, nh).min(mh);
-        self.surfs[i].region = (cw, ch);
-        // Any extra room goes evenly to both sides.
-        let ox = (nx0 - (cw as i32 - nw as i32) / 2).clamp(0, (mw - cw) as i32);
-        let oy = (ny0 - (ch as i32 - nh as i32) / 2).clamp(0, (mh - ch) as i32);
-        self.surfs[i].need = RECT { left: nx0, top: ny0, right: nx0 + nw as i32, bottom: ny0 + nh as i32 };
+        let need = RECT { left: nx0, top: ny0, right: nx0 + nw as i32, bottom: ny0 + nh as i32 };
+        // Same frame, same blur, and what this render samples (kept inside the monitor) lies in
+        // the copy the last render blurred: a glass that only moves or resizes (Dock
+        // magnification, a panel blooming open, Spotlight's morph) runs the glass pass alone.
+        let seq = self.caps[ci].seq;
+        let reuse = self.surfs[i].blurred.filter(|b| {
+            let (x0, y0) = (nx0.max(0), ny0.max(0));
+            let (x1, y1) = ((nx0 + nw as i32).min(mw as i32), (ny0 + nh as i32).min(mh as i32));
+            b.seq == seq && b.level == level && b.sigma == cb.blur[2].to_bits() && b.ox <= x0 && b.oy <= y0 && b.ox + b.w as i32 >= x1 && b.oy + b.h as i32 >= y1
+        });
+        let copy = match reuse {
+            Some(b) => (b.ox, b.oy, b.w, b.h),
+            None => {
+                let keep = |last: u32, need: u32| if last >= need && last <= need + need / 2 + 128 { last } else { up(need, 64) };
+                let (lw0, lh0) = self.surfs[i].region;
+                let cw = keep(lw0, nw).min(mw);
+                let ch = keep(lh0, nh).min(mh);
+                self.surfs[i].region = (cw, ch);
+                // Any extra room goes evenly to both sides.
+                let ox = (nx0 - (cw as i32 - nw as i32) / 2).clamp(0, (mw - cw) as i32);
+                let oy = (ny0 - (ch as i32 - nh as i32) / 2).clamp(0, (mh - ch) as i32);
+                (ox, oy, cw, ch)
+            }
+        };
+        // Mips down to the readings' and the adaptive average's level too (under 0.4% more memory).
+        let mips = mip_count(level.max(cb.adapt[0] as u32), copy.2, copy.3);
+        // Half-float frames: an advanced colour display.
+        let white = (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT).then(|| self.caps[ci].white.unwrap_or(1.0));
+        Some(Area { ci, ftex, white, w, h, at: (mx, my), cb, level, mips, need, seq, reuse: reuse.is_some(), copy })
+    }
+
+    /// Glass `i`'s region copy for `a`: the pixels, their mips, and a reading of them when one is
+    /// wanted (`waits` = only the reading: the glass isn't drawn from this copy).
+    unsafe fn copy(&mut self, i: usize, a: &Area, waits: bool) -> Result<()> {
+        let (ox, oy, cw, ch) = a.copy;
+        self.surfs[i].blurred = None;
+        ensure(&self.device, &mut self.surfs[i].src, cw, ch, a.mips).map_err(|e| Error::new(e.code(), format!("src {cw}x{ch} mips {}: {}", a.mips, e.message())))?;
+        if let Some(white) = a.white {
+            if let Err(e) = self.copy_sdr(i, a, white) {
+                // This frame can't be converted here: ask for SDR frames from now on.
+                if !self.note_lost(&e) && self.caps[a.ci].white.take().is_some() {
+                    self.caps[a.ci].stop();
+                    let _ = self.start_cap(a.ci);
+                }
+                return Err(e);
+            }
+        }
+        let s = &mut self.surfs[i];
+        let src = some(s.src.as_ref())?;
+        if a.white.is_none() {
+            let bx = D3D11_BOX { left: ox as u32, top: oy as u32, front: 0, right: ox as u32 + cw, bottom: oy as u32 + ch, back: 1 };
+            self.ctx.CopySubresourceRegion(&src.tex, 0, 0, 0, 0, &a.ftex, 0, Some(&bx));
+        }
+        // Every level: the blur reads mip `level`, the adaptive legibility a coarse average.
+        self.ctx.GenerateMips(&src.srv);
+        if !waits && !s.track && (!s.tone.adaptive() || self.freeze) {
+            s.watch.reset();
+            return Ok(());
+        }
+        // Before the blur writes into its level (the reading may use the same one).
+        let in_copy = |r: RECT| RECT { left: r.left - ox, top: r.top - oy, right: r.right - ox, bottom: r.bottom - oy };
+        let glass = RECT { left: a.at.0, top: a.at.1, right: a.at.0 + a.w as i32, bottom: a.at.1 + a.h as i32 };
+        let spot = probe::spot(print_level(cw, ch), cw, ch, in_copy(a.need), in_copy(glass));
+        let ask = Ask { seq: a.seq, epoch: s.watch.epoch, waits, copy: a.copy };
+        match s.probe.ask(&self.device, &self.ctx, &src.tex, spot, ask) {
+            Ok(true) => self.schedule(READ_WAIT),
+            // Both readings under way, or no staging texture: nothing is known about this
+            // picture until the next one.
+            other => {
+                s.watch.reset();
+                s.probe.again = other.is_ok();
+            }
+        }
+        Ok(())
+    }
+
+    /// The same region of a half-float frame (advanced colour display), converted to SDR.
+    unsafe fn copy_sdr(&mut self, i: usize, a: &Area, white: f32) -> Result<()> {
+        if self.ps_sdr.is_none() {
+            self.device.CreatePixelShader(blob("sdr")?, None, Some(&mut self.ps_sdr))?;
+        }
+        let ps = some(self.ps_sdr.clone())?;
+        let src = some(self.surfs[i].src.as_ref())?;
+        to_sdr(&self.device, &self.ctx, (&self.vs, &ps, &self.cbuf), &a.ftex, src, (a.copy.0, a.copy.1), white)
+    }
+
+    unsafe fn render_inner(&mut self, i: usize) -> Result<()> {
+        let Some(a) = self.area(i) else { return Ok(()) };
+        self.exclude_owned(i);
+        // Its window moved over the same copy: the last readings were of another place.
+        if a.reuse && self.surfs[i].need != a.need {
+            self.surfs[i].watch.reset();
+        }
+        self.surfs[i].need = a.need;
+        if !a.reuse {
+            self.copy(i, &a, false)?;
+        }
+        let Area { mut cb, level, w, h, seq, reuse, at: (mx, my), copy: (ox, oy, cw, ch), .. } = a;
 
         let dev = self.device.clone();
         let ctx = self.ctx.clone();
         let surf = &mut self.surfs[i];
-        // Mips down to the fingerprint's and the adaptive average's level too (under 0.4% more memory).
-        let mips = mip_count(level, cw, ch);
         // Error context, formatted only when something failed.
         fn at(what: &str) -> impl Fn(Error) -> Error + '_ {
             move |e: Error| Error::new(e.code(), format!("{what}: {}", e.message()))
         }
-        ensure(&dev, &mut surf.src, cw, ch, mips).map_err(|e| Error::new(e.code(), format!("src {cw}x{ch} mips {mips}: {}", e.message())))?;
         let (lw, lh) = ((cw >> level).max(1), (ch >> level).max(1));
-        ensure(&dev, &mut surf.tmp1, lw, lh, 1).map_err(at("tmp1"))?;
+        if !reuse {
+            ensure(&dev, &mut surf.tmp1, lw, lh, 1).map_err(at("tmp1"))?;
+        }
         // The blurred result goes back into the copy's own mip `level` (exactly lw x lh, same
         // filter and clamp as a separate texture would have): no second scratch texture.
         let out = some(surf.src.as_mut())?.level_rtv(&dev, level).map_err(at("level view"))?;
         let (src, t1) = (some(surf.src.as_ref())?, some(surf.tmp1.as_ref())?);
-        let bx = D3D11_BOX { left: ox as u32, top: oy as u32, front: 0, right: ox as u32 + cw, bottom: oy as u32 + ch, back: 1 };
-        ctx.CopySubresourceRegion(&src.tex, 0, 0, 0, 0, &ftex, 0, Some(&bx));
-        // Every level: the blur reads mip `level`, the adaptive legibility a coarse average.
-        ctx.GenerateMips(&src.srv);
-
         cb.src = [(mx - ox) as f32, (my - oy) as f32, 1.0 / cw as f32, 1.0 / ch as f32];
         cb.blur[0] = 1.0 / lw as f32;
 
@@ -1950,11 +2739,15 @@ impl Engine {
         };
         let full = |w: u32, h: u32| D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
         // Separable Gaussian at mip `level`: horizontal into tmp1, vertical back into that level.
-        upload(&cb)?;
-        pass(&t1.rtv, &src.srv, &self.ps_blur, full(lw, lh));
-        cb.blur = [0.0, 1.0 / lh as f32, cb.blur[2], 0.0];
-        upload(&cb)?;
-        pass(&out, &t1.srv, &self.ps_blur, full(lw, lh));
+        if !reuse {
+            let sigma = cb.blur[2];
+            upload(&cb)?;
+            pass(&t1.rtv, &src.srv, &self.ps_blur, full(lw, lh));
+            cb.blur = [0.0, 1.0 / lh as f32, sigma, 0.0];
+            upload(&cb)?;
+            pass(&out, &t1.srv, &self.ps_blur, full(lw, lh));
+            surf.blurred = Some(Blurred { seq, ox, oy, w: cw, h: ch, level, sigma: sigma.to_bits() });
+        }
 
         // The glass into the host's drawing surface (grown in 64 px steps).
         let grow = match &surf.surface {
@@ -2013,7 +2806,7 @@ impl Engine {
         };
         if let Some(rtv) = rtv {
             cb.dst = [off.x as f32, off.y as f32, w as f32, h as f32];
-            cb.blur[3] = level as f32;
+            cb.blur = [lw as f32, lh as f32, 0.0, level as f32];
             if let Err(e) = upload(&cb) {
                 // Never leave the surface open: a graphics device draws one surface at a time,
                 // so every later BeginDraw (of any glass) would fail.
@@ -2245,16 +3038,118 @@ mod tests {
 
     #[test]
     fn glass_follows_the_display() {
-        // Smooth: the monitor's refresh, at most `glass_fps` and 60 Hz.
-        assert_eq!(full_interval(60, true, 60), 10_000_000 / 60);
-        assert_eq!(full_interval(75, true, 60), 10_000_000 / 60);
-        assert_eq!(full_interval(165, true, 60), 10_000_000 / 60);
-        assert_eq!(full_interval(50, true, 60), 10_000_000 / 50);
-        assert_eq!(full_interval(144, true, 40), 10_000_000 / 40);
+        // Smooth: the monitor's refresh, at most `glass_fps` (90 Hz), on whole fractions of it.
+        let at = |hz: f64| (10_000_000.0 / hz).round() as i64;
+        assert_eq!(full_interval(60, true, 90), at(60.0));
+        assert_eq!(full_interval(75, true, 90), at(75.0));
+        assert_eq!(full_interval(165, true, 90), at(82.5));
+        assert_eq!(full_interval(144, true, 90), at(72.0));
+        assert_eq!(full_interval(120, true, 90), at(60.0));
+        assert_eq!(full_interval(75, true, 60), at(60.0));
+        assert_eq!(full_interval(165, true, 60), at(55.0));
+        assert_eq!(full_interval(50, true, 60), at(50.0));
+        assert_eq!(full_interval(144, true, 40), at(36.0));
         // Unknown refresh: 60. Saver: the old 30.
-        assert_eq!(full_interval(0, true, 60), 10_000_000 / 60);
-        assert_eq!(full_interval(75, false, 60), 10_000_000 / 30);
-        assert_eq!(full_interval(24, false, 60), 10_000_000 / 24);
+        assert_eq!(full_interval(0, true, 60), at(60.0));
+        assert_eq!(full_interval(75, false, 60), at(30.0));
+        assert_eq!(full_interval(24, false, 60), at(24.0));
+    }
+
+    /// Turning from light to dark: the ends are the two looks, the way between has no jump, and the
+    /// adaptive fill steps back where it changes sides.
+    #[test]
+    fn tone_blends_the_looks() {
+        for look in [Look::Dock, Look::Bar, Look::Regular] {
+            let at = |t: f32| plan(look, t, 400, 80, 24.0, 1.5).cb;
+            let (l, d) = (plan_for(look, false, 400, 80, 24.0, 1.5).cb, plan_for(look, true, 400, 80, 24.0, 1.5).cb);
+            assert!(at(0.0).fill == l.fill && at(1.0).fill == d.fill && at(1.0).mr == d.mr);
+            assert!(at(0.5).adapt[3] < 1e-6);
+            let mut last = at(0.0);
+            for k in 1..=50 {
+                let c = at(k as f32 / 50.0);
+                for (x, y) in [(c.fill, last.fill), (c.mr, last.mr), (c.edge, last.edge), (c.lit, last.lit)] {
+                    assert!(x.iter().zip(y).all(|(a, b)| (a - b).abs() < 0.05), "{look:?} {k}");
+                }
+                last = c;
+            }
+        }
+    }
+
+    /// The blur leaves level 0 (the sharp rim) alone wherever a sharp rim is asked for.
+    #[test]
+    fn sharp_rim_keeps_level_0() {
+        for look in [Look::Dock, Look::Regular, Look::Large, Look::Bar] {
+            for s in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+                let p = plan(look, 0.0, 400, 80, 24.0, s);
+                assert!(p.cb.edge[0] == 0.0 || p.level > 0, "{look:?} at {s}");
+            }
+        }
+        assert!(plan(Look::Regular, 0.0, 400, 300, 12.0, 1.0).cb.edge[0] > 0.0, "menus at 100% too");
+    }
+
+    /// A frame of an advanced colour display (linear, SDR white at 2.5 = 200 nits) comes out as
+    /// the pixels an SDR display would have held, on the software renderer.
+    #[test]
+    fn hdr_frame_becomes_sdr() {
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            if D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).is_err() {
+                return;
+            }
+            let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+            let white = 2.5f32;
+            let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            // 260 x 2: the 256 encoded greys, then above white, far above, black and out of gamut.
+            let (w, h) = (260usize, 2usize);
+            let val = |x: usize| match x {
+                0..=255 => lin(x as f32 / 255.0) * white,
+                256 => white * 1.5,
+                257 => 100.0,
+                258 => 0.0,
+                _ => -0.2,
+            };
+            let px: Vec<f32> = (0..w * h).flat_map(|i| [val(i % w), val(i % w), val(i % w), 1.0]).collect();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w as u32,
+                Height: h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const _, SysMemPitch: w as u32 * 16, SysMemSlicePitch: 0 };
+            let mut frame = None;
+            dev.CreateTexture2D(&desc, Some(&init), Some(&mut frame)).unwrap();
+            let (mut vs, mut ps, mut cbuf) = (None, None, None);
+            dev.CreateVertexShader(blob("vs").unwrap(), None, Some(&mut vs)).unwrap();
+            dev.CreatePixelShader(blob("sdr").unwrap(), None, Some(&mut ps)).unwrap();
+            let cd = D3D11_BUFFER_DESC { ByteWidth: std::mem::size_of::<Cb>() as u32, Usage: D3D11_USAGE_DYNAMIC, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, MiscFlags: 0, StructureByteStride: 0 };
+            dev.CreateBuffer(&cd, None, Some(&mut cbuf)).unwrap();
+            // From x = 4 on: the copy's origin counts.
+            let out = texture(&dev, 256, 2, 1).unwrap();
+            to_sdr(&dev, &ctx, (&vs.unwrap(), &ps.unwrap(), &cbuf.unwrap()), &frame.unwrap(), &out, (4, 0), white).unwrap();
+            let sd = D3D11_TEXTURE2D_DESC { Width: 256, Format: FORMAT, Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..desc };
+            let mut st = None;
+            dev.CreateTexture2D(&sd, None, Some(&mut st)).unwrap();
+            let st = st.unwrap();
+            ctx.CopyResource(&st, &out.tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let got = std::slice::from_raw_parts(m.pData as *const u8, 256 * 4);
+            for x in 0..256usize {
+                let want = match x + 4 {
+                    v @ 0..=255 => v as i32,
+                    256 | 257 => 255,
+                    _ => 0,
+                };
+                assert!((got[x * 4 + 1] as i32 - want).abs() <= 1, "{x}: {} for {want}", got[x * 4 + 1]);
+            }
+            ctx.Unmap(&st, 0);
+        }
     }
 
     #[test]

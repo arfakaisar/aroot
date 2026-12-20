@@ -49,7 +49,8 @@ Code: `src/shell/` (mode, Winlogon value, crash counter, services, startup runne
   the desktop window component calls `crate::shell::set_desktop_hwnd`; `SC_TASKLIST` sent to the taskman window
   opens Spotlight. Minimized windows get `ARW_HIDE` (the old arrangement is put back on quit).
   `ShellDesktopSwitchEvent` is set once the windows are up (same idea as ManagedShell, own code).
-- **Work area**: `SPI_SETWORKAREA` on the primary monitor only (the bar and Dock live there): menu bar height
+- **Work area**: `SPI_SETWORKAREA` on the primary monitor only (the bar and Dock live there; other displays with a bar of
+  their own lose its height, [[ADR-028 Menu bar on every display]]): menu bar height
   on top; the Dock's height only in `dock_mode=always`, same as the AppBar reservation in companion mode
   (Smart and Autohide reserve nothing). Recomputed with every AppBar placement (layout, display change, Dock
   mode). Each reserve is capped at a third of the monitor. Reset to the full monitor on quit.

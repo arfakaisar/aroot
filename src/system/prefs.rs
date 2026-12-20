@@ -17,6 +17,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::system::reg;
 use crate::util::from_wide;
 
 /// Input, motion and screen saver values (`SPI_GET*`).
@@ -72,7 +73,7 @@ pub fn read() -> Input {
         high_contrast: hc,
         ss_timeout: spi_u32(SPI_GETSCREENSAVETIMEOUT).unwrap_or(0),
         ss_active: spi_u32(SPI_GETSCREENSAVEACTIVE).map(|v| v != 0).unwrap_or(false),
-        transparency: reg_dword(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("EnableTransparency")).is_none_or(|v| v != 0),
+        transparency: reg::dword(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "EnableTransparency").is_none_or(|v| v != 0),
     }
 }
 
@@ -122,38 +123,9 @@ pub fn set(p: Pref) {
 
 // ---------------------------------------------------------------- registry
 
-fn reg_dword(root: HKEY, sub: PCWSTR, name: PCWSTR) -> Option<u32> {
-    let mut v = 0u32;
-    let mut n = 4u32;
-    let r = unsafe { RegGetValueW(root, sub, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n)) };
-    (r == ERROR_SUCCESS).then_some(v)
-}
-
+/// A text value, trimmed; empty counts as missing.
 fn reg_sz(root: HKEY, sub: &str, name: &str) -> Option<String> {
-    let mut buf = vec![0u16; 512];
-    let mut n = (buf.len() * 2) as u32;
-    let r = unsafe { RegGetValueW(root, &HSTRING::from(sub), &HSTRING::from(name), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut n)) };
-    (r == ERROR_SUCCESS).then(|| from_wide(&buf).trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn subkeys(root: HKEY, sub: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(root, &HSTRING::from(sub), None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return out;
-        }
-        let mut name = vec![0u16; 512];
-        for i in 0..2000u32 {
-            let mut n = name.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None) != ERROR_SUCCESS {
-                break;
-            }
-            out.push(String::from_utf16_lossy(&name[..n as usize]));
-        }
-        let _ = RegCloseKey(key);
-    }
-    out
+    reg::text(root, sub, name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// "(UTC+07:00) Bangkok, Hanoi, Jakarta", or the key name when Windows has no display text.
@@ -167,7 +139,7 @@ pub fn time_zone() -> String {
 
 /// Windows sets the time zone by itself (`tzautoupdate` service start type 3 = on demand = on).
 pub fn time_zone_auto() -> Option<bool> {
-    reg_dword(HKEY_LOCAL_MACHINE, w!("SYSTEM\\CurrentControlSet\\Services\\tzautoupdate"), w!("Start")).map(|v| v == 3)
+    reg::dword(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\tzautoupdate", "Start").map(|v| v == 3)
 }
 
 /// An app Windows keeps notification settings for.
@@ -181,12 +153,12 @@ pub struct NotifyApp {
 /// notifications are on at all (`PushNotifications\ToastEnabled`).
 pub fn notification_apps() -> (bool, Vec<NotifyApp>) {
     const SUB: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
-    let all = reg_dword(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications"), w!("ToastEnabled")).is_none_or(|v| v != 0);
+    let all = reg::dword(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications", "ToastEnabled").is_none_or(|v| v != 0);
     let mut out: Vec<NotifyApp> = Vec::new();
-    for k in subkeys(HKEY_CURRENT_USER, SUB) {
+    for k in reg::subkeys(HKEY_CURRENT_USER, SUB) {
         let Some(name) = app_name(&k) else { continue };
-        let sub = HSTRING::from(format!("{SUB}\\{k}"));
-        let on = reg_dword(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), w!("Enabled")).is_none_or(|v| v != 0);
+        let sub = format!("{SUB}\\{k}");
+        let on = reg::dword(HKEY_CURRENT_USER, &sub, "Enabled").is_none_or(|v| v != 0);
         if !out.iter().any(|a| a.name.eq_ignore_ascii_case(&name)) {
             out.push(NotifyApp { name, on });
         }

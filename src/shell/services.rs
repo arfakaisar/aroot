@@ -200,23 +200,31 @@ pub fn monitors() -> Vec<Monitor> {
 /// The work area a monitor should have (pure: unit tested): the primary loses `top` pixels to
 /// the menu bar and `bottom` to an always-shown Dock; the others keep their whole rect.
 pub fn wanted_work_area(m: &Monitor, top: i32, bottom: i32) -> RECT {
-    let mut r = m.rect;
     if m.primary {
-        let h = r.bottom - r.top;
-        let top = top.clamp(0, h / 3);
-        let bottom = bottom.clamp(0, h / 3);
-        r.top += top;
-        r.bottom -= bottom;
+        inset(m.rect, top, bottom)
+    } else {
+        m.rect
     }
+}
+
+/// `r` without `top` and `bottom` pixels (at most a third of its height each).
+fn inset(mut r: RECT, top: i32, bottom: i32) -> RECT {
+    let h = r.bottom - r.top;
+    r.top += top.clamp(0, h / 3);
+    r.bottom -= bottom.clamp(0, h / 3);
     r
 }
 
 /// Set the work area of every monitor (only those that differ: each change is a broadcast).
+/// `others`: the height of the menu bar on other monitors that have one (ADR-028).
 /// Returns (monitor, new work area) of the monitors changed.
-pub fn apply_work_area(top: i32, bottom: i32) -> Vec<(RECT, RECT)> {
+pub fn apply_work_area(top: i32, bottom: i32, others: &[(RECT, i32)]) -> Vec<(RECT, RECT)> {
     let mut changed = Vec::new();
     for m in monitors() {
-        let want = wanted_work_area(&m, top, bottom);
+        let want = match others.iter().find(|o| !m.primary && o.0 == m.rect) {
+            Some(o) => inset(m.rect, o.1, 0),
+            None => wanted_work_area(&m, top, bottom),
+        };
         if want != m.work {
             let mut r = want;
             let ok = unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut r as *mut _ as *mut _), SPIF_SENDCHANGE) }.is_ok();
@@ -296,6 +304,12 @@ mod tests {
     fn other_monitors_keep_their_rect() {
         let m = mon(-1920, 0, 0, 1080, false);
         assert_eq!(wanted_work_area(&m, 36, 100), m.rect);
+    }
+
+    #[test]
+    fn another_monitors_menu_bar_takes_its_top() {
+        let m = mon(1920, -297, 4480, 1303, false);
+        assert_eq!(inset(m.rect, 48, 0), RECT { top: -249, ..m.rect });
     }
 
     #[test]

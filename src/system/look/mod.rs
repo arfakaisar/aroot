@@ -17,13 +17,13 @@ pub mod wallpaper;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
-use windows::Win32::System::Registry::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Accent, Config, LookTheme};
+use crate::system::backup;
+use crate::system::reg::{read, read_exact, write, Data, Entry};
 use crate::util::{log, wide};
 
 const PERSONALIZE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
@@ -45,26 +45,6 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// Restore is running (its backup is about to go: Settings greys Restore out at once).
 static RESTORING: AtomicBool = AtomicBool::new(false);
 
-// ---------------------------------------------------------------- registry values
-
-/// A registry value's data. `None` = the value did not exist (Restore deletes it).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Data {
-    None,
-    Dword(u32),
-    Sz(String),
-    ExpandSz(String),
-    Binary(Vec<u8>),
-}
-
-/// One value under `HKEY_CURRENT_USER` (`name` "" = the key's default value).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Entry {
-    pub key: String,
-    pub name: String,
-    pub data: Data,
-}
-
 /// One of Explorer's per-user policy values (`shell::takeover`'s parts): 1, or deleted.
 pub(crate) fn entry_for_policy(name: &str, on: bool) -> Entry {
     entry("Software\\Policies\\Microsoft\\Windows\\Explorer", name, if on { Data::Dword(1) } else { Data::None })
@@ -72,55 +52,6 @@ pub(crate) fn entry_for_policy(name: &str, on: bool) -> Entry {
 
 fn entry(key: &str, name: &str, data: Data) -> Entry {
     Entry { key: key.into(), name: name.into(), data }
-}
-
-/// One value under `HKEY_CURRENT_USER` (also used by "Take over Windows", `shell::takeover`).
-pub(crate) fn read(key: &str, name: &str) -> Data {
-    let (k, n) = (wide(key), wide(name));
-    let mut ty = REG_VALUE_TYPE(0);
-    let mut size = 0u32;
-    unsafe {
-        let r = RegGetValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_ANY | RRF_NOEXPAND, Some(&mut ty), None, Some(&mut size));
-        if r != ERROR_SUCCESS {
-            return Data::None;
-        }
-        let mut buf = vec![0u8; size as usize + 2];
-        let mut size = buf.len() as u32;
-        let r = RegGetValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_ANY | RRF_NOEXPAND, Some(&mut ty), Some(buf.as_mut_ptr() as *mut _), Some(&mut size));
-        if r != ERROR_SUCCESS {
-            return Data::None;
-        }
-        buf.truncate(size as usize);
-        let text = || {
-            let w: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
-            crate::util::from_wide(&w)
-        };
-        match ty {
-            REG_DWORD if buf.len() >= 4 => Data::Dword(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
-            REG_SZ => Data::Sz(text()),
-            REG_EXPAND_SZ => Data::ExpandSz(text()),
-            _ => Data::Binary(buf),
-        }
-    }
-}
-
-/// Write (or, for `Data::None`, delete) one value under `HKEY_CURRENT_USER`. Never HKLM.
-pub(crate) fn write(e: &Entry) -> bool {
-    let (k, n) = (wide(&e.key), wide(&e.name));
-    unsafe {
-        let set = |ty: REG_VALUE_TYPE, bytes: &[u8]| RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), ty.0, Some(bytes.as_ptr() as *const _), bytes.len() as u32) == ERROR_SUCCESS;
-        let text = |s: &str| -> Vec<u8> { wide(s).iter().flat_map(|c| c.to_le_bytes()).collect() };
-        match &e.data {
-            Data::None => {
-                let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()));
-                r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND
-            }
-            Data::Dword(v) => set(REG_DWORD, &v.to_le_bytes()),
-            Data::Sz(s) => set(REG_SZ, &text(s)),
-            Data::ExpandSz(s) => set(REG_EXPAND_SZ, &text(s)),
-            Data::Binary(b) => set(REG_BINARY, b),
-        }
-    }
 }
 
 // ---------------------------------------------------------------- backup file
@@ -137,83 +68,9 @@ fn wallpaper_path(dark: bool) -> PathBuf {
     crate::config::dir().join("wallpapers").join(if dark { "aroot-dark.png" } else { "aroot-light.png" })
 }
 
-pub(crate) fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o
-}
-
-/// The backup as JSON: `{"version":1,"values":[{"key","name","type","data"}, ...]}` with type
-/// `dword` (number), `sz` / `expand_sz` (string), `binary` (hex string) or `none` (no data).
-pub fn render_backup(entries: &[Entry]) -> String {
-    let mut s = String::from("{\n  \"version\": 1,\n  \"values\": [\n");
-    s.push_str(&render_entries(entries));
-    s.push_str("  ]\n}\n");
-    s
-}
-
-/// The `values` array's lines (one entry per line, 4 spaces in).
-pub(crate) fn render_entries(entries: &[Entry]) -> String {
-    let mut s = String::new();
-    for (i, e) in entries.iter().enumerate() {
-        let (ty, data) = match &e.data {
-            Data::None => ("none", "null".to_string()),
-            Data::Dword(v) => ("dword", v.to_string()),
-            Data::Sz(t) => ("sz", format!("\"{}\"", esc(t))),
-            Data::ExpandSz(t) => ("expand_sz", format!("\"{}\"", esc(t))),
-            Data::Binary(b) => ("binary", format!("\"{}\"", b.iter().map(|x| format!("{x:02x}")).collect::<String>())),
-        };
-        s.push_str(&format!("    {{\"key\": \"{}\", \"name\": \"{}\", \"type\": \"{ty}\", \"data\": {data}}}", esc(&e.key), esc(&e.name)));
-        s.push_str(if i + 1 < entries.len() { ",\n" } else { "\n" });
-    }
-    s
-}
-
-pub fn parse_backup(text: &str) -> Option<Vec<Entry>> {
-    let doc = crate::system::json::parse(text).ok()?;
-    parse_entries(&doc)
-}
-
-/// The `values` array of a parsed backup (None: missing or one entry unreadable).
-pub(crate) fn parse_entries(doc: &crate::system::json::Value) -> Option<Vec<Entry>> {
-    parse_entries_in(doc, "values")
-}
-
-/// An array of entries under `field` (same format as `values`).
-pub(crate) fn parse_entries_in(doc: &crate::system::json::Value, field: &str) -> Option<Vec<Entry>> {
-    let mut out = Vec::new();
-    for v in doc.get(field)?.arr()? {
-        let key = v.get("key")?.str()?.to_string();
-        let name = v.get("name")?.str()?.to_string();
-        let d = v.get("data");
-        let data = match v.get("type")?.str()? {
-            "none" => Data::None,
-            "dword" => Data::Dword(d?.num()? as u32),
-            "sz" => Data::Sz(d?.str()?.to_string()),
-            "expand_sz" => Data::ExpandSz(d?.str()?.to_string()),
-            "binary" => {
-                let h = d?.str()?;
-                if h.len() % 2 != 0 {
-                    return None;
-                }
-                Data::Binary((0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16)).collect::<std::result::Result<Vec<u8>, _>>().ok()?)
-            }
-            _ => return None,
-        };
-        out.push(Entry { key, name, data });
-    }
-    Some(out)
-}
-
-fn load_backup() -> Option<Vec<Entry>> {
-    parse_backup(&std::fs::read_to_string(backup_path()).ok()?)
+/// Ok(None) = nothing saved; Err = a backup that can't be read (never overwritten).
+fn load_backup() -> std::result::Result<Option<Vec<Entry>>, String> {
+    backup::load(&backup_path(), backup::parse_values)
 }
 
 /// Saved values exist (Restore can run).
@@ -347,8 +204,9 @@ pub fn plan(c: &Choices) -> Vec<Entry> {
 }
 
 /// Add to `saved` the current data of every value `plan` (and the wallpaper call) will touch
-/// that is not saved yet. true = something was added.
-fn extend_backup(saved: &mut Vec<Entry>, plan: &[Entry], wallpaper: bool) -> bool {
+/// that is not saved yet. Ok(true) = something was added; Err = a value could not be read
+/// (nothing may change then: Restore would delete it).
+fn extend_backup(saved: &mut Vec<Entry>, plan: &[Entry], wallpaper: bool) -> std::result::Result<bool, String> {
     let mut targets: Vec<(String, String)> = plan.iter().map(|e| (e.key.clone(), e.name.clone())).collect();
     if wallpaper {
         targets.push((DESKTOP.into(), "Wallpaper".into()));
@@ -356,12 +214,12 @@ fn extend_backup(saved: &mut Vec<Entry>, plan: &[Entry], wallpaper: bool) -> boo
     let mut added = false;
     for (k, n) in targets {
         if !saved.iter().any(|e| e.key.eq_ignore_ascii_case(&k) && e.name.eq_ignore_ascii_case(&n)) {
-            let data = read(&k, &n);
+            let data = read_exact(&k, &n).map_err(|e| format!("{k}\\{n} could not be read ({})", e.0))?;
             saved.push(Entry { key: k, name: n, data });
             added = true;
         }
     }
-    added
+    Ok(added)
 }
 
 // ---------------------------------------------------------------- applying
@@ -379,9 +237,9 @@ fn reload_cursors() {
 }
 
 fn set_wallpaper(path: &str) {
-    let w = wide(path);
+    let mut w = wide(path);
     unsafe {
-        if let Err(e) = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_ptr() as *mut _), spi_flags()) {
+        if let Err(e) = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as *mut _), spi_flags()) {
             log(&format!("look: SPI_SETDESKWALLPAPER failed: {e}"));
         }
     }
@@ -435,11 +293,21 @@ pub fn apply(c: Choices) -> bool {
         return false;
     }
     let plan = plan(&c);
-    let mut saved = load_backup().unwrap_or_default();
-    if extend_backup(&mut saved, &plan, c.wallpaper) || !backup_path().exists() {
-        let _ = std::fs::create_dir_all(crate::config::dir());
-        if let Err(e) = std::fs::write(backup_path(), render_backup(&saved)) {
-            log(&format!("look: cannot save the backup, nothing changed: {e}"));
+    let backup = load_backup().and_then(|b| {
+        let mut saved = b.unwrap_or_default();
+        extend_backup(&mut saved, &plan, c.wallpaper).map(|added| (saved, added))
+    });
+    let (saved, added) = match backup {
+        Ok(b) => b,
+        Err(e) => {
+            log(&format!("look: {e}; nothing changed"));
+            BUSY.store(false, Ordering::SeqCst);
+            return false;
+        }
+    };
+    if added || !backup_path().exists() {
+        if let Err(e) = backup::save(&backup_path(), &backup::render_values(&saved)) {
+            log(&format!("look: {e}; nothing changed"));
             BUSY.store(false, Ordering::SeqCst);
             return false;
         }
@@ -489,9 +357,12 @@ fn run_apply(c: &Choices, plan: &[Entry]) {
 
 /// Restore every saved value, reload pointers and wallpaper, then delete the backup.
 fn run_restore() -> bool {
-    let Some(saved) = load_backup() else {
-        log("look: no readable backup, nothing restored");
-        return false;
+    let saved = match load_backup() {
+        Ok(b) => b.unwrap_or_default(),
+        Err(e) => {
+            log(&format!("look: {e}; nothing restored"));
+            return false;
+        }
     };
     let mut failed = 0;
     let mut wallpaper = None;
@@ -603,20 +474,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backup_round_trips_every_type() {
-        let e = vec![
-            entry(CURSORS, "Arrow", Data::Sz("C:\\Windows\\cursors\\aero_arrow.cur".into())),
-            entry(CURSORS, "", Data::Sz("Windows \"Default\"".into())),
-            entry(CURSORS, "Pin", Data::None),
-            entry(DWM, "AccentColor", Data::Dword(0xFFD4_7800)),
-            entry(SCHEMES, "Aroot", Data::ExpandSz("%SystemRoot%\\cursors\\a.cur,".into())),
-            entry(ACCENT, "AccentPalette", Data::Binary(vec![0x99, 0xEB, 0xFF, 0x00, 0x0C])),
-        ];
-        assert_eq!(parse_backup(&render_backup(&e)), Some(e));
-        assert_eq!(parse_backup("{\"version\":1,\"values\":[{\"key\":\"a\",\"name\":\"b\",\"type\":\"what\",\"data\":1}]}"), None);
-    }
-
-    #[test]
     fn accent_palette_matches_windows_layout() {
         // Windows' own default: base 0078D4 at index 3; the 8th colour is carried over.
         let old = [0x99, 0xEB, 0xFF, 0, 0x4C, 0xC2, 0xFF, 0, 0, 0x91, 0xF8, 0, 0, 0x78, 0xD4, 0, 0, 0x67, 0xC0, 0, 0, 0x3E, 0x92, 0, 0, 0x1A, 0x68, 0, 0xF7, 0x63, 0x0C, 0];
@@ -634,7 +491,7 @@ mod tests {
     fn existing_backup_values_are_never_replaced() {
         let mut saved = vec![entry(DWM, "AccentColor", Data::Dword(1))];
         let plan = vec![entry(DWM, "AccentColor", Data::Dword(2))];
-        assert!(!extend_backup(&mut saved, &plan, false));
+        assert_eq!(extend_backup(&mut saved, &plan, false), Ok(false));
         assert_eq!(saved, vec![entry(DWM, "AccentColor", Data::Dword(1))]);
     }
 }

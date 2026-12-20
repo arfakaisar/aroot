@@ -59,7 +59,16 @@ pub(super) fn window_menu(win: bool, keys: bool, bring: bool, extras: Vec<MenuIt
 impl App {
     pub(super) fn update_app_name(&mut self) -> bool {
         let fg = unsafe { GetForegroundWindow() };
-        if fg.is_invalid() || self.is_own(fg) || self.flyout_place(fg).is_some() {
+        // A bar on every display: each names its own display's app (ADR-028).
+        if !self.bars.is_empty() {
+            return self.name_fronts(fg);
+        }
+        self.name_front(fg)
+    }
+
+    /// Name this bar after window `fg` and take its menus. true = the bar changed.
+    pub(super) fn name_front(&mut self, fg: HWND) -> bool {
+        if fg.is_invalid() || self.is_own(fg) || self.flyout_place(fg).is_some() || crate::system::properties::is_helper(sysinfo::window_pid(fg)) {
             return false;
         }
         let root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
@@ -567,14 +576,12 @@ impl App {
             return;
         }
         let t0 = Instant::now();
+        self.claim_bar(seg);
         self.close_panel(false);
         let items = self.bar_seg_items(seg);
         crate::ui::motion::prof_note(&format!("menu {seg:?} items"), t0);
         let (x, y) = (self.bar_menu_x(seg), self.bar_menu_y());
-        if let Some(bar) = &mut self.bar {
-            bar.active = Some(seg);
-            bar.pressed = None;
-        }
+        self.bar_opens(seg);
         self.menu_ctx = Some(MenuCtx::Bar(seg));
         self.show_menu(items, (x, y), false, false);
         self.render_bar();
@@ -606,6 +613,7 @@ impl App {
                     }
                     _ => None,
                 };
+                let recents = if stack.is_none() { self.jump_items(i) } else { Vec::new() };
                 let it = &self.dock.items[i];
                 let mut v = Vec::new();
                 if it.kind == Kind::Trash {
@@ -625,33 +633,15 @@ impl App {
                 } else {
                     let running = !it.windows.is_empty();
                     let launchable = !matches!(it.launch, Launch::None);
-                    // Open windows first, alphabetical (✓ active, ◆ minimized). The menu carries each
-                    // window's HWND: a rescan while it is open can't activate the wrong window.
-                    let app = it.name.clone();
-                    let mut wins: Vec<(String, HWND)> = it
-                        .windows
-                        .iter()
-                        .map(|&h| {
-                            let t = sysinfo::window_title(h);
-                            (if t.trim().is_empty() { app.clone() } else { t }, h)
-                        })
-                        .collect();
-                    wins.sort_by_key(|(t, _)| t.to_lowercase());
-                    let fg = unsafe { GetForegroundWindow() };
-                    let fg_root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
-                    for (t, h) in wins {
-                        let mark = if h == fg || h == fg_root || (h == self.last_fg && self.is_own(fg)) {
-                            Mark::Check
-                        } else if unsafe { IsIconic(h).as_bool() } {
-                            Mark::Diamond
-                        } else {
-                            Mark::None
-                        };
-                        v.push(MenuItem::new(crate::ui::gfx::middle_ellipsis(&t, 56), CMD_WIN_BASE).data(h.0 as isize).mark(mark));
-                    }
+                    v.extend(self.item_windows(i));
                     // No "New Window": re-running the exe only brings a single-instance app forward
                     // (middle click still starts another instance where the app allows it).
                     if running {
+                        v.push(MenuItem::sep());
+                    }
+                    // Then the app's recent documents (its Jump List, HIG rule 37).
+                    if !recents.is_empty() {
+                        v.extend(recents);
                         v.push(MenuItem::sep());
                     }
                     // Items that don't apply are left out, not dimmed (context menu rule).
@@ -691,6 +681,35 @@ impl App {
         }
     }
 
+    /// Dock item `i`'s open windows, alphabetical (✓ active, ◆ minimized). The menu carries each
+    /// window's HWND: a rescan while it is open can't activate the wrong window.
+    pub(super) fn item_windows(&self, i: usize) -> Vec<MenuItem> {
+        let it = &self.dock.items[i];
+        let mut wins: Vec<(String, HWND)> = it
+            .windows
+            .iter()
+            .map(|&h| {
+                let t = sysinfo::window_title(h);
+                (if t.trim().is_empty() { it.name.clone() } else { t }, h)
+            })
+            .collect();
+        wins.sort_by_key(|(t, _)| t.to_lowercase());
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
+        wins.into_iter()
+            .map(|(t, h)| {
+                let mark = if h == fg || h == fg_root || (h == self.last_fg && self.is_own(fg)) {
+                    Mark::Check
+                } else if unsafe { IsIconic(h).as_bool() } {
+                    Mark::Diamond
+                } else {
+                    Mark::None
+                };
+                MenuItem::new(crate::ui::gfx::middle_ellipsis(&t, 56), CMD_WIN_BASE).data(h.0 as isize).mark(mark)
+            })
+            .collect()
+    }
+
     pub(super) fn close_menu(&mut self, restore_focus: bool) {
         self.test_dry = false;
         // A menu opened from the Dock's keyboard focus that ends any other way than Esc (a pick,
@@ -709,9 +728,7 @@ impl App {
             self.menu.close();
         }
         self.menu_ctx = None;
-        if let Some(b) = &mut self.bar {
-            b.active = None;
-        }
+        self.bar_closes();
         if restore_focus {
             self.restore_focus();
         }
@@ -748,6 +765,11 @@ impl App {
                 }
                 None => self.close_menu(true),
             },
+            // (On the bar the menu hangs under.)
+            MenuEvent::Switch(_) if self.bar_at.is_none() && self.open_bar() != 0 => {
+                let k = self.open_bar();
+                return self.with_bar(k, |a| a.menu_event(ev));
+            }
             MenuEvent::Switch(d) => {
                 if let Some(MenuCtx::Bar(cur)) = self.menu_ctx.clone() {
                     // Only titles that are laid out (no app name / dropped titles on narrow screens).
@@ -804,6 +826,7 @@ impl App {
             cmd,
             CMD_LAUNCH
                 | CMD_RECENT
+                | CMD_JUMP
                 | CMD_STACK_OPEN
                 | CMD_STACK_FOLDER
                 | CMD_SHOW_IN_EXPLORER

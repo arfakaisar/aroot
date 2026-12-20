@@ -62,7 +62,10 @@ impl Panel {
                 match self.bt_list_ok {
                     // Listing takes a moment: the list animates in when it arrives.
                     None => {}
-                    Some(false) => y = self.cc_note(y, "Couldn’t list your Bluetooth devices"),
+                    Some(false) => {
+                        y = self.cc_note(y, "Couldn’t list your Bluetooth devices");
+                        y = self.row(y - 4.0 * s, CC_W, G_RETRY, "Try Again", A_RETRY) + 6.0 * s;
+                    }
                     // No paired devices: "Nearby Devices" below says what to do.
                     Some(true) if self.bt_devs.is_empty() => {}
                     Some(true) => {
@@ -337,6 +340,7 @@ impl Panel {
         self.bt_scan_failed = false;
         self.bt_pair = None;
         self.bt_sheet = None;
+        self.bt_forget_at = None;
         self.bt_hint = None;
         self.bt_near.clear();
     }
@@ -517,6 +521,13 @@ impl Panel {
                 let (id, s) = self.bt_sheet.as_mut()?;
                 *s = BtSheet::Forgetting;
                 btpair::forget(devices::device_ids(id), id.clone());
+                // One-shot: if Windows never answers, the sheet doesn't stay up.
+                self.bt_forget_at = Some(Instant::now());
+                if !self.offscreen {
+                    unsafe {
+                        SetTimer(Some(self.fg), FORGET_TIMER, BT_FORGET_MS, Some(post_async));
+                    }
+                }
             }
             A_BTS_SHEET_CANCEL => self.bt_sheet = None,
             _ => return None,

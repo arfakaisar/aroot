@@ -161,19 +161,31 @@ impl Request {
 
 /// The last finished decode, until the UI thread takes it: (key, wallpaper).
 static DONE: Mutex<Option<(String, Wall)>> = Mutex::new(None);
+/// The latest decode asked for: an older one finishing late never overwrites its result.
+static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Decode on a short-lived thread; `notify` gets `WM_APP_WALL` when it is done.
 pub(super) fn spawn(req: Request, notify: HWND) {
+    use std::sync::atomic::Ordering::SeqCst;
     let target = notify.0 as isize;
+    let me = LATEST.fetch_add(1, SeqCst) + 1;
     let _ = std::thread::Builder::new().name("aroot-desk-tint".into()).spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let wall = req.decode();
-        if let Ok(mut d) = DONE.lock() {
-            *d = Some((req.key, wall));
-        }
+        let stored = match DONE.lock() {
+            Ok(mut d) if LATEST.load(SeqCst) == me => {
+                *d = Some((req.key, wall));
+                true
+            }
+            _ => false,
+        };
         unsafe {
+            if !stored {
+                CoUninitialize();
+                return;
+            }
             let _ = PostMessageW(Some(HWND(target as *mut _)), WM_APP_WALL, WPARAM(0), LPARAM(0));
             CoUninitialize();
         }

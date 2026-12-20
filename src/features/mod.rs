@@ -43,7 +43,8 @@ const CMD_P_STUDIO: u32 = 5007;
 const CMD_P_EXPLORER: u32 = 5008;
 const CMD_P_PLAIN: u32 = 5009;
 const CMD_CAPTURE: u32 = 5010;
-const CMD_SETTINGS: u32 = 5012;
+/// Open workflow.ini (also from the calendar without a dates note).
+pub const CMD_SETTINGS: u32 = 5012;
 /// Open the dates note (used by the calendar panel's "Upcoming" rows).
 pub const CMD_TODAY_OPEN: u32 = 5013;
 const CMD_STATUS_CLEAR: u32 = 5014;
@@ -324,12 +325,12 @@ impl Workflow {
             }
             CMD_P_STUDIO => {
                 if let Some(place) = self.projects.get(d / 16).and_then(|p| p.places.get(d % 16)) {
-                    crate::system::shell::shell_open(place, None);
+                    crate::system::shell::open_async(place, None);
                 }
             }
             CMD_P_EXPLORER => {
                 if let Some(p) = self.projects.get(d) {
-                    crate::system::shell::shell_open(&p.path, None);
+                    crate::system::shell::open_async(&p.path, None);
                 }
             }
             CMD_CAPTURE => {
@@ -339,10 +340,11 @@ impl Workflow {
             }
             CMD_SETTINGS => {
                 settings::ensure_file();
-                crate::system::shell::shell_open(&settings::path().to_string_lossy(), None);
+                crate::system::shell::open_async(&settings::path().to_string_lossy(), None);
             }
             CMD_TODAY_OPEN => {
-                if !self.settings.today_file.is_empty() {
+                // One date of the calendar (`today::pick`), else the note itself.
+                if !today::open_picked() && !self.settings.today_file.is_empty() {
                     projects::open_note(&self.settings.today_file);
                 }
             }

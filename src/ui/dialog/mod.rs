@@ -39,6 +39,7 @@ use crate::system::sysinfo::{self, ProcCache};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::gfx::*;
 use crate::ui::icons::{self, Pixels};
+use crate::ui::textsize;
 use crate::util::log;
 use crate::ui::widgets as wg;
 
@@ -440,6 +441,32 @@ pub fn set_palette(pal: &Palette) {
     });
 }
 
+/// A dialog's scale: its display's, enlarged by Windows' text size as far as the largest (Force
+/// Quit) still fits.
+fn text_zoomed(s: f32, mon: &RECT) -> f32 {
+    s * textsize::zoom(s, textsize::size(mon), (FQ_W + 40.0, 560.0))
+}
+
+/// Windows' text size changed: the open dialogs at the new size, in the middle of their display
+/// again.
+pub fn text_size_changed() {
+    WINS.with(|c| {
+        if let Ok(mut v) = c.try_borrow_mut() {
+            for d in v.iter_mut() {
+                let mon = textsize::monitor_of(d.fg);
+                let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(d.fg) };
+                d.set_scale(text_zoomed(dpi.max(96) as f32 / 96.0, &mon));
+                if d.shown {
+                    d.mon = mon;
+                    d.paint(false);
+                    d.center();
+                    d.present();
+                }
+            }
+        }
+    });
+}
+
 /// DWM restart / display change: rebuild the alert's blur.
 pub fn recover(bd: Option<&Backdrop>) {
     WINS.with(|c| {
@@ -491,7 +518,7 @@ unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32, mon: RECT, body: 
         (fg, None)
     };
     shell::exclude_from_peek(fg);
-    let mut d = match Dlg::new(*pal, s, body) {
+    let mut d = match Dlg::new(*pal, text_zoomed(s, &mon), body) {
         Ok(d) => d,
         Err(e) => {
             let _ = DestroyWindow(fg);

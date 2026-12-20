@@ -211,19 +211,8 @@ impl Gpu {
     /// Device, shaders and a composition target on `hwnd` (a no-redirection-bitmap window).
     pub fn new(hwnd: HWND) -> Result<Gpu> {
         unsafe {
-            let (mut device, mut ctx) = (None, None);
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )?;
-            let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (some(device)?, some(ctx)?);
+            // The same choice as Liquid Glass: the GPU that drives the display.
+            let (device, ctx) = crate::ui::liquid::create_device()?;
             Self::build(hwnd, device, ctx, None)
         }
     }

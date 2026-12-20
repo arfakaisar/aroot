@@ -550,6 +550,9 @@ impl Panel {
 fn start_worker(pid: u32, fg: HWND, shared: Shared) -> Sender<u32> {
     let (tx, rx) = channel::<u32>();
     let to = fg.0 as isize;
+    // An old panel's worker (a scale change) may still be ending: the meter's session turn
+    // (`etw::claim`) keeps it from stopping or restarting this one's session, and a session
+    // that ends is started again by the meter itself.
     let _ = std::thread::Builder::new().name("aroot-perf".into()).spawn(move || {
         let mut pid = pid;
         let mut meter = crate::system::perf::Meter::new(pid, true);

@@ -30,6 +30,7 @@ use crate::system::shell;
 use crate::ui::backdrop::GlassHost;
 use crate::ui::bar;
 use crate::ui::gfx::*;
+use crate::ui::textsize;
 use crate::ui::widgets::fx::{self, Fx};
 use crate::ui::widgets::{self as wg, slider};
 
@@ -98,12 +99,16 @@ const A_WIN_NETS: u32 = 23;
 const A_BATT_SETTINGS: u32 = 24;
 const A_MODE: u32 = 26;
 const A_DISCONNECT: u32 = 27;
+/// "Try Again" under whatever the panel (or view) couldn't read.
+const A_RETRY: u32 = 28;
+/// The calendar without a dates note: where to set one.
+const A_CAL_NOTE: u32 = 29;
 const A_CAL_PREV: u32 = 30;
 const A_CAL_NEXT: u32 = 31;
 const A_CAL_TODAY: u32 = 32;
 const A_CAL_NOTIF: u32 = 33;
 const A_CAL_SETTINGS: u32 = 34;
-/// `A_CAL_EVENT + i` = upcoming date row i (opens the note).
+/// `A_CAL_EVENT + i` = upcoming date row i (`cal_event_click`).
 const A_CAL_EVENT: u32 = 40;
 // Control Center: the label area of a module opens its detail view (as does a right-click).
 const A_WIFI_MORE: u32 = 60;
@@ -164,6 +169,9 @@ const A_OUT: u32 = 300;
 /// posts `WM_APP_PANEL_ASYNC`, so the app's own routing brings them to `on_async`.
 const SPIN_TIMER: usize = 0x5350;
 const DRAG_TIMER: usize = 0x5351;
+/// "Forgetting…" waits this long for Windows' answer, then the list comes back (`FORGET_TIMER`).
+const FORGET_TIMER: usize = 0x5352;
+const BT_FORGET_MS: u32 = 5000;
 /// A slider drag applies (audio / brightness) at most this often: a 1000 Hz mouse would
 /// otherwise make hundreds of calls a second.
 const DRAG_STEP_MS: u64 = 16;
@@ -202,12 +210,15 @@ const G_LEFT: char = '\u{E76B}';
 const G_RIGHT: char = '\u{E76C}';
 const G_BELL: char = '\u{EA8F}';
 const G_CLOCK: char = '\u{E823}';
+const G_RETRY: char = '\u{E72C}';
 // Display modes (Segoe Fluent): duplicate, extend, laptop / monitor only; HDR; cast.
 const G_DUPLICATE: char = '\u{E8C8}';
 const G_EXTEND: char = '\u{EBC6}';
 const G_LAPTOP: char = '\u{E7F8}';
 const G_HDR: char = '\u{E790}';
 const G_CAST: char = '\u{EC15}';
+/// English month names for the off-screen renders' sample dates (the calendar uses `system::locale`).
+#[cfg(aroot_dev)]
 const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 /// A connection attempt that hasn't reported back after this long is treated as failed.
@@ -320,7 +331,7 @@ enum El {
     /// An upcoming date's calendar-colour bar (macOS Calendar "Up Next" list).
     Mark(D2D_RECT_F),
     /// A calendar day: `today` = accent circle, `mark` = a vault date (dot), `dim` = other month.
-    Day { r: D2D_RECT_F, n: u32, today: bool, mark: bool, dim: bool },
+    Day { r: D2D_RECT_F, n: u32, today: bool, mark: bool, dim: bool, sel: bool },
     /// macOS indeterminate spinner (12 spokes), turning since `t0`.
     Spinner { r: D2D_RECT_F, t0: Instant },
     /// A push button (capsule) or a PIN field (`Btn::Field`).
@@ -426,7 +437,9 @@ pub struct Panel {
     margin: f32,
     sx: i32,
     sy: i32,
+    /// The layout's scale: the display's (`base`) times Windows' text size (`set_scale`).
     s: f32,
+    base: f32,
     anchor_right: i32,
     top: i32,
     mon: RECT,
@@ -452,9 +465,15 @@ pub struct Panel {
     pub pending_bright: Option<f32>,
     // ---- status
     batt: Option<BatteryInfo>,
+    /// Windows couldn't read the battery (`batt` is None then; without this it means "no battery").
+    batt_failed: bool,
     /// Calendar: upcoming dates (from the vault) and the shown month relative to today's.
     cal_events: Vec<crate::features::CalEvent>,
     cal_offset: i64,
+    /// The upcoming date (index in `cal_events`) shown in the month (`cal_event_click`).
+    cal_sel: Option<usize>,
+    /// How reading the dates note went.
+    cal_status: crate::features::today::Status,
     /// None = power mode not supported; Some(None) = a mode that isn't one of the three.
     mode: Option<Option<usize>>,
     wifi: WifiState,
@@ -541,6 +560,8 @@ pub struct Panel {
     bt_pair: Option<BtPair>,
     /// Inline actions or the forget confirm under a paired device: (device id, sheet).
     bt_sheet: Option<(String, BtSheet)>,
+    /// When "Forgetting…" started (it gives up after `BT_FORGET_MS`).
+    bt_forget_at: Option<Instant>,
     /// A paired device that can't be connected from here was clicked: "Turn it on to connect".
     bt_hint: Option<String>,
     outputs: Vec<AudioOut>,
@@ -568,6 +589,8 @@ pub struct Panel {
     nc_keys: Vec<String>,
     /// Notification Center: Windows' own center is linked (companion mode: the toasts).
     pub nc_windows_link: bool,
+    /// Notification Center: the icons as drawn (baked once, not every frame).
+    nc_icons: crate::ui::notify::IconCache,
 }
 
 impl Panel {
@@ -591,6 +614,7 @@ impl Panel {
             sx: 0,
             sy: 0,
             s: 1.0,
+            base: 1.0,
             anchor_right: 0,
             top: 0,
             mon: RECT::default(),
@@ -610,6 +634,9 @@ impl Panel {
             batt: None,
             cal_events: Vec::new(),
             cal_offset: 0,
+            cal_sel: None,
+            cal_status: Default::default(),
+            batt_failed: false,
             mode: None,
             wifi: WifiState::default(),
             wired: None,
@@ -666,6 +693,7 @@ impl Panel {
             bt_pair: None,
             bt_sheet: None,
             bt_hint: None,
+            bt_forget_at: None,
             outputs: Vec::new(),
             outputs_loaded: false,
             out_rows: Vec::new(),
@@ -685,6 +713,7 @@ impl Panel {
             nc_rows: Vec::new(),
             nc_keys: Vec::new(),
             nc_windows_link: false,
+            nc_icons: Default::default(),
         })
     }
 
@@ -710,7 +739,7 @@ impl Panel {
         self.anchor_right = anchor_right;
         self.top = top;
         self.mon = mon;
-        self.s = s;
+        self.set_scale(s);
         if self.open && self.kind == Some(kind) {
             // Re-anchored after a display change: a monitor may have come or gone, and the
             // Control Center shows the display mode (Screen Mirroring, HDR).
@@ -755,6 +784,7 @@ impl Panel {
         // Replacing another menu or panel of the bar (sliding along it): a quick fade, the same
         // for every item. Appearing from nothing: fade and bloom.
         let switching = std::mem::take(&mut self.switching) || self.open;
+        self.host.pointer(None, false);
         if switching {
             self.fade = Some(Instant::now());
             self.fade_quick = true;
@@ -877,6 +907,13 @@ impl Panel {
         self.surf.release();
         self.art_bmp = None;
         self.bloom_bmp = None;
+        self.nc_icons.clear();
+    }
+
+    /// The display's scale and, on top, Windows' text size (as far as a usual panel fits `mon`).
+    fn set_scale(&mut self, s: f32) {
+        self.base = s;
+        self.s = s * textsize::zoom(s, textsize::size(&self.mon), (340.0, 480.0));
     }
 
     /// Register the live updates the panel shows (only while it is open).
@@ -890,12 +927,19 @@ impl Panel {
                 }
                 self.mode_watch = PowerModeWatch::start();
             },
-            PanelKind::Wifi => controls::wifi_watch(true),
+            PanelKind::Wifi => {
+                if self.wifi_waiting() {
+                    self.wifi_spin();
+                }
+                controls::wifi_watch(true);
+            }
             PanelKind::Control => {
                 controls::wifi_watch(false);
                 controls::bluetooth_watch(true);
                 controls::brightness_read();
-                controls::media_watch(true);
+                // The keyboard's brightness keys move the slider too.
+                controls::brightness_watch(true);
+                controls::media_watch(controls::MediaUser::ControlCenter, true);
                 devices::focus_watch(true);
                 devices::hotspot_read();
                 devices::outputs_read();
@@ -942,7 +986,12 @@ impl Panel {
             _ => {}
         }
         match v {
-            CcView::Wifi => controls::wifi_watch(true),
+            CcView::Wifi => {
+                if self.wifi_waiting() {
+                    self.wifi_spin();
+                }
+                controls::wifi_watch(true);
+            }
             CcView::Bluetooth if !self.bt_watching => {
                 self.bt_watching = true;
                 self.bt_list_ok = None;
@@ -1024,7 +1073,8 @@ impl Panel {
             Some(PanelKind::Control) => {
                 controls::wifi_unwatch();
                 controls::bluetooth_watch(false);
-                controls::media_watch(false);
+                controls::brightness_watch(false);
+                controls::media_watch(controls::MediaUser::ControlCenter, false);
                 devices::focus_watch(false);
                 if self.bt_watching {
                     self.bt_watching = false;
@@ -1048,7 +1098,9 @@ impl Panel {
     fn refresh_fast(&mut self, kind: PanelKind) {
         match kind {
             PanelKind::Battery => {
-                self.batt = controls::battery();
+                let b = controls::battery_read();
+                self.batt_failed = b.is_err();
+                self.batt = b.ok().flatten();
                 self.mode = controls::power_mode();
             }
             PanelKind::Wifi | PanelKind::Calendar | PanelKind::Notifications => {}
@@ -1070,6 +1122,25 @@ impl Panel {
             if let Some(a) = &mut self.audio {
                 a.watch();
             }
+        }
+    }
+
+    /// "Try Again": ask again for what couldn't be read (the caller lays out again).
+    fn retry(&mut self) {
+        match (self.kind, self.view) {
+            (Some(PanelKind::Battery), _) => self.refresh_fast(PanelKind::Battery),
+            (Some(PanelKind::Calendar), _) => self.set_calendar_events(crate::features::today::retry()),
+            (Some(PanelKind::Wifi), _) | (Some(PanelKind::Control), CcView::Wifi) => {
+                self.wifi = WifiState::default();
+                self.wifi_loaded = false;
+                self.wifi_spin();
+                controls::wifi_retry();
+            }
+            (Some(PanelKind::Control), CcView::Bluetooth) => {
+                self.bt_list_ok = None;
+                devices::bt_watch(true);
+            }
+            _ => {}
         }
     }
 
@@ -1121,6 +1192,14 @@ impl Panel {
         // only draws again.
         let (typed, blink) = self.wifi_sync();
         let (mut layout, mut values) = (typed, false);
+        // "Forgetting…" got no answer in time (`FORGET_TIMER`): back to the list.
+        if self.bt_forget_at.is_some_and(|t| t.elapsed().as_millis() + 50 >= BT_FORGET_MS as u128) {
+            self.bt_forget_at = None;
+            if self.bt_sheet.as_ref().is_some_and(|(_, s)| *s == BtSheet::Forgetting) {
+                self.bt_sheet = None;
+                layout = true;
+            }
+        }
         // A slider move held back by the drag throttle.
         if let Some(x) = self.drag_pending.take() {
             if let Some(id) = self.drag {
@@ -1402,20 +1481,31 @@ impl Panel {
     fn relayout(&mut self, g: &Gfx, pal: &Palette) {
         self.bloom_bmp = None;
         let Some(kind) = self.kind else { return };
-        let s = self.s;
         let (old_h, old_view) = (self.cur_h(), self.built_view);
         let prev = std::mem::take(&mut self.els);
-        self.wifi_prepare(g);
-        self.net_rows.clear();
-        self.bt_rows.clear();
-        self.out_rows.clear();
-        let (w, h) = match kind {
-            PanelKind::Battery => self.build_battery(),
-            PanelKind::Wifi => self.build_wifi(),
-            PanelKind::Control => self.build_control(),
-            PanelKind::Calendar => self.build_calendar(),
-            PanelKind::Notifications => self.build_notifications(g),
+        let (w, h) = loop {
+            self.els.clear();
+            self.wifi_prepare(g);
+            self.net_rows.clear();
+            self.bt_rows.clear();
+            self.out_rows.clear();
+            let (w, h) = match kind {
+                PanelKind::Battery => self.build_battery(),
+                PanelKind::Wifi => self.build_wifi(),
+                PanelKind::Control => self.build_control(),
+                PanelKind::Calendar => self.build_calendar(),
+                PanelKind::Notifications => self.build_notifications(g),
+            };
+            // Enlarged by Windows' text size and now taller than the display: as large as fits
+            // (and it stays so until the panel closes: going back to a shorter view must not
+            // change its width).
+            let room = (self.mon.bottom - self.top) as f32 - 12.0 * self.base;
+            if self.s <= self.base || h <= room {
+                break (w, h);
+            }
+            self.s = (self.s * (room / h).min(0.98)).max(self.base);
         };
+        let s = self.s;
         self.wifi_overlay(w, h);
         self.built_view = (kind == PanelKind::Control).then_some(self.view);
         self.w = (w * s).round();

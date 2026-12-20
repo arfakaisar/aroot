@@ -355,8 +355,10 @@ fn on_request(seq: u32, args: &DevicePairingRequestedEventArgs) {
         send(Event::Prompt { seq, prompt: Prompt::Display(pin) });
     } else if kind == DevicePairingKinds::ConfirmPinMatch || kind == DevicePairingKinds::ProvidePin {
         let Ok(deferral) = args.GetDeferral() else { return };
-        // A newer request replaces an unanswered one (completing it = declining it).
-        if let Some(old) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).replace(Waiting { seq, args: args.clone(), deferral }) {
+        // A newer request replaces an unanswered one (completing it = declining it), completed
+        // with the lock already let go (Windows may call back in on this thread).
+        let old = WAITING.lock().unwrap_or_else(|e| e.into_inner()).replace(Waiting { seq, args: args.clone(), deferral });
+        if let Some(old) = old {
             let _ = old.deferral.Complete();
         }
         let prompt = if kind == DevicePairingKinds::ProvidePin { Prompt::Pin } else { Prompt::Confirm(pin) };

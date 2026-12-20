@@ -34,11 +34,13 @@ use std::sync::Mutex;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::system::look::{self, Data, Entry};
+use crate::system::backup;
+use crate::system::reg::{self, Data, Entry};
 use crate::util::log;
 
 /// Explorer's per-user settings key (HKCU).
@@ -198,6 +200,9 @@ pub struct Backup {
     pub policies: Vec<Entry>,
     /// Policy keys Aroot created (removed again on restore when empty).
     pub created: Vec<String>,
+    /// Turning off got as far as putting `DisabledHotkeys` back; a part is still to restore.
+    /// The switch counts as off then (`written`).
+    pub hotkeys_back: bool,
 }
 
 impl Backup {
@@ -211,12 +216,13 @@ impl Backup {
 }
 
 pub fn render(b: &Backup) -> String {
-    let created = b.created.iter().map(|k| format!("\"{}\"", look::esc(k))).collect::<Vec<_>>().join(", ");
+    let created = b.created.iter().map(|k| format!("\"{}\"", backup::esc(k))).collect::<Vec<_>>().join(", ");
+    let back = if b.hotkeys_back { ",\n  \"hotkeys_restored\": true" } else { "" };
     format!(
-        "{{\n  \"version\": 2,\n  \"written\": \"{}\",\n  \"values\": [\n{}  ],\n  \"policies\": [\n{}  ],\n  \"created\": [{created}]\n}}\n",
-        look::esc(&b.written),
-        look::render_entries(&b.values),
-        look::render_entries(&b.policies)
+        "{{\n  \"version\": 2,\n  \"written\": \"{}\",\n  \"values\": [\n{}  ],\n  \"policies\": [\n{}  ],\n  \"created\": [{created}]{back}\n}}\n",
+        backup::esc(&b.written),
+        backup::render_entries(&b.values),
+        backup::render_entries(&b.policies)
     )
 }
 
@@ -224,62 +230,33 @@ pub fn render(b: &Backup) -> String {
 pub fn parse(text: &str) -> Option<Backup> {
     let doc = crate::system::json::parse(text).ok()?;
     let written = doc.get("written")?.str()?.to_string();
-    let values = look::parse_entries(&doc)?;
+    let values = backup::parse_entries(&doc, "values")?;
     let policies = match doc.get("policies") {
-        Some(_) => look::parse_entries_in(&doc, "policies")?,
+        Some(_) => backup::parse_entries(&doc, "policies")?,
         None => Vec::new(),
     };
     let created = match doc.get("created") {
         Some(v) => v.arr()?.iter().map(|k| k.str().map(String::from)).collect::<Option<Vec<_>>>()?,
         None => Vec::new(),
     };
-    let b = Backup { written, values, policies, created };
+    let hotkeys_back = doc.get("hotkeys_restored").is_some_and(|v| matches!(v, crate::system::json::Value::Bool(true)));
+    let b = Backup { written, values, policies, created, hotkeys_back };
     b.original()?;
     Some(b)
 }
 
 fn save(path: &Path, b: &Backup) -> std::result::Result<(), String> {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    std::fs::write(path, render(b)).map_err(|e| format!("cannot save {}: {e}", path.display()))
+    backup::save(path, &render(b))
 }
 
 // ---------------------------------------------------------------- policy keys
 
-fn open_key(key: &str) -> Option<windows::Win32::System::Registry::HKEY> {
-    use windows::Win32::System::Registry::*;
-    let k = crate::util::wide(key);
-    let mut h = HKEY::default();
-    let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), Some(0), KEY_READ, &mut h) };
-    (r == ERROR_SUCCESS).then_some(h)
-}
-
 fn key_exists(key: &str) -> bool {
-    match open_key(key) {
-        Some(h) => {
-            unsafe {
-                let _ = windows::Win32::System::Registry::RegCloseKey(h);
-            }
-            true
-        }
-        None => false,
-    }
+    reg::key_exists(HKEY_CURRENT_USER, key)
 }
 
-/// Delete `key` (HKCU) when it has no values and no subkeys left.
 fn remove_if_empty(key: &str) {
-    use windows::Win32::System::Registry::*;
-    let Some(h) = open_key(key) else { return };
-    let (mut subkeys, mut values) = (0u32, 0u32);
-    let r = unsafe { RegQueryInfoKeyW(h, None, None, None, Some(&mut subkeys), None, None, Some(&mut values), None, None, None, None) };
-    unsafe {
-        let _ = RegCloseKey(h);
-    }
-    if r == ERROR_SUCCESS && subkeys == 0 && values == 0 {
-        let k = crate::util::wide(key);
-        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr())) };
-    }
+    reg::remove_if_empty(HKEY_CURRENT_USER, key)
 }
 
 /// The parts written follow `parts`: a new one is backed up (file saved first), then written;
@@ -293,8 +270,13 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
         let name = p.value();
         match (parts.has(p), b.policy(p)) {
             (true, None) => {
+                // Never backed up from a failed read: restoring it would delete the value.
+                let Ok(old) = reg::read_exact(pkey, name) else {
+                    errs.push(format!("{name} could not be read; not written"));
+                    continue;
+                };
                 let made = !key_exists(pkey) && !b.created.iter().any(|k| k.eq_ignore_ascii_case(pkey));
-                b.policies.push(Entry { key: pkey.into(), name: name.into(), data: look::read(pkey, name) });
+                b.policies.push(Entry { key: pkey.into(), name: name.into(), data: old });
                 if made {
                     b.created.push(pkey.into());
                 }
@@ -306,7 +288,7 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
                     errs.push(format!("{}: {e}; not written", p.label()));
                     continue;
                 }
-                if look::write(&Entry { key: pkey.into(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(pkey, name, true) {
+                if reg::write(&Entry { key: pkey.into(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(pkey, name, true) {
                     log(&format!("take over: {name}=1 written ({}; sign out to finish)", p.label()));
                 } else {
                     b.policies.pop();
@@ -320,8 +302,8 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
             }
             (true, Some(i)) => {
                 let key = b.policies[i].key.clone();
-                if look::read(&key, name) != Data::Dword(1) {
-                    if look::write(&Entry { key: key.clone(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(&key, name, true) {
+                if reg::read(&key, name) != Data::Dword(1) {
+                    if reg::write(&Entry { key: key.clone(), name: name.into(), data: Data::Dword(1) }) || policy_elevated(&key, name, true) {
                         log(&format!("take over: {name} was changed since; 1 written again"));
                     } else {
                         errs.push(format!("{name} could not be written again"));
@@ -330,7 +312,7 @@ fn sync_parts(b: &mut Backup, pkey: &str, path: &Path, parts: Parts) -> std::res
             }
             (false, Some(i)) => {
                 let back = &b.policies[i];
-                if look::write(back) || (back.data == Data::None && policy_elevated(&back.key, name, false)) {
+                if reg::write(back) || (back.data == Data::None && policy_elevated(&back.key, name, false)) {
                     b.policies.remove(i);
                     log(&format!("take over: {name} restored ({} back to Windows after a sign-out)", p.label()));
                 } else {
@@ -361,8 +343,10 @@ pub fn backup_path() -> PathBuf {
     crate::config::dir().join("takeover-backup.json")
 }
 
-fn load(path: &Path) -> Option<Backup> {
-    parse(&std::fs::read_to_string(path).ok()?)
+/// Ok(None) = nothing saved; Err = a backup that can't be read (never overwritten: it may hold
+/// the only copy).
+fn load(path: &Path) -> std::result::Result<Option<Backup>, String> {
+    backup::load(path, parse)
 }
 
 // ---------------------------------------------------------------- enable / disable
@@ -379,21 +363,52 @@ pub fn enable_at(key: &str, pkey: &str, path: &Path, parts: Parts) -> std::resul
 }
 
 fn enable_hotkeys(key: &str, path: &Path) -> std::result::Result<Backup, String> {
-    if let Some(b) = load(path) {
-        let cur = look::read(key, VALUE);
+    if let Some(mut b) = load(path)? {
+        if b.hotkeys_back {
+            // A turn-off that stopped half way: `DisabledHotkeys` is the user's again (and may
+            // have been changed since), so what is there now is the original to keep.
+            let (original, value) = plan(key)?;
+            b.written = value.clone();
+            match b.values.iter_mut().find(|e| e.name.eq_ignore_ascii_case(VALUE)) {
+                Some(e) => *e = original,
+                None => b.values.insert(0, original),
+            }
+            b.hotkeys_back = false;
+            save(path, &b).map_err(|e| format!("{e}; nothing changed"))?;
+            if !reg::write(&Entry { key: key.into(), name: VALUE.into(), data: Data::Sz(value) }) {
+                b.hotkeys_back = true;
+                let _ = save(path, &b);
+                return Err(format!("{VALUE} could not be written; nothing changed"));
+            }
+            return Ok(b);
+        }
+        let cur = reg::read(key, VALUE);
         if text_of(&cur) != Some(b.written.as_str()) {
-            if !look::write(&Entry { key: key.into(), name: VALUE.into(), data: Data::Sz(b.written.clone()) }) {
+            if !reg::write(&Entry { key: key.into(), name: VALUE.into(), data: Data::Sz(b.written.clone()) }) {
                 return Err(format!("{VALUE} could not be written"));
             }
             log(&format!("take over: {VALUE} was changed since; \"{}\" written again", b.written));
         }
         return Ok(b);
     }
-    if path.exists() {
-        // Never overwrite a backup that can't be read: it may hold the only copy.
-        return Err(format!("{} is unreadable; fix or remove it first", path.display()));
+    let (original, value) = plan(key)?;
+    let mut values = vec![original];
+    for n in RECORDED {
+        values.push(Entry { key: key.into(), name: n.into(), data: reg::read(key, n) });
     }
-    let original = look::read(key, VALUE);
+    let b = Backup { written: value.clone(), values, policies: Vec::new(), created: Vec::new(), hotkeys_back: false };
+    save(path, &b).map_err(|e| format!("{e}; nothing changed"))?;
+    if !reg::write(&Entry { key: key.into(), name: VALUE.into(), data: Data::Sz(value) }) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{VALUE} could not be written; nothing changed"));
+    }
+    Ok(b)
+}
+
+/// `DisabledHotkeys` under `key` as it is now (the original to keep) and the value to write.
+fn plan(key: &str) -> std::result::Result<(Entry, String), String> {
+    // Never backed up from a failed read: restoring it would delete the user's own value.
+    let original = reg::read_exact(key, VALUE).map_err(|e| format!("{VALUE} could not be read ({}); nothing changed", e.0))?;
     let existing = text_of(&original).unwrap_or("").to_string();
     let (value, dropped) = build_value(&existing, LETTERS);
     if !LETTERS.chars().any(|c| value.contains(c)) {
@@ -402,17 +417,7 @@ fn enable_hotkeys(key: &str, path: &Path) -> std::result::Result<Backup, String>
     if !dropped.is_empty() {
         log(&format!("take over: {VALUE} is nearly full; Explorer keeps Win+{}", dropped.chars().map(String::from).collect::<Vec<_>>().join(", Win+")));
     }
-    let mut values = vec![Entry { key: key.into(), name: VALUE.into(), data: original }];
-    for n in RECORDED {
-        values.push(Entry { key: key.into(), name: n.into(), data: look::read(key, n) });
-    }
-    let b = Backup { written: value.clone(), values, policies: Vec::new(), created: Vec::new() };
-    save(path, &b).map_err(|e| format!("{e}; nothing changed"))?;
-    if !look::write(&Entry { key: key.into(), name: VALUE.into(), data: Data::Sz(value) }) {
-        let _ = std::fs::remove_file(path);
-        return Err(format!("{VALUE} could not be written; nothing changed"));
-    }
-    Ok(b)
+    Ok((Entry { key: key.into(), name: VALUE.into(), data: original }, value))
 }
 
 /// Put `DisabledHotkeys` and every part written back exactly as the backup has them (deleted
@@ -420,20 +425,28 @@ fn enable_hotkeys(key: &str, path: &Path) -> std::result::Result<Backup, String>
 /// Ok(false) = there was nothing to restore. The backup stays (with what is still to restore)
 /// when a value can't be written. Old backups without parts restore as before.
 pub fn disable_at(key: &str, path: &Path) -> std::result::Result<bool, String> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let mut b = load(path).ok_or_else(|| format!("{} is unreadable; kept", path.display()))?;
+    let Some(mut b) = load(path)? else { return Ok(false) };
     let orig = b.original().ok_or("the backup has no DisabledHotkeys entry; kept")?;
-    let cur = look::read(key, VALUE);
-    if text_of(&cur) != Some(b.written.as_str()) {
-        log(&format!("take over: {VALUE} was changed since Aroot wrote it; the original goes back anyway"));
+    // Put back by an earlier turn-off that could not finish: the user's own since then, never
+    // written over again.
+    if !b.hotkeys_back {
+        let cur = reg::read(key, VALUE);
+        if text_of(&cur) != Some(b.written.as_str()) {
+            log(&format!("take over: {VALUE} was changed since Aroot wrote it; the original goes back anyway"));
+        }
+        if !reg::write(&Entry { key: key.into(), name: VALUE.into(), data: orig.data.clone() }) {
+            return Err(format!("{VALUE} could not be restored; the backup is kept"));
+        }
     }
-    if !look::write(&Entry { key: key.into(), name: VALUE.into(), data: orig.data.clone() }) {
-        return Err(format!("{VALUE} could not be restored; the backup is kept"));
-    }
-    // The parts: none wanted.
+    // The parts: none wanted. The backup says first that `DisabledHotkeys` is back already (a
+    // part that fails leaves the switch off, with that part still to restore).
     if !b.policies.is_empty() || !b.created.is_empty() {
+        if !b.hotkeys_back {
+            b.hotkeys_back = true;
+            if let Err(e) = save(path, &b) {
+                log(&format!("take over: {e}"));
+            }
+        }
         let pkey = b.policies.first().map(|e| e.key.clone()).unwrap_or_else(|| POLICY_KEY.into());
         sync_parts(&mut b, &pkey, path, Parts::default()).map_err(|e| format!("{VALUE} restored, but {e}"))?;
     }
@@ -450,7 +463,11 @@ fn policy_elevated(key: &str, name: &str, on: bool) -> bool {
         return false;
     }
     let Some(v) = PolicyValue::from_value(name) else { return false };
-    run_now(&Op::ExplorerPolicy(v, on)) && (look::read(key, name) == Data::Dword(1)) == on
+    if QUIET.with(|q| q.get()) {
+        log(&format!("take over: {name} needs administrator permission; not asked now (switch the part off and on again in Settings to apply it)"));
+        return false;
+    }
+    run_now(&Op::ExplorerPolicy(v, on)) && (reg::read(key, name) == Data::Dword(1)) == on
 }
 
 pub fn enable(parts: Parts) -> std::result::Result<String, String> {
@@ -461,9 +478,12 @@ pub fn disable() -> std::result::Result<bool, String> {
     disable_at(ADVANCED, &backup_path())
 }
 
-/// The switch is on in the registry (Aroot's values are written).
+/// The switch is on in the registry (Aroot's values are written; a turn-off that only has a
+/// part left to restore counts as off).
 pub fn written() -> bool {
-    backup_path().exists()
+    let p = backup_path();
+    // (One that can't be read: written, as far as anyone knows.)
+    load(&p).map_or(true, |b| b.is_some_and(|b| !b.hotkeys_back))
 }
 
 /// The state from what was written and what the running Explorer does. Pure: unit tested.
@@ -485,7 +505,7 @@ pub fn state() -> State {
 
 /// The parts written now (from the backup).
 pub fn parts_written() -> Parts {
-    let b = load(&backup_path());
+    let b = load(&backup_path()).ok().flatten();
     let has = |p: Part| b.as_ref().is_some_and(|b| b.policy(p).is_some());
     Parts { quick_settings: has(Part::QuickSettings), notification_center: has(Part::NotificationCenter) }
 }
@@ -510,6 +530,9 @@ pub fn part_text(p: Part, written: bool, st: State) -> String {
 /// Turn the switch on (with `parts`) or off; the state afterwards (Pending = a sign-out
 /// finishes it). On again with other parts: only the parts change.
 pub fn set(on: bool, parts: Parts) -> std::result::Result<State, String> {
+    // One change at a time (the app runs them on a worker; a second one waits its turn).
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if on {
         let was = written();
         let v = enable(parts)?;
@@ -520,6 +543,20 @@ pub fn set(on: bool, parts: Parts) -> std::result::Result<State, String> {
         log(&format!("take over: off ({VALUE} restored)"));
     }
     Ok(state())
+}
+
+thread_local! {
+    /// `set_quiet` runs: a part that needs elevation is logged, not asked for.
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `set` without a UAC prompt (the app's start: nothing may wait on a prompt there). A part
+/// that needs administrator permission stays as it is and the log says so.
+pub fn set_quiet(on: bool, parts: Parts) -> std::result::Result<State, String> {
+    QUIET.with(|q| q.set(true));
+    let r = set(on, parts);
+    QUIET.with(|q| q.set(false));
+    r
 }
 
 // ---------------------------------------------------------------- is Explorer letting go?
@@ -651,7 +688,7 @@ pub fn frees(vk: VIRTUAL_KEY) -> bool {
 /// logged and written to `<dir>\takeover-probe.txt` (default: the shots folder).
 pub fn probe(dir: &Path) -> String {
     let st = state();
-    let cur = look::read(ADVANCED, VALUE);
+    let cur = reg::read(ADVANCED, VALUE);
     let mut out = vec![
         format!("take over: {} (backup {}; {VALUE} = {})", st.name(), if written() { "present" } else { "none" }, text_of(&cur).map(|s| format!("\"{s}\"")).unwrap_or_else(|| "missing".into())),
         format!("Explorer is the shell: {}", explorer_is_shell()),
@@ -720,7 +757,7 @@ pub fn cli(arg: Option<&str>, running: Option<HWND>) -> i32 {
         Some(a) if a == "on" => true,
         Some(a) if a == "off" => false,
         Some(a) if a == "status" => {
-            let cur = look::read(ADVANCED, VALUE);
+            let cur = reg::read(ADVANCED, VALUE);
             say(&format!("take over: {} ({VALUE} = {})", state().name(), text_of(&cur).map(|s| format!("\"{s}\"")).unwrap_or_else(|| "missing".into())));
             let w = parts_written();
             let cfg = crate::config::Config::load();
@@ -819,8 +856,11 @@ mod tests {
             ],
             policies: vec![Entry { key: POLICY_KEY.into(), name: "DisableControlCenter".into(), data: Data::None }],
             created: vec![POLICY_KEY.into()],
+            hotkeys_back: false,
         };
         assert_eq!(parse(&render(&b)), Some(b.clone()));
+        let half = Backup { hotkeys_back: true, ..b.clone() };
+        assert_eq!(parse(&render(&half)), Some(half));
         assert_eq!(parse("{\"version\":1,\"written\":\"S\",\"values\":[]}"), None, "no DisabledHotkeys entry: not a backup");
         let none = Backup { policies: Vec::new(), created: Vec::new(), ..b };
         assert_eq!(parse(&render(&none)), Some(none));
@@ -895,17 +935,17 @@ mod tests {
         let path = temp_file("missing");
         let _ = std::fs::remove_file(&path);
         // The key exists (Explorer's always does), the value not.
-        assert!(look::write(&Entry { key: key.0.clone(), name: "HideIcons".into(), data: Data::Dword(1) }));
+        assert!(reg::write(&Entry { key: key.0.clone(), name: "HideIcons".into(), data: Data::Dword(1) }));
         assert_eq!(enable_at(&key.0, &key.0, &path, Parts::default()), Ok(LETTERS.to_string()));
-        assert_eq!(look::read(&key.0, VALUE), Data::Sz(LETTERS.into()));
-        let b = load(&path).expect("backup written");
+        assert_eq!(reg::read(&key.0, VALUE), Data::Sz(LETTERS.into()));
+        let b = load(&path).unwrap().expect("backup written");
         assert_eq!(b.original().map(|e| &e.data), Some(&Data::None));
         assert!(b.values.iter().any(|e| e.name == "HideIcons" && e.data == Data::Dword(1)), "recorded");
         // Again: nothing new, same value.
         assert_eq!(enable_at(&key.0, &key.0, &path, Parts::default()), Ok(LETTERS.to_string()));
         assert_eq!(disable_at(&key.0, &path), Ok(true));
-        assert_eq!(look::read(&key.0, VALUE), Data::None);
-        assert_eq!(look::read(&key.0, "HideIcons"), Data::Dword(1), "recorded values are left alone");
+        assert_eq!(reg::read(&key.0, VALUE), Data::None);
+        assert_eq!(reg::read(&key.0, "HideIcons"), Data::Dword(1), "recorded values are left alone");
         assert!(!path.exists());
         assert_eq!(disable_at(&key.0, &path), Ok(false));
     }
@@ -915,15 +955,15 @@ mod tests {
         let key = TempKey::new("present");
         let path = temp_file("present");
         let _ = std::fs::remove_file(&path);
-        assert!(look::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::ExpandSz("XS".into()) }));
+        assert!(reg::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::ExpandSz("XS".into()) }));
         let v = enable_at(&key.0, &key.0, &path, Parts::default()).expect("enabled");
         assert_eq!(v, "XSDANQT");
-        assert_eq!(look::read(&key.0, VALUE), Data::Sz(v.clone()));
+        assert_eq!(reg::read(&key.0, VALUE), Data::Sz(v.clone()));
         // Someone removed it: enabling again writes it back.
-        assert!(look::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::None }));
+        assert!(reg::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::None }));
         assert_eq!(enable_at(&key.0, &key.0, &path, Parts::default()), Ok(v));
         assert_eq!(disable_at(&key.0, &path), Ok(true));
-        assert_eq!(look::read(&key.0, VALUE), Data::ExpandSz("XS".into()), "same type and text as before");
+        assert_eq!(reg::read(&key.0, VALUE), Data::ExpandSz("XS".into()), "same type and text as before");
     }
 
     #[test]
@@ -934,7 +974,7 @@ mod tests {
         assert!(enable_at(&key.0, &key.0, &path, Parts::default()).is_err());
         assert!(disable_at(&key.0, &path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
-        assert_eq!(look::read(&key.0, VALUE), Data::None);
+        assert_eq!(reg::read(&key.0, VALUE), Data::None);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -944,24 +984,58 @@ mod tests {
         let pkey = format!("{}\\Policies", key.0);
         let path = temp_file("parts");
         let _ = std::fs::remove_file(&path);
-        assert!(look::write(&Entry { key: key.0.clone(), name: "HideIcons".into(), data: Data::Dword(0) }));
+        assert!(reg::write(&Entry { key: key.0.clone(), name: "HideIcons".into(), data: Data::Dword(0) }));
         let qs = Parts { quick_settings: true, notification_center: false };
         assert_eq!(enable_at(&key.0, &pkey, &path, qs), Ok(LETTERS.to_string()));
-        assert_eq!(look::read(&pkey, "DisableControlCenter"), Data::Dword(1));
-        assert_eq!(look::read(&pkey, "DisableNotificationCenter"), Data::None);
-        let b = load(&path).unwrap();
+        assert_eq!(reg::read(&pkey, "DisableControlCenter"), Data::Dword(1));
+        assert_eq!(reg::read(&pkey, "DisableNotificationCenter"), Data::None);
+        let b = load(&path).unwrap().unwrap();
         assert_eq!(b.created, vec![pkey.clone()], "Aroot made the policy key");
         // Both parts, then Quick Settings only again: the Notification Center value goes.
         assert!(enable_at(&key.0, &pkey, &path, Parts { quick_settings: true, notification_center: true }).is_ok());
-        assert_eq!(look::read(&pkey, "DisableNotificationCenter"), Data::Dword(1));
+        assert_eq!(reg::read(&pkey, "DisableNotificationCenter"), Data::Dword(1));
         assert!(enable_at(&key.0, &pkey, &path, qs).is_ok());
-        assert_eq!(look::read(&pkey, "DisableNotificationCenter"), Data::None);
-        assert_eq!(look::read(&pkey, "DisableControlCenter"), Data::Dword(1));
+        assert_eq!(reg::read(&pkey, "DisableNotificationCenter"), Data::None);
+        assert_eq!(reg::read(&pkey, "DisableControlCenter"), Data::Dword(1));
         // Off: everything as before, the policy key gone again.
         assert_eq!(disable_at(&key.0, &path), Ok(true));
-        assert_eq!(look::read(&key.0, VALUE), Data::None);
+        assert_eq!(reg::read(&key.0, VALUE), Data::None);
         assert!(!key_exists(&pkey), "the key Aroot created is removed");
         assert!(!path.exists());
+    }
+
+    /// A turn-off that put `DisabledHotkeys` back but not a part: from then on the value is the
+    /// user's, whatever happens to the part.
+    #[test]
+    fn a_half_done_turn_off_leaves_the_hotkeys_alone() {
+        let key = TempKey::new("half");
+        let pkey = format!("{}\\Policies", key.0);
+        let path = temp_file("half");
+        let half = || {
+            let b = Backup {
+                written: LETTERS.into(),
+                values: vec![Entry { key: key.0.clone(), name: VALUE.into(), data: Data::None }],
+                policies: vec![Entry { key: pkey.clone(), name: "DisableControlCenter".into(), data: Data::None }],
+                created: vec![pkey.clone()],
+                hotkeys_back: true,
+            };
+            std::fs::write(&path, render(&b)).unwrap();
+            assert!(reg::write(&Entry { key: pkey.clone(), name: "DisableControlCenter".into(), data: Data::Dword(1) }));
+            // The user's own value, set after the hotkeys came back.
+            assert!(reg::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::Sz("X".into()) }));
+        };
+        // Off again: only the part is restored.
+        half();
+        assert_eq!(disable_at(&key.0, &path), Ok(true));
+        assert_eq!(reg::read(&key.0, VALUE), Data::Sz("X".into()));
+        assert!(!key_exists(&pkey) && !path.exists());
+        // On again: their value is the original now, and comes back at the next turn-off.
+        half();
+        assert_eq!(enable_at(&key.0, &pkey, &path, Parts::default()), Ok("XSDANQT".to_string()));
+        assert_eq!(reg::read(&key.0, VALUE), Data::Sz("XSDANQT".into()));
+        assert!(!load(&path).unwrap().unwrap().hotkeys_back);
+        assert_eq!(disable_at(&key.0, &path), Ok(true));
+        assert_eq!(reg::read(&key.0, VALUE), Data::Sz("X".into()));
     }
 
     #[test]
@@ -970,14 +1044,14 @@ mod tests {
         let pkey = format!("{}\\Policies", key.0);
         let path = temp_file("policy");
         let _ = std::fs::remove_file(&path);
-        assert!(look::write(&Entry { key: pkey.clone(), name: "DisableNotificationCenter".into(), data: Data::Dword(0) }));
-        assert!(look::write(&Entry { key: pkey.clone(), name: "Other".into(), data: Data::Dword(7) }));
+        assert!(reg::write(&Entry { key: pkey.clone(), name: "DisableNotificationCenter".into(), data: Data::Dword(0) }));
+        assert!(reg::write(&Entry { key: pkey.clone(), name: "Other".into(), data: Data::Dword(7) }));
         assert!(enable_at(&key.0, &pkey, &path, Parts { quick_settings: true, notification_center: true }).is_ok());
-        assert!(load(&path).unwrap().created.is_empty(), "the key was there");
+        assert!(load(&path).unwrap().unwrap().created.is_empty(), "the key was there");
         assert_eq!(disable_at(&key.0, &path), Ok(true));
-        assert_eq!(look::read(&pkey, "DisableNotificationCenter"), Data::Dword(0));
-        assert_eq!(look::read(&pkey, "DisableControlCenter"), Data::None);
-        assert_eq!(look::read(&pkey, "Other"), Data::Dword(7));
+        assert_eq!(reg::read(&pkey, "DisableNotificationCenter"), Data::Dword(0));
+        assert_eq!(reg::read(&pkey, "DisableControlCenter"), Data::None);
+        assert_eq!(reg::read(&pkey, "Other"), Data::Dword(7));
     }
 
     #[test]
@@ -985,19 +1059,19 @@ mod tests {
         let key = TempKey::new("old");
         let path = temp_file("old");
         std::fs::write(&path, OLD.replace("\"K\"", &format!("\"{}\"", key.0.replace('\\', "\\\\")))).unwrap();
-        assert!(look::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::Sz(LETTERS.into()) }));
+        assert!(reg::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::Sz(LETTERS.into()) }));
         // Turning the switch on again with an old backup adds the parts to it.
         let pkey = format!("{}\\Policies", key.0);
         assert!(enable_at(&key.0, &pkey, &path, Parts { quick_settings: true, notification_center: false }).is_ok());
-        assert_eq!(look::read(&pkey, "DisableControlCenter"), Data::Dword(1));
+        assert_eq!(reg::read(&pkey, "DisableControlCenter"), Data::Dword(1));
         assert_eq!(disable_at(&key.0, &path), Ok(true));
-        assert_eq!(look::read(&key.0, VALUE), Data::None);
+        assert_eq!(reg::read(&key.0, VALUE), Data::None);
         assert!(!key_exists(&pkey));
         // And restored straight from the old format.
         std::fs::write(&path, OLD.replace("\"K\"", &format!("\"{}\"", key.0.replace('\\', "\\\\")))).unwrap();
-        assert!(look::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::Sz(LETTERS.into()) }));
+        assert!(reg::write(&Entry { key: key.0.clone(), name: VALUE.into(), data: Data::Sz(LETTERS.into()) }));
         assert_eq!(disable_at(&key.0, &path), Ok(true));
-        assert_eq!(look::read(&key.0, VALUE), Data::None);
+        assert_eq!(reg::read(&key.0, VALUE), Data::None);
         assert!(!path.exists());
     }
 }

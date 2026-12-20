@@ -80,6 +80,14 @@ impl App {
         if self.procs.name(pid).is_none_or(|n| self.cfg.protect(&n.to_lowercase())) {
             return None;
         }
+        // Nor a game detected by its window (ADR-026), nor anything on its display.
+        if sysinfo::is_game_pid(pid) {
+            return None;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(h, &mut r) }.is_err() || super::game_mode::stage_touches_game(&r) {
+            return None;
+        }
         let cap = traffic::read_caption(h);
         let client_top = {
             let mut pt = windows::Win32::Foundation::POINT::default();

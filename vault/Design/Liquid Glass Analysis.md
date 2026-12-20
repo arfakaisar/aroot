@@ -150,3 +150,51 @@ being Liquid Glass when out of focus"; the glass "has a much lower frame rate th
 - **Motion.** The glass follows the screen at the monitor's refresh (≤ 60), widgets included, only while what is
   under it changes; numbers in [[ADR-012 Live refraction via screen capture]] (motion amendment): +0.07 % machine
   CPU at full rate.
+
+### 5.2 Shape-exact lens, smooth upsampling (2026-12-17)
+- **The lens follows the visible outline.** The shader's distance field was a rounded rect with circular corners
+  of radius r (normal from 1.5r), while the clip, the rim and the contour are superellipse corners (n 4.6 over
+  1.28r, `gfx::glass_outline`). In each corner the band bent and glowed a few pixels inside the visible shape: a
+  bright, smeared crescent, a double rim on the Dock's ends. Now the shader (`outline`) uses the same superellipse
+  (n 2 for capsules), its distance as the level set over its gradient length and its normal from that gradient. The
+  curvature starts at 0 where the straight edge ends, so the 1.5r workaround is gone.
+- **The glass draws its own outline.** The shader returns premultiplied coverage (`saturate(0.5 − d)`, one pixel
+  of antialiasing) and the sprite's clip is only the window's rect: a glass that resizes every frame (Dock
+  magnification, a panel blooming) builds no composition path. Measured equal to the old path clip (≤ 1/255).
+  The DWM fallback keeps the path clip.
+- **Blur stays on encoded values.** A linear-light blur (sRGB views) was tried and dropped: dark text on white
+  turned pale grey behind the glass, while Core Animation, which blends encoded values, keeps it a darker smudge,
+  and every face number of §5 was measured that way.
+- **Smooth upsampling.** A blurred level above 0 (σ > 3 px, e.g. menus at 150–200 %) is read through a 4-tap cubic
+  B-spline instead of one bilinear tap: no faint diamond grid on sharp content. The Gaussian is reduced by the
+  B-spline's own spread (1/3 texel²). The adaptive average uses it too, and its level grows one step per doubling of
+  the scale (about 32 DIP squares at any scale). Half a code value of noise keeps soft glows from banding.
+- **Two-layer shadow** for menus, panels and Spotlight: the soft key shadow plus a tight contact shadow
+  (σ 1.5 DIP, y +1, 0.4 of the key's strength).
+
+### 5.3 Liquid behaviour: melting, interactive light, held lens (2026-12-17)
+- **Two shapes melt into one glass** (`GlassHost::place_merged`, `liquid::Merge`): the distance field is a
+  polynomial smooth minimum of both outlines (`min − h²k/4`), the normal blends the two. Spotlight's results come out
+  of the field: a neck of glass while the panel is short (k = 3 × the 14 DIP gap, gone at ~70 DIP of height), which
+  thins and pinches off; it forms again as the panel shrinks back. The DWM fallback shows the first shape alone.
+- **Interactive light** on Control Center / Notification Center / calendar panels: the key light turns up to
+  ~15° toward the pointer and the rim near it brightens (0.10, σ 40 DIP, mostly in the edge band); a press blooms
+  where it lands (0.16, σ 24 → 48 DIP as it spreads over 350 ms). Eased on one engine timer that runs only while
+  it changes; each step is the glass pass alone (the blurred copy is reused).
+- **Held switch knob:** a clear capsule lens (×1.45 wide, ×1.55 tall) showing the track magnified ×1.1 inside,
+  white veil down to 10 %, glass rim (software; no GPU).
+- **Hidden glass keeps its surface 2 s** (a menu opened again right away doesn't rebuild its GPU resources).
+
+### 5.4 Sharp rim, bright backdrops (2026-12-19)
+Judged with `--liquid-render` at 100, 150 and 200 %, light and dark, over white, dark, photo, text and code backdrops
+([[ADR-029 Glass that follows its backdrop]]).
+- **Sharp rim, soft centre.** The bent content at the rim is the unblurred copy (share 0.75, falling with the square
+  of the lens profile to none at the inner end of the band): letters bend crisply into the edge instead of smearing.
+  The blur writes into its own mip level, so a glass with σ ≥ 2 px blurs level 1 or deeper and level 0 stays sharp.
+  The Dock below 200 % (σ 1 DIP) is sharp enough already and is left as it was.
+- **More diffusion over bright backdrops.** From a local luma of 0.6 to 0.95 up to half of a blur two levels coarser is
+  mixed in: dark text behind a light menu fades to a soft shade. Dark backdrops are unchanged.
+- **Dark hairline on light glass.** Over the same bright backdrops the edge darkens by up to 0.18, fading inward over
+  2 DIP: the Dock on a white window has an edge again. Tried and dropped: a separate line 1.75 DIP inside the rim
+  (reads as a double border) and a 4 DIP falloff (a grey haze). The glass menu bar has none (no edge).
+- The mean face over white drops by 1 to 4 code values; the text contrast tests (>= 4.5:1) still pass.

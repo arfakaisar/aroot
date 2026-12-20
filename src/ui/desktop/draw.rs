@@ -93,6 +93,9 @@ pub(super) struct Scene<'a> {
     /// No wallpaper yet: this colour.
     pub bg: D2D1_COLOR_F,
     pub icons: Option<Icons<'a>>,
+    /// Only this part is drawn (surface pixels; the caller has set it as the clip): items
+    /// outside it are skipped.
+    pub clip: Option<RECT>,
 }
 
 /// The primary monitor's icons.
@@ -134,11 +137,19 @@ pub(super) unsafe fn scene(rt: &ID2D1RenderTarget, sc: &Scene) {
         r.bottom += dy - oy;
         r
     };
-    for i in 0..ic.items.len().min(ic.cells.len()) {
+    // An item meets the clip (its icon, label and shadow, moved by dx, dy).
+    let shown = |i: usize, dx: i32, dy: i32| {
+        sc.clip.is_none_or(|c| {
+            let b = bounds(&ic.grid, ic.cells[i], ic.labels.get(i).and_then(|l| l.as_ref()));
+            let (l, t, r, bt) = (b.left + dx - ox, b.top + dy - oy, b.right + dx - ox, b.bottom + dy - oy);
+            l < c.right && c.left < r && t < c.bottom && c.top < bt
+        })
+    };
+    for i in (0..ic.items.len().min(ic.cells.len())).filter(|&i| shown(i, 0, 0)) {
         item(rt, &brush, ic, i, at(i, 0, 0), 1.0, s);
     }
     if let Some((dx, dy)) = ic.drag {
-        for i in (0..ic.items.len().min(ic.cells.len())).filter(|&i| ic.sel.get(i) == Some(&true)) {
+        for i in (0..ic.items.len().min(ic.cells.len())).filter(|&i| ic.sel.get(i) == Some(&true) && shown(i, dx, dy)) {
             item(rt, &brush, ic, i, at(i, dx, dy), DRAG_ALPHA, s);
         }
     }

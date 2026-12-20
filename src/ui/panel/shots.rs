@@ -73,6 +73,45 @@ pub fn render_cc_shots(dir: &std::path::Path) -> String {
             };
             p.set_calendar_events(vec![ev(0, "Team review"), ev(1, "Dentist"), ev(4, "Release 1.1"), ev(8, "Winter break begins")]);
             p.shot_kind(&g, &pal, PanelKind::Calendar, 1.5, &dir.join(format!("calendar-{theme}.png")), &mut log);
+            // A date without a link, clicked once: its day in the month.
+            let _ = p.cal_event_click(3);
+            p.shot_kind(&g, &pal, PanelKind::Calendar, 1.5, &dir.join(format!("calendar-selected-{theme}.png")), &mut log);
+            p.set_calendar_events(Vec::new());
+            p.shot_kind(&g, &pal, PanelKind::Calendar, 1.5, &dir.join(format!("calendar-unset-{theme}.png")), &mut log);
+            p.cal_status = crate::features::today::Status::Unreadable;
+            p.shot_kind(&g, &pal, PanelKind::Calendar, 1.5, &dir.join(format!("calendar-failed-{theme}.png")), &mut log);
+        }
+        // What couldn't be read, with "Try Again"; nothing there; still waiting.
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            p.shot_kind(&g, &pal, PanelKind::Battery, 1.5, &dir.join(format!("battery-none-{theme}.png")), &mut log);
+            p.batt_failed = true;
+            p.shot_kind(&g, &pal, PanelKind::Battery, 1.5, &dir.join(format!("battery-failed-{theme}.png")), &mut log);
+        }
+        let on = |f: fn(&mut WifiState)| {
+            let mut w = WifiState { present: true, radio_on: true, ..Default::default() };
+            f(&mut w);
+            w
+        };
+        let states = [
+            ("waiting", false, WifiState::default()),
+            ("failed", true, WifiState { failed: true, ..Default::default() }),
+            ("none", true, WifiState::default()),
+            ("off", true, on(|w| w.radio_on = false)),
+            ("list-failed", true, on(|w| w.failed = true)),
+            ("denied", true, on(|w| w.denied = true)),
+            ("empty", true, on(|_| {})),
+        ];
+        for (name, loaded, st) in states {
+            if let Ok(mut p) = Panel::offscreen(&g, dark) {
+                (p.wifi, p.wifi_loaded) = (st, loaded);
+                p.shot_kind(&g, &pal, PanelKind::Wifi, 1.5, &dir.join(format!("wifi-{name}-{theme}.png")), &mut log);
+            }
+        }
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            p.sample(dark);
+            p.bt_sample(0);
+            p.bt_list_ok = Some(false);
+            p.shot(&g, &pal, CcView::Bluetooth, 1.5, &dir.join(format!("cc-bt-list-failed-{theme}.png")), &mut log);
         }
         // Edge states: nothing playing / Bluetooth off / switch failures.
         if let Ok(mut p) = Panel::offscreen(&g, dark) {
@@ -218,6 +257,7 @@ impl Panel {
             nets: vec![net("Home 5G", 92, true, true), net("LAPTOP-HOTSPOT 8128", 70, true, false), net("Warung Kopi Free WiFi", 45, false, false), net("IndiHome-7F21", 30, true, false)],
             scanning: false,
             denied: false,
+            failed: false,
         };
         self.wifi_loaded = true;
         self.bt = Some(true);
@@ -315,8 +355,8 @@ impl Panel {
     /// A status panel other than Control Center (`--cc-render`), on the same plain backdrop.
     fn shot_kind(&mut self, g: &Gfx, pal: &Palette, kind: PanelKind, s: f32, path: &std::path::Path, log: &mut String) {
         self.kind = Some(kind);
-        self.s = s;
         self.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
+        self.set_scale(s);
         self.anchor_right = 3000;
         self.top = 40;
         self.shot_bg = Some(if pal.dark { col(0.11, 0.13, 0.19, 1.0) } else { col(0.66, 0.74, 0.84, 1.0) });
@@ -332,8 +372,8 @@ impl Panel {
     pub(super) fn shot(&mut self, g: &Gfx, pal: &Palette, v: CcView, s: f32, path: &std::path::Path, log: &mut String) {
         self.kind = Some(PanelKind::Control);
         self.view = v;
-        self.s = s;
         self.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
+        self.set_scale(s);
         self.anchor_right = 3000;
         self.top = 40;
         // A plain "wallpaper" behind the glass (the live panel blurs the real one).
@@ -399,5 +439,38 @@ fn glyph_sheet(g: &Gfx, path: &std::path::Path, log: &mut String) {
     match surf.save_png(path) {
         Ok(()) => log.push_str(&format!("{}\n", path.display())),
         Err(e) => log.push_str(&format!("{}: {e}\n", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Enlarged by Windows' text size on a 1080p display at 150 %: every view still fits under
+    /// the menu bar, never smaller than at 100 %, and one that fits keeps its size.
+    #[test]
+    fn large_text_fits_the_display() {
+        let g = Gfx::new().unwrap();
+        let pal = Palette::new(true, 0.5, crate::config::Accent::Blue);
+        let views = [CcView::Main, CcView::Bluetooth, CcView::Display, CcView::Wifi];
+        for (kind, view) in views.map(|v| (PanelKind::Control, v)).into_iter().chain([(PanelKind::Wifi, CcView::Main), (PanelKind::Calendar, CcView::Main)]) {
+            let mut p = Panel::offscreen(&g, true).unwrap();
+            p.sample(true);
+            p.bt_sample(4);
+            (p.kind, p.view) = (Some(kind), view);
+            p.mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+            (p.anchor_right, p.top) = (1900, 42);
+            (p.base, p.s) = (1.5, 1.5);
+            p.relayout(&g, &pal);
+            let (h100, s100) = (p.h, p.s);
+            assert_eq!(s100, 1.5);
+            p.s = 1.5 * 2.25;
+            p.relayout(&g, &pal);
+            assert!(p.s >= 1.5);
+            assert!(p.s == 1.5 || p.h <= (1080 - 42) as f32 - 18.0, "{} px at scale {} ({h100} px at 100 %)", p.h, p.s);
+            let s = p.s;
+            p.relayout(&g, &pal);
+            assert_eq!(p.s, s);
+        }
     }
 }

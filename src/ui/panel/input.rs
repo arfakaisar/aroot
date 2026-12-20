@@ -1,9 +1,32 @@
 //! Pointer and keyboard input of the panels (hit-tests, slider drags, clicks).
 
 use super::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 
 impl Panel {
     // ------------------------------------------------------------ input
+
+    /// Interactive glass: over the panel the Liquid Glass light turns toward the pointer and
+    /// catches the rim near it, and a press blooms where it lands (nothing without Liquid Glass).
+    pub fn light(&self, msg: u32, x: f32, y: f32) {
+        let inside = msg != WM_MOUSELEAVE && self.inside(x, y);
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            if msg == WM_MOUSEMOVE {
+                // A leave once the pointer is gone, so the light fades out.
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.fg, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut t);
+            }
+        }
+        let down = match msg {
+            WM_LBUTTONDOWN => true,
+            WM_MOUSEMOVE => (unsafe { GetKeyState(VK_LBUTTON.0 as i32) }) < 0,
+            _ => false,
+        };
+        self.host.pointer(inside.then_some((pt.x, pt.y)), down && inside);
+    }
 
     pub(super) fn local(&self, x: f32, y: f32) -> (f32, f32) {
         (x - self.margin, y - self.margin)
@@ -519,14 +542,23 @@ impl Panel {
                 controls::set_power_mode(i);
             }
             A_DISCONNECT => controls::wifi_disconnect(),
+            A_RETRY => self.retry(),
+            A_CAL_NOTE => return Some(Ext::Workflow(crate::features::CMD_SETTINGS)),
             n if wifi::owns(n) => return self.wifi_click(g, pal, n),
             n if notifications::owns(n) => return self.nc_click(n),
             A_CAL_PREV => self.cal_offset -= 1,
             A_CAL_NEXT => self.cal_offset += 1,
-            A_CAL_TODAY => self.cal_offset = 0,
+            A_CAL_TODAY => {
+                self.cal_offset = 0;
+                self.cal_sel = None;
+            }
             A_CAL_NOTIF => return Some(Ext::Notify(crate::ui::notify::Request::Center)),
             A_CAL_SETTINGS => return Some(Ext::Uri("ms-settings:dateandtime")),
-            n if (A_CAL_EVENT..A_CAL_EVENT + 20).contains(&n) => return Some(Ext::Workflow(crate::features::CMD_TODAY_OPEN)),
+            n if (A_CAL_EVENT..A_CAL_EVENT + 20).contains(&n) => {
+                if let Some(e) = self.cal_event_click((n - A_CAL_EVENT) as usize) {
+                    return Some(e);
+                }
+            }
             n if (A_BTDEV..A_OUT).contains(&n) => return self.bt_click(g, pal, n),
             n if n >= A_OUT => {
                 let out = self.pressed_out.take()?;

@@ -42,14 +42,27 @@ impl Panel {
         (w, y + 8.0 * s)
     }
 
+    /// The Wi‑Fi status was asked for and isn't here yet.
+    pub(super) fn wifi_waiting(&self) -> bool {
+        !self.wifi_loaded && !self.wifi.present && !self.wifi.failed
+    }
+
     /// The network list (Wi‑Fi panel and the Control Center's Wi‑Fi view).
     pub(super) fn wifi_list(&mut self, mut y: f32, w: f32) -> f32 {
         let s = self.s;
         let (p, wr) = (14.0 * s, w * s - 14.0 * s);
         if !self.wifi.present {
-            let msg = if self.wifi_loaded { "No Wi‑Fi adapter" } else { "Loading…" };
+            if self.wifi_waiting() {
+                // (An unlabeled spinner, HIG 26; `spin_tick` ends it after 10 s.)
+                self.els.push(El::Wifi(wifi::WEl::Spinner { r: rf(p, y, p + 18.0 * s, y + 18.0 * s) }));
+                return y + 22.0 * s;
+            }
+            let msg = if self.wifi.failed { "Couldn’t read the Wi‑Fi status" } else { "No Wi‑Fi adapter" };
             self.text(rf(p, y, wr, y + 18.0 * s), msg, Font::Small, true, Align::Left);
             y += 22.0 * s;
+            if self.wifi.failed {
+                y = self.row(y, w, G_RETRY, "Try Again", A_RETRY);
+            }
         } else if self.wifi.radio_on {
             let nets = self.wifi.nets.clone();
             if let Some(c) = nets.iter().find(|n| n.connected) {
@@ -73,8 +86,12 @@ impl Panel {
                 self.text(rf(p, y, wr, y + 18.0 * s), "Turn on Location to see networks.", Font::Small, true, Align::Left);
                 y += 20.0 * s;
                 y = self.row(y, w, G_GEAR, "Location Settings…", A_WIFI_LOCATION);
+            } else if nets.is_empty() && self.wifi.failed && !self.wifi.scanning {
+                self.text(rf(p, y, wr, y + 18.0 * s), "Couldn’t list the networks", Font::Small, true, Align::Left);
+                y += 20.0 * s;
+                y = self.row(y, w, G_RETRY, "Try Again", A_RETRY);
             } else if nets.is_empty() {
-                let msg = if self.wifi.scanning || !self.wifi_loaded { "Searching for networks…" } else { "No networks found" };
+                let msg = if self.wifi.scanning { "Searching for networks…" } else { "No networks found" };
                 self.text(rf(p, y, wr, y + 18.0 * s), msg, Font::Small, true, Align::Left);
                 y += 22.0 * s;
             }

@@ -5,7 +5,6 @@
 //! internal panel's EDID (size + year) and the system volume.
 
 use windows::core::*;
-use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -25,13 +24,7 @@ pub struct Info {
 }
 
 fn reg_sz(sub: &str, name: &str) -> String {
-    let mut buf = vec![0u16; 512];
-    let mut size = (buf.len() * 2) as u32;
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(sub), &HSTRING::from(name), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
-    if r != ERROR_SUCCESS {
-        return String::new();
-    }
-    crate::util::from_wide(&buf).trim().to_string()
+    super::reg::text(HKEY_LOCAL_MACHINE, sub, name).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 fn bios(name: &str) -> String {
@@ -39,14 +32,7 @@ fn bios(name: &str) -> String {
 }
 
 fn reg_bin(sub: &str, name: &str) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; 1024];
-    let mut size = buf.len() as u32;
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(sub), &HSTRING::from(name), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
-    if r != ERROR_SUCCESS {
-        return None;
-    }
-    buf.truncate(size as usize);
-    Some(buf)
+    super::reg::binary(HKEY_LOCAL_MACHINE, sub, name)
 }
 
 /// Firmware placeholder strings ("To be filled by O.E.M.", "System Product Name", ...).
@@ -480,7 +466,7 @@ pub fn read() -> Info {
         rows.push(("Startup disk".to_string(), d));
     }
     if !junk(&sm.serial) {
-        rows.push(("Serial number".to_string(), sm.serial.clone()));
+        rows.push(("Serial number".to_string(), sm.serial));
     }
     rows.push(("Windows".to_string(), windows_version()));
     Info { model, subtitle: sub.join(" · "), laptop, rows }

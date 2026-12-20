@@ -80,6 +80,22 @@ pub fn decode_id(bytes: &[u8]) -> Option<u32> {
     std::str::from_utf8(bytes).ok()?.trim().parse().ok()
 }
 
+/// A message with the session's token in front (8 bytes, little-endian). Aroot makes the token
+/// when it starts the helper and hands it over on the command line: a message without it came
+/// from someone else (any process can put the helper's window handle in wParam).
+pub fn seal(token: u64, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.extend_from_slice(&token.to_le_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// The message behind the token, None when the token is not `token` (or `token` is 0).
+pub fn unseal(token: u64, bytes: &[u8]) -> Option<&[u8]> {
+    let (head, rest) = bytes.split_at_checked(8)?;
+    (token != 0 && head == token.to_le_bytes()).then_some(rest)
+}
+
 /// A file name for an app's cached logo: the AUMID with anything unsafe in a path replaced.
 #[allow(dead_code)] // the helper's side
 pub fn logo_file_name(aumid: &str) -> String {
@@ -91,6 +107,15 @@ pub fn logo_file_name(aumid: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_session_token_opens_a_message() {
+        let m = seal(0x1234_5678_9ABC_DEF0, b"42");
+        assert_eq!(unseal(0x1234_5678_9ABC_DEF0, &m), Some(&b"42"[..]));
+        assert_eq!(unseal(1, &m), None);
+        assert_eq!(unseal(0, &seal(0, b"42")), None);
+        assert_eq!(unseal(7, b"short"), None);
+    }
 
     #[test]
     fn toasts_round_trip_and_lose_the_separator() {

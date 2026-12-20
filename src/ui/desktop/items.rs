@@ -4,6 +4,7 @@
 //! and what can be done with an item (open, show in File Explorer, rename, new folder). Shell
 //! context-menu extensions are never loaded: Aroot's own menu offers the actions.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::core::*;
@@ -25,6 +26,9 @@ pub struct Item {
     /// The path in lower case: where its position is kept.
     pub key: String,
     pub folder: bool,
+    /// When the file was last written (100 ns since 1601; 0 = unknown): a changed file's icon
+    /// is read again.
+    pub stamp: u64,
 }
 
 fn known_folder(id: &GUID) -> Option<String> {
@@ -70,10 +74,19 @@ fn display_name(path: &str) -> String {
 
 /// Every visible item of `dirs`, folders and files mixed, by name (Explorer's "Sort by Name").
 /// Hidden and system files (`desktop.ini`) are left out. Needs COM (display names).
+#[cfg_attr(not(aroot_dev), allow(dead_code))]
 pub fn scan(dirs: &[String]) -> Vec<Item> {
+    scan_read(dirs).0
+}
+
+/// `scan`, and the folders that could be read (an unreachable one says nothing about the
+/// positions of its items).
+pub fn scan_read(dirs: &[String]) -> (Vec<Item>, Vec<String>) {
     let mut v = Vec::new();
+    let mut read = Vec::new();
     for d in dirs {
         let Ok(rd) = std::fs::read_dir(d) else { continue };
+        read.push(d.clone());
         for e in rd.flatten() {
             let path = e.path().to_string_lossy().into_owned();
             let attrs = unsafe { GetFileAttributesW(&HSTRING::from(path.as_str())) };
@@ -82,11 +95,21 @@ pub fn scan(dirs: &[String]) -> Vec<Item> {
             }
             let folder = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
             let name = display_name(&path);
-            v.push(Item { key: path.to_lowercase(), path, name, folder });
+            // From the folder listing itself (no extra file access).
+            let stamp = e.metadata().map(|m| std::os::windows::fs::MetadataExt::last_write_time(&m)).unwrap_or(0);
+            v.push(Item { key: path.to_lowercase(), path, name, folder, stamp });
         }
     }
     v.sort_by(|a, b| natural(&a.name, &b.name).then_with(|| a.key.cmp(&b.key)));
-    v
+    (v, read)
+}
+
+/// `key` (a lower-case path) is an item of one of `dirs`.
+pub fn under(key: &str, dirs: &[String]) -> bool {
+    dirs.iter().any(|d| {
+        let d = d.trim_end_matches('\\').to_lowercase();
+        key.len() > d.len() && key.starts_with(&d) && key[d.len()..].starts_with('\\')
+    })
 }
 
 /// Explorer's name order: case-insensitive, numbers by value ("2" before "10").
@@ -99,24 +122,40 @@ pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// The last finished scan: (generation, items).
-static SCANNED: Mutex<Option<(u64, Vec<Item>)>> = Mutex::new(None);
+/// The last finished scan: (generation, items, folders read).
+type Scanned = (u64, Vec<Item>, Vec<String>);
+static SCANNED: Mutex<Option<Scanned>> = Mutex::new(None);
 
-/// Read the folders on a short-lived thread; `notify` gets `msg` when done.
-pub fn spawn_scan(gen: u64, dirs: Vec<String>, notify: HWND, msg: u32) {
+/// A scan's generation: one count for the whole run, not per desktop (a desktop closed and
+/// opened again must not take the old one's last scan for its own).
+pub fn next_scan() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Keep `new` unless a later scan is already waiting (an old desktop's slow scan landing late).
+fn keep_newer(slot: &mut Option<Scanned>, new: Scanned) {
+    if slot.as_ref().is_none_or(|s| s.0 < new.0) {
+        *slot = Some(new);
+    }
+}
+
+/// Read the folders on a short-lived thread; `notify` gets `msg` when done. false = no thread.
+pub fn spawn_scan(gen: u64, dirs: Vec<String>, notify: HWND, msg: u32) -> bool {
     let target = notify.0 as isize;
-    let _ = crate::system::spawn_com("aroot-desktop-scan", true, move || {
-        let items = scan(&dirs);
+    crate::system::spawn_com("aroot-desktop-scan", true, move || {
+        let (items, read) = scan_read(&dirs);
         if let Ok(mut s) = SCANNED.lock() {
-            *s = Some((gen, items));
+            keep_newer(&mut s, (gen, items, read));
         }
         unsafe {
             let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
         }
-    });
+    })
+    .is_ok()
 }
 
-pub fn take_scan() -> Option<(u64, Vec<Item>)> {
+pub fn take_scan() -> Option<Scanned> {
     SCANNED.lock().ok().and_then(|mut s| s.take())
 }
 
@@ -153,28 +192,39 @@ impl Watcher {
                 .name("aroot-desktop-watch".into())
                 .spawn(move || {
                     let stop = HANDLE(stop_raw as *mut _);
-                    let hs: Vec<HANDLE> = owned.iter().map(|&h| HANDLE(h as *mut _)).collect();
+                    // [stop, folders...]. A folder whose watch can't be re-armed (a share gone
+                    // offline, the folder deleted) leaves the set: its handle may stay signalled
+                    // and would wake this thread every `SETTLE_MS`.
                     let mut all = vec![stop];
-                    all.extend(hs.iter().copied());
-                    loop {
+                    all.extend(owned.iter().map(|&h| HANDLE(h as *mut _)));
+                    let rearm = |all: &mut Vec<HANDLE>, i: usize| {
+                        if FindNextChangeNotification(all[i]).is_err() {
+                            let _ = FindCloseChangeNotification(all.remove(i));
+                        }
+                    };
+                    while all.len() > 1 {
                         let r = WaitForMultipleObjects(&all, false, INFINITE);
                         let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
                         if i == 0 || i >= all.len() {
                             break;
                         }
-                        let _ = FindNextChangeNotification(all[i]);
+                        rearm(&mut all, i);
                         // Let the burst settle (re-arming whatever fired meanwhile).
                         if WaitForSingleObject(stop, SETTLE_MS) == WAIT_OBJECT_0 {
                             break;
                         }
-                        for h in &hs {
-                            if WaitForSingleObject(*h, 0) == WAIT_OBJECT_0 {
-                                let _ = FindNextChangeNotification(*h);
+                        for i in (1..all.len()).rev() {
+                            if WaitForSingleObject(all[i], 0) == WAIT_OBJECT_0 {
+                                rearm(&mut all, i);
                             }
                         }
                         let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
                     }
-                    for h in hs {
+                    // Nothing left to watch: wait for the end.
+                    if all.len() == 1 {
+                        WaitForSingleObject(stop, INFINITE);
+                    }
+                    for h in all.into_iter().skip(1) {
                         let _ = FindCloseChangeNotification(h);
                     }
                 })
@@ -247,12 +297,9 @@ pub fn reveal(path: &str) {
     execute(format!("{win}\\explorer.exe"), Some(format!("/select,\"{path}\"")), None);
 }
 
-/// Get Info: the item's Properties (General page).
-pub fn properties(path: &str) {
-    unsafe {
-        let p = HSTRING::from(path);
-        let _ = SHObjectProperties(None, SHOP_FILEPATH, &p, PCWSTR::null());
-    }
+/// Get Info: the items' Properties (General page), in a helper process.
+pub fn properties(paths: Vec<String>) {
+    crate::system::properties::open(paths, None);
 }
 
 /// A name Windows accepts for a file (no path characters, not empty, no trailing dot/space).
@@ -307,6 +354,27 @@ pub fn new_folder() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_items_of_folders_that_were_read_count() {
+        let read = vec!["C:\\Users\\A\\Desktop".to_string(), "C:\\Users\\Public\\Desktop\\".to_string()];
+        assert!(under("c:\\users\\a\\desktop\\notes.txt", &read));
+        assert!(under("c:\\users\\public\\desktop\\app.lnk", &read));
+        assert!(!under("c:\\users\\a\\desktop2\\notes.txt", &read));
+        assert!(!under("\\\\nas\\desktop\\notes.txt", &read));
+        assert!(!under("c:\\users\\a\\desktop", &read));
+    }
+
+    #[test]
+    fn an_older_scan_never_replaces_a_newer_one() {
+        let (a, b) = (next_scan(), next_scan());
+        assert!(a < b);
+        let mut slot = None;
+        keep_newer(&mut slot, (a, Vec::new(), vec!["first".into()]));
+        keep_newer(&mut slot, (b, Vec::new(), vec!["second".into()]));
+        keep_newer(&mut slot, (a, Vec::new(), vec!["late".into()]));
+        assert_eq!(slot.as_ref().map(|s| (s.0, s.2[0].as_str())), Some((b, "second")));
+    }
 
     #[test]
     fn renaming_keeps_the_hidden_extension() {

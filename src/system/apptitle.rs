@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::system::backup;
 use crate::system::json::{self, Value};
 use crate::util::log;
 
@@ -493,7 +494,7 @@ pub fn backup_path() -> PathBuf {
 }
 
 pub fn render(b: &[Saved]) -> String {
-    use crate::system::look::esc;
+    use crate::system::backup::esc;
     let mut s = String::from("{\n  \"version\": 1,\n  \"files\": [\n");
     for (i, x) in b.iter().enumerate() {
         let prior = x.prior.as_ref().map_or("null".to_string(), |p| format!("\"{}\"", esc(p)));
@@ -533,22 +534,15 @@ pub fn parse(text: &str) -> Option<Vec<Saved>> {
 
 /// Missing file = nothing saved; a file that can't be read is an error (never overwritten).
 fn load(path: &Path) -> Result<Vec<Saved>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(t) => parse(&t).ok_or_else(|| format!("{} is unreadable; fix or remove it first", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
+    backup::load(path, parse).map(Option::unwrap_or_default)
 }
 
 fn save(path: &Path, b: &[Saved]) -> Result<(), String> {
     if b.is_empty() {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
-        };
+        backup::remove(path)
+    } else {
+        backup::save(path, &render(b))
     }
-    write_file(path, &render(b))
 }
 
 fn read_opt(path: &Path) -> Result<Option<String>, String> {
@@ -559,8 +553,16 @@ fn read_opt(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Written next to it, then renamed over it (never half a file).
+/// Written next to it, then renamed over it (never half a file). A settings file that is a
+/// symbolic link (dotfiles) is written where the link points: the link stays a link.
 fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    let real;
+    let path = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        real = std::fs::canonicalize(path).map_err(|e| format!("{} is a link that leads nowhere: {e}", path.display()))?;
+        real.as_path()
+    } else {
+        path
+    };
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }

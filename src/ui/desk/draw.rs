@@ -1,12 +1,20 @@
 //! What each widget shows (vault: HIG Widgets). Everything is drawn in the widget's own space:
-//! the body is (0, 0) .. (`SIZE`, `SIZE`) DIP, scaled by `s`.
+//! the body is (0, 0) .. (`SIZE`, `SIZE`) DIP (medium: `SIDE2` wide, large: high too), scaled by
+//! `s`.
+
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use super::look::{Ink, Look};
 use super::*;
+use crate::system::devices::{Art, BtKind};
 
 /// 16 pt content margin (HIG Widgets), 11 pt for a graphic that fills the widget.
 const PAD: f32 = 16.0;
 const PAD_TIGHT: f32 = 11.0;
+/// A side that covers two cells and the gap between them.
+const SIDE2: f32 = 344.0;
+/// Dates the large Calendar lists at most.
+pub(super) const LIST_MAX: usize = 7;
 
 /// Text formats of one widget, made for its monitor's scale.
 pub(super) struct Fonts {
@@ -22,7 +30,17 @@ pub(super) struct Fonts {
     initial: IDWriteTextFormat,
     day: IDWriteTextFormat,
     today: IDWriteTextFormat,
+    /// The large month: its name, weekday initials, days, today.
+    caps_l: IDWriteTextFormat,
+    initial_l: IDWriteTextFormat,
+    day_l: IDWriteTextFormat,
+    today_l: IDWriteTextFormat,
+    /// Right-aligned (a level in a list, the year).
+    value: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
+    /// A list row's device; the note where there is no artwork.
+    glyph_row: IDWriteTextFormat,
+    note: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -32,7 +50,7 @@ impl Fonts {
             unsafe { t.SetTextAlignment(align)? };
             Ok(t)
         };
-        let (l, c) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let (l, c, t) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING);
         let sub = f(11.0, DWRITE_FONT_WEIGHT_NORMAL, l)?;
         unsafe {
             // "No upcoming dates" may take two lines.
@@ -48,7 +66,14 @@ impl Fonts {
             initial: f(10.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c)?,
             day: f(11.0, DWRITE_FONT_WEIGHT_MEDIUM, c)?,
             today: f(11.0, DWRITE_FONT_WEIGHT_BOLD, c)?,
+            caps_l: f(13.0, DWRITE_FONT_WEIGHT_BOLD, l)?,
+            initial_l: f(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, c)?,
+            day_l: f(15.0, DWRITE_FONT_WEIGHT_MEDIUM, c)?,
+            today_l: f(15.0, DWRITE_FONT_WEIGHT_BOLD, c)?,
+            value: f(12.0, DWRITE_FONT_WEIGHT_NORMAL, t)?,
             glyph: g.icon_format((22.0 * s).round())?,
+            glyph_row: g.icon_format((18.0 * s).round())?,
+            note: g.icon_format((24.0 * s).round())?,
         })
     }
 }
@@ -71,22 +96,26 @@ pub(super) unsafe fn plate(g: &Gfx, rt: &ID2D1RenderTarget, lk: &Look, s: f32, r
     rt.FillGeometry(&shape, &brush, None);
 }
 
-/// The content of one widget over its glass and plate (`plate`). `rect` = the body in `rt`.
+/// The content of one widget over its glass and plate (`plate`). `rect` = the body in `rt`;
+/// `button` = a transport button held down (`Widget::button`).
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Palette, s: f32, kind: DeskKind, size: DeskSize, data: &Data, lk: &Look, rect: D2D_RECT_F) {
+pub(super) unsafe fn widget(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, pal: &Palette, s: f32, kind: DeskKind, size: DeskSize, data: &Data, button: Option<(usize, bool)>, lk: &Look, rect: D2D_RECT_F) {
     let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else { return };
     let mut old = Matrix3x2::identity();
     rt.GetTransform(&mut old);
     let content = |ink: &Ink, dx: f32, dy: f32| {
         rt.SetTransform(&(Matrix3x2::translation(rect.left + dx, rect.top + dy) * old));
-        let medium = size == DeskSize::Medium;
-        match kind {
-            DeskKind::Clock => clock(g, rt, &brush, f, pal, ink, s, data),
-            DeskKind::Calendar if medium => calendar_medium(g, rt, &brush, f, ink, s, data),
-            DeskKind::Calendar => calendar(g, rt, &brush, f, ink, s, data),
-            DeskKind::Month => month(rt, &brush, f, ink, s, data),
-            DeskKind::Batteries if medium => batteries_medium(g, rt, &brush, f, ink, s, data),
-            DeskKind::Batteries => batteries(g, rt, &brush, f, ink, s, data),
+        match (kind, size) {
+            (DeskKind::Clock, _) => clock(g, rt, &brush, f, pal, ink, s, data),
+            (DeskKind::Calendar, DeskSize::Small) => calendar(g, rt, &brush, f, ink, s, data),
+            (DeskKind::Calendar, DeskSize::Medium) => calendar_medium(g, rt, &brush, f, ink, s, data),
+            (DeskKind::Calendar, DeskSize::Large) => calendar_large(g, rt, &brush, f, ink, s, data),
+            (DeskKind::Month, DeskSize::Large) => month_large(rt, &brush, f, ink, s, data),
+            (DeskKind::Month, _) => month(rt, &brush, f, ink, s, data),
+            (DeskKind::Batteries, DeskSize::Small) => batteries(g, rt, &brush, f, ink, s, data),
+            (DeskKind::Batteries, DeskSize::Medium) => batteries_medium(g, rt, &brush, f, ink, s, data),
+            (DeskKind::Batteries, DeskSize::Large) => batteries_large(g, rt, &brush, f, ink, s, data),
+            (DeskKind::NowPlaying, _) => now_playing(g, rt, &brush, f, ink, s, size, data, button),
         }
     };
     // White content over see-through glass gets a soft shadow (legible over light wallpapers):
@@ -209,7 +238,7 @@ unsafe fn events(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, 
 /// dates on the right.
 unsafe fn calendar_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
     let p = PAD * s;
-    let w = super::width(1.0, 2) as f32 * s;
+    let w = SIDE2 * s;
     let left = 128.0 * s;
     let now = &data.now;
     text(rt, brush, &f.caps, WEEKDAYS[(now.weekday % 7) as usize], rf(p, 13.0 * s, left, 27.0 * s), ink.red);
@@ -220,12 +249,81 @@ unsafe fn calendar_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidCol
     events(g, rt, brush, f, ink, s, data, left + 8.0 * s, w - p, 14.0 * s, 3);
 }
 
+/// Calendar, large "Up Next": the day as in the small one, the month at the right, then the next
+/// dates over the whole width; what doesn't fit is counted.
+unsafe fn calendar_large(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+    let (p, w) = (PAD * s, SIDE2 * s);
+    let now = &data.now;
+    text(rt, brush, &f.caps, WEEKDAYS[(now.weekday % 7) as usize], rf(p, 13.0 * s, w / 2.0, 27.0 * s), ink.red);
+    text(rt, brush, &f.date, &now.day.to_string(), rf(p - 2.0 * s, 24.0 * s, w / 2.0, 66.0 * s), ink.text);
+    let m = MONTHS[(now.month.clamp(1, 12) - 1) as usize];
+    text(rt, brush, &f.value, &format!("{}{} {}", &m[..1], m[1..].to_lowercase(), now.year), rf(w / 2.0, 12.0 * s, w - p, 28.0 * s), ink.text2);
+    let top = 78.0 * s;
+    let total = data.events.iter().filter(|e| e.days >= 0 || e.approx).count();
+    let rows = if total > LIST_MAX { LIST_MAX - 1 } else { LIST_MAX };
+    events(g, rt, brush, f, ink, s, data, p, w - p, top, rows);
+    if total > rows {
+        let y = top + rows as f32 * 36.0 * s;
+        text(rt, brush, &f.sub, &format!("{} more", total - rows), rf(p + 9.0 * s, y + 2.0 * s, w - p, y + 18.0 * s), ink.text2);
+    }
+}
+
 // ---------------------------------------------------------------- Month
+
+/// The month `now` is in: its first day (days since 1970), the empty cells before it (Monday
+/// first) and its length.
+fn month_shape(now: &Now) -> (i64, i64, i64) {
+    use crate::features::today::days_from_civil;
+    let m = now.month.clamp(1, 12);
+    let first = days_from_civil(now.year, m, 1);
+    let (ny, nm) = if m == 12 { (now.year + 1, 1) } else { (now.year, m + 1) };
+    (first, (first + 3).rem_euclid(7), days_from_civil(ny, nm, 1) - first)
+}
+
+/// Calendar, "Month", large: the month with its year, the days in a grid, today on a red disc, a
+/// dot under the days with a date (as in the Calendar panel).
+unsafe fn month_large(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+    let (p, w) = (PAD * s, SIDE2 * s);
+    let now = &data.now;
+    text(rt, brush, &f.caps_l, MONTHS[(now.month.clamp(1, 12) - 1) as usize], rf(p, 14.0 * s, w - p, 32.0 * s), ink.red);
+    text(rt, brush, &f.value, &now.year.to_string(), rf(p, 14.0 * s, w - p, 32.0 * s), ink.text2);
+    // A digit sits in the middle of its column: the first one lines up with the month's name.
+    let (x0, cw) = (p - 14.0 * s, (w - 2.0 * p + 28.0 * s) / 7.0);
+    let y0 = 40.0 * s;
+    for (k, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+        let x = x0 + cw * k as f32;
+        text(rt, brush, &f.initial_l, d, rf(x, y0, x + cw, y0 + 16.0 * s), if k >= 5 { ink.text3 } else { ink.text2 });
+    }
+    let (first, lead, len) = month_shape(now);
+    let gy = y0 + 18.0 * s;
+    let weeks = ((lead + len) as f32 / 7.0).ceil().max(1.0);
+    let rh = ((w - 10.0 * s - gy) / weeks).min(54.0 * s);
+    for d in 1..=len {
+        let k = lead + d - 1;
+        // The digit a little above the cell's middle: the dot goes under it.
+        let (cx, cy) = (x0 + cw * ((k % 7) as f32 + 0.5), gy + rh * ((k / 7) as f32 + 0.5) - 2.0 * s);
+        let r = rf(cx - cw / 2.0, cy - 12.0 * s, cx + cw / 2.0, cy + 12.0 * s);
+        let today = d as u32 == now.day;
+        if today {
+            let rad = 15.0 * s;
+            brush.SetColor(&ink.red);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad }, brush);
+            text(rt, brush, &f.today_l, &d.to_string(), r, ink.on_mark);
+        } else {
+            text(rt, brush, &f.day_l, &d.to_string(), r, if k % 7 >= 5 { ink.text2 } else { ink.text });
+        }
+        if data.events.iter().any(|e| !e.approx && e.day == first + d - 1) {
+            let rad = 2.0 * s;
+            let y = cy + if today { 19.0 } else { 14.5 } * s;
+            brush.SetColor(&ink.accent);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, y), radiusX: rad, radiusY: rad }, brush);
+        }
+    }
+}
 
 /// Calendar, "Month": the month in red capitals and its days, Monday first like the Calendar
 /// panel, today on a red disc.
 unsafe fn month(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
-    use crate::features::today::days_from_civil;
     let (p, w) = (PAD * s, SIZE * s);
     let now = &data.now;
     let m = now.month.clamp(1, 12);
@@ -238,10 +336,7 @@ unsafe fn month(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts,
         let x = x0 + cw * k as f32;
         text(rt, brush, &f.initial, d, rf(x, y0, x + cw, y0 + 14.0 * s), if k >= 5 { ink.text3 } else { ink.text2 });
     }
-    let first = days_from_civil(now.year, m, 1);
-    let lead = (first + 3).rem_euclid(7); // 0 = Monday
-    let (ny, nm) = if m == 12 { (now.year + 1, 1) } else { (now.year, m + 1) };
-    let len = days_from_civil(ny, nm, 1) - first;
+    let (_, lead, len) = month_shape(now);
     let weeks = ((lead + len) as f32 / 7.0).ceil().max(1.0);
     let gy = y0 + 15.0 * s;
     let rh = ((SIZE * s - 13.0 * s - gy) / weeks).min(18.0 * s);
@@ -295,15 +390,54 @@ unsafe fn bolt(g: &Gfx, cx: f32, cy: f32, h: f32) -> Option<ID2D1PathGeometry> {
     path_from_points(&g.d2d, &[pts.iter().map(|&(x, y)| (cx + x * k, cy + y * k)).collect()])
 }
 
+/// One device of the Batteries widget.
+struct Device<'a> {
+    glyph: char,
+    name: &'a str,
+    level: u8,
+    power: Power,
+}
+
+fn device_glyph(k: BtKind) -> char {
+    match k {
+        BtKind::Headphones => '\u{E7F6}',
+        BtKind::Speaker => '\u{E7F5}',
+        BtKind::Keyboard => '\u{E765}',
+        BtKind::Mouse => '\u{E962}',
+        BtKind::Gamepad => '\u{E7FC}',
+        BtKind::Phone => '\u{E8EA}',
+        BtKind::Computer => '\u{E7F8}',
+        BtKind::Watch => '\u{E916}',
+        BtKind::Other => '\u{E702}',
+    }
+}
+
+/// What has a battery: this PC first (if it has one), then the connected Bluetooth devices.
+/// Windows doesn't say whether those are charging.
+fn devices(data: &Data) -> Vec<Device<'_>> {
+    let pc = data.battery.map(|(level, power)| Device { glyph: '\u{E7F8}', name: "This PC", level, power });
+    pc.into_iter().chain(data.bt.iter().map(|b| Device { glyph: device_glyph(b.kind), name: &b.name, level: b.level, power: Power::Battery })).collect()
+}
+
+impl Device<'_> {
+    fn colour(&self, ink: &Ink) -> D2D1_COLOR_F {
+        if self.level <= 20 && self.power != Power::Charging {
+            ink.red
+        } else {
+            ink.green
+        }
+    }
+}
+
 /// One battery ring of diameter `d` centred on (cx, cy): the level as a green arc from 12
 /// o'clock (red at 20 % and below), a bolt in a gap at the top while it charges, the device in
-/// the middle; `dev` None = an empty track (`pc` = this PC without a battery: its glyph).
+/// the middle; `dev` None = an empty track, `lone` = with this PC in it (nothing has a battery).
 #[allow(clippy::too_many_arguments)]
-unsafe fn ring(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, cx: f32, cy: f32, d: f32, dev: Option<(u8, Power)>, pc: bool) {
+unsafe fn ring(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, cx: f32, cy: f32, d: f32, dev: Option<&Device>, lone: bool) {
     let stroke = 5.5 * s;
     let r = (d - stroke) / 2.0;
     // While it charges the ring opens at the top for the bolt.
-    let gap = if dev.is_some_and(|(_, pw)| pw != Power::Battery) { 24.0 } else { 0.0 };
+    let gap = if dev.is_some_and(|d| d.power != Power::Battery) { 24.0 } else { 0.0 };
     brush.SetColor(&ink.track);
     if gap > 0.0 {
         if let Some(a) = arc(g, cx, cy, r, gap, 360.0 - gap) {
@@ -312,16 +446,15 @@ unsafe fn ring(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f:
     } else {
         rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r }, brush, stroke, None);
     }
-    if !pc {
-        return;
-    }
-    let Some((pct, power)) = dev else {
-        // A PC without a battery: the device alone.
-        text(rt, brush, &f.glyph, "\u{E7F4}", rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), ink.text3);
+    let middle = rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0);
+    let Some(dev) = dev else {
+        if lone {
+            text(rt, brush, &f.glyph, "\u{E7F4}", middle, ink.text3);
+        }
         return;
     };
-    let level = (pct as f32 / 100.0).clamp(0.0, 1.0);
-    let fill = if pct <= 20 && power != Power::Charging { ink.red } else { ink.green };
+    let level = (dev.level as f32 / 100.0).clamp(0.0, 1.0);
+    let fill = dev.colour(ink);
     if level > 0.0 {
         let end = gap + (360.0 - 2.0 * gap) * level;
         if let Some(a) = arc(g, cx, cy, r, gap, end.max(gap + 0.5)) {
@@ -333,38 +466,257 @@ unsafe fn ring(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f:
         // Charging = the level's colour; on the adapter but not charging = the text colour
         // (never colour alone: the bolt is the sign, HIG).
         if let Some(b) = bolt(g, cx, cy - r, 13.0 * s) {
-            brush.SetColor(&if power == Power::Charging { fill } else { ink.text });
+            brush.SetColor(&if dev.power == Power::Charging { fill } else { ink.text });
             rt.FillGeometry(&b, brush, None);
         }
     }
-    text(rt, brush, &f.glyph, "\u{E7F8}", rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), ink.text);
+    text(rt, brush, &f.glyph, dev.glyph.encode_utf8(&mut [0; 4]), middle, ink.text);
 }
 
-/// Batteries: four rings like macOS (2 x 2). The first is this PC; the others stay empty
-/// tracks: Aroot knows no other device's battery.
+/// Batteries: four rings like macOS (2 x 2), a device each; the rest are empty tracks.
 unsafe fn batteries(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
     let (p, w) = (PAD * s, SIZE * s);
     let d = 57.0 * s;
+    let list = devices(data);
     for i in 0..4 {
         let cx = if i % 2 == 0 { p + d / 2.0 } else { w - p - d / 2.0 };
         let cy = if i < 2 { p + d / 2.0 } else { w - p - d / 2.0 };
-        ring(g, rt, brush, f, ink, s, cx, cy, d, if i == 0 { data.battery } else { None }, i == 0);
+        ring(g, rt, brush, f, ink, s, cx, cy, d, list.get(i), i == 0 && list.is_empty());
     }
 }
 
-/// Batteries, medium: the four rings in a row, the level under this PC's.
+/// Batteries, medium: the four rings in a row, each device's level under it.
 unsafe fn batteries_medium(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
-    let p = PAD * s;
-    let w = super::width(1.0, 2) as f32 * s;
+    let (p, w) = (PAD * s, SIDE2 * s);
     let d = 62.0 * s;
     let cy = 74.0 * s;
     let step = (w - 2.0 * p - d) / 3.0;
+    let list = devices(data);
     for i in 0..4 {
         let cx = p + d / 2.0 + step * i as f32;
-        ring(g, rt, brush, f, ink, s, cx, cy, d, if i == 0 { data.battery } else { None }, i == 0);
-        if let (0, Some((pct, _))) = (i, data.battery) {
+        ring(g, rt, brush, f, ink, s, cx, cy, d, list.get(i), i == 0 && list.is_empty());
+        if let Some(dev) = list.get(i) {
             let y = cy + d / 2.0 + 9.0 * s;
-            text(rt, brush, &f.numeral, &format!("{pct}%"), rf(cx - d, y, cx + d, y + 20.0 * s), ink.text);
+            text(rt, brush, &f.numeral, &format!("{}%", dev.level), rf(cx - d, y, cx + d, y + 20.0 * s), ink.text);
         }
+    }
+}
+
+/// Rows of the large Batteries widget.
+const BATTERY_ROWS: usize = 7;
+
+/// Batteries, large: a list, each device with its name, level and a small battery.
+unsafe fn batteries_large(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, data: &Data) {
+    let (p, w) = (PAD * s, SIDE2 * s);
+    let (row, top) = (44.0 * s, 8.0 * s);
+    let list = devices(data);
+    let tx = p + 34.0 * s;
+    for (i, dev) in list.iter().take(BATTERY_ROWS).enumerate() {
+        let y = top + i as f32 * row;
+        let cy = y + row / 2.0;
+        if i > 0 {
+            let line = s.max(1.0) / 2.0;
+            brush.SetColor(&ink.track);
+            rt.FillRectangle(&rf(tx, y - line, w - p, y + line), brush);
+        }
+        text(rt, brush, &f.glyph_row, dev.glyph.encode_utf8(&mut [0; 4]), rf(p, y, p + 24.0 * s, y + row), ink.text);
+        // The battery: an outline with its cap, filled to the level.
+        let (bw, bh) = (25.0 * s, 12.0 * s);
+        let b = rf(w - p - bw - 3.0 * s, cy - bh / 2.0, w - p - 3.0 * s, cy + bh / 2.0);
+        brush.SetColor(&ink.text3);
+        rt.DrawRoundedRectangle(&rr(b.left + 0.5 * s, b.top + 0.5 * s, b.right - 0.5 * s, b.bottom - 0.5 * s, 3.5 * s), brush, 1.0 * s, None);
+        rt.FillRoundedRectangle(&rr(b.right + 1.0 * s, cy - 2.2 * s, b.right + 2.6 * s, cy + 2.2 * s, 0.8 * s), brush);
+        let fill = ((bw - 4.0 * s) * dev.level.min(100) as f32 / 100.0).max(2.0 * s);
+        brush.SetColor(&dev.colour(ink));
+        rt.FillRoundedRectangle(&rr(b.left + 2.0 * s, b.top + 2.0 * s, b.left + 2.0 * s + fill, b.bottom - 2.0 * s, (2.0 * s).min(fill / 2.0)), brush);
+        // While it charges: the bolt in front of it.
+        let mut right = b.left - 8.0 * s;
+        if dev.power != Power::Battery {
+            if let Some(z) = bolt(g, right - 4.0 * s, cy, 12.0 * s) {
+                brush.SetColor(&if dev.power == Power::Charging { dev.colour(ink) } else { ink.text });
+                rt.FillGeometry(&z, brush, None);
+            }
+            right -= 13.0 * s;
+        }
+        let pct = format!("{}%", dev.level);
+        text(rt, brush, &f.value, &pct, rf(right - 50.0 * s, y, right, y + row), ink.text2);
+        let name = fit_text(g, &f.title, dev.name, right - g.measure(&f.value, &pct) - 10.0 * s - tx);
+        text(rt, brush, &f.title, &name, rf(tx, y, right, y + row), ink.text);
+    }
+    if data.bt.is_empty() {
+        let y = top + list.len() as f32 * row + 8.0 * s;
+        let x = if list.is_empty() { p } else { tx };
+        text(rt, brush, &f.sub, "Connected Bluetooth devices that report their battery appear here.", rf(x, y, w - p, y + 32.0 * s), ink.text2);
+    }
+}
+
+// ---------------------------------------------------------------- Now Playing
+
+/// The transport buttons (previous, play / pause, next) in a widget of `size`: their middles
+/// and the height of each symbol, DIP.
+fn transport(size: DeskSize) -> [(f32, f32, f32); 3] {
+    let (cx, cy, step, play, skip) = if size == DeskSize::Small { (SIZE / 2.0, 133.0, 42.0, 18.0, 12.0) } else { (246.0, 122.0, 48.0, 23.0, 15.0) };
+    [(cx - step, cy, skip), (cx, cy, play), (cx + step, cy, skip)]
+}
+
+/// The transport button at (x, y) DIP of the body.
+pub(super) fn button_at(size: DeskSize, x: f32, y: f32) -> Option<usize> {
+    // Targets that meet in the middle, 34 pt high (HIG: at least 28 on a Mac).
+    let b = transport(size);
+    let half = (b[1].0 - b[0].0) / 2.0;
+    b.iter().position(|(cx, cy, _)| (x - cx).abs() < half && (y - cy).abs() <= 17.0)
+}
+
+/// What a held button adds to a picture's key.
+pub(super) fn held(b: Option<(usize, bool)>) -> u64 {
+    match b {
+        Some((k, true)) => k as u64 + 1,
+        _ => 0,
+    }
+}
+
+/// A solid transport symbol, `h` high, centred on (cx, cy): 0 = back, 1 = play or (`playing`)
+/// pause, 2 = forward.
+#[allow(clippy::too_many_arguments)]
+unsafe fn symbol(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, k: usize, playing: bool, cx: f32, cy: f32, h: f32) {
+    // Corners rounded by a round-joined outline of the same colour (see-through colours: both as
+    // one shape, else the outline shows where it overlaps).
+    let soft = h * 0.12;
+    if k == 1 && playing {
+        for x in [cx - h * 0.40, cx + h * 0.10] {
+            rt.FillRoundedRectangle(&rr(x, cy - h / 2.0, x + h * 0.30, cy + h / 2.0, soft), brush);
+        }
+        return;
+    }
+    let i = h / 2.0 - soft / 2.0;
+    let tri = |x0: f32, x1: f32| vec![(x0, cy - i), (x1, cy), (x0, cy + i)];
+    let figures = match k {
+        // A triangle's weight sits left of its middle: a little to the right looks centred.
+        1 => vec![tri(cx - h * 0.36, cx + h * 0.50)],
+        0 => vec![tri(cx - h * 0.04, cx - h * 0.80), tri(cx + h * 0.80, cx + h * 0.04)],
+        _ => vec![tri(cx - h * 0.80, cx - h * 0.04), tri(cx + h * 0.04, cx + h * 0.80)],
+    };
+    if let Some(p) = path_from_points(&g.d2d, &figures) {
+        let c = brush.GetColor();
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: rf(cx - h, cy - h, cx + h, cy + h),
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: c.a,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        brush.SetColor(&with_a(c, 1.0));
+        rt.PushLayer(&params, None);
+        rt.FillGeometry(&p, brush, None);
+        rt.DrawGeometry(&p, brush, soft, &g.round);
+        rt.PopLayer();
+    }
+}
+
+/// The artwork's pixels as grey as the look wants them (premultiplied BGRA); None = as they are.
+fn greyed(a: &Art, grey: f32) -> Option<Vec<u8>> {
+    if grey <= 0.01 {
+        return None;
+    }
+    let mut px = a.px.as_ref().clone();
+    for p in px.as_chunks_mut::<4>().0 {
+        let l = 0.0722 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.2126 * p[2] as f32;
+        for c in &mut p[..3] {
+            *c = (*c as f32 + (l - *c as f32) * grey).round() as u8;
+        }
+    }
+    Some(px)
+}
+
+/// The artwork in `r`, or a quiet tile with a note.
+#[allow(clippy::too_many_arguments)]
+unsafe fn artwork(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, r: D2D_RECT_F, art: Option<&Art>) {
+    let rad = 8.0 * s;
+    if ink.art > 0.0 {
+        if let (Some(a), Some(shape)) = (art, g.rounded(r, rad)) {
+            let grey = greyed(a, ink.art_grey);
+            let px = grey.as_ref().unwrap_or(&a.px);
+            let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+            if let Ok(bmp) = rt.CreateBitmap(D2D_SIZE_U { width: a.size, height: a.size }, Some(px.as_ptr() as *const _), a.size * 4, &props) {
+                with_clip(rt, &shape, || rt.DrawBitmap(&bmp, Some(&r), ink.art, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None));
+                return;
+            }
+        }
+    }
+    brush.SetColor(&ink.track);
+    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
+    if art.is_none() {
+        text(rt, brush, &f.note, "\u{E8D6}", r, ink.text2);
+    }
+}
+
+/// Now Playing (macOS Music): artwork, title, artist and the transport buttons; medium: a large
+/// artwork at the left, the app's name over the title.
+#[allow(clippy::too_many_arguments)]
+unsafe fn now_playing(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, size: DeskSize, data: &Data, button: Option<(usize, bool)>) {
+    let p = PAD * s;
+    let small = size == DeskSize::Small;
+    let m = data.media.as_ref();
+    let side = if small { 56.0 * s } else { SIZE * s - 2.0 * p };
+    artwork(g, rt, brush, f, ink, s, rf(p, p, p + side, p + side), m.and_then(|m| m.art.as_ref()));
+    let (x0, x1, y) = if small { (p, SIZE * s - p, 78.0 * s) } else { (2.0 * p + side, SIDE2 * s - p, 41.0 * s) };
+    let line = |fmt: &IDWriteTextFormat, t: &str, y: f32, c: D2D1_COLOR_F| {
+        let t = fit_text(g, fmt, t, x1 - x0);
+        text(rt, brush, fmt, &t, rf(x0, y, x1 + 20.0 * s, y + 16.0 * s), c);
+    };
+    match m {
+        Some(m) => {
+            if !small {
+                line(&f.sub, &m.app, 18.0 * s, ink.text2);
+            }
+            line(&f.title, if m.title.is_empty() { &m.app } else { &m.title }, y, ink.text);
+            line(&f.sub, &m.artist, y + 17.0 * s, ink.text2);
+        }
+        None => line(&f.title, "Not Playing", y, ink.text2),
+    }
+    for (k, (cx, cy, h)) in transport(size).into_iter().enumerate() {
+        let down = button == Some((k, true));
+        let c = if m.is_some() { ink.text } else { ink.text3 };
+        brush.SetColor(&with_a(c, c.a * if down { 0.55 } else { 1.0 }));
+        symbol(g, rt, brush, k, m.is_some_and(|m| m.playing), cx * s, cy * s, h * s * if down { 0.92 } else { 1.0 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_buttons_are_where_they_are_drawn() {
+        for size in [DeskSize::Small, DeskSize::Medium] {
+            let (w, h) = extent(1.0, size.span());
+            for (k, (cx, cy, d)) in transport(size).into_iter().enumerate() {
+                assert_eq!(button_at(size, cx, cy), Some(k));
+                assert!(cx - d > 0.0 && cx + d < w as f32 && cy + d / 2.0 < h as f32);
+            }
+            // The artwork and the title aren't buttons.
+            assert_eq!(button_at(size, 30.0, 30.0), None);
+            assert_eq!(button_at(size, 100.0, 85.0), None);
+        }
+    }
+
+    #[test]
+    fn this_pc_first_then_bluetooth() {
+        let bt = |name: &str, level| BtBattery { name: name.into(), kind: BtKind::Mouse, level };
+        let mut d = Data { battery: Some((50, Power::Charging)), bt: vec![bt("Mouse", 20), bt("Pen", 90)], ..Default::default() };
+        assert_eq!(devices(&d).iter().map(|d| (d.name, d.level)).collect::<Vec<_>>(), vec![("This PC", 50), ("Mouse", 20), ("Pen", 90)]);
+        // A desktop PC: only what has a battery.
+        d.battery = None;
+        assert_eq!(devices(&d).len(), 2);
+    }
+
+    #[test]
+    fn artwork_goes_grey() {
+        let a = Art { size: 1, px: std::sync::Arc::new(vec![0, 0, 255, 255]) };
+        assert!(greyed(&a, 0.0).is_none());
+        let g = greyed(&a, 1.0).unwrap();
+        assert!(g[0] == g[1] && g[1] == g[2] && g[3] == 255 && g[0] == 54);
     }
 }

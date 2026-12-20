@@ -37,6 +37,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Instant;
 
 use windows::core::*;
@@ -46,7 +47,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DefSubclassProc, ShellExecuteW, SHObjectProperties, SHOP_FILEPATH};
+use windows::Win32::UI::Shell::{DefSubclassProc, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -282,6 +283,17 @@ struct Card {
     lay: RefCell<Option<(String, u32, IDWriteTextLayout)>>,
 }
 
+/// A text fitted to a width (`View::fitted`): kept for the frames that draw it again.
+struct Fit {
+    text: String,
+    wide: Vec<u16>,
+    /// Its words with their widths (the status line blurs in word by word).
+    words: OnceCell<Vec<(Vec<u16>, f32)>>,
+}
+
+/// A `View::fits` entry: (which, source, width bits, fitted).
+type FitEntry = (u8, String, u32, Rc<Fit>);
+
 /// Everything that draws (no windows: `render_png` uses it on its own).
 struct View {
     gfx: Gfx,
@@ -345,6 +357,15 @@ struct View {
     fresh_t0: Option<Instant>,
     /// Icons by `icon_key` (source and pixel size: rows and grid cells differ).
     bitmaps: HashMap<String, Option<ID2D1Bitmap>>,
+    /// The tile look the bitmaps were baked for (`View::tiles_key`).
+    tiles: (u64, bool),
+    /// The brush every frame draws with (made once: the render target stays).
+    brush: Option<ID2D1SolidColorBrush>,
+    /// Texts fitted once and drawn on many frames (the slide, the caret blink, the spinning
+    /// pill).
+    fits: RefCell<Vec<FitEntry>>,
+    /// The answer body's line metrics (one buffer for every frame).
+    line_buf: RefCell<Vec<DWRITE_LINE_METRICS>>,
     card: Option<Card>,
     /// Results arrived without the file index part yet, since then (the field spinner).
     searching: Option<Instant>,
@@ -505,6 +526,8 @@ enum FrameEnd {
 /// Open Spotlight on the display in use (`mon`, scale `s`) with the open `windows` (from the
 /// dock). Must run on the UI thread.
 pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, windows: Vec<WinEntry>) {
+    // Windows' text size: Spotlight grows as a whole, as far as the display has room.
+    let s = s * crate::ui::textsize::zoom(s, crate::ui::textsize::size(&mon), (821.0, 560.0));
     let exists = ST.with(|c| c.try_borrow().map(|g| g.is_some()).unwrap_or(true));
     if !exists {
         match unsafe { create(pal, bd, s) } {
@@ -575,7 +598,10 @@ pub fn hide_now() {
 /// Theme / accent / transparency changed.
 pub fn set_palette(pal: &Palette) {
     with(|sp| {
-        sp.view.set_palette(*pal);
+        if sp.view.set_palette(*pal) && sp.open {
+            // The rows on screen get their icons in the new look.
+            sp.request_icons();
+        }
         sp.set_hosts_dark();
         if sp.shown {
             sp.draw();

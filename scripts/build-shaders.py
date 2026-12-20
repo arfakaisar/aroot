@@ -23,7 +23,7 @@ OUT = ROOT / "src" / "ui" / "shaders"
 
 # (module, Rust file, [(entry, target)])
 MODULES = [
-    ("liquid", ROOT / "src" / "ui" / "liquid.rs", [("vs", "vs_4_0"), ("blur1", "ps_4_0"), ("glass", "ps_4_0")]),
+    ("liquid", ROOT / "src" / "ui" / "liquid.rs", [("vs", "vs_4_0"), ("blur1", "ps_4_0"), ("sdr", "ps_4_0"), ("glass", "ps_4_0")]),
     ("genie", ROOT / "src" / "ui" / "genie_gpu.rs", [("vs", "vs_4_0"), ("ps", "ps_4_0")]),
 ]
 

@@ -176,15 +176,6 @@ fn colorref_rgb(c: COLORREF) -> [f32; 3] {
     [(c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0]
 }
 
-fn reg_string(sub: PCWSTR, name: PCWSTR) -> Option<String> {
-    unsafe {
-        let mut buf = [0u16; 520];
-        let mut size = (buf.len() * 2) as u32;
-        let r = RegGetValueW(HKEY_CURRENT_USER, sub, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size));
-        (r == ERROR_SUCCESS).then(|| crate::util::from_wide(&buf))
-    }
-}
-
 fn take_pwstr(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();
@@ -241,8 +232,8 @@ fn resolve(mon: RECT) -> std::result::Result<Source, String> {
         Ok(v) => v,
         Err(e) => {
             // No IDesktopWallpaper: the classic per-user settings.
-            let style = reg_string(w!("Control Panel\\Desktop"), w!("WallpaperStyle")).and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(10);
-            let tile = reg_string(w!("Control Panel\\Desktop"), w!("TileWallpaper")).is_some_and(|v| v.trim() == "1");
+            let style = crate::system::reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "WallpaperStyle").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(10);
+            let tile = crate::system::reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "TileWallpaper").is_some_and(|v| v.trim() == "1");
             let pos = match (style, tile) {
                 (0, true) => 1,
                 (0, false) => 0,

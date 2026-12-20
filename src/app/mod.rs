@@ -50,7 +50,9 @@ use crate::system::shell;
 use crate::system::sysinfo::{self, ProcCache};
 use crate::util::log;
 
+mod badge_glue;
 mod bar_glue;
+mod bars;
 mod blank;
 mod commands;
 mod desk_glue;
@@ -64,7 +66,9 @@ mod drop;
 mod flyouts;
 mod game_mode;
 mod genie_glue;
+mod glass_glue;
 mod hooks;
+mod jump_glue;
 pub(crate) mod msgstats;
 mod menus;
 mod notify_glue;
@@ -72,6 +76,7 @@ pub use notify_glue::NOTIFY_TAKEOVER;
 mod settings_glue;
 mod shell_glue;
 mod smart_dock;
+mod status_glue;
 mod switcher_glue;
 mod traffic_glue;
 mod tray_glue;
@@ -81,6 +86,8 @@ mod winstyle_glue;
 
 #[cfg(aroot_dev)]
 pub use dev::render_menus;
+#[cfg(aroot_dev)]
+pub use bars::render_displays;
 pub use hooks::ctrl_hwnd;
 use bar_glue::panel_kind;
 use commands::global_command;
@@ -139,6 +146,9 @@ const WM_APP_BARCHECK: u32 = WM_APP + 9;
 const WM_APP_VDSWITCH: u32 = WM_APP + 90;
 /// Liquid Glass lost its GPU device (posted from `liquid`): restart it and recover the glass.
 pub const WM_APP_LIQUID_LOST: u32 = WM_APP + 91;
+/// Small glass turned light or dark with what is behind it (`GlassHost::set_adaptive`):
+/// wParam 1 = dark, lParam = the glass window.
+pub const WM_APP_GLASS_TONE: u32 = WM_APP + 240;
 pub const WM_APP_QUIT: u32 = WM_APP + 10;
 /// wParam: 0 = battery, 1 = Wi-Fi, 2 = Control Center, 3 = Calendar, anything else = close.
 pub const WM_APP_PANEL: u32 = WM_APP + 11;
@@ -268,6 +278,8 @@ const CMD_SCALE_EFFECT: u32 = 220;
 const CMD_SHAPE_ORIGINAL: u32 = 221;
 /// Window > Mission Control (ui/mission).
 const CMD_MISSION: u32 = 245;
+/// A recent document in a Dock menu (data = its index in `jump`).
+const CMD_JUMP: u32 = 246;
 const CMD_WIN_BASE: u32 = 1000;
 
 /// Work that came in during game mode, done once when it ends (nothing runs while it lasts).
@@ -293,6 +305,8 @@ struct Pending {
     lens: bool,
     /// Reload Aroot changed the Liquid Glass settings: start it with the new ones.
     liquid: bool,
+    /// The network changed: the menu bar reads the link again once the game is gone.
+    net: bool,
 }
 
 /// Where the front app's menus come from (ui/appmenus.rs).
@@ -411,6 +425,12 @@ pub struct App {
     pal: Palette,
     dock: Dock,
     bar: Option<Bar>,
+    /// The menu bars of the other displays (`menubar_displays = all`, ADR-028); empty with `main`.
+    bars: Vec<bars::ExtraBar>,
+    /// `with_bar` is running for this bar (0 = the main one): it is in place as `bar`.
+    bar_at: Option<usize>,
+    /// The bar of the display in use (None: a display without one), only with several bars.
+    active_bar: Option<usize>,
     menu: Menu,
     /// Last click on a tray icon in the menu bar (a second one soon after = double click).
     bar_tray_click: Option<(u64, Instant)>,
@@ -429,6 +449,7 @@ pub struct App {
     folders: HashMap<String, bool>,
     /// The open Dock stack and its icons.
     stack: StackState,
+    jump: jump_glue::Jump,
     /// Last launch from the dock (item key, when): a double click doesn't start a second copy.
     last_launch: Option<(String, Instant)>,
     /// The item menu was opened from the dock's keyboard focus (Esc goes back to it).
@@ -571,6 +592,12 @@ impl App {
         let cfg = Config::load();
         // A frame-rate trace session left by a crash (ADR-026): stopped (nothing without one).
         crate::system::perf::etw::stop_stale();
+        // Traffic light plates (ADR-024): caption colours and hidden caption buttons a crashed
+        // session left on other apps' windows go back before any plate is made.
+        let n = crate::ui::traffic_plate::restore_marked();
+        if n > 0 {
+            log(&format!("traffic lights: {n} window(s) left marked by an earlier session put back"));
+        }
         if cfg.eco_mode {
             shell::enable_eco_mode();
         }
@@ -605,6 +632,7 @@ impl App {
 
         let mut dock_host = glass(ROLE_DOCK_BG)?;
         dock_host.set_look(backdrop::Look::Dock);
+        dock_host.set_adaptive(true);
         let dock_fg = create(WS_EX_LAYERED, Some(dock_host.hwnd), ROLE_DOCK_FG, false)?;
         CTRL_HWND.store(dock_fg.0 as isize, Ordering::Relaxed);
         crate::ui::traffic_plate::set_notify(dock_fg, WM_APP_PLATES);
@@ -614,19 +642,7 @@ impl App {
         dock.set_pins(&cfg.pins);
 
         let bar = if cfg.menubar {
-            let mut host = glass(ROLE_BAR_BG)?;
-            host.set_look(backdrop::Look::Bar);
-            let fg = create(WS_EX_LAYERED, Some(host.hwnd), ROLE_BAR_FG, false)?;
-            let mut b = Bar::new(&gfx, host, fg)?;
-            // Travel copy: owned (never in Alt-Tab or Task View) by a hidden window that is no
-            // glass host (Liquid Glass would exclude it from capture), and not a tool window.
-            let owner = create(WINDOW_EX_STYLE(0), None, ROLE_BAR_TRAVEL, false)?;
-            let travel = create(WS_EX_LAYERED | WS_EX_TRANSPARENT, Some(owner), ROLE_BAR_TRAVEL, false)?;
-            let ex = GetWindowLongW(travel, GWL_EXSTYLE) as u32;
-            SetWindowLongW(travel, GWL_EXSTYLE, (ex & !WS_EX_TOOLWINDOW.0) as i32);
-            shell::include_in_peek(travel);
-            b.travel_hwnd = travel;
-            Some(b)
+            Some(bars::new_bar(&gfx, bd.as_ref(), pal.dark)?)
         } else {
             None
         };
@@ -691,6 +707,9 @@ impl App {
             pal,
             dock,
             bar,
+            bars: Vec::new(),
+            bar_at: None,
+            active_bar: Some(0),
             menu,
             bar_tray_click: None,
             recent: Vec::new(),
@@ -700,6 +719,7 @@ impl App {
             drop: DropState::default(),
             folders: HashMap::new(),
             stack: StackState::default(),
+            jump: jump_glue::Jump::default(),
             last_launch: None,
             dock_kbd_menu: None,
             test_dry: false,
@@ -776,6 +796,7 @@ impl App {
         crate::system::winstyle::recover(&|n| cfg.protect(n));
         app.rescan();
 
+        crate::ui::textsize::watch(dock_fg);
         let _ = RegisterShellHookWindow(dock_fg);
         // The dock takes dropped files (open with an app, move to Trash, copy into a folder).
         if windows::Win32::System::Ole::OleInitialize(None).is_ok() {
@@ -932,6 +953,9 @@ impl App {
         if let Some(b) = &self.bar {
             shell::appbar_remove(b.fg);
         }
+        for e in &self.bars {
+            shell::appbar_remove(e.bar.fg);
+        }
         shell::appbar_remove(self.dock.bg);
         shell::restore_taskbar();
         self.shell_cleanup();
@@ -939,6 +963,8 @@ impl App {
         crate::system::winstyle::revert_all();
         self.show_all(false);
         crate::ui::desktop::close();
+        // Everything is back: the taskbar's guard has nothing left to do (ADR-030).
+        crate::system::guard::clean_quit();
     }
 }
 
@@ -1033,9 +1059,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             r.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
         }
         Outcome::Busy => {
-            // Re-entrant (e.g. SetWindowPos sends synchronous messages): re-post our own messages.
+            // Re-entrant (e.g. SetWindowPos sends synchronous messages): our own messages wait
+            // until the running handler is done (`run_deferred`). Never posted back: a modal loop
+            // running meanwhile would only take them again at once and spin.
             if msg >= WM_APP {
-                let _ = PostMessageW(Some(hwnd), msg, wp, lp);
+                let first = DEFERRED.with(|d| d.borrow().is_empty());
+                defer(move || {
+                    if IsWindow(Some(hwnd)).as_bool() {
+                        wndproc(hwnd, msg, wp, lp);
+                    }
+                });
+                if first {
+                    // A wake-up in case nothing else comes: once the handler is done, any
+                    // message runs the queue.
+                    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                }
                 LRESULT(0)
             } else if msg == WM_TIMER {
                 LRESULT(0)
@@ -1070,6 +1108,7 @@ pub fn run() {
         Err(e) => {
             log(&format!("failed to start: {e:?}"));
             shell::restore_taskbar();
+            crate::system::guard::clean_quit();
             unsafe {
                 MessageBoxW(None, &HSTRING::from(format!("Aroot failed to start:\n{e}")), w!("Aroot"), MB_ICONERROR);
             }

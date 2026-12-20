@@ -16,28 +16,28 @@ pub(super) fn panel_kind(seg: Seg) -> Option<PanelKind> {
 
 impl App {
     /// Read again which link reaches the internet and how far (network events and resume only):
-    /// the menu bar icon turns into the Ethernet glyph on a cable and goes offline the moment
-    /// the last link is gone, and the Wi-Fi panel lists the wired link.
+    /// the menu bar icon follows the link that is up (a joined Wi-Fi without internet stays the
+    /// Wi-Fi icon, a cable the Ethernet glyph, nothing = off), and the Wi-Fi panel lists the
+    /// wired link. Also when the Wi-Fi strength crossed a step (`wifisignal`).
     pub(super) fn update_link(&mut self) {
         use crate::system::netlink::{self, Kind};
         let link = netlink::current();
         let level = netlink::level(link.is_some(), netlink::hint());
-        let level_changed = self.bar.as_ref().is_some_and(|b| b.net_level != level);
+        let glyph = netlink::glyph(link.as_ref().map(|l| l.kind), netlink::up(), level, crate::system::wifisignal::arcs());
+        let icon_changed = self.bar.as_ref().is_some_and(|b| b.net_level != level || b.glyph != glyph);
         if let Some(b) = &mut self.bar {
             b.net_level = level;
+            b.glyph = glyph;
         }
+        self.status_link();
         if link == self.link {
-            if level_changed {
+            if icon_changed {
                 self.render_bar();
             }
             return;
         }
-        let kind = link.as_ref().map(|l| l.kind).unwrap_or_default();
         self.panel.wired = link.as_ref().filter(|l| l.kind == Kind::Wired).map(|l| (l.name.clone(), l.speed.clone()));
         self.link = link;
-        if let Some(b) = &mut self.bar {
-            b.link = kind;
-        }
         self.render_bar();
         if self.panel.open {
             self.panel.refresh(&self.gfx, &self.pal);
@@ -48,6 +48,9 @@ impl App {
     }
 
     pub(super) fn bar_mouse(&mut self, msg: u32, x: f32) {
+        // What is open hangs under this bar, not another display's (sliding along a bar only
+        // switches its own items; a click on one moves the menu or panel here).
+        let mine = self.bars.is_empty() || self.bar.as_ref().is_some_and(|b| b.active.is_some());
         let Some(bar) = &mut self.bar else { return };
         let seg = bar.seg_at(x);
         match msg {
@@ -65,9 +68,9 @@ impl App {
                     _ if self.panel.open => self.panel_seg,
                     _ => None,
                 };
-                if let (Some(cur), Some(s)) = (cur, seg) {
+                if let (Some(cur), Some(s)) = (cur.filter(|_| mine), seg) {
                     if s != cur && (s.is_menu() || panel_kind(s).is_some()) {
-                        self.switch_bar_item(s);
+                        self.switch_seg(s);
                     }
                 }
             }
@@ -101,20 +104,20 @@ impl App {
             WM_LBUTTONDOWN => match seg {
                 Some(Seg::TrayMore) => self.toggle_tray_open(),
                 Some(s) if s.is_menu() || panel_kind(s).is_some() => {
-                    let menu_here = matches!(&self.menu_ctx, Some(MenuCtx::Bar(c)) if *c == s) && self.menu.is_open();
-                    let panel_here = self.panel.open && self.panel_seg == Some(s);
+                    let menu_here = matches!(&self.menu_ctx, Some(MenuCtx::Bar(c)) if *c == s) && self.menu.is_open() && mine;
+                    let panel_here = self.panel.open && self.panel_seg == Some(s) && mine;
                     let other_open = (self.menu.is_open() && matches!(self.menu_ctx, Some(MenuCtx::Bar(_)))) || self.panel.open;
                     if menu_here {
                         self.close_menu(true);
                     } else if panel_here {
                         self.close_panel(true);
                     } else if other_open {
-                        self.switch_bar_item(s);
+                        self.switch_seg(s);
                     } else {
                         // Nothing of the bar open (a dock menu may be): open fresh.
                         self.close_menu(false);
                         if s.is_menu() {
-                            self.open_bar_menu(s);
+                            self.open_seg_menu(s);
                         } else {
                             self.open_panel(s);
                         }
@@ -168,12 +171,9 @@ impl App {
             // The dates may have been read again: the clock dot too.
             self.extras_dirty = true;
         }
-        let (right, top) = match &mut self.bar {
-            Some(bar) => {
-                bar.active = Some(seg);
-                bar.pressed = None;
-                (bar.seg_screen_right(seg), bar.y + bar.h + (4.0 * self.scale) as i32)
-            }
+        self.bar_opens(seg);
+        let (right, top) = match &self.bar {
+            Some(bar) => (bar.seg_screen_right(seg), bar.y + bar.h + (4.0 * self.scale) as i32),
             // No menu bar (e.g. `--panel` with the bar disabled): top right of the primary monitor.
             None => (self.mon.right - (8.0 * self.scale) as i32, self.mon.top + (8.0 * self.scale) as i32),
         };
@@ -217,9 +217,7 @@ impl App {
         self.kill(TIMER_PANEL_LOAD);
         self.kill(TIMER_PANEL_REFRESH);
         self.kill(TIMER_PANEL_WATCH);
-        if let Some(b) = &mut self.bar {
-            b.active = None;
-        }
+        self.bar_closes();
         if restore_focus {
             self.restore_focus();
         }
@@ -229,6 +227,7 @@ impl App {
     }
 
     pub(super) fn panel_mouse(&mut self, msg: u32, x: f32, y: f32) {
+        self.panel.light(msg, x, y);
         match msg {
             WM_MOUSEMOVE => self.panel.on_move(&self.gfx, &self.pal, x, y),
             WM_LBUTTONDOWN => {
@@ -269,9 +268,7 @@ impl App {
         match e {
             Ext::Uri(u) => {
                 self.close_panel(false);
-                defer(move || {
-                    shell::shell_open(u, None);
-                });
+                shell::open_async(u, None);
             }
             Ext::Keys(k) => {
                 self.close_panel(true);

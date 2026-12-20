@@ -46,6 +46,13 @@ impl App {
             }
             return;
         }
+        // A game on another display (ADR-026): the bar and Dock moved, the desktop stays where it
+        // is (no windows rebuilt, wallpapers decoded or icons read while the game runs, and the
+        // shell window stays on the primary). The display work is done once the game is over.
+        if self.staged() && desktop::active() {
+            desktop::show(!self.game_mode && !self.ui_hidden);
+            return;
+        }
         let area = self.desk_mons_all().first().map(|m| m.area).unwrap_or(self.mon);
         let mut mons = vec![(self.mon, self.scale)];
         mons.extend(super::dock_visit::other_monitors(self.mon));

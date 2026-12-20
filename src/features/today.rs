@@ -2,7 +2,12 @@
 //! `Fokus Sekarang.md`). Every table row whose first cell is a date counts:
 //! `| 6 Des 2026 | Pengumuman 10 finalis IITC | vault IITC |`, `| Januari 2027 | … |`.
 //! Indonesian and English month names. The file is re-read only when its mtime changes.
+//!
+//! Every row also remembers where it came from (`Source`): the heading its table is under and
+//! the first link in it (`[[Note#Heading]]`, `[text](https://…)`), so a click opens the most
+//! specific place there is ([`open`]).
 
+use std::cell::RefCell;
 use std::time::SystemTime;
 
 use super::settings::Settings;
@@ -12,8 +17,167 @@ use super::CalEvent;
 pub struct Today {
     file: String,
     mtime: Option<SystemTime>,
-    rows: Vec<(i64, String, String, bool)>, // (day number, label, what, approx)
+    rows: Vec<Row>,
     items: Vec<CalEvent>,
+}
+
+/// One dated table row.
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    day: i64,
+    label: String,
+    what: String,
+    approx: bool,
+    src: Source,
+}
+
+/// Where a date comes from.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Source {
+    /// The heading above its table.
+    heading: Option<String>,
+    /// The first link in the row.
+    link: Option<Link>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Link {
+    /// `[[target]]`: a note of the same vault, `Note` or `Note#Heading`.
+    Note(String),
+    Url(String),
+}
+
+/// How the last look at the dates note went (the calendar's empty and error states).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    /// No note is set (`today_file` in workflow.ini).
+    #[default]
+    Unset,
+    Ok,
+    /// The file is not there.
+    Missing,
+    /// It is there but can't be read (in use, no permission, not text).
+    Unreadable,
+}
+
+/// What the calendar asks about the dates it was given: only the app's thread reads and writes it.
+#[derive(Default)]
+struct Shown {
+    status: Status,
+    file: String,
+    /// The note is inside an Obsidian vault (`[[links]]` lead somewhere).
+    in_vault: bool,
+    rows: Vec<Row>,
+}
+
+thread_local! {
+    static SHOWN: RefCell<Shown> = RefCell::default();
+    /// The date a click wants opened (`pick`), until `CMD_TODAY_OPEN` takes it.
+    static PICKED: RefCell<Option<CalEvent>> = const { RefCell::new(None) };
+}
+
+/// A date was clicked: the next `CMD_TODAY_OPEN` opens its place instead of just the note.
+pub fn pick(e: &CalEvent) {
+    PICKED.with(|p| *p.borrow_mut() = Some(e.clone()));
+}
+
+/// Open the picked date's place. false = none was picked.
+pub fn open_picked() -> bool {
+    let e = PICKED.with(|p| p.borrow_mut().take());
+    if let Some(e) = &e {
+        open(e);
+    }
+    e.is_some()
+}
+
+/// "Try Again" in the calendar: look at the note again, from scratch.
+pub fn retry() -> Vec<CalEvent> {
+    let mut t = Today::default();
+    t.refresh(&Settings::load());
+    t.events()
+}
+
+/// How the last look at the dates note went.
+pub fn status() -> Status {
+    SHOWN.with(|s| s.borrow().status)
+}
+
+impl Shown {
+    fn row(&self, e: &CalEvent) -> Option<&Row> {
+        self.rows.iter().find(|r| r.day == e.day && r.what == e.what)
+    }
+
+    fn link(&self, e: &CalEvent) -> Option<&Link> {
+        self.row(e)?.src.link.as_ref().filter(|l| self.in_vault || matches!(l, Link::Url(_)))
+    }
+}
+
+/// This date links to a place of its own (else a click can only open the note it is listed in).
+pub fn has_link(e: &CalEvent) -> bool {
+    SHOWN.with(|s| s.borrow().link(e).is_some())
+}
+
+/// Open the most specific place for a date: its own link, else its table's heading in the dates
+/// note, else the note.
+fn open(e: &CalEvent) {
+    let (file, link, heading, in_vault) = SHOWN.with(|s| {
+        let s = s.borrow();
+        (s.file.clone(), s.link(e).cloned(), s.row(e).and_then(|r| r.src.heading.clone()), s.in_vault)
+    });
+    let target = match link {
+        Some(Link::Url(u)) => return crate::system::shell::open_async(&u, None),
+        Some(Link::Note(n)) => Some(n),
+        // `None` = the dates note itself at this heading.
+        None => None,
+    };
+    if file.is_empty() {
+        return;
+    }
+    if !in_vault || (target.is_none() && heading.is_none()) {
+        return super::projects::open_note(&file);
+    }
+    // Finding the vault reads Obsidian's list of vaults: not on the UI thread.
+    let spawned = std::thread::Builder::new().name("aroot-date".into()).spawn(move || {
+        let list = std::env::var_os("APPDATA").and_then(|d| std::fs::read_to_string(std::path::Path::new(&d).join("obsidian").join("obsidian.json")).ok()).unwrap_or_default();
+        match vault_uri(&list, &file, target.as_deref(), heading.as_deref()) {
+            Some(u) => crate::system::shell::open_async(&u, None),
+            None => super::projects::open_note(&file),
+        }
+    });
+    if let Err(e) = spawned {
+        crate::util::log(&format!("cannot start a thread to open a date ({e})"));
+    }
+}
+
+/// `obsidian://open` for a note link (`target`) or for `file` at `heading`. `list` = Obsidian's
+/// own list of vaults: the innermost one that holds `file`, by its id (two vaults may share a
+/// name). None = not one of them (`open?path=` then finds it, or asks).
+fn vault_uri(list: &str, file: &str, target: Option<&str>, heading: Option<&str>) -> Option<String> {
+    use crate::system::quick::url_encode as percent;
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_string();
+    let file = norm(file);
+    let v = crate::system::json::parse(list).ok()?;
+    let (id, rel) = v
+        .get("vaults")?
+        .obj()?
+        .iter()
+        .filter_map(|(id, v)| {
+            let root = format!("{}\\", norm(v.get("path")?.str()?));
+            let head = file.get(..root.len())?;
+            (head.to_lowercase() == root.to_lowercase()).then(|| (id, file[root.len()..].replace('\\', "/")))
+        })
+        .min_by_key(|(_, rel)| rel.len())?;
+    let place = match target {
+        Some(t) => t.to_string(),
+        None => {
+            let note = rel.strip_suffix(".md").unwrap_or(&rel);
+            match heading {
+                Some(h) => format!("{note}#{h}"),
+                None => note.to_string(),
+            }
+        }
+    };
+    Some(format!("obsidian://open?vault={}&file={}", percent(id), percent(&place)))
 }
 
 const MONTHS: [(&str, u32); 26] = [
@@ -65,20 +229,84 @@ pub fn today_number() -> i64 {
     days_from_civil(t.wYear as i64, t.wMonth as u32, t.wDay as u32)
 }
 
-fn parse_file(text: &str) -> Vec<(i64, String, String, bool)> {
+/// A Markdown heading's text as an Obsidian link names it (the characters that have a meaning
+/// in a link become spaces).
+fn heading(line: &str) -> Option<String> {
+    let t = line.trim_start_matches('#');
+    let level = line.len() - t.len();
+    if !(1..=6).contains(&level) || !t.starts_with(' ') {
+        return None;
+    }
+    let t = t.trim().trim_end_matches('#').replace(['#', '|', '^', '[', ']'], " ");
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!t.is_empty()).then_some(t)
+}
+
+/// The first link in a cell: `[[Note]]`, `[[Note#Heading|shown]]` or `[shown](https://…)`.
+fn first_link(cell: &str) -> Option<Link> {
+    let wiki = cell.find("[[").and_then(|a| {
+        let t = &cell[a + 2..];
+        let t = t[..t.find("]]")?].split('|').next()?.trim();
+        (!t.is_empty()).then(|| (a, Link::Note(t.to_string())))
+    });
+    let url = cell.find("](").and_then(|a| {
+        let t = cell[a + 2..].split([')', ' ']).next()?;
+        // Nothing but web pages and notes is ever opened from a note's text.
+        let ok = ["https://", "http://", "obsidian://"].iter().any(|p| t.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)));
+        ok.then(|| (a, Link::Url(t.to_string())))
+    });
+    match (wiki, url) {
+        (Some(w), Some(u)) => Some(if w.0 < u.0 { w.1 } else { u.1 }),
+        (w, u) => w.or(u).map(|x| x.1),
+    }
+}
+
+/// A cell as plain text: links show their text, no bold marks.
+fn plain(cell: &str) -> String {
+    let mut out = String::new();
+    let mut rest = cell;
+    while let Some(a) = rest.find('[') {
+        out.push_str(&rest[..a]);
+        rest = &rest[a..];
+        let wiki = rest.strip_prefix("[[").and_then(|t| t.split_once("]]"));
+        let md = || rest[1..].split_once("](").and_then(|(t, r)| r.split_once(')').map(|(_, r)| (t, r))).filter(|(t, _)| !t.contains(['[', ']']));
+        let (shown, after) = match wiki {
+            Some((t, after)) => (t.rsplit('|').next().unwrap_or(t).trim(), after),
+            None => md().unwrap_or(("[", &rest[1..])),
+        };
+        out.push_str(shown);
+        rest = after;
+    }
+    out.push_str(rest);
+    out.replace("**", "")
+}
+
+fn parse_file(text: &str) -> Vec<Row> {
     let mut v = Vec::new();
+    let (mut under, mut code) = (None, false);
     for line in text.lines() {
         let line = line.trim();
+        if line.starts_with("```") {
+            code = !code;
+        }
+        if code {
+            continue;
+        }
+        if let Some(h) = heading(line) {
+            under = Some(h);
+        }
         if !line.starts_with('|') {
             continue;
         }
-        let cells: Vec<&str> = line.trim_matches('|').split('|').map(|c| c.trim()).collect();
+        // (`\|` inside a cell is a bar of its text, as in `[[Note\|shown]]`.)
+        let line = line.replace("\\|", "\u{1}");
+        let cells: Vec<String> = line.trim_matches('|').split('|').map(|c| c.trim().replace('\u{1}', "|")).collect();
         if cells.len() < 2 {
             continue;
         }
-        if let Some((n, label, approx)) = parse_date(cells[0]) {
-            let what = cells[1].replace("[[", "").replace("]]", "").replace("**", "");
-            v.push((n, label, what, approx));
+        if let Some((day, label, approx)) = parse_date(&cells[0]) {
+            let src = Source { heading: under.clone(), link: cells[1..].iter().find_map(|c| first_link(c)) };
+            v.push(Row { day, label, what: plain(&cells[1]), approx, src });
         }
     }
     v
@@ -89,20 +317,32 @@ impl Today {
     pub fn refresh(&mut self, s: &Settings) -> bool {
         if s.today_file.is_empty() {
             let had = !self.items.is_empty();
-            self.items.clear();
+            *self = Today::default();
+            SHOWN.with(|s| *s.borrow_mut() = Shown::default());
             return had;
         }
         let mtime = std::fs::metadata(&s.today_file).and_then(|m| m.modified()).ok();
         if s.today_file != self.file || mtime != self.mtime {
-            match std::fs::read_to_string(&s.today_file) {
+            let status = match std::fs::read_to_string(&s.today_file) {
                 // In use right now (an editor or a sync tool is writing it): the dates stay, and
                 // the next look reads it again.
-                Err(e) if s.today_file == self.file && mtime.is_some() && e.kind() != std::io::ErrorKind::InvalidData => {}
-                r => {
-                    self.file = s.today_file.clone();
+                Err(e) if s.today_file == self.file && mtime.is_some() && !self.rows.is_empty() && e.kind() != std::io::ErrorKind::InvalidData => None,
+                Ok(t) => {
                     self.mtime = mtime;
-                    self.rows = r.map(|t| parse_file(&t)).unwrap_or_default();
+                    self.rows = parse_file(&t);
+                    Some(Status::Ok)
                 }
+                Err(e) => {
+                    // Not text: read again once it changed. Anything else: at the next look.
+                    self.mtime = mtime.filter(|_| e.kind() == std::io::ErrorKind::InvalidData);
+                    self.rows.clear();
+                    Some(if e.kind() == std::io::ErrorKind::NotFound { Status::Missing } else { Status::Unreadable })
+                }
+            };
+            if let Some(status) = status {
+                self.file = s.today_file.clone();
+                let in_vault = super::projects::in_vault(&self.file);
+                SHOWN.with(|s| *s.borrow_mut() = Shown { status, file: self.file.clone(), in_vault, rows: self.rows.clone() });
             }
         }
         let day = today_number();
@@ -110,8 +350,8 @@ impl Today {
             .rows
             .iter()
             // Month-only dates stay listed until the month is over.
-            .filter(|(n, _, _, approx)| *n >= day || (*approx && day - *n < 28))
-            .map(|(n, label, what, approx)| CalEvent { day: *n, label: label.clone(), what: what.clone(), days: n - day, approx: *approx })
+            .filter(|r| r.day >= day || (r.approx && day - r.day < 28))
+            .map(|r| CalEvent { day: r.day, label: r.label.clone(), what: r.what.clone(), days: r.day - day, approx: r.approx })
             .collect();
         items.sort_by_key(|i| i.day);
         let changed = items != self.items;
@@ -157,7 +397,61 @@ mod tests {
         let t = "| Tanggal | Agenda | Sumber |\n|---|---|---|\n| 6 Des 2026 | Pengumuman 10 finalis IITC | vault IITC |\n| [[Kisi]] | x | y |";
         let rows = parse_file(t);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].2, "Pengumuman 10 finalis IITC");
+        assert_eq!(rows[0].what, "Pengumuman 10 finalis IITC");
+        assert_eq!(rows[0].src, Source::default());
+    }
+
+    #[test]
+    fn sources() {
+        let t = "# Focus\n## Important dates [2026]\n| 6 Dec 2026 | Finals | vault |\n| 7 Dec 2026 | See [[Trip\\|the trip]] | x |\n| 8 Dec 2026 | **Talk** | [site](https://example.org/a) |\n```\n# not a heading\n```\n| 9 Dec 2026 | [x](file:///c:/a.exe) | [[Plan#Week 2]] |";
+        let r = parse_file(t);
+        assert_eq!(r.len(), 4);
+        assert!(r.iter().all(|r| r.src.heading.as_deref() == Some("Important dates 2026")));
+        assert_eq!(r[0].src.link, None);
+        assert_eq!((r[1].what.as_str(), &r[1].src.link), ("See the trip", &Some(Link::Note("Trip".into()))));
+        assert_eq!((r[2].what.as_str(), &r[2].src.link), ("Talk", &Some(Link::Url("https://example.org/a".into()))));
+        // Only web pages and notes open: the file link is skipped, the next cell's note is used.
+        assert_eq!((r[3].what.as_str(), &r[3].src.link), ("x", &Some(Link::Note("Plan#Week 2".into()))));
+        assert_eq!(plain("a [b] c"), "a [b] c");
+        assert_eq!(heading("#tag"), None);
+    }
+
+    #[test]
+    fn vault_links() {
+        let list = r#"{"vaults":{"aa":{"path":"C:\\Notes"},"bb":{"path":"C:\\Notes\\Inner\\"},"cc":{"path":"D:\\Other"}}}"#;
+        let uri = |f: &str, t, h| vault_uri(list, f, t, h);
+        assert_eq!(uri("c:/notes/Focus.md", None, Some("Dates 1")).unwrap(), "obsidian://open?vault=aa&file=Focus%23Dates%201");
+        // The innermost vault that holds it.
+        assert_eq!(uri("C:\\Notes\\Inner\\a\\Focus.md", None, Some("D")).unwrap(), "obsidian://open?vault=bb&file=a%2FFocus%23D");
+        assert_eq!(uri("C:\\Notes\\Focus.md", Some("Plan#Week 2"), Some("D")).unwrap(), "obsidian://open?vault=aa&file=Plan%23Week%202");
+        assert_eq!(uri("C:\\NotesElsewhere\\Focus.md", None, Some("D")), None);
+        assert_eq!(vault_uri("", "C:\\Notes\\Focus.md", None, None), None);
+    }
+
+    #[test]
+    fn states() {
+        let dir = std::env::temp_dir().join(format!("aroot-today-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("Dates.md");
+        let mut s = Settings::load();
+        s.today_file.clear();
+        let mut t = Today::default();
+        t.refresh(&s);
+        assert_eq!(status(), Status::Unset);
+        s.today_file = file.to_string_lossy().into_owned();
+        t.refresh(&s);
+        assert_eq!(status(), Status::Missing);
+        let _ = std::fs::write(&file, [0xFFu8, 0xFE, 0xFF]);
+        t.refresh(&s);
+        assert_eq!(status(), Status::Unreadable);
+        let _ = std::fs::write(&file, "| 6 Dec 2150 | Far away | [a](https://example.org) |");
+        // (Another size and time, or the same second: a fresh reader sees it either way.)
+        let mut t = Today::default();
+        assert!(t.refresh(&s));
+        assert_eq!(status(), Status::Ok);
+        let e = t.events();
+        assert!(e.len() == 1 && has_link(&e[0]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -27,7 +27,7 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall.ps1
 - `.github/workflows/ci.yml`: every push to `main` and every pull request builds, tests and runs
   `cargo clippy -- -D warnings` on `windows-latest` (published configuration) and keeps the exe as an artifact.
 - `.github/workflows/release.yml`: pushing a tag `vX.Y.Z` (must match `Cargo.toml`) builds, tests, and attaches
-  `aroot.exe` + `aroot-notify.exe` (the notification helper, [[Notification Takeover]]) + `SHA256SUMS.txt` to a **draft** release; write the notes and publish it by hand.
+  `aroot.exe` + `aroot-notify.exe` (the notification helper, [[Notification Takeover]]) + `aroot_bgtask.dll` (its background task) + `SHA256SUMS.txt` to a **draft** release; write the notes and publish it by hand.
 
 ## Dev loop
 1. Edit code.
@@ -44,3 +44,5 @@ Why the exe is installed outside the repo: [[ADR-004 Install outside the repo]].
 | `--quit` | close the running instance cleanly |
 | `--panel battery\|wifi\|control\|close` | open/close a status panel in the running instance |
 | `--restore-taskbar` | bring the Windows taskbar back (after a crash) |
+| `--guard <pid>` | internal: gives the taskbar back if the Aroot with that process id is killed ([[ADR-030 Taskbar guard and helper processes]]) |
+| `--properties <pid> <page\|-> <path>...` | internal: the "Get Info" sheet, in a process of its own |

@@ -589,8 +589,8 @@ unsafe fn certs(store: HCERTSTORE) -> Vec<*mut CERT_CONTEXT> {
     out
 }
 
-unsafe fn der_of(c: *const CERT_CONTEXT) -> &'static [u8] {
-    let c = &*c;
+/// The certificate's bytes, borrowed from its context (valid until the context is freed).
+unsafe fn der_of(c: &CERT_CONTEXT) -> &[u8] {
     std::slice::from_raw_parts(c.pbCertEncoded, c.cbCertEncoded as usize)
 }
 
@@ -599,7 +599,7 @@ unsafe fn machine_trusts(der: &[u8]) -> bool {
     let Ok(store) = trusted_people(true, false) else { return false };
     let mut found = false;
     for c in certs(store) {
-        found |= der_of(c) == der;
+        found |= der_of(&*c) == der;
         let _ = CertFreeCertificateContext(Some(c));
     }
     let _ = CertCloseStore(Some(store), 0);

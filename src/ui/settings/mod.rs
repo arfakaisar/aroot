@@ -14,6 +14,7 @@
 //!   is open (`live.rs`). Never shown while a game is in front.
 
 pub mod catalog;
+mod gallery; // the widget gallery's cards (Settings > Widgets)
 pub mod live;
 pub mod model;
 pub mod panes;
@@ -33,8 +34,9 @@ pub use live::Live;
 pub use model::Act;
 use model::{Block, Ctl, Pics, Row};
 
-use crate::config::{Accent, Config};
+use crate::config::{Accent, Config, DeskKind, DeskSize};
 use crate::ui::gfx::*;
+use crate::ui::textsize;
 use crate::ui::widgets::fx::{self, Fx};
 use crate::ui::widgets::{self as wg, segmented, slider};
 
@@ -106,6 +108,9 @@ enum K {
     Chip(String),
     /// The Liquid Glass preview card (never hit or focused).
     Preview,
+    /// The gallery: a widget's preview (on the desktop in this size?), and the − on it.
+    Widget(DeskKind, DeskSize, bool),
+    Minus,
 }
 
 #[derive(Clone, Debug)]
@@ -158,7 +163,9 @@ pub struct Settings {
     /// Panes gone back from (the forward button); a new pane clears them (a browser's rule).
     forward: Vec<Pane>,
     pub live: Live,
+    /// The layout's scale: the display's (`dpi_s`) times Windows' text size.
     s: f32,
+    dpi_s: f32,
     w: f32,
     h: f32,
     scroll: f32,
@@ -180,13 +187,16 @@ pub struct Settings {
     marks: Vec<D2D_RECT_F>,
     /// Row rects of whole-row controls (hover highlight), by widget index.
     rows: Vec<(usize, D2D_RECT_F)>,
+    /// The title of the row each widget is in (by widget index; empty outside rows).
+    wtitle: Vec<String>,
     /// The sidebar as laid out: (pane, row rect in sidebar coordinates).
     side: Vec<(Pane, D2D_RECT_F)>,
     /// Search text, and whether the field has the keyboard.
     search: String,
     search_focus: bool,
-    /// Panes the search found (sidebar), when searching.
+    /// Panes the search found (sidebar), when searching, and the query they were found for.
     found: Vec<Pane>,
+    found_for: String,
     /// Scroll to the first marked row at the next layout.
     reveal_mark: bool,
     /// Scroll the sidebar so the selected pane shows (opened or moved to from elsewhere).
@@ -203,9 +213,30 @@ pub struct Settings {
     drag_x: f32,
     focus: Option<usize>,
     press: Option<usize>,
+    /// What the pressed widget was (its action and row title): a layout that moves another
+    /// control to its index (a Wi-Fi list sorted again) lets the press go.
+    press_id: Option<(Act, String)>,
+    /// A slider drag ended by a layout (another pane, a search jump): its last value, still to
+    /// be applied and saved like a release (`take_dropped`).
+    dropped: Option<Act>,
     held: Option<(u16, bool)>,
     tracking: bool,
     laid_pane: Option<Pane>,
+    /// The page as last laid out: a refresh that builds the same page lays out nothing, and a
+    /// slider drag's frame that only moves that slider redraws only its row.
+    blocks: Vec<Block>,
+    /// Slider rows with a note under the title: (widget index, its note in `texts`).
+    slider_notes: Vec<(usize, usize)>,
+    /// The window's outer size as last set, and the caption's (dark, colour) as last set.
+    placed: Option<(i32, i32)>,
+    frame: Option<(bool, u32)>,
+    /// The palette values this window draws with outside the preview card, and the card's.
+    chrome: Vec<f32>,
+    card_look: [f32; 3],
+    /// The Liquid Glass preview's picture as a bitmap of this window's target, by what it shows.
+    card_bmp: std::cell::RefCell<Option<(crate::ui::glasscard::CardKey, ID2D1Bitmap)>>,
+    /// The widget gallery's previews, likewise.
+    widget_bmps: gallery::Cache,
     fmt: IDWriteTextFormat,
     fmt_note: IDWriteTextFormat,
     fmt_head: IDWriteTextFormat,
@@ -304,15 +335,53 @@ fn colors(pal: &Palette) -> Colors {
     }
 }
 
+/// The palette values the window draws with, the preview card's glass aside (a tint step
+/// changes those alone).
+fn chrome_key(pal: &Palette) -> Vec<f32> {
+    let mut k = vec![pal.dark as u8 as f32, pal.hc as u8 as f32];
+    let opaque = pal.opaque.unwrap_or(col(-1.0, -1.0, -1.0, -1.0));
+    let glass = if pal.hc { pal.glass } else { col(0.0, 0.0, 0.0, 0.0) };
+    for c in [opaque, glass, pal.text, pal.text2, pal.text3, pal.accent, pal.on_accent, pal.red, pal.control, pal.fill, pal.hover, pal.on_fill, pal.track] {
+        k.extend([c.r, c.g, c.b, c.a]);
+    }
+    k
+}
+
+fn inflate(r: &D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
+    rf(r.left - dx, r.top - dy, r.right + dx, r.bottom + dy)
+}
+
+fn meets(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
 impl Settings {
-    /// Create the window (hidden) on `pane`; `refresh` lays it out and places it.
+    /// Create the window (hidden) on `pane`; `refresh` lays it out and places it (on the primary
+    /// display).
     pub fn open(g: &Gfx, pane: Pane, s: f32, _dark: bool) -> windows::core::Result<Settings> {
+        Self::open_on(g, pane, s, textsize::monitor_at(POINT { x: 0, y: 0 }))
+    }
+
+    /// `open` for display `mon` (scale `s`), which decides how far Windows' text size may enlarge
+    /// the window.
+    pub fn open_on(g: &Gfx, pane: Pane, s: f32, mon: RECT) -> windows::core::Result<Settings> {
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None)? };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), crate::app::MAIN_CLASS, w!("System Settings"), style, 0, 0, 100, 100, None, None, Some(hinst.into()), None)? };
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, crate::app::ROLE_SETTINGS);
         }
+        // No surface or fonts: the hidden window goes again instead of staying for good.
+        // (The window with a margin; its height may shrink to 360 DIP + 120 around it.)
+        let z = textsize::zoom(s, textsize::size(&mon), (WIN_W + 20.0, 480.0));
+        let mut st = Self::build(g, hwnd, pane, s * z).inspect_err(|_| unsafe {
+            let _ = DestroyWindow(hwnd);
+        })?;
+        st.dpi_s = s;
+        Ok(st)
+    }
+
+    fn build(g: &Gfx, hwnd: HWND, pane: Pane, s: f32) -> windows::core::Result<Settings> {
         let center = |f: &IDWriteTextFormat| unsafe {
             let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         };
@@ -324,6 +393,7 @@ impl Settings {
             forward: Vec::new(),
             live: Live::default(),
             s,
+            dpi_s: s,
             w: WIN_W * s,
             h: WIN_H * s,
             scroll: 0.0,
@@ -341,10 +411,12 @@ impl Settings {
             spinners: Vec::new(),
             marks: Vec::new(),
             rows: Vec::new(),
+            wtitle: Vec::new(),
             side: Vec::new(),
             search: String::new(),
             search_focus: false,
             found: Vec::new(),
+            found_for: String::new(),
             reveal_mark: false,
             reveal_side: true,
             pw_for: None,
@@ -357,9 +429,19 @@ impl Settings {
             drag_x: 0.0,
             focus: None,
             press: None,
+            press_id: None,
+            dropped: None,
             held: None,
             tracking: false,
             laid_pane: None,
+            blocks: Vec::new(),
+            slider_notes: Vec::new(),
+            placed: None,
+            frame: None,
+            chrome: Vec::new(),
+            card_look: [0.0; 3],
+            card_bmp: std::cell::RefCell::new(None),
+            widget_bmps: Default::default(),
             fmt: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_note: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_head: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -396,13 +478,49 @@ impl Settings {
 
     /// The caption follows the theme: dark mode and the window's own background colour, so the
     /// caption and the toolbar read as one (Tahoe's unified toolbar).
-    pub fn set_frame(&self, pal: &Palette) {
+    /// Also notes what the palette changes on the pane: the whole window, or (a glass tint
+    /// step) only the preview card, is drawn again.
+    pub fn set_frame(&mut self, pal: &Palette) {
         let c = colors(pal).bg;
         let cr = ((c.r * 255.0).round() as u32) | (((c.g * 255.0).round() as u32) << 8) | (((c.b * 255.0).round() as u32) << 16);
+        if self.frame != Some((pal.dark, cr)) {
+            self.frame = Some((pal.dark, cr));
+            unsafe {
+                let d: BOOL = pal.dark.into();
+                let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const _, 4);
+                let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_CAPTION_COLOR, &cr as *const _ as *const _, 4);
+            }
+        }
+        let chrome = chrome_key(pal);
+        if chrome != self.chrome {
+            self.chrome = chrome;
+            self.invalidate();
+        }
+        let card = [pal.contour, pal.rim, pal.rim_fill];
+        if card != self.card_look {
+            self.card_look = card;
+            self.invalidate_card();
+        }
+    }
+
+    /// The preview card (with its shadow) needs drawing again.
+    fn invalidate_card(&self) {
+        let s = self.s;
+        if let Some(w) = self.widgets.iter().find(|w| matches!(w.k, K::Preview)) {
+            self.invalidate_content(&inflate(&w.r, 20.0 * s, 20.0 * s));
+        }
+    }
+
+    /// Content rect `r` (scrolled coordinates) needs drawing again.
+    fn invalidate_content(&self, r: &D2D_RECT_F) {
+        let y = r.top - self.scroll;
+        let b = r.bottom - self.scroll;
+        if b < 0.0 || y > self.h {
+            return;
+        }
+        let rc = RECT { left: r.left.floor() as i32, top: y.floor() as i32, right: r.right.ceil() as i32, bottom: b.ceil() as i32 };
         unsafe {
-            let d: BOOL = pal.dark.into();
-            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const _, 4);
-            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_CAPTION_COLOR, &cr as *const _ as *const _, 4);
+            let _ = InvalidateRect(Some(self.hwnd), Some(&rc), false);
         }
     }
 
@@ -433,6 +551,7 @@ impl Settings {
     pub fn set_field(&mut self, text: String) {
         self.password = text;
         self.field_focus = true;
+        self.invalidate();
     }
 
     /// The text typed into the Wi‑Fi password field (cleared).
@@ -444,25 +563,114 @@ impl Settings {
     pub fn refresh(&mut self, g: &Gfx, cfg: &Config, mon: RECT, center: bool) {
         let s = self.s;
         let mon_h = (mon.bottom - mon.top) as f32;
-        self.h = (WIN_H * s).min(mon_h - 120.0 * s).max(360.0 * s).floor();
-        self.w = (WIN_W * s).floor();
-        self.layout(g, cfg);
+        let h = (WIN_H * s).min(mon_h - 120.0 * s).max(360.0 * s).floor();
+        let w = (WIN_W * s).floor();
+        let page = panes::build(self.pane, &self.ctx(cfg)).blocks;
+        let same_frame = !center && h == self.h && w == self.w && self.laid_pane == Some(self.pane) && !self.reveal_mark && !self.reveal_side;
+        if same_frame && self.search.trim() == self.found_for && self.side_same() {
+            if page == self.blocks {
+                // Nothing this pane shows changed (a value of another pane, the same value again).
+                return;
+            }
+            if let Some(dirty) = self.drag_step(g, &page) {
+                // A slider drag's frame: only its row (and the preview card it tints) is drawn.
+                self.blocks = page;
+                for r in &dirty {
+                    self.invalidate_content(r);
+                }
+                return;
+            }
+        }
+        self.h = h;
+        self.w = w;
+        self.layout(g, cfg, page);
         let _ = self.surf.resize(self.w as i32, self.h as i32);
         unsafe {
             let style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
             let mut r = RECT { left: 0, top: 0, right: self.w as i32, bottom: self.h as i32 };
-            let dpi = (96.0 * s) as u32;
+            let dpi = (96.0 * self.dpi_s) as u32;
             let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
             let (ww, wh) = (r.right - r.left, r.bottom - r.top);
             if center {
                 let x = mon.left + ((mon.right - mon.left) - ww) / 2;
                 let y = mon.top + ((mon.bottom - mon.top) - wh) / 3;
                 let _ = SetWindowPos(self.hwnd, None, x, y.max(mon.top + 40), ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
-            } else {
+            } else if self.placed != Some((ww, wh)) {
                 let _ = SetWindowPos(self.hwnd, None, 0, 0, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
             }
+            self.placed = Some((ww, wh));
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    /// The sidebar as laid out still lists the panes that apply (none came or went meanwhile).
+    fn side_same(&self) -> bool {
+        if !self.search.trim().is_empty() {
+            return true;
+        }
+        let now = catalog::SECTIONS.iter().flat_map(|s| s.iter().copied()).filter(|p| panes::applies(*p, &self.live));
+        now.eq(self.side.iter().map(|(p, _)| *p))
+    }
+
+    /// One frame of a slider drag: when `page` differs from the laid-out one only in the dragged
+    /// slider's value and its row's note, those two are updated in place (no layout) and the
+    /// rects to draw again come back. None = something else changed: lay the pane out again.
+    fn drag_step(&mut self, g: &Gfx, page: &[Block]) -> Option<Vec<D2D_RECT_F>> {
+        let i = self.drag?;
+        let w = self.widgets.get(i)?.clone();
+        let K::Slider(_, en) = w.k else { return None };
+        let title = self.wtitle.get(i)?.clone();
+        if page.len() != self.blocks.len() {
+            return None;
+        }
+        // The new value, and the new note (None = the same note).
+        let mut found: Option<(f32, Option<String>)> = None;
+        for (a, b) in self.blocks.iter().zip(page) {
+            if a == b {
+                continue;
+            }
+            match (a, b) {
+                (Block::Glass(_), Block::Glass(t)) if matches!(w.act, Act::Glass(_)) && found.is_none() => found = Some((*t, None)),
+                (Block::Group { title: ta, rows: ra, foot: fa }, Block::Group { title: tb, rows: rb, foot: fb }) if ta == tb && fa == fb && ra.len() == rb.len() => {
+                    for (x, y) in ra.iter().zip(rb) {
+                        if x == y {
+                            continue;
+                        }
+                        let (Ctl::Slider(_, ex, wx, ends_x), Ctl::Slider(v, ey, wy, ends_y)) = (&x.ctl, &y.ctl) else { return None };
+                        if found.is_some() || x.title != title || !x.act.same(w.act) || ex != ey || ex != &en || wx != wy || ends_x != ends_y || x.note.is_empty() != y.note.is_empty() {
+                            return None;
+                        }
+                        // Nothing else in the row may differ.
+                        let mut z = y.clone();
+                        z.ctl = x.ctl.clone();
+                        z.note = x.note.clone();
+                        if z != *x {
+                            return None;
+                        }
+                        found = Some((*v, (x.note != y.note).then(|| y.note.clone())));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let s = self.s;
+        let mut dirty = Vec::new();
+        let Some((v, note)) = found else { return Some(dirty) };
+        if let Some(n) = note {
+            let k = self.slider_notes.iter().find(|(wi, _)| *wi == i).map(|(_, t)| *t)?;
+            let (r, ..) = self.texts.get(k)?.clone();
+            self.texts[k].1 = fit_text(g, &self.fmt_note, &n, r.right - r.left);
+            dirty.push(r);
+        }
+        self.widgets[i].k = K::Slider(v, en);
+        // The knob (its shadow and focus ring) reaches past the track's rect.
+        dirty.push(inflate(&w.r, 14.0 * s, 8.0 * s));
+        if matches!(w.act, Act::Glass(_)) {
+            if let Some(c) = self.widgets.iter().find(|w| matches!(w.k, K::Preview)) {
+                dirty.push(inflate(&c.r, 20.0 * s, 20.0 * s));
+            }
+        }
+        Some(dirty)
     }
 
     fn ctx<'a>(&'a self, cfg: &'a Config) -> panes::Ctx<'a> {
@@ -489,17 +697,20 @@ impl Settings {
                     Block::Hero { title, text, .. } => model::matches(&format!("{title} {text}").to_lowercase(), q),
                     Block::Glass(_) => model::matches("liquid glass clear tinted transparency", q),
                     Block::Chips(g) => g.iter().any(|n| model::matches(&n.to_lowercase(), q)),
+                    Block::Widget { kind, note, .. } => model::matches(&gallery::haystack(*kind, note), q),
                 })
             })
             .collect()
     }
 
-    fn layout(&mut self, g: &Gfx, cfg: &Config) {
+    fn layout(&mut self, g: &Gfx, cfg: &Config, page: Vec<Block>) {
         let s = self.s;
         if self.laid_pane != Some(self.pane) {
             // Another pane: nothing may act on the old pane's widget indices.
             self.laid_pane = Some(self.pane);
-            self.end_drag();
+            if let Some(a) = self.end_drag() {
+                self.dropped = Some(a);
+            }
             self.end_press();
             self.hover = None;
             self.focus = None;
@@ -514,10 +725,16 @@ impl Settings {
         self.spinners.clear();
         self.marks.clear();
         self.rows.clear();
+        self.wtitle.clear();
+        self.slider_notes.clear();
         self.side.clear();
         self.hero_title = None;
-        // Sidebar.
-        self.found = self.search_panes(cfg);
+        // Sidebar. The search builds every pane: not again on each frame of a slider drag.
+        let q = self.search.trim().to_string();
+        if self.drag.is_none() || q != self.found_for {
+            self.found = self.search_panes(cfg);
+            self.found_for = q;
+        }
         let mut y = SIDE_TOP * s;
         let (sl, sr) = (16.0 * s, (SIDE_W - 14.0) * s);
         if self.search.trim().is_empty() {
@@ -540,20 +757,22 @@ impl Settings {
         // Content.
         let left = (SIDE_W + 24.0) * s;
         let right = self.w - 24.0 * s;
-        let page = panes::build(self.pane, &self.ctx(cfg));
+        self.blocks = page.clone();
         let mut y = (TOOLBAR_H + 6.0) * s;
         let q = self.search.trim().to_string();
-        for b in page.blocks {
+        for b in page {
             match b {
                 Block::Hero { glyph, tint, title, text } => y = self.lay_hero(g, left, right, y, glyph, tint, &title, &text),
                 Block::Group { title, rows, foot } => y = self.lay_group(g, left, right, y, title.as_deref(), rows, foot.as_deref(), &q),
                 Block::Glass(t) => y = self.lay_glass(left, right, y, t),
                 Block::Chips(games) => y = self.lay_chips(g, left, right, y, &games),
+                Block::Widget { kind, note, on, .. } => y = self.lay_widget(g, left, right, y, kind, &note, on, &q),
             }
+            self.wtitle.resize(self.widgets.len(), String::new());
         }
         let bottom = y + 8.0 * s;
         self.focus = self.focus.filter(|i| *i < self.widgets.len());
-        if self.press.is_some_and(|i| i >= self.widgets.len()) {
+        if self.press.is_some_and(|i| self.widget_id(i) != self.press_id) {
             self.end_press();
         }
         self.content_h = bottom.ceil();
@@ -781,6 +1000,7 @@ impl Settings {
         if self.widgets.len() > idx && matches!(self.widgets[idx].k, K::Whole) {
             self.rows.push((idx, r));
         }
+        self.wtitle.resize(self.widgets.len(), row.title.clone());
         // The padlock: a small lock in front of the control (macOS asks for an administrator).
         if row.lock && !matches!(row.ctl, Ctl::Busy(_) | Ctl::None) {
             let d = 12.0 * s;
@@ -806,6 +1026,9 @@ impl Settings {
                 self.texts.push((rf(tx, r.top + 7.0 * s, lr, r.top + 26.0 * s), title, Ts::Body));
                 let note = fit_text(g, &self.fmt_note, &row.note, lr - tx);
                 self.texts.push((rf(tx, r.top + 26.0 * s, lr, r.bottom - 4.0 * s), note, Ts::Note));
+                if matches!(row.ctl, Ctl::Slider(..)) {
+                    self.slider_notes.push((idx, self.texts.len() - 1));
+                }
             }
         }
         tx
@@ -884,26 +1107,46 @@ impl Settings {
         moving
     }
 
-    pub fn paint(&mut self, g: &Gfx, pal: &Palette) {
-        if self.step_fx() {
-            unsafe {
-                SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, Some(anim_tick));
+    /// Draw the window, or only `clip` (window pixels: what Windows asks to be painted; the
+    /// rest of the surface still shows the same state).
+    pub fn paint(&mut self, g: &Gfx, pal: &Palette, clip: Option<RECT>) {
+        let all = rf(0.0, 0.0, self.w, self.h);
+        let vis = match clip {
+            Some(r) if r.left > 0 || r.top > 0 || (r.right as f32) < self.w || (r.bottom as f32) < self.h => rf(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32),
+            _ => all,
+        };
+        let full = vis == all;
+        // The switch springs move only in whole frames (their timer repaints everything).
+        if full {
+            if self.step_fx() {
+                unsafe {
+                    SetTimer(Some(self.hwnd), ANIM_TIMER, FRAME_MS, Some(anim_tick));
+                }
+            } else {
+                self.clock.reset();
             }
-        } else {
-            self.clock.reset();
         }
         let c = colors(pal);
         let rt: ID2D1RenderTarget = (*self.surf.rt).clone();
         unsafe {
             rt.BeginDraw();
+            if !full {
+                rt.PushAxisAlignedClip(&vis, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            // Clear keeps to the clip.
             rt.Clear(Some(&c.bg));
-            let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else {
-                let _ = rt.EndDraw(None, None);
-                return;
-            };
-            self.paint_content(g, &rt, &brush, pal, &c);
-            self.paint_toolbar(&rt, &brush, pal, &c);
-            self.paint_sidebar(g, &rt, &brush, pal, &c);
+            if let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) {
+                self.paint_content(g, &rt, &brush, pal, &c, &vis);
+                if vis.top < (TOOLBAR_H + 2.0) * self.s {
+                    self.paint_toolbar(&rt, &brush, pal, &c);
+                }
+                if vis.left < SIDE_W * self.s {
+                    self.paint_sidebar(g, &rt, &brush, pal, &c);
+                }
+            }
+            if !full {
+                rt.PopAxisAlignedClip();
+            }
             let _ = rt.EndDraw(None, None);
         }
     }
@@ -939,9 +1182,13 @@ impl Settings {
         rt.DrawText(glyph.encode_utf16(&mut buf), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
     }
 
-    unsafe fn paint_content(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors) {
+    /// The pane; only what meets `vis` (window coordinates) is drawn.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_content(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors, vis: &D2D_RECT_F) {
         let s = self.s;
         let top = TOOLBAR_H * s;
+        // `vis` in content coordinates.
+        let v = rf(vis.left, vis.top + self.scroll, vis.right, vis.bottom + self.scroll);
         rt.PushAxisAlignedClip(&rf(SIDE_W * s, top, self.w, self.h), D2D1_ANTIALIAS_MODE_ALIASED);
         rt.SetTransform(&windows_numerics::Matrix3x2::translation(0.0, -self.scroll));
         let rad = CARD_RADIUS * s;
@@ -970,11 +1217,11 @@ impl Settings {
             brush.SetColor(&c.line);
             rt.FillRectangle(&rf(*x0, *y, *x1, *y + s.max(1.0) * 0.5_f32.max(1.0 / s)), brush);
         }
-        for (r, glyph, tint) in &self.tiles {
+        for (r, glyph, tint) in self.tiles.iter().filter(|(r, ..)| meets(&inflate(r, 2.0 * s, 2.0 * s), &v)) {
             let f = if r.right - r.left > 40.0 * s { &self.icon_hero } else { &self.icon_small };
             self.tile(g, rt, brush, r, *glyph, *tint, f, pal);
         }
-        for (r, glyph, st, a) in &self.glyphs {
+        for (r, glyph, st, a) in self.glyphs.iter().filter(|(r, ..)| meets(&inflate(r, 2.0 * s, 2.0 * s), &v)) {
             let colr = match st {
                 Gs::Row => pal.text,
                 Gs::Dim => pal.text3,
@@ -985,7 +1232,7 @@ impl Settings {
             let mut buf = [0u16; 2];
             rt.DrawText(glyph.encode_utf16(&mut buf), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
-        for (r, t, st) in &self.texts {
+        for (r, t, st) in self.texts.iter().filter(|(r, ..)| meets(&inflate(r, 2.0 * s, 2.0 * s), &v)) {
             let (f, colr) = match st {
                 Ts::Body => (&self.fmt, pal.text),
                 Ts::Note => (&self.fmt_note, pal.text2),
@@ -1009,7 +1256,8 @@ impl Settings {
             // A still spinner (nothing ticks while the window waits; the result repaints).
             crate::ui::widgets::spinner::draw(rt, brush, g, *x, *y, 8.0 * s, 0, pal, s);
         }
-        for (i, w) in self.widgets.iter().enumerate() {
+        // Shadows, knobs and the glass slider's end symbols reach past a control's rect.
+        for (i, w) in self.widgets.iter().enumerate().filter(|(_, w)| meets(&inflate(&w.r, 32.0 * s, 24.0 * s), &v)) {
             self.paint_widget(g, rt, brush, pal, c, i, w);
         }
         if let Some(w) = self.focus.and_then(|i| self.widgets.get(i)) {
@@ -1028,6 +1276,8 @@ impl Settings {
                     (rf(c.left - gp, c.top - gp, c.right + gp, c.bottom + gp), (c.bottom - c.top) / 2.0 + gp)
                 }
                 K::Preview => (r, 14.0 * s),
+                K::Widget(..) => (gallery::picture(&r, s), gallery::radius(s)),
+                K::Minus => (r, h / 2.0),
                 K::Pictures(_, sel) => {
                     let p = pic_rect(&r, *sel, s);
                     let gp = 3.5 * s;
@@ -1110,6 +1360,8 @@ impl Settings {
                 }
             }
             K::Preview => self.draw_card(g, rt, brush, r, pal),
+            K::Widget(kind, size, on) => self.draw_widget(g, rt, brush, pal, &r, *kind, *size, *on, hot, down),
+            K::Minus => self.draw_badge(rt, brush, pal, &r, false, hot, down, g),
             K::Pictures(kind, sel) => {
                 for (k, label) in kind.labels().iter().enumerate() {
                     let p = pic_rect(&r, k, s);
@@ -1426,11 +1678,22 @@ impl Settings {
         if pw < 8 || ph < 8 {
             return;
         }
-        let px = crate::ui::glasscard::compose(pw, ph, s, pal.dark, rad - pad);
-        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
-        if let Ok(bmp) = rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(px.as_ptr() as *const _), (pw * 4) as u32, &props) {
-            rt.DrawBitmap(&bmp, Some(&photo), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        // The picture is composed and made a bitmap only when what it shows changes (size,
+        // theme, tint), not on every paint.
+        let key = crate::ui::glasscard::key(pw, ph, s, pal.dark, rad - pad);
+        let mut cache = self.card_bmp.borrow_mut();
+        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            *cache = None;
+            let px = crate::ui::glasscard::compose(pw, ph, s, pal.dark, rad - pad);
+            let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+            if let Ok(bmp) = rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(px.as_ptr() as *const _), (pw * 4) as u32, &props) {
+                *cache = Some((key, bmp));
+            }
         }
+        if let Some((_, bmp)) = cache.as_ref() {
+            rt.DrawBitmap(bmp, Some(&photo), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+        }
+        drop(cache);
         let glyphs = ['\u{E72D}', '\u{E712}', '\u{E8C8}', '\u{E721}'];
         for (k, (b, brad)) in crate::ui::glasscard::buttons(pw as f32, s).iter().enumerate() {
             let b = rf(photo.left + b.left, photo.top + b.top, photo.left + b.right, photo.top + b.bottom);
@@ -1504,7 +1767,7 @@ impl Settings {
     #[cfg(aroot_dev)]
     /// Draw the pane into a PNG without showing the window.
     pub fn snapshot(&mut self, g: &Gfx, pal: &Palette, path: &std::path::Path) {
-        self.paint(g, pal);
+        self.paint(g, pal, None);
         if let Err(e) = self.surf.save_png(path) {
             crate::util::log(&format!("settings snapshot failed: {e}"));
         }
@@ -1512,10 +1775,12 @@ impl Settings {
 
     /// WM_PAINT: copy the rendered surface to the window.
     pub fn on_paint(&mut self, g: &Gfx, pal: &Palette) {
-        self.paint(g, pal);
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(self.hwnd, &mut ps);
+            // Only what Windows asks for (a slider drag's row, the preview card): the rest of
+            // the surface is current.
+            self.paint(g, pal, Some(ps.rcPaint));
             self.surf.blit(hdc);
             let _ = EndPaint(self.hwnd, &ps);
         }
@@ -1534,9 +1799,11 @@ impl Settings {
         let y = self.cy(y);
         // Controls first, then whole rows (a button inside a row wins).
         let inside = |w: &Widget, m: f32| x >= w.r.left - m && x <= w.r.right + m && y >= w.r.top - m && y <= w.r.bottom + m;
+        // (The gallery's − lies over its preview.)
         self.widgets
             .iter()
-            .position(|w| !matches!(w.k, K::Preview | K::Whole) && inside(w, if matches!(w.k, K::Slider(..)) { 10.0 * self.s } else { 2.0 * self.s }))
+            .position(|w| matches!(w.k, K::Minus) && inside(w, 2.0 * self.s))
+            .or_else(|| self.widgets.iter().position(|w| !matches!(w.k, K::Preview | K::Whole) && inside(w, if matches!(w.k, K::Slider(..)) { 10.0 * self.s } else { 2.0 * self.s })))
             .or_else(|| self.widgets.iter().position(|w| matches!(w.k, K::Whole) && inside(w, 0.0)))
     }
 
@@ -1552,7 +1819,7 @@ impl Settings {
     fn value_act(&self, i: usize, x: f32) -> Option<Act> {
         let w = self.widgets.get(i)?;
         Some(match &w.k {
-            K::Slider(_, false) | K::Switch(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Field(_) => return None,
+            K::Slider(_, false) | K::Switch(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Widget(_, _, true) | K::Field(_) => return None,
             K::Swatches(_) => Act::Accent(swatch_at(&w.r, x, self.s) as u8),
             K::Pictures(kind, _) => w.act.with_index(pic_at(&w.r, kind.labels().len(), x, self.s) as u8),
             K::Slider(..) => w.act.with_value(slider::value_at(&w.r, 0.0, x)),
@@ -1574,8 +1841,15 @@ impl Settings {
         self.value_act(i, self.drag_x)
     }
 
+    /// What widget `i` is: its action and its row's title.
+    fn widget_id(&self, i: usize) -> Option<(Act, String)> {
+        let w = self.widgets.get(i)?;
+        Some((w.act, self.wtitle.get(i).cloned().unwrap_or_default()))
+    }
+
     /// Forget the pressed control (and let go of our capture).
     fn end_press(&mut self) {
+        self.press_id = None;
         if self.press.take().is_some() {
             unsafe {
                 if GetCapture() == self.hwnd {
@@ -1589,6 +1863,11 @@ impl Settings {
     /// A chip's × (remove) area: the right end, where the glyph is drawn.
     fn on_close_mark(&self, i: usize, x: f32) -> bool {
         self.widgets.get(i).is_some_and(|w| matches!(w.act, Act::RemoveGame(_)) && x >= w.r.right - 26.0 * self.s)
+    }
+
+    /// The final value of a slider drag that a layout ended (applied and saved by the app).
+    pub fn take_dropped(&mut self) -> Option<Act> {
+        self.dropped.take()
     }
 
     /// WM_CAPTURECHANGED: another window took the mouse mid-drag. The drag ends where it was,
@@ -1631,6 +1910,8 @@ impl Settings {
                 self.invalidate();
                 Outcome::None
             }
+            // On the desktop in this size already: only its − does something.
+            (K::Widget(_, _, true), _) => Outcome::None,
             (_, Act::Go(p)) => self.open_pane(p, true),
             _ => match self.value_act(i, x) {
                 Some(a) => Outcome::Set(a, true),
@@ -1755,6 +2036,7 @@ impl Settings {
                     } else {
                         // Acts on release over the same control, like a button.
                         self.press = Some(i);
+                        self.press_id = self.widget_id(i);
                         unsafe {
                             SetCapture(self.hwnd);
                         }
@@ -1837,7 +2119,7 @@ impl Settings {
     /// Ctrl+Tab / Ctrl+Shift+Tab and ↑ / ↓ (nothing focused) switch panes; Ctrl+F searches; Esc
     /// clears the search, closes the password field or the window; Ctrl+W closes. Tab /
     /// Shift+Tab move the focus ring; Space / Return press; ← / → step sliders and segments.
-    pub fn on_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> Outcome {
+    pub fn on_key(&mut self, vk: u16, ctrl: bool, shift: bool, repeat: bool) -> Outcome {
         use windows::Win32::UI::Input::KeyboardAndMouse::*;
         let vk = VIRTUAL_KEY(vk);
         if ctrl && vk == VIRTUAL_KEY(b'W' as u16) {
@@ -1936,7 +2218,7 @@ impl Settings {
         let r = w.r;
         let game = matches!(w.act, Act::RemoveGame(_));
         match (&w.k, vk) {
-            (K::Switch(..) | K::Push(_, true, _) | K::Chip(_) | K::Whole | K::Popup(_, _, true) | K::Field(_), VK_SPACE | VK_RETURN) if !game => {
+            (K::Switch(..) | K::Push(_, true, _) | K::Chip(_) | K::Whole | K::Popup(_, _, true) | K::Field(_) | K::Widget(..) | K::Minus, VK_SPACE | VK_RETURN) if !game => {
                 // The toggle bit flips on every real press, not on auto-repeat.
                 let t = unsafe { GetKeyState(vk.0 as i32) } & 1 != 0;
                 if self.held == Some((vk.0, t)) {
@@ -1945,6 +2227,8 @@ impl Settings {
                 self.held = Some((vk.0, t));
                 self.activate(i, r.left)
             }
+            // One removal per press: holding the key must not empty the protected list.
+            (K::Chip(_), VK_DELETE | VK_BACK) if game && repeat => Outcome::None,
             (K::Chip(_), VK_DELETE | VK_BACK) if game => {
                 let last = !self.widgets.get(i + 1).is_some_and(|w| matches!(w.act, Act::RemoveGame(_)));
                 if last && i > 0 && self.widgets.get(i - 1).is_some_and(|w| matches!(w.act, Act::RemoveGame(_))) {
@@ -1995,7 +2279,7 @@ impl Settings {
 
     /// Tab / Shift+Tab: the next (previous) enabled control gets the focus ring, scrolled into view.
     fn move_focus(&mut self, back: bool) {
-        let usable: Vec<usize> = (0..self.widgets.len()).filter(|&i| !matches!(self.widgets[i].k, K::Switch(_, false) | K::Slider(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview)).collect();
+        let usable: Vec<usize> = (0..self.widgets.len()).filter(|&i| !matches!(self.widgets[i].k, K::Switch(_, false) | K::Slider(_, false) | K::Push(_, false, _) | K::Popup(_, _, false) | K::Preview | K::Widget(_, _, true))).collect();
         if usable.is_empty() {
             return;
         }
@@ -2030,6 +2314,9 @@ impl Settings {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+        // The preview card's picture and its blur (megabytes) go with the window.
+        self.card_bmp.borrow_mut().take();
+        crate::ui::glasscard::release();
     }
 }
 
@@ -2106,7 +2393,7 @@ pub fn render_png(which: &str, dark: bool, dir: &std::path::Path, search: Option
     let pal = Palette::new(dark, cfg.glass_tint, cfg.accent);
     for p in targets {
         let path = dir.join(format!("settings-{}-{}.png", pane_id(p), if dark { "dark" } else { "light" }));
-        match Settings::open(&g, p, s, dark) {
+        match Settings::open_on(&g, p, s, mon) {
             Ok(mut st) => {
                 st.live = Live::sample();
                 if let Some(q) = search {

@@ -20,6 +20,13 @@ pub(super) struct Screen {
     cover: Option<[HWND; 2]>,
 }
 
+impl Screen {
+    /// It is off: covered in black.
+    pub fn is_off(&self) -> bool {
+        self.cover.is_some()
+    }
+}
+
 fn monitor_of_point(p: POINT, mons: &[Screen]) -> Option<usize> {
     mons.iter().position(|s| p.x >= s.mon.left && p.x < s.mon.right && p.y >= s.mon.top && p.y < s.mon.bottom)
 }
@@ -158,6 +165,8 @@ impl App {
             hw[k] = h;
         }
         self.screens[i].cover = Some(hw);
+        // A menu bar there would lie beside the cover, lit: away with the rest.
+        self.bars_visible();
         if crate::util::debug() {
             log(&format!("screen off: {:?}", m));
         }
@@ -172,6 +181,7 @@ impl App {
                     let _ = DestroyWindow(h);
                 }
             }
+            self.bars_visible();
         }
     }
 

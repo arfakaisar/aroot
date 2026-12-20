@@ -1,7 +1,8 @@
 //! Windows shell interaction. Plain user-mode APIs only:
 //! no DLL injection, no global hooks, no patching of explorer.exe.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::OnceLock;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -17,6 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::system::reg;
 use crate::util::{log, wide};
 
 // ---------------------------------------------------------------- blur (accent)
@@ -112,33 +114,115 @@ fn primary_tray() -> HWND {
     crate::system::tray::explorer_tray()
 }
 
+/// The taskbar (by its window) whose auto-hide is known to be on since `hide_taskbar` set or
+/// found it: later calls skip the AppBar round trip (it goes through our tray host to Explorer).
+/// A new taskbar (Explorer restarted) is asked again; `restore_taskbar` forgets it.
+static AUTOHIDE_ON: AtomicIsize = AtomicIsize::new(0);
+/// The auto-hide step could not be done yet (Explorer hangs, the guard is busy with the
+/// taskbar): `taskbar_needs_hiding` says so, and the next caller tries again.
+static AUTOHIDE_WAITS: AtomicBool = AtomicBool::new(false);
+/// The user's own state as saved in `state_file` (-1 = none saved): the crash path puts it back
+/// without reading the file.
+static SAVED_STATE: AtomicI64 = AtomicI64::new(-1);
+/// The taskbar `hide_taskbar` hid last (unlike `AUTOHIDE_ON` never forgotten), for the same reason.
+static HIDDEN_TRAY: AtomicIsize = AtomicIsize::new(0);
+/// `state_file` as a wide string, for the same reason.
+static STATE_FILE_W: OnceLock<Vec<u16>> = OnceLock::new();
+
+/// Ask the taskbar's auto-hide state again at the next `hide_taskbar` (a setting changed).
+pub fn forget_taskbar_state() {
+    AUTOHIDE_ON.store(0, Ordering::Relaxed);
+}
+
 pub fn hide_taskbar() {
     unsafe {
         let tray = primary_tray();
         if tray.is_invalid() {
             return;
         }
-        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, ..Default::default() };
-        let state = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
-        // Save the original state only once (an existing file = the previous session crashed).
-        // Without a saved original, the auto-hide setting is left alone (it could never be undone).
-        let saved = state_file().exists() || std::fs::write(state_file(), state.to_string()).is_ok();
-        if !saved {
-            log("could not save the taskbar state; leaving taskbar auto-hide unchanged");
+        // From here on the taskbar may be gone: should this process end without giving it back,
+        // the guard does (ADR-030).
+        crate::system::guard::start();
+        HIDDEN_TRAY.store(tray.0 as isize, Ordering::Relaxed);
+        if AUTOHIDE_ON.load(Ordering::Relaxed) != tray.0 as isize {
+            let done = autohide_on(tray);
+            if done {
+                AUTOHIDE_ON.store(tray.0 as isize, Ordering::Relaxed);
+            }
+            AUTOHIDE_WAITS.store(!done, Ordering::Relaxed);
         }
-        if saved && state & ABS_AUTOHIDE == 0 {
-            abd.lParam = LPARAM((state | ABS_AUTOHIDE) as isize);
-            SHAppBarMessage(ABM_SETSTATE, &mut abd);
-        }
-        // The primary taskbar first: hiding it makes Explorer show the secondary ones again
-        // (measured with two monitors), so they go after it.
-        let _ = ShowWindow(tray, SW_HIDE);
+        // Explorer's windows: never a call that waits for Explorer (a hung Explorer would hang
+        // us). The primary taskbar first: hiding it makes Explorer show the secondary ones again
+        // (measured with two monitors), so they go after it (one Explorer thread takes them in
+        // this order).
+        let _ = ShowWindowAsync(tray, SW_HIDE);
         for t in tray_windows() {
             if t != tray {
-                let _ = ShowWindow(t, SW_HIDE);
+                let _ = ShowWindowAsync(t, SW_HIDE);
             }
         }
     }
+}
+
+/// Save the taskbar's own auto-hide state (once) and switch auto-hide on. false = not now.
+unsafe fn autohide_on(tray: HWND) -> bool {
+    // Never waited for: the guard of an Aroot that just died may be putting the state back.
+    let Some(_turn) = crate::system::guard::taskbar_turn(0) else { return false };
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, ..Default::default() };
+    let Some(state) = taskbar_state(tray, &mut abd, ASK_UI_MS) else { return false };
+    let file = state_file();
+    // Save the original state only once (an existing file = the previous session crashed).
+    if !file.exists() {
+        if let Err(e) = crate::config::write_atomic(&file, state.to_string().as_bytes()) {
+            // Without a saved original, the auto-hide setting is left alone (it could never be undone).
+            log(&format!("could not save the taskbar state ({e}); leaving taskbar auto-hide unchanged"));
+            return true;
+        }
+    }
+    let own = std::fs::read_to_string(&file).ok().map(|s| saved_state(&s)).unwrap_or(state);
+    SAVED_STATE.store(own as i64, Ordering::Relaxed);
+    let _ = STATE_FILE_W.get_or_init(|| wide(&file.to_string_lossy()));
+    if state & ABS_AUTOHIDE == 0 {
+        abd.lParam = LPARAM((state | ABS_AUTOHIDE) as isize);
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+    true
+}
+
+/// How long Explorer gets to answer. While the Dock and bar run, hardly any time (the next
+/// window change asks again, and a game may be starting)...
+const ASK_UI_MS: u32 = 50;
+/// ...when the taskbar is given back, longer (it decides whether the saved state may go)...
+const ASK_RESTORE_MS: u32 = 500;
+/// ...and in a crash something in between.
+const ASK_CRASH_MS: u32 = 250;
+
+/// The taskbar's state, or None while Explorer does not answer: the call then returns 0, the
+/// same as "auto-hide off", which must not be taken for the user's setting. Takes nothing from
+/// the heap (the crash path uses it).
+unsafe fn taskbar_state(tray: HWND, abd: &mut APPBARDATA, wait_ms: u32) -> Option<u32> {
+    if IsHungAppWindow(tray).as_bool() {
+        return None;
+    }
+    let state = SHAppBarMessage(ABM_GETSTATE, abd) as u32;
+    if state != 0 {
+        return Some(state);
+    }
+    let mut res = 0usize;
+    if SendMessageTimeoutW(tray, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, wait_ms, Some(&mut res)).0 == 0 {
+        return None;
+    }
+    Some(SHAppBarMessage(ABM_GETSTATE, abd) as u32)
+}
+
+/// The state a `state_file` holds (one that cannot be read: auto-hide off, Windows' default).
+fn saved_state(text: &str) -> u32 {
+    text.trim().parse().unwrap_or(ABS_ALWAYSONTOP)
+}
+
+/// A Windows taskbar shows, or its auto-hide step is still to do: `hide_taskbar` has work.
+pub fn taskbar_needs_hiding() -> bool {
+    AUTOHIDE_WAITS.load(Ordering::Relaxed) || taskbar_visible()
 }
 
 pub fn taskbar_visible() -> bool {
@@ -154,49 +238,124 @@ pub fn taskbar_state_saved() -> bool {
 /// The saved state is only discarded once the taskbar exists and confirms it; if Explorer is
 /// restarting (or the session is ending) it stays for the next start or `--restore-taskbar`.
 pub fn restore_taskbar() {
+    AUTOHIDE_ON.store(0, Ordering::Relaxed);
+    AUTOHIDE_WAITS.store(false, Ordering::Relaxed);
     unsafe {
         let tray = primary_tray();
         if let Ok(s) = std::fs::read_to_string(state_file()) {
             if tray.is_invalid() {
                 log("taskbar not found; keeping its saved state for the next restore");
             } else {
-                let orig: u32 = s.trim().parse().unwrap_or(ABS_ALWAYSONTOP);
-                let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, ..Default::default() };
-                abd.lParam = LPARAM(orig as isize);
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
-                let now = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
-                if now & ABS_AUTOHIDE == orig & ABS_AUTOHIDE {
+                let orig = saved_state(&s);
+                let now = set_taskbar_state(tray, orig, ASK_RESTORE_MS);
+                if applied(now, orig) {
                     let _ = std::fs::remove_file(state_file());
+                    SAVED_STATE.store(-1, Ordering::Relaxed);
                 } else {
-                    log(&format!("taskbar state not applied (now {now}, wanted {orig}); kept for the next restore"));
+                    log(&format!("taskbar state not applied (now {now:?}, wanted {orig}); kept for the next restore"));
                 }
             }
         }
-        for t in tray_windows() {
-            // The tray host (tray.rs) put Explorer's taskbar at the bottom of the z-order.
-            let _ = SetWindowPos(t, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-            let _ = ShowWindow(t, SW_SHOWNA);
+        show_taskbars();
+    }
+}
+
+/// Is the user's auto-hide setting back? No answer (None) is not a yes: the saved state stays,
+/// and the guard or the next start tries again.
+fn applied(now: Option<u32>, wanted: u32) -> bool {
+    now.is_some_and(|n| n & ABS_AUTOHIDE == wanted & ABS_AUTOHIDE)
+}
+
+/// Set the taskbar's state; what it is afterwards (None = Explorer does not answer).
+unsafe fn set_taskbar_state(tray: HWND, state: u32, wait_ms: u32) -> Option<u32> {
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, lParam: LPARAM(state as isize), ..Default::default() };
+    SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    taskbar_state(tray, &mut abd, wait_ms)
+}
+
+/// Explorer's taskbars shown and topmost again (the tray host, tray.rs, put the primary one at
+/// the bottom of the z-order). Asynchronous: Explorer does it when it can, nothing here waits.
+///
+/// The first step of the crash cleanup: nothing here takes memory from the heap (a crash may
+/// have left the heap locked). `FindWindowExW` with static class names instead of
+/// `EnumWindows` (which builds its window list on the heap); no logging, no strings.
+pub fn show_taskbars() {
+    unsafe {
+        let me = GetCurrentProcessId();
+        let sh = GetShellWindow();
+        let mut shell = 0u32;
+        if !sh.is_invalid() {
+            GetWindowThreadProcessId(sh, Some(&mut shell));
+        }
+        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut after: Option<HWND> = None;
+            // A bound, in case windows come and go while this walks them.
+            for _ in 0..32 {
+                let Ok(t) = FindWindowExW(None, after, class, PCWSTR::null()) else { break };
+                if t.is_invalid() {
+                    break;
+                }
+                after = Some(t);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(t, Some(&mut pid));
+                // Never our own tray host window (tray.rs), only Explorer's taskbars (the shell's
+                // process when it is known: other programs may use these class names).
+                if pid == me || (shell != 0 && pid != shell) {
+                    continue;
+                }
+                let _ = SetWindowPos(t, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+                let _ = ShowWindowAsync(t, SW_SHOWNA);
+            }
         }
     }
 }
 
 /// Last-resort cleanup when aroot is going down abnormally (panic, access violation, stack
-/// overflow): give back reserved screen space, the taskbar and the minimize animation.
-/// May run on any thread; only touches what the system needs back.
-pub fn emergency_restore() {
+/// overflow): give back the taskbar, the minimize animation and reserved screen space.
+/// May run on any thread; only touches what the system needs back. Our own code takes nothing
+/// from the heap here (the crash may have left it locked): handles, the saved state and its
+/// path are in statics since they were first used. false = the taskbar's auto-hide is still to
+/// put back (the guard does it once this process is gone, else the next start).
+pub fn emergency_restore() -> bool {
+    // The taskbars first, with calls that need neither Explorer nor any thread of ours to
+    // answer. That also puts Explorer's tray back in front of our tray host: the AppBar calls
+    // below go to the first `Shell_TrayWnd`, and the host's thread may be the one that crashed.
+    show_taskbars();
     restore_min_animation();
-    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        if crate::system::sysinfo::window_pid(h) == lp.0 as u32 {
-            appbar_remove(h);
+    if !crate::system::tray::appbar_reachable() {
+        return false;
+    }
+    // The auto-hide before the reserved space: should the latter hang, the taskbar is right.
+    let done = unsafe { emergency_autohide() };
+    for s in &OWN_APPBARS {
+        let h = s.load(Ordering::Acquire);
+        if h != 0 {
+            appbar_remove(HWND(h as *mut _));
         }
-        TRUE
     }
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(GetCurrentProcessId() as isize));
+    // Explorer lays its taskbars out again when an AppBar goes: shown once more.
+    show_taskbars();
+    done
+}
+
+/// The user's auto-hide state back, from the statics `autohide_on` filled.
+unsafe fn emergency_autohide() -> bool {
+    let (saved, tray) = (SAVED_STATE.load(Ordering::Relaxed), HWND(HIDDEN_TRAY.load(Ordering::Relaxed) as *mut _));
+    if saved < 0 {
+        return true;
     }
-    restore_taskbar();
-    // Other apps' windows as they were (ADR-021); if the record is busy, the next start does it.
-    crate::system::winstyle::emergency_revert();
+    if tray.is_invalid() || !IsWindow(Some(tray)).as_bool() {
+        return false;
+    }
+    let orig = saved as u32;
+    if !applied(set_taskbar_state(tray, orig, ASK_CRASH_MS), orig) {
+        return false;
+    }
+    if let Some(p) = STATE_FILE_W.get() {
+        let _ = windows::Win32::Storage::FileSystem::DeleteFileW(PCWSTR(p.as_ptr()));
+    }
+    SAVED_STATE.store(-1, Ordering::Relaxed);
+    true
 }
 
 // ---------------------------------------------------------------- appbar (reserved screen space)
@@ -205,6 +364,10 @@ pub fn emergency_restore() {
 /// host re-shares the answer block of these calls only (`tray::forward_own_appbar`). Lock-free:
 /// the crash handler removes AppBars too.
 static APPBAR_CALLS: [AtomicIsize; 4] = [const { AtomicIsize::new(0) }; 4];
+
+/// Our registered AppBars (0 = free slot): the crash path removes them without looking for them.
+/// Room for the Dock and `bar::MAX_BARS` menu bars, and for new ones while old ones go.
+static OWN_APPBARS: [AtomicIsize; 20] = [const { AtomicIsize::new(0) }; 20];
 
 /// Is aroot inside an AppBar call for `hwnd` at this moment?
 pub(crate) fn appbar_call_for(hwnd: HWND) -> bool {
@@ -224,6 +387,10 @@ fn own_appbar_message(msg: u32, abd: &mut APPBARDATA) -> usize {
 }
 
 pub fn appbar_register(hwnd: HWND, callback: u32) {
+    let h = hwnd.0 as isize;
+    if !OWN_APPBARS.iter().any(|s| s.load(Ordering::Acquire) == h) {
+        let _ = OWN_APPBARS.iter().any(|s| s.compare_exchange(0, h, Ordering::AcqRel, Ordering::Relaxed).is_ok());
+    }
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         hWnd: hwnd,
@@ -258,6 +425,9 @@ pub fn appbar_set(hwnd: HWND, top: bool, mon: RECT, thickness: i32) {
 pub fn appbar_remove(hwnd: HWND) {
     let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
     own_appbar_message(ABM_REMOVE, &mut abd);
+    for s in &OWN_APPBARS {
+        let _ = s.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------- launching & managing windows
@@ -268,7 +438,7 @@ pub fn shell_open(file: &str, params: Option<&str>) -> bool {
     if let Some(r) = crate::shell::intercept_open(file, params) {
         return r;
     }
-    open_raw(file, params)
+    open_raw(file, params, false)
 }
 
 /// A Windows page as it is, never redirected into Aroot's System Settings: the rows marked ↗
@@ -278,37 +448,65 @@ pub fn open_windows_page(uri: &str) -> bool {
         log(&format!("shell mode: {uri} needs Explorer (the Settings app does not run without it)"));
         return false;
     }
-    open_raw(uri, None)
+    open_raw(uri, None, false)
 }
 
-fn open_raw(file: &str, params: Option<&str>) -> bool {
+/// `shell_open` on a worker thread: resolving the target (a network drive that is gone, a
+/// shell extension, SmartScreen) never holds up the UI thread. Aroot's own redirects
+/// (`intercept_open`) are decided here, at once.
+pub fn open_async(file: &str, params: Option<&str>) {
+    if crate::shell::intercept_open(file, params).is_some() {
+        return;
+    }
+    let (file, params) = (file.to_string(), params.map(String::from));
+    let started = crate::system::spawn_com("aroot-open", true, move || open_raw(&file, params.as_deref(), true));
+    if let Err(e) = started {
+        log(&format!("cannot start a thread to open a file ({e})"));
+    }
+}
+
+/// `worker`: on a thread of its own that ends next (see `execute`).
+fn open_raw(file: &str, params: Option<&str>, worker: bool) -> bool {
+    // Programs start in their own folder (like Explorer does); .lnk files carry their own.
+    let exe = std::path::Path::new(file);
+    let dir = exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")).then(|| exe.parent()).flatten().filter(|d| d.is_absolute());
+    let ok = execute(file, params, dir.map(|d| d.as_os_str()), worker);
+    if !ok {
+        log(&format!("failed to open {file}"));
+    }
+    ok
+}
+
+/// `ShellExecuteExW` "open". `worker`: finished before it returns (`SEE_MASK_NOASYNC`, for a
+/// thread that ends next; the UI thread keeps the shell's usual timing). Tried without Windows' error UI first; only when that fails (no
+/// program for the type, a missing file) once more with it, so Windows can still ask or say
+/// why, as before. A declined prompt is not asked again.
+pub fn execute(file: &str, params: Option<&str>, dir: Option<&std::ffi::OsStr>, worker: bool) -> bool {
+    let wait = if worker { SEE_MASK_NOASYNC } else { SEE_MASK_DEFAULT };
     unsafe {
         // The app we start (or the instance it hands over to) may come to the front.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         let f = HSTRING::from(file);
         let p = params.map(HSTRING::from);
-        // Programs start in their own folder (like Explorer does); .lnk files carry their own.
-        let exe = std::path::Path::new(file);
-        let dir = exe
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            .then(|| exe.parent())
-            .flatten()
-            .filter(|d| d.is_absolute())
-            .map(|d| HSTRING::from(d.as_os_str()));
-        let r = ShellExecuteW(
-            None,
-            w!("open"),
-            &f,
-            p.as_ref().map(|p| PCWSTR(p.as_ptr())).unwrap_or(PCWSTR::null()),
-            dir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()),
-            SW_SHOWNORMAL,
-        );
-        let ok = r.0 as isize > 32;
-        if !ok {
-            log(&format!("failed to open {file}"));
+        let d = dir.map(HSTRING::from);
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: wait | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(f.as_ptr()),
+            lpParameters: p.as_ref().map(|p| PCWSTR(p.as_ptr())).unwrap_or(PCWSTR::null()),
+            lpDirectory: d.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        match ShellExecuteExW(&mut sei) {
+            Ok(()) => true,
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => false,
+            Err(_) => {
+                sei.fMask = wait;
+                ShellExecuteExW(&mut sei).is_ok()
+            }
         }
-        ok
     }
 }
 
@@ -528,20 +726,7 @@ pub fn close_window(hwnd: HWND) {
 // ---------------------------------------------------------------- theme, dark menus, EcoQoS
 
 pub fn system_dark_mode() -> bool {
-    let mut v: u32 = 1;
-    let mut size = 4u32;
-    unsafe {
-        let r = RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("SystemUsesLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut v as *mut _ as *mut _),
-            Some(&mut size),
-        );
-        r == ERROR_SUCCESS && v == 0
-    }
+    reg::dword(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "SystemUsesLightTheme") == Some(0)
 }
 
 /// Right-click menus follow the theme (uxtheme ordinals 135/136, own process only).
@@ -591,28 +776,12 @@ pub fn set_eco_mode(on: bool) {
 
 // ---------------------------------------------------------------- autostart
 
-const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 /// "Open at Login" is on only when the Run entry starts this very exe (not an old copy elsewhere).
 pub fn autostart_enabled() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let mut buf = [0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            w!("aroot"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut _),
-            Some(&mut size),
-        )
-    };
-    if r != ERROR_SUCCESS {
-        return false;
-    }
-    let value = crate::util::from_wide(&buf);
+    let Some(value) = reg::text(HKEY_CURRENT_USER, RUN_KEY, "aroot") else { return false };
     let value = value.trim();
     // `"C:\path\aroot.exe" args` or an unquoted path.
     let cmd = match value.strip_prefix('"') {
@@ -623,30 +792,20 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(on: bool) {
-    unsafe {
-        // Drop the pre-rebrand entry so only one copy ever starts.
-        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("DockBar"));
-        if on {
-            let exe = match std::env::current_exe() {
-                Ok(p) => p.to_string_lossy().into_owned(),
-                Err(e) => {
-                    log(&format!("autostart: cannot find own exe: {e}"));
-                    return;
-                }
-            };
-            let v = wide(&format!("\"{exe}\""));
-            let _ = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN_KEY,
-                w!("aroot"),
-                REG_SZ.0,
-                Some(v.as_ptr() as *const _),
-                (v.len() * 2) as u32,
-            );
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("aroot"));
+    // Drop the pre-rebrand entry so only one copy ever starts.
+    reg::write_in(HKEY_CURRENT_USER, RUN_KEY, "DockBar", &reg::Data::None);
+    let value = if on {
+        match std::env::current_exe() {
+            Ok(p) => reg::Data::Sz(format!("\"{}\"", p.to_string_lossy())),
+            Err(e) => {
+                log(&format!("autostart: cannot find own exe: {e}"));
+                return;
+            }
         }
-    }
+    } else {
+        reg::Data::None
+    };
+    reg::write_in(HKEY_CURRENT_USER, RUN_KEY, "aroot", &value);
 }
 
 // ---------------------------------------------------------------- power
@@ -708,20 +867,7 @@ pub fn sleep() {
 
 /// "Fast startup" (hybrid shutdown) as configured in Power Options; Start's Shut Down honors it.
 fn fast_startup_enabled() -> bool {
-    let mut v: u32 = 0;
-    let mut size = 4u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            w!("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power"),
-            w!("HiberbootEnabled"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut v as *mut _ as *mut _),
-            Some(&mut size),
-        ) == ERROR_SUCCESS
-            && v == 1
-    }
+    reg::dword(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", "HiberbootEnabled") == Some(1)
 }
 
 pub fn exit_windows(flags: EXIT_WINDOWS_FLAGS) {
@@ -859,10 +1005,7 @@ pub fn empty_recycle_bin(notify: HWND) {
 /// About <App>: the exe's Properties dialog on its Details tab (product, version, copyright),
 /// exactly what an About window would show (HIG Menu Bar B6).
 pub fn show_properties(path: &str) {
-    unsafe {
-        let p = HSTRING::from(path);
-        let _ = SHObjectProperties(None, SHOP_FILEPATH, &p, w!("Details"));
-    }
+    super::properties::open(vec![path.to_string()], Some("Details"));
 }
 
 /// Last Recent Items scan: (Recent folder's modification time, n, result).
@@ -994,7 +1137,7 @@ fn run_values_for(exe: &str) -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_READ, &mut key) != ERROR_SUCCESS {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), None, KEY_READ, &mut key) != ERROR_SUCCESS {
             return out;
         }
         // Grown when a value is bigger (long command lines): never stop at ERROR_MORE_DATA.
@@ -1042,21 +1185,7 @@ fn run_values_for(exe: &str) -> Vec<String> {
 
 /// Task Manager's "Startup apps" switch (StartupApproved\Run: odd first byte = disabled).
 fn startup_disabled(value: &str) -> bool {
-    let mut data = [0u8; 12];
-    let mut len = data.len() as u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"),
-            &HSTRING::from(value),
-            RRF_RT_REG_BINARY,
-            None,
-            Some(data.as_mut_ptr() as *mut _),
-            Some(&mut len),
-        ) == ERROR_SUCCESS
-            && len > 0
-            && data[0] & 1 == 1
-    }
+    reg::binary(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", value).is_some_and(|d| d.first().is_some_and(|b| b & 1 == 1))
 }
 
 /// Dock > Options > Open at Login: our Startup-folder shortcut, or the app's own Run entry for
@@ -1078,9 +1207,7 @@ pub fn set_login_item(name: &str, target: &str, exes: &[String], on: bool) {
         let _ = std::fs::remove_file(&lnk);
         for e in exes {
             for v in run_values_for(e) {
-                unsafe {
-                    let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, &HSTRING::from(v.as_str()));
-                }
+                reg::write_in(HKEY_CURRENT_USER, RUN_KEY, &v, &reg::Data::None);
             }
         }
         return;
@@ -1296,6 +1423,15 @@ pub fn stack_entries(dir: &str, n: usize) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hung Explorer answers nothing: the only copy of the user's setting must stay.
+    #[test]
+    fn no_answer_is_not_restored() {
+        let (off, on) = (ABS_ALWAYSONTOP, ABS_ALWAYSONTOP | ABS_AUTOHIDE);
+        assert!(applied(Some(off), off) && applied(Some(0), off) && applied(Some(on), on));
+        assert!(!applied(Some(on), off) && !applied(Some(0), on));
+        assert!(!applied(None, off) && !applied(None, on) && !applied(None, 0));
+    }
 
     #[test]
     fn run_commands_match_the_exact_program() {

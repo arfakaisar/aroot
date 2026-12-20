@@ -59,6 +59,12 @@ impl App {
         if !self.cfg.window_previews || it.windows.is_empty() || self.menu.is_open() || self.dock.wants_hidden() {
             return;
         }
+        self.show_preview(i);
+    }
+
+    /// Open the card for item `i`, or bring an open one up to date with its windows.
+    fn show_preview(&mut self, i: usize) {
+        let it = &self.dock.items[i];
         let key = it.key.clone();
         let wins = it.windows.clone();
         let (cx, _) = self.dock.item_anchor(i);
@@ -74,6 +80,40 @@ impl App {
             // Switching to an app whose windows can't be previewed closed the old card.
             self.close_preview();
         }
+    }
+
+    /// The window list was read again: an open card follows it (windows of its app that opened or
+    /// closed) and goes with the last one.
+    fn sync_preview(&mut self) {
+        if !self.preview.open {
+            return;
+        }
+        match self.dock.items.iter().position(|it| it.key == self.preview.key).filter(|&i| !self.dock.items[i].windows.is_empty()) {
+            Some(i) if self.preview.shows(&self.dock.items[i].windows) => {}
+            Some(i) => self.show_preview(i),
+            None => self.close_preview(),
+        }
+    }
+
+    /// × on a window in the card: it leaves the card once it is really gone (it may ask to save
+    /// first), the others stay.
+    fn close_from_preview(&mut self, h: HWND) {
+        shell::close_window(h);
+        if self.preview.count() <= 1 {
+            self.close_preview();
+        }
+    }
+
+    /// "+N more" in the card: every window of the app as a list, where its Dock menu opens.
+    fn preview_more(&mut self) {
+        let Some(i) = self.dock.items.iter().position(|it| it.key == self.preview.key) else { return };
+        let items = self.item_windows(i);
+        let gap = (10.0 * self.dock_space().1) as i32;
+        let (ax, ay) = self.dock.item_anchor(i);
+        self.menu_ctx = Some(MenuCtx::Item(self.dock.items[i].key.clone()));
+        // The menu first: with neither of them open a smart Dock would slide away.
+        self.show_menu(items, (ax, ay - gap), true, true);
+        self.close_preview();
     }
 
     pub(super) fn close_preview(&mut self) {
@@ -106,16 +146,13 @@ impl App {
                     self.close_preview();
                     self.bring_forward(h);
                 }
-                Some(preview::Hit::Close(h)) => {
-                    shell::close_window(h);
-                    self.close_preview();
-                }
+                Some(preview::Hit::Close(h)) => self.close_from_preview(h),
+                Some(preview::Hit::More) => self.preview_more(),
                 None => {}
             },
             WM_MBUTTONUP => {
                 if let Some(preview::Hit::Window(h)) = self.preview.hit(x, y) {
-                    shell::close_window(h);
-                    self.close_preview();
+                    self.close_from_preview(h);
                 }
             }
             _ => {}
@@ -162,6 +199,7 @@ impl App {
             return;
         }
         self.scan_windows();
+        self.sync_preview();
         self.lens_check(true);
         self.bar_fill(false);
         self.render_dock();
@@ -213,6 +251,7 @@ impl App {
             self.relayout_dock();
             self.start_anim();
         }
+        self.mark_dock();
         self.sync_folders();
         if crate::ui::dialog::force_quit_open() {
             crate::ui::dialog::update_force_quit(self.running_apps());
@@ -501,6 +540,11 @@ impl App {
                     self.click_item(i, true);
                 }
             }
+            WM_RBUTTONDOWN if !self.game_mode => {
+                if let Some(i) = self.dock.item_at(x, y) {
+                    self.jump_prepare(i);
+                }
+            }
             WM_RBUTTONUP => {
                 self.close_preview();
                 self.dock_menu(x, y);
@@ -545,9 +589,7 @@ impl App {
         };
         let ok = target.is_some();
         if let Some(t) = target {
-            defer(move || {
-                shell::shell_open(&t, None);
-            });
+            shell::open_async(&t, None);
             self.last_launch = Some((self.dock.items[i].key.clone(), Instant::now()));
         }
         if ok && self.dock.items[i].kind != Kind::Trash {

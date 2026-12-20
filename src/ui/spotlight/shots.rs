@@ -34,6 +34,8 @@ pub fn render_png(dir: &std::path::Path, queries: &[String]) {
         let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(hm, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         dx as f32 / 96.0
     };
+    // As `open` does (AROOT_TEXT_SCALE tries a size).
+    let s = s * crate::ui::textsize::zoom(s, crate::ui::textsize::size(&crate::ui::textsize::monitor_at(POINT { x: 0, y: 0 })), (821.0, 560.0));
     let mut report = Vec::new();
     let t = Instant::now();
     let cat = search::build_catalog();

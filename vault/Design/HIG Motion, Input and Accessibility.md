@@ -181,8 +181,8 @@ text. They are the reference to match, but they are not Apple rules.
 | Hover dwell | Use `SPI_GETMOUSEHOVERTIME` (default 400 ms) instead of fixed constants. | People with tremor raise this setting. |
 | Drag threshold of about 3 pt | `GetSystemMetrics(SM_CXDRAG/SM_CYDRAG)` (default 4 px). | System-consistent, and user/AT-tunable. |
 | `requestUserAttention` | `FlashWindowEx` arrives as `HSHELL_FLASH` (0x8006), repeated while the window flashes. First flash = informational (one hop). Still flashing after about 3 s = critical (hop again until answered or until flashing stops). | Aroot can't see the FLASHW flags, only the repetition. |
-| Badges | Don't draw them: other apps' taskbar overlay badges can't be read without hooks or Explorer UIA scraping. Never invent badge-like marks. | HIG Badging plus the safety rules. |
-| Camera/mic dot | Windows shows privacy indicators in the **taskbar tray**, which Aroot hides. Rebuild them in the menu bar from `HKCU\…\CapabilityAccessManager\ConsentStore\{microphone,webcam,location}` (`LastUsedTimeStop == 0` means in use), watched with `RegNotifyChangeKeyValue`. | Responsibility: hiding the taskbar must not hide capture from people. |
+| Badges | Only what an app itself sends the taskbar, opt-in (`dock_badges`, [[ADR-027 Badges and progress on Dock icons]]): a red badge for a count, the app's own picture for anything else. Never invent badge-like marks. | HIG Badging plus the safety rules. |
+| Camera/mic dot | Windows shows privacy indicators in the **taskbar tray**, which Aroot hides. Rebuilt in the menu bar: camera from Media Foundation's sensor activity monitor, microphone from Core Audio's capture sessions, location from the consent store (`LastUsedTimeStop == 0`, `RegNotifyChangeKeyValue`); see [[Menu Bar over Windows]]. | Responsibility: hiding the taskbar must not hide capture from people. |
 | Full-screen Dock reveal (non-games) | Keep principle #4: every window stays hidden. The **dock hotkey** may reveal the dock and menu bar over a fullscreen window that is not a game (not in the game list, not D3D-exclusive, not presentation mode). There is **no** permanent trigger strip. | A topmost window over a borderless fullscreen app costs independent flip/MPO (latency, power), and it would also sit over unlisted games. |
 | Clicking the active app's icon | Keep the Windows taskbar behaviour (minimize; cycle when there are several windows). | It's what Windows users know (Familiarity). macOS does nothing here. |
 | Middle-click opens a new instance | Keep (Windows taskbar convention). | Familiarity. Add `Ctrl+Enter` as the keyboard equivalent. |
@@ -305,8 +305,9 @@ Already conforming (keep these):
      - Clicking it opens a small glass list of which app is using what.
      - Source: the ConsentStore registry, watched with `RegNotifyChangeKeyValue` (re-armed after each change and
        event-driven). This is read-only, needs no process handles, and is announced through UIA.
-     - Hidden in game mode but still tracked.
-     - Verify the registry layout on 24H2/25H2.
+     - Hidden in game mode; the watch stops and reads everything again afterwards.
+     - Built (`system/inuse.rs`, [[Menu Bar over Windows]]), except the UIA announcement. The registry has no usage times
+       on build 26300, so it only serves the location.
 
 ### P2 — noticeable fidelity and polish
 8. **Contrast themes are ignored.**
@@ -318,7 +319,8 @@ Already conforming (keep these):
      - outline the running dots;
      - drop the pill halo;
      - re-evaluate on `SPI_SETHIGHCONTRAST`/`WM_THEMECHANGED`.
-9. **Windows text size is ignored.**
+9. **Windows text size is ignored.** Done 2026-12-19 for menus, panels, Settings, dialogs and banners
+   ([[Rendering and Glass]] › Text size); Spotlight is open; the menu bar and the Dock keep their size on purpose.
    - Where: fixed `13*s` text in `bar.rs:116`, `menu.rs:132-140` and `dock.rs:339`, and `12*s` in `preview.rs:108`.
    - Change: multiply by `TextScaleFactor/100`. Row heights (`menu.rs:140`, 24 DIP), the label height and
      `menubar_height` grow with it. Re-read on `WM_SETTINGCHANGE`/`WM_DPICHANGED`, and check which broadcast Windows

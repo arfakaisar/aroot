@@ -48,6 +48,35 @@ Documented by its developer and users (2026-12-02):
 Motion: 200 ms cross-fade, instant with Reduce Motion. Setting: Settings → Menu Bar → *Blend with full-size windows*
 (`menubar_match`).
 
+## On every display
+With `menubar_displays = all` ([[ADR-028 Menu bar on every display]]) every other display has a bar of its own: own
+scale, reserved space, fill, tone and app menus, the same status items. The bars of displays not in use are dimmed. An
+app in full screen takes only its own display's bar away, and a game's display has none. `app/bars.rs` holds them and
+swaps one in for the length of a call (`with_bar`), so the code below works on one bar at a time.
+
+## Status items (right side)
+Right to left: date and time, privacy indicator, Control Center, Spotlight, Wi-Fi or Ethernet, battery, input menu,
+Focus, then tray icons and Aroot's extras. Watchers behind them run only while the bar shows: they stop in game mode,
+under a fullscreen app and with the bar off (`app/status_glue.rs`).
+
+| Item | Shows | Source |
+|---|---|---|
+| Wi-Fi | 1–3 arcs for the strength (steps 34 and 67 % as in the Wi-Fi panel; an arc changes only 5 points past its step), faded arcs with an exclamation mark when joined without internet, all faded when off | `system/wifisignal.rs` on top of `system/netlink.rs` |
+| Privacy indicator | green dot = camera (also camera and microphone), orange dot = microphone (a square in a contrast theme), arrow = location; gone 1 s after the last use. Click: the apps per device and a link to Privacy & Security | `system/inuse.rs` |
+| Input menu | the code of the front app's keyboard layout on a small plate, only with more than one layout installed: the language (`EN`), its country when a language is there for two (`US`, `GB`), else a number. Click: the layouts (✓ = in use) and Keyboard Settings | `system/inputlang.rs` |
+
+- **Wi-Fi strength needs location consent.** Windows 11 24H2 and later count these WLAN notifications as Wi-Fi access
+  and may ask for it. Aroot looks first (`AppCapability "wiFiControl"`) and registers only when it is allowed; without
+  it the icon keeps all its arcs. The first reading is the RSSI alone, which names no network.
+- **Camera and microphone don't come from the registry.** The consent store's `LastUsedTimeStart/Stop` were the usual
+  source, but recent builds no longer write them (26300: no entry has any), so the camera comes from
+  `IMFSensorActivityMonitor` and the microphone from active capture sessions. Location still depends on those values:
+  on such builds no arrow appears.
+- No device is opened and no process handle either; games and protected programs are named from their file name only. A
+  web view is named after the app that started it.
+- The input menu asks the app to switch (`WM_INPUTLANGCHANGEREQUEST`, as Windows does). Its rows are off while a game,
+  a protected program or an elevated app is in front, and consoles don't report their layout (the item keeps the last).
+
 ## The AppBar bug (fixed 2026-12-02)
 The bar had stopped reserving its space: the work area was the whole screen, so maximized windows went under the bar.
 Cause: with the tray host ([[ADR-009 Tray host]]) our own `Shell_TrayWnd` is the first one, so Aroot's own
@@ -86,10 +115,9 @@ test windows and screen captures every ~50 ms:
 - whether capture exclusion (`WDA_EXCLUDEFROMCAPTURE`) also hides a window from it can't be measured with captures,
   so the travel copy is simply not excluded.
 - An app that changes its own title colour without any window event keeps the old colour until the next event.
-- One monitor (the bar is single-monitor today).
 
 ## Code
 `src/ui/barfill.rs` (layout walk, `sample_row`, `span_colors`), `src/ui/bar.rs` (`set_fill`, fill drawing, `Tone`),
-`src/app/unibody.rs` (`bar_fill`, `on_move_end`), `src/system/tray.rs` (`forward_own_appbar`).
+`src/app/unibody.rs` (`bar_fill`, `on_move_end`), `src/app/bars.rs` (the other displays' bars), `src/system/tray.rs` (`forward_own_appbar`).
 
 Related: [[Smart Dock]], [[HIG Menu Bar and Menus]], [[Liquid Glass Analysis]], [[Game and Anti-cheat Safety]]

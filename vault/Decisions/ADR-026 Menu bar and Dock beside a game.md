@@ -26,6 +26,13 @@ Detection keeps measuring against the primary (`det_mon`): with the AppBar gone 
 frameless window there would otherwise start to count as a game, moving the bar back and forth. A moment without a
 window in front keeps the state (the shell's report moves with the AppBar).
 
+On a display other than the one measured, a window counts only when it fills the whole display without a caption, and a
+maximized one only when it is a listed game: otherwise a maximized app beside a fullscreen app switched game mode on.
+
+When a game that had everything hidden leaves a display free, the stage waits 600 ms and looks again
+(`STAGE_SETTLE`): a closing game drops its exclusive mode a moment before its window goes, and the bar and the Dock
+moved to the other display and straight back.
+
 While staged, everything that would touch the game or use the GPU stays off:
 - nothing of ours on a game's display: no Dock trigger strip there, no black screen cover, Spotlight falls back to
   the bar's display, desktop widgets rest;

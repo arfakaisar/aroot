@@ -68,7 +68,7 @@ pub(super) struct Sheet {
     shared_wep: bool,
     /// Join Other Network: index into `OTHER_SECS`.
     other_sec: usize,
-    text: [String; 2],
+    text: [Secret; 2],
     /// EDIT selection per field (UTF-16 indices).
     sel: [(u32, u32); 2],
     show_pw: bool,
@@ -114,6 +114,63 @@ impl Sheet {
             SheetKind::Password => format!("The Wi‑Fi network “{}” requires a {} password.", self.ssid, self.sec.name()),
             SheetKind::Enterprise => format!("The Wi‑Fi network “{}” requires {} enterprise credentials.", self.ssid, self.sec.name()),
             SheetKind::Other => "Find and join a Wi‑Fi network.".into(),
+        }
+    }
+}
+
+/// A field's text (a password, while typed): its memory is zeroed when it is replaced or
+/// dropped, so the key doesn't linger in freed memory. Read through `Deref`.
+#[derive(Clone, Default)]
+pub(super) struct Secret(String);
+
+impl std::ops::Deref for Secret {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(t: &str) -> Secret {
+        Secret(t.to_string())
+    }
+}
+
+impl Secret {
+    fn set(&mut self, t: String) {
+        wipe(&mut self.0);
+        self.0 = t;
+    }
+
+    fn clear(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Overwrite a buffer (all of its capacity) with zeros before it is freed.
+fn zero<T: Copy + Default>(mut v: Vec<T>) {
+    let cap = v.capacity();
+    v.clear();
+    v.resize(cap, T::default());
+    std::hint::black_box(&v);
+}
+
+/// Empty `s`, zeroing its memory.
+fn wipe(s: &mut String) {
+    zero(std::mem::take(s).into_bytes());
+}
+
+/// Empty the layout cache, zeroing the field texts it kept (a shown password).
+fn clear_lays(lays: &mut Vec<LayEntry>) {
+    for (mut t, kind, ..) in lays.drain(..) {
+        if kind == 2 {
+            wipe(&mut t);
         }
     }
 }
@@ -397,7 +454,7 @@ impl Panel {
     /// Before a rebuild: text formats for this scale, fresh row list.
     pub(super) fn wifi_prepare(&mut self, g: &Gfx) {
         self.wfx.rows.clear();
-        self.wfx.lays.borrow_mut().clear();
+        clear_lays(self.wfx.lays.get_mut());
         if self.wfx.fmts.as_ref().map(|f| (f.s - self.s).abs() > 0.001).unwrap_or(true) {
             self.wfx.fmts = Fmts::new(g, self.s);
         }
@@ -420,13 +477,18 @@ impl Panel {
             return Some(l);
         }
         let l = match kind {
-            2 => unsafe { f.dw.CreateTextLayout(&wtext(t), &f.field, w, h).ok()? },
+            2 => {
+                let w16 = wtext(t);
+                let l = unsafe { f.dw.CreateTextLayout(&w16, &f.field, w, h).ok() };
+                zero(w16);
+                l?
+            }
             _ => f.layout(t, kind == 1, w, h)?,
         };
         let mut lays = self.wfx.lays.borrow_mut();
         // Bounded: a rebuild clears it; typing in a field rebuilds.
         if lays.len() >= 32 {
-            lays.clear();
+            clear_lays(&mut lays);
         }
         lays.push((t.to_string(), kind, wb, hb, l.clone()));
         Some(l)
@@ -525,6 +587,7 @@ impl Panel {
 
     fn close_sheet(&mut self) {
         let had = self.wfx.sheet.take().is_some();
+        clear_lays(self.wfx.lays.get_mut());
         if self.kbd_focus.map(owns).unwrap_or(false) {
             self.kbd_focus = None;
         }
@@ -561,10 +624,13 @@ impl Panel {
             if edits[i].is_invalid() {
                 continue;
             }
-            let (t, a, b) = tf::edit_text(edits[i]);
+            let (mut t, a, b) = tf::edit_text(edits[i]);
             let sel = (a, b);
-            if t != sh.text[i] || sel != sh.sel[i] {
-                sh.text[i] = t;
+            if t == *sh.text[i] && sel == sh.sel[i] {
+                // (Read again for a caret blink: this copy goes at once.)
+                wipe(&mut t);
+            } else {
+                sh.text[i].set(t);
                 sh.sel[i] = sel;
                 changed = true;
                 // Typing again clears the error (macOS keeps the sheet calm while you retry).
@@ -642,7 +708,7 @@ impl Panel {
         if !sh.valid() {
             return;
         }
-        let key = sh.key_idx().map(|i| sh.text[i].clone()).unwrap_or_default();
+        let key = sh.key_idx().map(|i| sh.text[i].to_string()).unwrap_or_default();
         let req = match sh.kind {
             SheetKind::Other => {
                 let name = sh.text[0].trim().to_string();
@@ -1060,14 +1126,16 @@ impl Panel {
         if secret && !sh.show_pw {
             "•".repeat(t.encode_utf16().count())
         } else {
-            t.clone()
+            t.to_string()
         }
     }
 
     /// Layout of field `i`'s text and its x offset (scrolled so the caret stays visible).
     fn field_layout(&self, i: usize, secret: bool, r: &D2D_RECT_F) -> Option<(IDWriteTextLayout, f32)> {
-        let text = self.field_display(i, secret);
-        let l = self.cached_layout(&text, 2, 100_000.0, r.bottom - r.top)?;
+        let mut text = self.field_display(i, secret);
+        let l = self.cached_layout(&text, 2, 100_000.0, r.bottom - r.top);
+        wipe(&mut text);
+        let l = l?;
         let caret = self.wfx.sheet.as_ref().map(|s| s.sel[i].1).unwrap_or(0);
         let (cx, _, _) = tf::caret_pos(&l, caret);
         let pad = 7.0 * self.s;

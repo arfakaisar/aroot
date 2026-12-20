@@ -285,6 +285,42 @@ fn border_trim(px: &[u32], w: usize, h: usize, border: usize) -> Option<(usize, 
 }
 
 /// Read a screen area (the composed desktop) into opaque BGRA pixels.
+/// A window of another app lies over `r` above `top` in the window order (a picture-in-picture
+/// player, a call's overlay, any always-on-top window): a screen read would bake it into the
+/// snapshot, so the window's own pixels are taken instead. Click-through layered overlays
+/// (game bars, recorders) are left out: they are see-through and mostly empty.
+fn foreign_over(top: HWND, r: RECT) -> bool {
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    unsafe {
+        let me = GetCurrentProcessId();
+        let through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        let mut h = GetWindow(top, GW_HWNDPREV);
+        let mut n = 0;
+        while let Ok(x) = h {
+            n += 1;
+            if x.is_invalid() || n > 1024 {
+                break;
+            }
+            let mut wr = RECT::default();
+            if IsWindowVisible(x).as_bool()
+                && !IsIconic(x).as_bool()
+                && GetWindowLongW(x, GWL_EXSTYLE) as u32 & through != through
+                && GetWindowRect(x, &mut wr).is_ok()
+                && wr.left < r.right
+                && r.left < wr.right
+                && wr.top < r.bottom
+                && r.top < wr.bottom
+                && crate::system::sysinfo::window_pid(x) != me
+                && !crate::system::sysinfo::is_cloaked(x)
+            {
+                return true;
+            }
+            h = GetWindow(x, GW_HWNDPREV);
+        }
+    }
+    false
+}
+
 fn read_screen(r: RECT) -> Option<Vec<u32>> {
     crate::ui::gfx::read_screen(r.left, r.top, r.right - r.left, r.bottom - r.top, true, |px| px.iter().map(|p| p | 0xff00_0000).collect())
 }
@@ -711,7 +747,11 @@ impl Genie {
                 }
                 px
             };
-            let px = if look == Look::Opaque && place.frame_known {
+            // On top of the topmost band first: what is still above it (another app's always-on-top
+            // window over the spot) would be read too.
+            let _ = SetWindowPos(self.snap_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            let covered = look == Look::Opaque && foreign_over(self.snap_hwnd, cap);
+            let px = if look == Look::Opaque && place.frame_known && !covered {
                 matted = false;
                 screen(self)
             } else if matches!(look, Look::Tinted(..)) && self.matte_look(shot, true) == Look::Opaque {
@@ -722,7 +762,7 @@ impl Genie {
             } else {
                 match self.matte(shot) {
                     Some(px) => Some(px),
-                    None if look == Look::Opaque => {
+                    None if look == Look::Opaque && !covered => {
                         matted = false;
                         screen(self)
                     }
@@ -752,6 +792,10 @@ impl Genie {
     /// a few frames in glass mode, whose frames reach the screen with the next commit): no
     /// stand-in, no capture pause. false = not possible (the caller minimizes it the normal way).
     pub fn minimize_live(&mut self, src: HWND, place: &Place, icon: RECT, below: HWND) -> bool {
+        // A hung window only minimizes once it answers again: no genie that plays while it stays.
+        if unsafe { IsHungAppWindow(src).as_bool() } {
+            return false;
+        }
         let place = &checked(src, place);
         let cap = capture_rect(place.frame);
         let (cw, ch) = (cap.right - cap.left, cap.bottom - cap.top);
@@ -769,17 +813,19 @@ impl Genie {
         // reading the screen would freeze the wallpaper behind it into the genie.
         let shot = Shot { src, win: place.win, frame: place.frame, cap };
         let look = self.classify(shot, true);
+        // The screen shows the window, unless another app's window lies over it.
+        let from_screen = look == Look::Opaque && !foreign_over(src, cap);
         let px = unsafe {
             match look {
-                Look::Opaque => read_screen(cap),
-                Look::Alpha => self.matte(shot),
+                Look::Opaque if from_screen => read_screen(cap),
+                Look::Opaque | Look::Alpha => self.matte(shot),
                 _ if self.matte_look(shot, true) == Look::Opaque => self.print_thumb(shot, cw, ch, 1),
                 _ => self.matte(shot),
             }
         };
         let Some(px) = px else { return false };
         self.forget(src);
-        self.keep_snapshot(src, place, look, px, cap, look != Look::Opaque);
+        self.keep_snapshot(src, place, look, px, cap, !from_screen);
         if !self.start(src, place, icon, true, below) {
             self.forget(src);
             return false;

@@ -26,6 +26,11 @@ impl App {
             if sysinfo::is_game_pid(pid) || super::game_mode::stage_touches_game(&win) {
                 return None;
             }
+            // Nor when the overlay, which spans the window and its icon, would cross the game's
+            // display (a window on one side of it, the Dock on the other).
+            if super::game_mode::stage_touches_game(&crate::ui::genie::area(win, self.genie_target(h))) {
+                return None;
+            }
         }
         Some(crate::ui::genie::Place { win, frame, frame_known, radius: self.corner_radius(h, frame) })
     }
@@ -163,7 +168,9 @@ impl App {
             return;
         };
         let target = self.genie_target(h);
-        if self.genie.start(h, &place, target, true, self.dock.fg) {
+        let started = self.genie.start(h, &place, target, true, self.dock.fg);
+        self.genie_wake();
+        if started {
             self.start_anim();
         }
         if crate::util::debug() {
@@ -193,9 +200,7 @@ impl App {
         let mut ours = vec![dock];
         unsafe {
             let mut popups = vec![self.menu.root.fg, self.menu.sub.fg, self.panel.fg, self.preview.fg, self.preview.bg];
-            if let Some(b) = &self.bar {
-                popups.push(b.fg);
-            }
+            popups.extend(self.bar.iter().chain(self.bars.iter().map(|e| &e.bar)).map(|b| b.fg));
             for w in popups {
                 let mut r = RECT::default();
                 if IsWindowVisible(w).as_bool() && GetWindowRect(w, &mut r).is_ok() {
@@ -209,7 +214,9 @@ impl App {
         self.genie.prewarm();
         self.one_shot(TIMER_GPU_IDLE, 8000);
         let target = self.genie_target(h);
-        if !self.genie.minimize_live(h, &place, target, self.dock.fg) {
+        let started = self.genie.minimize_live(h, &place, target, self.dock.fg);
+        self.genie_wake();
+        if !started {
             return false;
         }
         self.start_anim();
@@ -226,11 +233,19 @@ impl App {
         self.genie.prewarm();
         self.one_shot(TIMER_GPU_IDLE, 8000);
         let target = self.genie_target(h);
-        if self.genie.start(h, &place, target, false, self.dock.fg) {
+        let started = self.genie.start(h, &place, target, false, self.dock.fg);
+        self.genie_wake();
+        if started {
             self.start_anim();
-            true
-        } else {
-            false
+        }
+        started
+    }
+
+    /// A genie cut short another window's restore: that window still comes forward, through
+    /// `activate` (plain request only while a game is in front).
+    fn genie_wake(&mut self) {
+        for h in self.genie.take_wake() {
+            self.activate(h);
         }
     }
 

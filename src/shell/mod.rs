@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Registry::*;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::util::{from_wide, log, wide};
+use crate::system::reg;
+use crate::util::log;
 
 #[cfg(aroot_dev)]
 pub mod dry;
@@ -77,6 +78,8 @@ pub const OP_TO_EXPLORER: usize = 3;
 /// `aroot --takeover on|off` (ADR-023): the running instance turns "Take over Windows" on / off.
 pub const OP_TAKEOVER_ON: usize = 4;
 pub const OP_TAKEOVER_OFF: usize = 5;
+/// A "Take over Windows" change finished on its worker (lParam: what was asked and how it ended).
+pub const OP_TAKEOVER_DONE: usize = 6;
 
 // ---------------------------------------------------------------- mode detection
 
@@ -176,24 +179,17 @@ pub fn init(args: &[String]) {
 
 // ---------------------------------------------------------------- Winlogon\Shell
 
-const WINLOGON: PCWSTR = w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
-
-fn reg_string(root: HKEY, key: PCWSTR, value: PCWSTR) -> Option<String> {
-    let mut buf = vec![0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    let r = unsafe { RegGetValueW(root, key, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
-    (r == ERROR_SUCCESS).then(|| from_wide(&buf))
-}
+const WINLOGON: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
 
 /// HKCU `Winlogon\Shell` (this user's own shell), if set.
 pub fn user_shell_value() -> Option<String> {
-    reg_string(HKEY_CURRENT_USER, WINLOGON, w!("Shell")).filter(|s| !s.trim().is_empty())
+    reg::text(HKEY_CURRENT_USER, WINLOGON, "Shell").filter(|s| !s.trim().is_empty())
 }
 
 /// The program Winlogon starts as this user's shell: HKCU first, else HKLM (normally explorer.exe).
 pub fn configured_shell() -> String {
     user_shell_value()
-        .or_else(|| reg_string(HKEY_LOCAL_MACHINE, w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"), w!("Shell")))
+        .or_else(|| reg::text(HKEY_LOCAL_MACHINE, WINLOGON, "Shell"))
         .unwrap_or_else(|| "explorer.exe".into())
 }
 
@@ -240,9 +236,7 @@ pub fn enable_shell_setting() -> bool {
         log("shell mode: Aroot is not installed in %LOCALAPPDATA%\\Programs\\aroot; nothing written");
         return false;
     };
-    let v = wide(&shell_value_for(&exe));
-    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, WINLOGON, w!("Shell"), REG_SZ.0, Some(v.as_ptr() as *const _), (v.len() * 2) as u32) };
-    let ok = r == ERROR_SUCCESS;
+    let ok = reg::write_in(HKEY_CURRENT_USER, WINLOGON, "Shell", &reg::Data::Sz(shell_value_for(&exe)));
     log(&format!("shell mode: Winlogon\\Shell {}", if ok { "set to Aroot (from the next sign-in)" } else { "could not be written" }));
     ok
 }
@@ -252,8 +246,7 @@ pub fn enable_shell_setting() -> bool {
 pub fn disable_shell_setting() -> bool {
     match user_shell_value() {
         Some(v) if is_aroot_command(&v) => {
-            let r = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, WINLOGON, w!("Shell")) };
-            let ok = r == ERROR_SUCCESS;
+            let ok = reg::write_in(HKEY_CURRENT_USER, WINLOGON, "Shell", &reg::Data::None);
             log(&format!("shell mode: Winlogon\\Shell {}", if ok { "removed (Explorer from the next sign-in)" } else { "could not be removed" }));
             ok
         }
@@ -317,11 +310,14 @@ pub fn restore_shell_cli() {
 
 /// `aroot --explorer-after <pid>` (started by a crashing shell-mode Aroot): wait until that
 /// process is gone, then start Explorer if still nothing is the shell. The wait is on our own
-/// (crashed) process, never on another program.
+/// (crashed) process, never on another program: a pid that is not an aroot.exe (by its name in
+/// a Toolhelp snapshot, no handle) is not opened.
 pub fn explorer_after(pid: u32) {
     use windows::Win32::System::Threading::*;
-    unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+    if !crate::system::sysinfo::is_aroot_pid(pid) {
+        log(&format!("--explorer-after: {pid} is not an Aroot process; not waited on"));
+    } else if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        unsafe {
             WaitForSingleObject(h, 15_000);
             let _ = CloseHandle(h);
         }
@@ -398,8 +394,12 @@ pub fn crash_recover(previous: u32) -> bool {
 }
 
 /// Count this start. true = recovered (shell value removed, Explorer started, companion mode).
+/// A start after a clean quit (Aroot restarting itself) is not counted.
 fn crash_counter_start() -> bool {
     let prev = read_crash_counter();
+    if std::env::args().any(|a| a == "--restarted") && !crash_recover(prev) {
+        return false;
+    }
     if crash_recover(prev) {
         disable_shell_setting();
         clear_crash_counter();

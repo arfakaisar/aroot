@@ -30,7 +30,23 @@ thread_local! {
     /// The last time Spotlight was toggled by the Win key (the hotkey and the taskman request
     /// can both report one press).
     static LAST_WIN_SPOT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// "Take over Windows" changes sent to the worker and not finished yet.
+    static TAKEOVER_JOBS: Cell<u32> = const { Cell::new(0) };
 }
+
+/// "Take over Windows" changes, in the order asked: a part may need the elevated helper (a UAC
+/// prompt), which must never wait on the UI thread. Each ends with `OP_TAKEOVER_DONE`.
+static TAKEOVER_LANE: crate::system::Serial = crate::system::Serial::new("aroot-takeover-switch", true);
+
+/// `OP_TAKEOVER_DONE`'s lParam bits.
+const DONE_OK: isize = 1;
+/// The switch itself was turned (`set_takeover`), not only its parts.
+const DONE_SWITCH: isize = 2;
+const DONE_ON: isize = 4;
+/// Ask about signing out when this part is pending (`set_takeover_part`): Quick Settings,
+/// Notification Center.
+const DONE_ASK_QS: isize = 8;
+const DONE_ASK_NC: isize = 16;
 
 pub(super) fn is_shell_cmd(cmd: u32) -> bool {
     matches!(cmd, CMD_RESTART_EXPLORER | CMD_SHELL_QUIT)
@@ -65,7 +81,8 @@ impl App {
         }
         let top = if self.ui_hidden { 0 } else { self.bar.as_ref().map(|b| b.h).unwrap_or(0) };
         let bottom = if self.ui_hidden || self.cfg.dock_mode != DockMode::Always { 0 } else { self.dock.geo.reserve() };
-        crate::shell::services::apply_work_area(top, bottom);
+        let others: Vec<(RECT, i32)> = self.bars.iter().filter(|_| !self.ui_hidden).map(|e| (e.mon, e.bar.h)).collect();
+        crate::shell::services::apply_work_area(top, bottom, &others);
         self.shell_tray_rects();
     }
 
@@ -174,30 +191,22 @@ impl App {
             WinKey::Files => {
                 let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
                 let folder = crate::shell::user_folder();
-                defer(move || {
-                    shell::shell_open(&format!("{windir}\\explorer.exe"), Some(&format!("\"{folder}\"")));
-                });
+                shell::open_async(&format!("{windir}\\explorer.exe"), Some(&format!("\"{folder}\"")));
             }
             // No menu bar (companion mode, menubar off): Windows' own panels, by their links
             // (the freed key itself no longer opens them).
             WinKey::Control if self.bar.is_none() && !crate::shell::is_shell() => {
-                defer(|| {
-                    shell::shell_open("ms-actioncenter:controlcenter/&showFooter=true", None);
-                });
+                shell::open_async("ms-actioncenter:controlcenter/&showFooter=true", None);
             }
             WinKey::Notifications if self.bar.is_none() && !crate::shell::is_shell() => {
-                defer(|| {
-                    shell::shell_open("ms-actioncenter:", None);
-                });
+                shell::open_async("ms-actioncenter:", None);
             }
             WinKey::Control => self.toggle_control_center(),
             WinKey::Notifications => self.open_notification_center(),
             WinKey::Settings => self.open_settings(crate::ui::settings::Pane::General),
             WinKey::Dock => self.dock_keyboard(true),
             // Windows' own screen snip (the Snipping Tool's overlay), as Explorer would.
-            WinKey::Snip => defer(|| {
-                shell::shell_open("ms-screenclip:", None);
-            }),
+            WinKey::Snip => shell::open_async("ms-screenclip:", None),
         }
         true
     }
@@ -218,9 +227,11 @@ impl App {
         if self.cfg.is_unreadable() {
             return;
         }
+        // Never a UAC prompt here: the Dock, the menu bar and the shell's ready signal would wait
+        // on it. A part that needs one is logged and waits for a change in Settings.
         let on = self.cfg.takeover;
         if on != takeover::written() {
-            match takeover::set(on, self.takeover_parts()) {
+            match takeover::set_quiet(on, self.takeover_parts()) {
                 Ok(st) => log(&format!("take over: config.ini says {}; now {}", if on { "on" } else { "off" }, st.name())),
                 Err(e) => log(&format!("take over: {e}")),
             }
@@ -228,7 +239,7 @@ impl App {
         } else if on {
             // The parts follow config.ini too (edited, or the notification takeover changed).
             if takeover::parts_written() != self.takeover_parts() {
-                if let Err(e) = takeover::set(true, self.takeover_parts()) {
+                if let Err(e) = takeover::set_quiet(true, self.takeover_parts()) {
                     log(&format!("take over: {e}"));
                 }
             }
@@ -243,21 +254,86 @@ impl App {
     }
 
     /// The switch is on and the parts written differ from the ones wanted (a part's setting or
-    /// the notification takeover changed): the parts follow. true = something changed (a
-    /// sign-out finishes it).
+    /// the notification takeover changed): the parts follow, on the worker. true = a change was
+    /// sent (a sign-out finishes it).
     pub(super) fn takeover_parts_changed(&mut self) -> bool {
+        self.takeover_parts_follow(None)
+    }
+
+    /// `ask`: the part whose sign-out alert may follow.
+    fn takeover_parts_follow(&mut self, ask: Option<takeover::Part>) -> bool {
         if !self.cfg.takeover || !takeover::written() {
             return false;
         }
         let want = self.takeover_parts();
-        if takeover::parts_written() == want {
+        // While a change is still on its way, what is written now says nothing: send it anyway.
+        if takeover::parts_written() == want && TAKEOVER_JOBS.with(|j| j.get()) == 0 {
             return false;
         }
-        if let Err(e) = takeover::set(true, want) {
-            log(&format!("take over: {e}"));
+        let flags = match ask {
+            Some(takeover::Part::QuickSettings) => DONE_ASK_QS,
+            Some(takeover::Part::NotificationCenter) => DONE_ASK_NC,
+            None => 0,
+        };
+        self.takeover_job(true, want, flags);
+        true
+    }
+
+    /// `takeover::set(on, parts)` on the worker; `flags` (`DONE_*`) come back with the result.
+    fn takeover_job(&mut self, on: bool, parts: takeover::Parts, flags: isize) {
+        TAKEOVER_JOBS.with(|j| j.set(j.get() + 1));
+        let ctrl = crate::app::ctrl_hwnd().0 as isize;
+        TAKEOVER_LANE.run(move || {
+            let ok = match takeover::set(on, parts) {
+                Ok(_) => DONE_OK,
+                Err(e) => {
+                    log(&format!("take over: {e}"));
+                    0
+                }
+            };
+            unsafe {
+                let _ = PostMessageW(Some(HWND(ctrl as *mut _)), crate::shell::WM_APP_SHELL, WPARAM(crate::shell::OP_TAKEOVER_DONE), LPARAM(flags | ok));
+            }
+        });
+    }
+
+    /// A takeover change finished on the worker (`OP_TAKEOVER_DONE`).
+    fn takeover_done(&mut self, r: isize) {
+        let left = TAKEOVER_JOBS.with(|j| j.get());
+        if left == 0 {
+            // Not one of ours (any process can post this message).
+            return;
+        }
+        TAKEOVER_JOBS.with(|j| j.set(left - 1));
+        let ok = r & DONE_OK != 0;
+        let on = r & DONE_ON != 0;
+        // Off that only has a part left to restore is off too (`takeover::written`).
+        let done = ok || (!on && !takeover::written());
+        if done && r & DONE_SWITCH != 0 && self.cfg.takeover != on {
+            self.cfg.takeover = on;
+            self.save_cfg();
+            self.flush_cfg();
         }
         self.shell_hotkeys(!self.game_mode);
-        true
+        if ok && r & DONE_SWITCH != 0 {
+            let st = takeover::state();
+            log(&format!("take over: switched {}; {}", if on { "on" } else { "off" }, st.name()));
+            if st == takeover::State::Pending && !crate::shell::is_shell() {
+                crate::ui::dialog::request(crate::ui::dialog::DLG_TAKEOVER_SIGN_OUT);
+            }
+        } else if ok && !crate::shell::is_shell() {
+            let part = if r & DONE_ASK_QS != 0 {
+                Some(takeover::Part::QuickSettings)
+            } else if r & DONE_ASK_NC != 0 {
+                Some(takeover::Part::NotificationCenter)
+            } else {
+                None
+            };
+            if part.is_some_and(|p| takeover::part_state(p) == takeover::State::Pending) {
+                crate::ui::dialog::request(crate::ui::dialog::DLG_TAKEOVER_SIGN_OUT);
+            }
+        }
+        self.refresh_settings(false);
     }
 
     /// A part's choice and whether it is in effect (false while refused: the Notification
@@ -286,32 +362,17 @@ impl App {
         *slot = on;
         self.save_cfg();
         self.flush_cfg();
-        if self.takeover_parts_changed() && !crate::shell::is_shell() && takeover::part_state(part) == takeover::State::Pending {
-            crate::ui::dialog::request(crate::ui::dialog::DLG_TAKEOVER_SIGN_OUT);
-        }
+        self.takeover_parts_follow(Some(part));
     }
 
     /// "Take over Windows" on or off (`aroot --takeover`, and the Settings switch): values
-    /// written or restored, config.ini saved, the freed letters (re)registered, then the
-    /// "Sign out to finish" alert when Explorer still runs with the other values. Signing out
-    /// only ever follows a click in that alert.
+    /// written or restored on the worker (a part may ask for administrator permission), then in
+    /// `takeover_done` config.ini saved, the freed letters (re)registered and the "Sign out to
+    /// finish" alert when Explorer still runs with the other values. Signing out only ever
+    /// follows a click in that alert.
     pub(super) fn set_takeover(&mut self, on: bool) {
-        match takeover::set(on, self.takeover_parts()) {
-            Ok(_) => {
-                if self.cfg.takeover != on {
-                    self.cfg.takeover = on;
-                    self.save_cfg();
-                    self.flush_cfg();
-                }
-                self.shell_hotkeys(!self.game_mode);
-                let st = takeover::state();
-                log(&format!("take over: switched {}; {}", if on { "on" } else { "off" }, st.name()));
-                if st == takeover::State::Pending && !crate::shell::is_shell() {
-                    crate::ui::dialog::request(crate::ui::dialog::DLG_TAKEOVER_SIGN_OUT);
-                }
-            }
-            Err(e) => log(&format!("take over: {e}")),
-        }
+        let parts = self.takeover_parts();
+        self.takeover_job(on, parts, DONE_SWITCH | if on { DONE_ON } else { 0 });
     }
 
     fn toggle_control_center(&mut self) {
@@ -321,7 +382,7 @@ impl App {
         if self.panel.open && self.panel_seg == Some(Seg::Control) {
             self.close_panel(true);
         } else {
-            self.open_panel(Seg::Control);
+            self.with_bar(self.key_bar().unwrap_or(0), |a| a.open_panel(Seg::Control));
         }
     }
 
@@ -343,8 +404,10 @@ impl App {
         for it in &self.dock.items {
             for &h in &it.windows {
                 let shown = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
-                // Listed games are left alone (by name: no process is opened).
-                let game = cfg.is_unreadable() || procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()));
+                // Games are left alone: listed ones (by name: no process is opened) and ones
+                // recognised by their window.
+                let pid = sysinfo::window_pid(h);
+                let game = cfg.is_unreadable() || sysinfo::is_game_pid(pid) || procs.name(pid).is_some_and(|n| cfg.protect(&n.to_lowercase()));
                 if shown && !game {
                     wins.push(h);
                 }
@@ -369,6 +432,7 @@ impl App {
             crate::shell::OP_TO_EXPLORER => self.restart_with_explorer(),
             crate::shell::OP_TAKEOVER_ON => self.set_takeover(true),
             crate::shell::OP_TAKEOVER_OFF => self.set_takeover(false),
+            crate::shell::OP_TAKEOVER_DONE => self.takeover_done(data),
             _ => {}
         }
     }

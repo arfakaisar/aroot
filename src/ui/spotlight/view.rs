@@ -132,6 +132,30 @@ unsafe fn blur_layout(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, l: &
     }
 }
 
+/// `f` with `t` as UTF-16, on the stack when it is short (no allocation per frame).
+fn with_wide<R>(t: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut buf = [0u16; 128];
+    let mut n = 0;
+    for u in t.encode_utf16() {
+        if n == buf.len() {
+            return f(&t.encode_utf16().collect::<Vec<u16>>());
+        }
+        buf[n] = u;
+        n += 1;
+    }
+    f(&buf[..n])
+}
+
+/// `DrawText` of `t` in `r`.
+unsafe fn draw_str(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, t: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F) {
+    with_wide(t, |v| rt.DrawText(v, fmt, &r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL));
+}
+
+/// `fitted` callers.
+const FIT_HINT: u8 = 0;
+const FIT_ACTS: u8 = 1;
+const FIT_STATUS: u8 = 2;
+
 /// The words of a status line, each with the spaces after it (they blur in one at a time).
 fn words(text: &str) -> Vec<&str> {
     text.split_inclusive(' ').collect()
@@ -216,6 +240,10 @@ impl View {
             fresh: HashMap::new(),
             fresh_t0: None,
             bitmaps: HashMap::new(),
+            tiles: Self::tiles_key(&pal),
+            brush: None,
+            fits: RefCell::new(Vec::new()),
+            line_buf: RefCell::new(Vec::new()),
             card: None,
             searching: None,
             w: 0.0,
@@ -226,11 +254,25 @@ impl View {
         Ok(v)
     }
 
-    pub(super) fn set_palette(&mut self, pal: Palette) {
+    /// What a baked icon depends on besides its source and size: the tile look and whether
+    /// app icons sit on tiles at all.
+    fn tiles_key(pal: &Palette) -> (u64, bool) {
+        (crate::ui::apptile::Look::new(pal).key(), crate::ui::apptile::uniform())
+    }
+
+    /// true = the icons were dropped (ask for them again).
+    pub(super) fn set_palette(&mut self, pal: Palette) -> bool {
+        let tiles = Self::tiles_key(&pal);
         self.pal = pal;
         self.fpal = field_palette(&pal);
-        // App tiles follow the theme and the icon style: bake them again.
+        // App tiles follow the theme and the icon style: bake them again (only then: an open
+        // keeps the icons of the rows still listed).
+        if tiles == self.tiles {
+            return false;
+        }
+        self.tiles = tiles;
         self.bitmaps.clear();
+        true
     }
 
     pub(super) fn set_scale(&mut self, s: f32) -> Result<()> {
@@ -264,6 +306,7 @@ impl View {
         self.margin = (SHADOW * s).ceil();
         self.set_width();
         self.bitmaps.clear();
+        self.fits.get_mut().clear();
         for r in &mut self.rows {
             r.fit = Default::default();
         }
@@ -946,7 +989,10 @@ impl View {
                 let th = self.total_h(self.under_h());
                 rt.SetTransform(&Matrix3x2::scale_around(k, k, Vector2 { X: m + self.w / 2.0, Y: m + th / 2.0 }));
             }
-            let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else {
+            if self.brush.is_none() {
+                self.brush = rt.CreateSolidColorBrush(&pal.text, None).ok();
+            }
+            let Some(brush) = self.brush.clone() else {
                 let _ = rt.EndDraw(None, None);
                 return;
             };
@@ -1031,15 +1077,13 @@ impl View {
         let (fx, fw, fh) = (self.field_x(), self.field_w(), self.field_h());
         // Magnifier.
         brush.SetColor(&fp.text2);
-        let mag: Vec<u16> = "\u{E721}".encode_utf16().collect();
-        rt.DrawText(&mag, &self.f_glyph, &rf(fx + 16.0 * s, m, fx + 52.0 * s, m + fh), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        draw_str(rt, brush, "\u{E721}", &self.f_glyph, rf(fx + 16.0 * s, m, fx + 52.0 * s, m + fh));
         // Filter chip (Ctrl+1…4).
         if let Some(c) = self.chip_rect() {
             brush.SetColor(&if fp.hc { fp.accent } else { with_a(fp.text, 0.16) });
             rt.FillRoundedRectangle(&rr(c.left, c.top, c.right, c.bottom, (c.bottom - c.top) / 2.0), brush);
             brush.SetColor(&if fp.hc { fp.on_accent } else { fp.text });
-            let v: Vec<u16> = self.filter.label().encode_utf16().collect();
-            rt.DrawText(&v, &self.f_chip, &rf(c.left + 12.0 * s, c.top, c.right, c.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            draw_str(rt, brush, self.filter.label(), &self.f_chip, rf(c.left + 12.0 * s, c.top, c.right, c.bottom));
         }
         // Field text.
         let x0 = self.text_x();
@@ -1048,15 +1092,14 @@ impl View {
         let caret_w = (2.0 * s).round().max(1.0);
         if self.text.is_empty() {
             brush.SetColor(&fp.text2);
-            let ph = match self.filter {
-                Filter::All if self.ask_label.is_some() => "Search or Ask".to_string(),
-                Filter::All => "Spotlight Search".to_string(),
-                Filter::Clipboard => "Search Clipboard History".to_string(),
-                f => format!("Search {}", f.label()),
+            let ph: std::borrow::Cow<str> = match self.filter {
+                Filter::All if self.ask_label.is_some() => "Search or Ask".into(),
+                Filter::All => "Spotlight Search".into(),
+                Filter::Clipboard => "Search Clipboard History".into(),
+                f => format!("Search {}", f.label()).into(),
             };
-            let ph: Vec<u16> = ph.encode_utf16().collect();
             let px0 = x0 + caret_w + 1.0;
-            rt.DrawText(&ph, &self.f_field, &rf(px0, m, x1, m + fh), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            draw_str(rt, brush, &ph, &self.f_field, rf(px0, m, x1, m + fh));
             if self.focused && self.caret_on {
                 let ch = (28.0 * s).round();
                 brush.SetColor(&fp.accent);
@@ -1071,12 +1114,12 @@ impl View {
                 let mut tm = DWRITE_TEXT_METRICS::default();
                 let _ = l.GetMetrics(&mut tm);
                 let hx = x0 - self.scroll_x + tm.widthIncludingTrailingWhitespace;
-                let fit = if x1 - hx > 40.0 * s { fit_text(&self.gfx, &self.f_field, &hint, x1 - hx) } else { String::new() };
+                // (Fitted once per text and room: the caret blink draws it again.)
+                let fit = (x1 - hx > 40.0 * s).then(|| self.fitted(FIT_HINT, &hint, x1 - hx, || fit_text(&self.gfx, &self.f_field, &hint, x1 - hx)));
                 // Not just a dash and an ellipsis: some of the title must fit.
-                if fit.trim_start_matches([' ', '\u{2014}']).chars().count() >= 4 {
-                    let v: Vec<u16> = fit.encode_utf16().collect();
+                if let Some(fit) = fit.filter(|f| f.text.trim_start_matches([' ', '\u{2014}']).chars().count() >= 4) {
                     brush.SetColor(&fp.text2);
-                    rt.DrawText(&v, &self.f_field, &rf(hx, m, x1 + 200.0 * s, m + fh), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    rt.DrawText(&fit.wide, &self.f_field, &rf(hx, m, x1 + 200.0 * s, m + fh), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
             }
         }
@@ -1160,8 +1203,7 @@ impl View {
             match &r.line {
                 Line::Header(title) => {
                     brush.SetColor(&with_a(pal.text2, pal.text2.a * a * ra));
-                    let v: Vec<u16> = title.encode_utf16().collect();
-                    rt.DrawText(&v, &self.f_header, &rf(x0 + 20.0 * s + dx, t + 6.0 * s, x0 + pw - 20.0 * s + dx, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    draw_str(rt, brush, title, &self.f_header, rf(x0 + 20.0 * s + dx, t + 6.0 * s, x0 + pw - 20.0 * s + dx, b));
                 }
                 Line::Hit(_) => self.draw_hit(rt, brush, r, false, t, b, dx, a * ra),
                 Line::Category(f) => self.draw_category(rt, brush, *f, false, t, b, dx, a * ra),
@@ -1187,8 +1229,7 @@ impl View {
                     if i == sel && self.glide.is_none_or(|(t0, _, _)| t0.elapsed().as_secs_f32() >= GLIDE) && *r.more.get_or_init(|| actions(h).len() > 1) {
                         // The way to the actions (macOS shows them on the selected row).
                         brush.SetColor(&with_a(pal.on_accent, 0.72 * a));
-                        let v: Vec<u16> = "Actions  Ctrl+K".encode_utf16().collect();
-                        rt.DrawText(&v, &self.f_hint, &rf(x0 + pw - 220.0 * s + dx, t, x0 + pw - 22.0 * s + dx, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                        draw_str(rt, brush, "Actions  Ctrl+K", &self.f_hint, rf(x0 + pw - 220.0 * s + dx, t, x0 + pw - 22.0 * s + dx, b));
                     }
                 }
                 Line::Category(f) => self.draw_category(rt, brush, *f, true, t, b, dx, a),
@@ -1207,13 +1248,11 @@ impl View {
         let Some(&(_, glyph, key)) = CATEGORIES.iter().find(|c| c.0 == f) else { return };
         let (c1, c2) = if sel { (pal.on_accent, with_a(pal.on_accent, 0.75)) } else { (pal.text, pal.text2) };
         brush.SetColor(&with_a(c1, c1.a * a));
-        let g: Vec<u16> = glyph.encode_utf16(&mut [0; 2]).to_vec();
+        let g = glyph.encode_utf16(&mut [0; 2]).to_owned();
         rt.DrawText(&g, &self.f_small_glyph, &rf(x0 + 18.0 * s, t, x0 + 46.0 * s, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        let v: Vec<u16> = f.label().encode_utf16().collect();
-        rt.DrawText(&v, &self.f_name, &rf(x0 + 56.0 * s, t, x0 + pw - 100.0 * s, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        draw_str(rt, brush, f.label(), &self.f_name, rf(x0 + 56.0 * s, t, x0 + pw - 100.0 * s, b));
         brush.SetColor(&with_a(c2, c2.a * a));
-        let k: Vec<u16> = key.encode_utf16().collect();
-        rt.DrawText(&k, &self.f_hint, &rf(x0 + pw - 160.0 * s, t, x0 + pw - 22.0 * s, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        draw_str(rt, brush, key, &self.f_hint, rf(x0 + pw - 160.0 * s, t, x0 + pw - 22.0 * s, b));
     }
 
     /// The Applications grid: icons with their names under them; the selection is a soft
@@ -1260,10 +1299,8 @@ impl View {
         let top0 = lt - self.scroll;
         // Header: "Actions for “Notepad”"
         brush.SetColor(&with_a(pal.text2, pal.text2.a * a));
-        let title = format!("Actions for \u{201C}{}\u{201D}", hit.name);
-        let title = fit_text(&self.gfx, &self.f_header, &title, gw - 40.0 * s);
-        let v: Vec<u16> = title.encode_utf16().collect();
-        rt.DrawText(&v, &self.f_header, &rf(m + 20.0 * s + dx, top0 + 6.0 * s, m + gw - 20.0 * s + dx, top0 + hh), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let title = self.fitted(FIT_ACTS, &hit.name, gw - 40.0 * s, || fit_text(&self.gfx, &self.f_header, &format!("Actions for \u{201C}{}\u{201D}", hit.name), gw - 40.0 * s));
+        rt.DrawText(&title.wide, &self.f_header, &rf(m + 20.0 * s + dx, top0 + 6.0 * s, m + gw - 20.0 * s + dx, top0 + hh), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         let sel_y = self.glide_xy().map_or(hh, |p| p.1);
         let ht = top0 + sel_y;
         brush.SetColor(&with_a(pal.accent, a));
@@ -1275,14 +1312,13 @@ impl View {
             let on = (t + ah / 2.0 - (ht + ah / 2.0)).abs() < ah / 2.0;
             let (c1, c2) = if on { (pal.on_accent, with_a(pal.on_accent, 0.75)) } else { (pal.text, pal.text2) };
             brush.SetColor(&with_a(c1, c1.a * a));
-            let g: Vec<u16> = r.glyph.encode_utf16(&mut [0; 2]).to_vec();
-            rt.DrawText(&g, &self.f_small_glyph, &rf(m + 18.0 * s + dx, t, m + 46.0 * s + dx, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            let v: Vec<u16> = r.label.encode_utf16().collect();
-            rt.DrawText(&v, &self.f_name, &rf(m + 56.0 * s + dx, t, m + gw - 180.0 * s + dx, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            let mut gb = [0u16; 2];
+            let g = r.glyph.encode_utf16(&mut gb);
+            rt.DrawText(g, &self.f_small_glyph, &rf(m + 18.0 * s + dx, t, m + 46.0 * s + dx, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            draw_str(rt, brush, &r.label, &self.f_name, rf(m + 56.0 * s + dx, t, m + gw - 180.0 * s + dx, b));
             if !r.hint.is_empty() {
                 brush.SetColor(&with_a(c2, c2.a * a));
-                let h: Vec<u16> = r.hint.encode_utf16().collect();
-                rt.DrawText(&h, &self.f_hint, &rf(m + gw - 220.0 * s + dx, t, m + gw - 22.0 * s + dx, b), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                draw_str(rt, brush, r.hint, &self.f_hint, rf(m + gw - 220.0 * s + dx, t, m + gw - 22.0 * s + dx, b));
             }
         }
     }
@@ -1352,8 +1388,7 @@ impl View {
         if age < PILL_TEXT_OUT && !c.closing && !c.from_card {
             let e = ease_out(age / PILL_TEXT_OUT);
             let fh = self.field_h();
-            let q: Vec<u16> = c.query.encode_utf16().collect();
-            blur_text(rt, brush, &q, &self.f_field, rf(self.text_x(), r.top, r.right, r.top + fh), fp.text, 1.0 - e, 6.0 * s * e);
+            with_wide(&c.query, |q| blur_text(rt, brush, q, &self.f_field, rf(self.text_x(), r.top, r.right, r.top + fh), fp.text, 1.0 - e, 6.0 * s * e));
         }
         if pill_a > 0.0 {
             // Spinner (a dot until it starts turning) at the left, words after it.
@@ -1377,13 +1412,14 @@ impl View {
                 tx = r.left + pad;
             }
             let line = rf(tx, r.top, r.right - pad.min(pill_h * 0.5), r.top + line_h);
-            let fit = |t: &str| fit_text(&self.gfx, &self.f_status, t, line.right - line.left);
+            // (Fitted and measured once per text and width: the spinner draws every frame.)
+            let lw = line.right - line.left;
+            let fit = |t: &str| self.fitted(FIT_STATUS, t, lw, || fit_text(&self.gfx, &self.f_status, t, lw));
             match &c.swap {
                 Some((old, t0)) if !reduce => {
                     let t = t0.elapsed().as_secs_f32();
                     let eo = ease_out(t / SWAP_OUT);
-                    let old: Vec<u16> = fit(old).encode_utf16().collect();
-                    blur_text(rt, brush, &old, &self.f_status, line, ink, 1.0 - eo, 4.0 * s * eo);
+                    blur_text(rt, brush, &fit(old).wide, &self.f_status, line, ink, 1.0 - eo, 4.0 * s * eo);
                     self.blur_words(rt, brush, &fit(Self::card_status(c)), line, ink, t - SWAP_DELAY);
                 }
                 _ if age >= PILL_WORDS_AT && !c.closing => self.blur_words(rt, brush, &fit(Self::card_status(c)), line, ink, if reduce { 10.0 } else { age - PILL_WORDS_AT }),
@@ -1401,7 +1437,9 @@ impl View {
                 let ready = reduce || c.h >= c.to.1 * 0.97;
                 let mut n = 0u32;
                 let _ = l.GetLineMetrics(None, &mut n);
-                let mut lm = vec![DWRITE_LINE_METRICS::default(); n as usize];
+                let mut lm = std::mem::take(&mut *self.line_buf.borrow_mut());
+                lm.clear();
+                lm.resize(n as usize, DWRITE_LINE_METRICS::default());
                 let _ = l.GetLineMetrics(Some(&mut lm), &mut n);
                 if ready {
                     let mut born = c.lines.borrow_mut();
@@ -1447,25 +1485,42 @@ impl View {
                         rt.FillRoundedRectangle(&rr(track.left, ty, track.right, ty + th, 1.5 * s), brush);
                     }
                 }
+                *self.line_buf.borrow_mut() = lm;
             }
         }
         rt.PopAxisAlignedClip();
     }
 
     /// Status words blurring in one at a time, `t` seconds after the first one started.
-    unsafe fn blur_words(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, text: &str, line: D2D_RECT_F, c: D2D1_COLOR_F, t: f32) {
-        let ws = words(text);
+    unsafe fn blur_words(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, fit: &Fit, line: D2D_RECT_F, c: D2D1_COLOR_F, t: f32) {
+        let ws = fit.words.get_or_init(|| words(&fit.text).into_iter().map(|w| (w.encode_utf16().collect(), self.gfx.measure(&self.f_status, w))).collect());
         let stagger = word_stagger(ws.len());
         let mut x = line.left;
-        for (k, w) in ws.iter().enumerate() {
+        for (k, (v, ww)) in ws.iter().enumerate() {
             let e = ease_out((t - k as f32 * stagger) / SWAP_IN);
-            let ww = self.gfx.measure(&self.f_status, w);
             if e > 0.0 {
-                let v: Vec<u16> = w.encode_utf16().collect();
-                blur_text(rt, brush, &v, &self.f_status, rf(x, line.top, x + ww + 8.0 * self.s, line.bottom), c, e, 4.0 * self.s * (1.0 - e));
+                blur_text(rt, brush, v, &self.f_status, rf(x, line.top, x + ww + 8.0 * self.s, line.bottom), c, e, 4.0 * self.s * (1.0 - e));
             }
             x += ww;
         }
+    }
+
+    /// `make()` (the text fitted to `w` px) for `key`, made once and kept for the frames after;
+    /// `which` keeps the callers apart. Fonts change with the scale, which empties it.
+    fn fitted(&self, which: u8, key: &str, w: f32, make: impl FnOnce() -> String) -> Rc<Fit> {
+        let wb = w.to_bits();
+        if let Some(f) = self.fits.borrow().iter().find(|e| e.0 == which && e.2 == wb && e.1 == key) {
+            return f.3.clone();
+        }
+        let text = make();
+        let fit = Rc::new(Fit { wide: text.encode_utf16().collect(), text, words: OnceCell::new() });
+        let mut fits = self.fits.borrow_mut();
+        // Bounded: a few texts are on screen at a time.
+        if fits.len() >= 12 {
+            fits.clear();
+        }
+        fits.push((which, key.to_string(), wb, fit.clone()));
+        fit
     }
 
     /// × and expand in round glass buttons, and the reply field ("Ask …", the caret, a send

@@ -206,6 +206,14 @@ pub fn each_process(mut f: impl FnMut(u32, u32, &str)) -> bool {
     true
 }
 
+/// `pid` runs an `aroot.exe` (by the name in a Toolhelp snapshot: no handle is opened). For a
+/// pid that came from a command line, before anything waits on it.
+pub fn is_aroot_pid(pid: u32) -> bool {
+    let mut found = false;
+    each_process(|p, _, exe| found |= p == pid && exe.eq_ignore_ascii_case("aroot.exe"));
+    pid != 0 && found
+}
+
 pub fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
@@ -268,8 +276,9 @@ pub fn is_app_window(h: HWND) -> bool {
         if is_cloaked(h) || GetWindowTextLengthW(h) == 0 {
             return false;
         }
-        // aroot's own dialogs (confirmations, message boxes) are not apps in the dock.
-        if window_pid(h) == GetCurrentProcessId() {
+        // aroot's own dialogs (confirmations, message boxes, Get Info) are not apps in the dock.
+        let pid = window_pid(h);
+        if pid == GetCurrentProcessId() || crate::system::properties::is_helper(pid) {
             return false;
         }
     }
@@ -374,6 +383,15 @@ unsafe fn read_description(path: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The AppUserModelID a shortcut carries.
+pub fn lnk_aumid(path: &str) -> Option<String> {
+    unsafe {
+        let pf: IPersistFile = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        pf.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        aumid_prop(&pf.cast::<IPropertyStore>().ok()?)
+    }
 }
 
 /// What a .lnk pin is matched by against running windows: the target exe path, or the

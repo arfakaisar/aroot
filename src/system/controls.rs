@@ -198,8 +198,10 @@ impl Worker {
         }
         if let Some((_, tx)) = g.as_ref() {
             if tx.send(Box::new(job)).is_err() {
-                // The thread is gone (a job panicked): start a fresh one next time. The job is
-                // dropped here; its `Guard` (if any) clears its coalescing flag.
+                // The thread is gone (a job panicked; only where panics unwind, as in tests: the
+                // release build aborts on any panic, through the panic hook): start a fresh one
+                // next time. The job is dropped here; its `Guard` (if any) clears its coalescing
+                // flag.
                 *g = None;
             }
         }
@@ -308,7 +310,7 @@ pub(crate) fn coalesced(flag: &'static AtomicBool, worker: &'static Worker, job:
 pub(crate) static NET: Worker = Worker::keeping("aroot-net", net_busy, nothing);
 /// WMI brightness (owns the WMI connection; slow calls never delay the others). The connection
 /// goes with the thread when it exits idle.
-static WMI: Worker = Worker::keeping("aroot-wmi", never, release_brightness);
+static WMI: Worker = Worker::keeping("aroot-wmi", brightness_watched, release_brightness);
 /// Media sessions + power mode writes.
 static MISC: Worker = Worker::keeping("aroot-misc", media_busy, release_media);
 
@@ -574,6 +576,7 @@ thread_local! {
 }
 
 fn release_brightness() {
+    BRIGHT_WATCH.with(|w| drop(w.borrow_mut().take()));
     BRIGHT.with(|b| drop(b.borrow_mut().take()));
 }
 /// Latest brightness the user asked for; the worker applies only the newest value.
@@ -611,6 +614,122 @@ pub fn brightness_read() {
     });
 }
 
+/// A WMI event query delivered to `f`, on one of COM's own threads (no thread of ours waits for
+/// it, nothing polls). Dropping it cancels the query.
+struct WmiEvents {
+    svc: IWbemServices,
+    sink: IWbemObjectSink,
+}
+
+#[implement(IWbemObjectSink)]
+struct EventSink {
+    f: fn(&IWbemClassObject),
+}
+
+impl IWbemObjectSink_Impl for EventSink_Impl {
+    fn Indicate(&self, n: i32, objs: *const Option<IWbemClassObject>) -> Result<()> {
+        if n > 0 && !objs.is_null() {
+            // SAFETY: WMI passes `n` objects that stay valid for the length of the call.
+            for o in unsafe { std::slice::from_raw_parts(objs, n as usize) }.iter().flatten() {
+                (self.f)(o);
+            }
+        }
+        Ok(())
+    }
+
+    fn SetStatus(&self, _flags: i32, _result: HRESULT, _param: &BSTR, _obj: Ref<IWbemClassObject>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl WmiEvents {
+    fn start(svc: &IWbemServices, query: &str, f: fn(&IWbemClassObject)) -> Result<WmiEvents> {
+        let sink: IWbemObjectSink = EventSink { f }.into();
+        unsafe { svc.ExecNotificationQueryAsync(&BSTR::from("WQL"), &BSTR::from(query), WBEM_GENERIC_FLAG_TYPE(0), None, &sink)? };
+        Ok(WmiEvents { svc: svc.clone(), sink })
+    }
+}
+
+impl Drop for WmiEvents {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.svc.CancelAsyncCall(&self.sink);
+        }
+    }
+}
+
+thread_local! {
+    /// Brightness changes made elsewhere (the keyboard's keys) — WMI worker only.
+    static BRIGHT_WATCH: RefCell<Option<WmiEvents>> = const { RefCell::new(None) };
+}
+/// Our own sets come back as events too. While one is on its way and for `BRIGHT_SETTLE_MS`
+/// after it, an event says nothing (an older value would pull the slider back): the brightness is
+/// read once instead, when things are quiet.
+static BRIGHT_SET_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static BRIGHT_REREAD: AtomicBool = AtomicBool::new(false);
+const BRIGHT_SETTLE_MS: u32 = 600;
+const BRIGHT_EVENTS: &str = "SELECT * FROM WmiMonitorBrightnessEvent";
+
+fn brightness_watched() -> bool {
+    BRIGHT_WATCH.with(|w| w.borrow().is_some())
+}
+
+/// How long events still have to wait, when the last set was `since_set` ms ago.
+fn settle_left(since_set: Option<u32>) -> Option<u32> {
+    since_set.and_then(|ms| BRIGHT_SETTLE_MS.checked_sub(ms)).filter(|ms| *ms > 0)
+}
+
+/// `WmiMonitorBrightnessEvent` (on a COM thread: only post, never block).
+fn brightness_event(o: &IWbemClassObject) {
+    let get = |name: PCWSTR| unsafe {
+        let mut v = VARIANT::default();
+        o.Get(name, 0, &mut v, None, None).ok().map(|_| v)
+    };
+    // A panel that is off (the lid closed, "Second screen only") has nothing to say.
+    if get(w!("Active")).and_then(|v| bool::try_from(&v).ok()) == Some(false) {
+        return;
+    }
+    let Some(pct) = get(w!("Brightness")).and_then(|v| unsafe { VariantToUInt32(&v) }.ok()) else { return };
+    let since = BRIGHT_SET_AT.lock().unwrap_or_else(|e| e.into_inner()).map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32);
+    match settle_left(since) {
+        None => post(Res::Bright(Some(pct.min(100) as f32 / 100.0))),
+        Some(ms) => {
+            if !BRIGHT_REREAD.swap(true, Ordering::AcqRel)
+                && !after(ms, || {
+                    BRIGHT_REREAD.store(false, Ordering::Release);
+                    brightness_read();
+                })
+            {
+                BRIGHT_REREAD.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Follow brightness changes made elsewhere (the keyboard's brightness keys, Windows' own
+/// slider) while a brightness slider is on screen. Posts `Res::Bright`.
+pub fn brightness_watch(on: bool) {
+    WMI.run(move || {
+        // (Cancelled outside the borrow.)
+        let old = BRIGHT_WATCH.with(|w| w.borrow_mut().take());
+        drop(old);
+        if !on {
+            return;
+        }
+        // Only where Aroot can set it: else there is no slider to keep up to date.
+        let watch = with_brightness(|b| match WmiEvents::start(&b.svc, BRIGHT_EVENTS, brightness_event) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                if !BRIGHT_LOGGED.swap(true, Ordering::Relaxed) {
+                    log(&format!("brightness: no change events: {e:?}"));
+                }
+                None
+            }
+        });
+        BRIGHT_WATCH.with(|w| *w.borrow_mut() = watch);
+    });
+}
+
 /// Set the brightness in the background. Coalesced: while WMI is busy only the latest value waits.
 /// Posts `Res::Bright` with the applied value (or the real one if the set failed).
 pub fn brightness_set(v: f32) {
@@ -630,6 +749,8 @@ pub fn brightness_set(v: f32) {
             let target = BRIGHT_TARGET.lock().unwrap_or_else(|e| e.into_inner()).take();
             guard.defuse();
             let Some(v) = target else { return };
+            let stamp = || *BRIGHT_SET_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            stamp();
             let ok = with_brightness(|b| match b.set(v) {
                 Ok(()) => Some(()),
                 Err(e) => {
@@ -639,6 +760,7 @@ pub fn brightness_set(v: f32) {
                     None
                 }
             });
+            stamp();
             if ok.is_none() {
                 // Show the real value again.
                 post(Res::Bright(with_brightness(|b| b.get())));
@@ -676,6 +798,8 @@ pub struct WifiState {
     /// Windows refused the network list: since 24H2 listing networks needs the location
     /// permission for desktop apps (Privacy & Security > Location).
     pub denied: bool,
+    /// Windows couldn't say (an error, not "no adapter" or "no networks"): "Try Again".
+    pub failed: bool,
 }
 
 impl WifiState {
@@ -689,24 +813,41 @@ pub(crate) struct Wlan(pub(crate) HANDLE);
 
 impl Wlan {
     pub(crate) fn open() -> Option<Wlan> {
+        Wlan::connect().ok()
+    }
+
+    /// `open` with the Windows error.
+    fn connect() -> std::result::Result<Wlan, u32> {
         unsafe {
             let (mut ver, mut h) = (0u32, HANDLE::default());
-            (WlanOpenHandle(2, None, &mut ver, &mut h) == 0).then_some(Wlan(h))
+            match WlanOpenHandle(2, None, &mut ver, &mut h) {
+                0 => Ok(Wlan(h)),
+                e => Err(e),
+            }
         }
     }
 
     /// The interface to use: the connected one, otherwise the first.
     pub(crate) fn iface(&self) -> Option<GUID> {
+        self.find_iface().ok().flatten()
+    }
+
+    /// `iface`, telling "no adapter" (`Ok(None)`) from a failed look.
+    fn find_iface(&self) -> std::result::Result<Option<GUID>, u32> {
         unsafe {
             let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-            if WlanEnumInterfaces(self.0, None, &mut list) != 0 || list.is_null() {
-                return None;
+            let r = WlanEnumInterfaces(self.0, None, &mut list);
+            if r != 0 {
+                return Err(r);
+            }
+            if list.is_null() {
+                return Ok(None);
             }
             let n = (*list).dwNumberOfItems as usize;
             let items = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), n);
             let g = items.iter().find(|i| i.isState == wlan_interface_state_connected).or(items.first()).map(|i| i.InterfaceGuid);
             WlanFreeMemory(list as _);
-            g
+            Ok(g)
         }
     }
 
@@ -729,8 +870,12 @@ impl Wlan {
     }
 
     fn state(&self) -> WifiState {
-        let Some(guid) = self.iface() else { return WifiState::default() };
-        let mut st = WifiState { present: true, radio_on: self.radio_on(&guid), nets: Vec::new(), scanning: false, denied: false };
+        let guid = match self.find_iface() {
+            Ok(Some(g)) => g,
+            Ok(None) => return WifiState::default(),
+            Err(e) => return no_wlan(e),
+        };
+        let mut st = WifiState { present: true, radio_on: self.radio_on(&guid), ..Default::default() };
         if !st.radio_on {
             return st;
         }
@@ -740,6 +885,7 @@ impl Wlan {
             let r = WlanGetAvailableNetworkList(self.0, &guid, 0, None, &mut nl);
             // ERROR_ACCESS_DENIED: the location permission is off.
             st.denied = r == 5;
+            st.failed = list_failed(r);
             if r == 0 && !nl.is_null() {
                 let n = (*nl).dwNumberOfItems as usize;
                 let items = std::slice::from_raw_parts((*nl).Network.as_ptr(), n);
@@ -777,6 +923,18 @@ impl Wlan {
         st.nets.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)));
         st
     }
+}
+
+/// No answer about the adapters at all. 1062 (ERROR_SERVICE_NOT_ACTIVE): Windows starts its Wi-Fi
+/// service when an adapter appears, so there is none; anything else is an error.
+fn no_wlan(e: u32) -> WifiState {
+    WifiState { failed: e != 1062, ..Default::default() }
+}
+
+/// The network list is missing because of an error: not a refusal (5, the location permission)
+/// and not a radio that is only just coming up (21 not ready, ERROR_NDIS_DOT11_POWER_STATE_INVALID).
+fn list_failed(r: u32) -> bool {
+    !matches!(r, 0 | 5 | 21 | 0x8034_2002)
 }
 
 impl Drop for Wlan {
@@ -855,8 +1013,11 @@ pub fn wifi_watch(scan: bool) {
     NET.run(move || {
         WLAN.with(|w| {
             let mut w = w.borrow_mut();
+            let mut err = 0;
             if w.is_none() {
-                if let Some(s) = Wlan::open() {
+                let s = Wlan::connect();
+                err = s.as_ref().err().copied().unwrap_or(0);
+                if let Ok(s) = s {
                     let r = unsafe {
                         WlanRegisterNotification(
                             s.0,
@@ -876,7 +1037,7 @@ pub fn wifi_watch(scan: bool) {
                 }
             }
             let Some(s) = w.as_ref() else {
-                post(Res::Wifi(WifiState::default()));
+                post(Res::Wifi(no_wlan(err)));
                 return;
             };
             if scan {
@@ -922,7 +1083,19 @@ pub fn wifi_unwatch() {
 
 /// Re-read the Wi-Fi status (coalesced). Posts `Res::Wifi`.
 pub fn wifi_refresh() {
-    coalesced(&WIFI_QUERY, &NET, || post(Res::Wifi(with_wlan(|w| w.state()).unwrap_or_default())));
+    coalesced(&WIFI_QUERY, &NET, || {
+        let st = WLAN.with(|w| match &*w.borrow() {
+            Some(w) => w.state(),
+            None => Wlan::connect().map_or_else(no_wlan, |w| w.state()),
+        });
+        post(Res::Wifi(st));
+    });
+}
+
+/// "Try Again": a new session (the old one may belong to a service that was restarted), a scan.
+pub fn wifi_retry() {
+    wifi_unwatch();
+    wifi_watch(true);
 }
 
 pub(crate) fn xml_escape(s: &str) -> String {
@@ -1240,7 +1413,7 @@ fn media_query() -> Option<MediaInfo> {
             Some((k, a)) if *k == key => a.clone(),
             _ => {
                 // 96 px covers the 44 DIP tile up to 200 % scaling.
-                let a = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| super::devices::decode_art(&t, 96));
+                let a = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| super::devices::decode_art(&t, 288));
                 // Apps often send the artwork a moment after the title: only cache a hit.
                 if a.is_some() {
                     m.art = Some((key, a.clone()));
@@ -1284,8 +1457,31 @@ fn app_name(aumid: &str) -> String {
     }
 }
 
-/// Watch Now Playing while the Control Center is open -> `Res::Media`.
-pub fn media_watch(on: bool) {
+/// Who shows Now Playing (bits: they share one subscription).
+#[derive(Clone, Copy)]
+pub enum MediaUser {
+    ControlCenter = 1,
+    Widget = 2,
+}
+
+/// `users` after `who` starts or stops showing Now Playing, and what that asks for:
+/// Some(true) = subscribe (and tell the state now), Some(false) = the last one left, None = nothing.
+fn media_users(users: u8, who: MediaUser, on: bool) -> (u8, Option<bool>) {
+    let bit = who as u8;
+    if on {
+        return (users | bit, Some(true));
+    }
+    let left = users & !bit;
+    (left, (users != 0 && left == 0).then_some(false))
+}
+
+/// Watch Now Playing while the Control Center or a widget shows it -> `Res::Media`. One of them
+/// closing leaves the other its updates. UI thread only.
+pub fn media_watch(who: MediaUser, on: bool) {
+    static USERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let (users, todo) = media_users(USERS.load(Ordering::Relaxed), who, on);
+    USERS.store(users, Ordering::Relaxed);
+    let Some(on) = todo else { return };
     MISC.run(move || {
         MEDIA.with(|m| {
             let mut m = m.borrow_mut();
@@ -1365,21 +1561,33 @@ pub struct BatteryInfo {
     pub saver: bool,
 }
 
+/// The battery, if there is one that can be read ([`battery_read`] tells those apart).
 pub fn battery() -> Option<BatteryInfo> {
-    unsafe {
-        let mut st = SYSTEM_POWER_STATUS::default();
-        GetSystemPowerStatus(&mut st).ok()?;
-        if st.BatteryFlag == 128 || st.BatteryFlag == 255 || st.BatteryLifePercent > 100 {
-            return None;
-        }
-        Some(BatteryInfo {
-            percent: st.BatteryLifePercent,
-            ac: st.ACLineStatus == 1,
-            charging: st.BatteryFlag & 8 != 0,
-            secs_left: if st.BatteryLifeTime == u32::MAX { None } else { Some(st.BatteryLifeTime) },
-            saver: st.SystemStatusFlag == 1,
-        })
+    battery_read().ok().flatten()
+}
+
+/// `Ok(None)` = this PC has no battery, `Err` = Windows couldn't read it.
+pub fn battery_read() -> Result<Option<BatteryInfo>> {
+    let mut st = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut st)? };
+    battery_of(&st)
+}
+
+fn battery_of(st: &SYSTEM_POWER_STATUS) -> Result<Option<BatteryInfo>> {
+    // (255 = unknown: asked before the mask, which it would match too.)
+    if st.BatteryFlag != 255 && st.BatteryFlag & 128 != 0 {
+        return Ok(None);
     }
+    if st.BatteryFlag == 255 || st.BatteryLifePercent > 100 {
+        return Err(E_FAIL.into());
+    }
+    Ok(Some(BatteryInfo {
+        percent: st.BatteryLifePercent,
+        ac: st.ACLineStatus == 1,
+        charging: st.BatteryFlag & 8 != 0,
+        secs_left: if st.BatteryLifeTime == u32::MAX { None } else { Some(st.BatteryLifeTime) },
+        saver: st.SystemStatusFlag == 1,
+    }))
 }
 
 /// Windows 11 power mode: Efficiency / Balanced / Performance (overlay scheme, same as Settings).
@@ -1497,4 +1705,85 @@ pub fn set_dark_mode(dark: bool) -> bool {
         });
     }
     any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_playing_lasts_until_its_last_user() {
+        use MediaUser::{ControlCenter as Cc, Widget as W};
+        let (u, t) = media_users(0, W, true);
+        assert_eq!(t, Some(true));
+        let (u, t) = media_users(u, Cc, true);
+        assert_eq!(t, Some(true));
+        // Sliding from the Control Center to another panel: the widget keeps its updates.
+        let (u, t) = media_users(u, Cc, false);
+        assert_eq!((u, t), (W as u8, None));
+        // Told twice: nothing more. The last one ends it, once.
+        assert_eq!(media_users(u, Cc, false), (u, None));
+        assert_eq!(media_users(u, W, false), (0, Some(false)));
+        assert_eq!(media_users(0, W, false), (0, None));
+    }
+
+    #[test]
+    fn events_wait_for_our_own_sets() {
+        assert_eq!(settle_left(None), None);
+        assert_eq!(settle_left(Some(0)), Some(BRIGHT_SETTLE_MS));
+        assert_eq!(settle_left(Some(BRIGHT_SETTLE_MS - 1)), Some(1));
+        assert_eq!(settle_left(Some(BRIGHT_SETTLE_MS)), None);
+        assert_eq!(settle_left(Some(u32::MAX)), None);
+    }
+
+    #[test]
+    fn wifi_errors() {
+        // The service isn't running: no adapter. Anything else: an error.
+        assert!(!no_wlan(1062).failed && !no_wlan(1062).present);
+        assert!(no_wlan(1722).failed);
+        assert!(!list_failed(0) && !list_failed(5) && !list_failed(21) && !list_failed(0x8034_2002));
+        assert!(list_failed(87) && list_failed(1168));
+    }
+
+    #[test]
+    fn battery_states() {
+        let st = |flag: u8, pct: u8| SYSTEM_POWER_STATUS { BatteryFlag: flag, BatteryLifePercent: pct, BatteryLifeTime: u32::MAX, ..Default::default() };
+        assert!(matches!(battery_of(&st(128, 255)), Ok(None)));
+        assert!(battery_of(&st(255, 255)).is_err());
+        assert!(battery_of(&st(0, 255)).is_err());
+        assert!(matches!(battery_of(&st(8, 76)), Ok(Some(b)) if b.percent == 76 && b.charging && b.secs_left.is_none()));
+    }
+
+    /// The real WMI service (read-only): events arrive through `WmiEvents`, none after it is
+    /// dropped, and the brightness query is accepted. `cargo test wmi_events -- --ignored`
+    #[test]
+    #[ignore]
+    fn wmi_events() {
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).unwrap();
+            let e = BSTR::new();
+            let connect = |ns: &str| loc.ConnectServer(&BSTR::from(ns), &e, &e, &e, 0, &e, None).unwrap();
+            // The clock's seconds change by themselves.
+            let q = "SELECT * FROM __InstanceModificationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_LocalTime'";
+            let w = WmiEvents::start(&connect("ROOT\\CIMV2"), q, |_| {
+                SEEN.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            assert!(SEEN.load(Ordering::Relaxed) > 0);
+            drop(w);
+            let n = SEEN.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(3));
+            assert_eq!(SEEN.load(Ordering::Relaxed), n);
+            // (None = no panel whose brightness can be set, e.g. a desktop PC. The query needs the
+            // connection's own security: without it Windows answers "access denied".)
+            if let Some(b) = Brightness::connect() {
+                let w = WmiEvents::start(&b.svc, BRIGHT_EVENTS, brightness_event);
+                assert!(w.is_ok(), "{:?}", w.err());
+                println!("brightness events: accepted, now {:?}", b.get());
+            }
+        }
+    }
 }

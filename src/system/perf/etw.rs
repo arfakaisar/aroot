@@ -167,9 +167,31 @@ fn qpc() -> i64 {
 
 pub struct Presents {
     shared: Arc<Shared>,
-    control: CONTROLTRACE_HANDLE,
+    /// Its turn as the session's owner (`claim`).
+    turn: u64,
     thread: Option<std::thread::JoinHandle<()>>,
     stopped: Arc<AtomicBool>,
+}
+
+/// Who owns the session. There is one per sign-in (by name), and an old panel's meter may still
+/// be winding down while a new one starts (a scale change): each meter claims a turn, a session
+/// starts only for the newest turn, and only the newest turn may stop it. An older one never
+/// stops or restarts a newer one's session.
+static OWNER: Mutex<u64> = Mutex::new(0);
+
+fn owner() -> std::sync::MutexGuard<'static, u64> {
+    OWNER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A new turn for the session. `after` = only if no other turn was claimed since that one (a
+/// restart or a later try); None = take it whatever came before (a new panel, a new game).
+pub fn claim(after: Option<u64>) -> Option<u64> {
+    let mut o = owner();
+    if after.is_some_and(|t| t != *o) {
+        return None;
+    }
+    *o += 1;
+    Some(*o)
 }
 
 /// `EVENT_TRACE_PROPERTIES` with room for the session name after it.
@@ -221,8 +243,14 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
 }
 
 impl Presents {
-    /// Start the session for the game `pid`. `Err(ERROR_ACCESS_DENIED)` = no permission yet.
-    pub fn start(pid: u32) -> std::result::Result<Presents, WIN32_ERROR> {
+    /// Start the session for the game `pid` on the `turn` from `claim`. `Err(ERROR_ACCESS_DENIED)`
+    /// = no permission yet; `Err(ERROR_BUSY)` = a newer turn was claimed meanwhile.
+    pub fn start(pid: u32, turn: u64) -> std::result::Result<Presents, WIN32_ERROR> {
+        let o = owner();
+        if *o != turn {
+            return Err(ERROR_BUSY);
+        }
+        // Whatever ran under our name (an older turn's session, a crash's) ends here.
         stop_stale();
         let mut p = props();
         let mut control = CONTROLTRACE_HANDLE::default();
@@ -267,8 +295,12 @@ impl Presents {
                 done.store(true, Ordering::Relaxed);
                 drop(ctx);
             })
-            .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
-        Ok(Presents { shared, control, thread: Some(thread), stopped })
+            .map_err(|_| {
+                stop_stale();
+                ERROR_NOT_ENOUGH_MEMORY
+            })?;
+        drop(o);
+        Ok(Presents { shared, turn, thread: Some(thread), stopped })
     }
 
     pub fn set_pid(&self, pid: u32) {
@@ -298,13 +330,23 @@ impl Presents {
 
 impl Drop for Presents {
     fn drop(&mut self) {
-        let mut p = props();
-        unsafe {
-            let _ = ControlTraceW(self.control, PCWSTR::null(), &mut p.p, EVENT_TRACE_CONTROL_STOP);
-        }
-        // ProcessTrace returns once the session's last buffer is delivered (≤ 1 s flush).
+        // Stopped by name, and only while this is the newest turn: a session handle of one that
+        // ended may be reused by the next one, and a newer turn's session is never ours to stop.
+        // A newer turn stopped this one as it started.
+        let mine = {
+            let o = owner();
+            let mine = *o == self.turn;
+            if mine {
+                stop_stale();
+            }
+            mine
+        };
+        // ProcessTrace returns once the session's last buffer is delivered (≤ 1 s flush). Not
+        // ours any more: the thread ends by itself (it holds what it needs).
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            if mine || t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -431,10 +473,19 @@ pub fn add_to_group(sid: &str) -> std::result::Result<(), String> {
     }
 }
 
-/// A user account SID ("S-1-5-21-a-b-c-rid"): the only argument `perf-users` takes.
+/// A user account SID: a local or domain account ("S-1-5-21-a-b-c-rid") or a Microsoft Entra
+/// account ("S-1-12-1-a-b-c-d"). The only form `perf-users` and `--for` take.
 pub fn valid_user_sid(s: &str) -> bool {
     let p: Vec<&str> = s.split('-').collect();
-    p.len() >= 5 && p.len() <= 9 && p[0] == "S" && p[1] == "1" && p[2] == "5" && p[3] == "21" && p[4..].iter().all(|x| !x.is_empty() && x.len() <= 10 && x.bytes().all(|b| b.is_ascii_digit()))
+    let num = |x: &&str| !x.is_empty() && x.len() <= 10 && x.bytes().all(|b| b.is_ascii_digit()) && x.parse::<u32>().is_ok();
+    if p.len() < 5 || p[0] != "S" || p[1] != "1" || !p[4..].iter().all(num) {
+        return false;
+    }
+    match (p[2], p[3]) {
+        ("5", "21") => p.len() <= 9,
+        ("12", "1") => p.len() == 8,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -497,5 +548,9 @@ mod tests {
         assert!(!valid_user_sid("S-1-5-21-1 & calc"));
         assert!(!valid_user_sid("S-1-5-21-"));
         assert!(!valid_user_sid(""));
+        assert!(valid_user_sid("S-1-12-1-1234567890-1234567890-1234567890-123456789"));
+        assert!(!valid_user_sid("S-1-12-1-1-2-3"));
+        assert!(!valid_user_sid("S-1-5-21-1-2-3-99999999999"));
+        assert!(!valid_user_sid("S-1-5-21-1-2-3-1001_Classes"));
     }
 }

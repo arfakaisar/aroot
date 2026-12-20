@@ -196,8 +196,8 @@ pub fn render_nc_shot(g: &Gfx, pal: &Palette, groups: Vec<Group>, events: Vec<cr
         Err(e) => return format!("failed {}: {e}", path.display()),
     };
     p.kind = Some(PanelKind::Notifications);
-    p.s = s;
     p.mon = RECT { left: 0, top: 0, right: 4000, bottom: 3000 };
+    p.set_scale(s);
     p.anchor_right = 3000;
     p.top = 40;
     p.cal_events = events;

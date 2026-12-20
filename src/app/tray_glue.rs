@@ -5,15 +5,21 @@ use super::*;
 impl App {
     /// Tray hosting is on while the Windows taskbar is hidden and the menu bar exists; in shell
     /// mode always with the menu bar (there is no other notification area, ADR-022).
+    pub(super) fn tray_host_wanted(&self) -> bool {
+        self.bar.is_some() && (crate::shell::is_shell() || (self.cfg.tray_host && self.cfg.hide_taskbar))
+    }
+
     pub(super) fn sync_tray_host(&mut self) {
-        let want = self.bar.is_some() && (crate::shell::is_shell() || (self.cfg.tray_host && self.cfg.hide_taskbar));
+        let want = self.tray_host_wanted();
+        crate::system::taskband::set_on(want && self.cfg.dock_badges, self.dock.fg);
         if want && !crate::system::tray::running() {
-            crate::system::tray::start(self.dock.fg, (16.0 * self.scale).round() as i32);
+            crate::system::tray::start(self.dock.fg, self.tray_px());
         } else if !want && crate::system::tray::running() {
             crate::system::tray::stop();
             self.refresh_tray();
         }
         self.sync_balloons();
+        self.sync_badges();
     }
 
     /// Is this tray icon shown in the menu bar? Pinned by the user, or shown on the Windows
@@ -73,8 +79,13 @@ impl App {
 
     /// Fold the hidden tray icons away (`instant`: no slide, e.g. the bar goes away).
     pub(super) fn fold_tray(&mut self, instant: bool) {
-        let Some(b) = &mut self.bar else { return };
-        if b.set_tray_open(false, instant) {
+        let mut changed = false;
+        self.each_bar(|b| {
+            let c = b.set_tray_open(false, instant);
+            b.stale |= c;
+            changed |= c;
+        });
+        if changed {
             self.render_bar();
             if !instant {
                 self.start_anim();
@@ -86,14 +97,14 @@ impl App {
     /// its window): the expanded overflow has done its job, as the old strip under the bar did.
     /// Not for the menu a right click on one of them just opened.
     pub(super) fn fold_tray_on_focus(&mut self) {
-        let Some(b) = &mut self.bar else { return };
-        if !b.tray_open {
-            return;
+        let (mut open, mut keep) = (false, false);
+        self.each_bar(|b| {
+            open |= b.tray_open;
+            keep |= b.tray_open && std::mem::take(&mut b.tray_keep);
+        });
+        if open && !keep {
+            self.fold_tray(false);
         }
-        if std::mem::take(&mut b.tray_keep) {
-            return;
-        }
-        self.fold_tray(false);
     }
 
     /// A click on a tray icon in the bar (shown, or hidden in the expanded overflow): the app's

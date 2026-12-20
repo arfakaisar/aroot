@@ -213,22 +213,8 @@ pub fn eligible(h: HWND) -> bool {
 
 /// Windows' app mode is dark (what apps' content follows; `AppsUseLightTheme` = 0).
 pub fn apps_dark() -> bool {
-    use windows::core::w;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let mut v: u32 = 1;
-    let mut size = 4u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut v as *mut _ as *mut _),
-            Some(&mut size),
-        ) == ERROR_SUCCESS
-            && v == 0
-    }
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    crate::system::reg::dword(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme") == Some(0)
 }
 
 // ---------------------------------------------------------------- DWM calls

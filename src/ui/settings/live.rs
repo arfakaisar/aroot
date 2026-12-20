@@ -2,6 +2,8 @@
 //! a worker), kept current only by the notifications the open pane asked for, and dropped with
 //! the window. Nothing here runs while System Settings is closed.
 
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
 use crate::system::controls::{Audio, BatteryInfo, Res, WifiState};
 use crate::system::{about, admin, devices, display, prefs, users, vpn, wlan};
 
@@ -57,22 +59,45 @@ impl Slow {
 /// The slow values travel from the worker to the window through here.
 static SLOW: std::sync::Mutex<Option<Slow>> = std::sync::Mutex::new(None);
 
-/// Posted to the Settings window when `take_slow` has something.
+/// Posted to the app's main window when `take_slow` has something (a padlock action or VPN news too).
 pub const WM_APP_SETTINGS_DATA: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 180;
 
-/// Read the slow values on a worker; the window gets `WM_APP_SETTINGS_DATA` when they are in.
+/// A worker reads the slow values now; another read was asked for meanwhile (it reads again
+/// once more, instead of a worker per request: holding ↑/↓ through the panes).
+static SLOW_RUNNING: AtomicBool = AtomicBool::new(false);
+static SLOW_AGAIN: AtomicBool = AtomicBool::new(false);
+/// Where the latest request wants the news.
+static SLOW_TO: AtomicIsize = AtomicIsize::new(0);
+
+/// Read the slow values on a worker; `to` gets `WM_APP_SETTINGS_DATA` when they are in.
 pub fn spawn_slow(to: windows::Win32::Foundation::HWND) {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-    let to = to.0 as isize;
-    let r = crate::system::spawn_com("aroot-settings", true, move || {
+    SLOW_TO.store(to.0 as isize, Ordering::SeqCst);
+    SLOW_AGAIN.store(true, Ordering::SeqCst);
+    if SLOW_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let r = crate::system::spawn_com("aroot-settings", true, move || loop {
+        SLOW_AGAIN.store(false, Ordering::SeqCst);
         let s = Slow::read();
         *SLOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+        let to = SLOW_TO.load(Ordering::SeqCst);
         unsafe {
             let _ = PostMessageW(Some(HWND(to as *mut _)), WM_APP_SETTINGS_DATA, WPARAM(0), LPARAM(0));
         }
+        if SLOW_AGAIN.load(Ordering::SeqCst) {
+            continue;
+        }
+        SLOW_RUNNING.store(false, Ordering::SeqCst);
+        // A request that came in just now: read for it, unless a new worker already does.
+        if SLOW_AGAIN.load(Ordering::SeqCst) && !SLOW_RUNNING.swap(true, Ordering::SeqCst) {
+            continue;
+        }
+        break;
     });
     if r.is_err() {
+        SLOW_RUNNING.store(false, Ordering::SeqCst);
         crate::util::log("settings: no worker for the slow values");
     }
 }
@@ -112,6 +137,9 @@ pub struct Live {
     pub displays: Option<display::Displays>,
     pub screens: Vec<prefs::Screen>,
     pub wallpaper: String,
+    /// The widget gallery's previews, and the widget there was no room for on the desktop.
+    pub desk: crate::ui::desk::Preview,
+    pub desk_full: Option<crate::config::DeskKind>,
     /// Native title bars (Appearance): each app's state, read when the pane opens or on a click.
     pub apptitle: Vec<crate::system::apptitle::Status>,
     pub slow: Option<Slow>,
@@ -267,6 +295,7 @@ impl Live {
                 nets: vec![net("Studio 5G", 92, true, true), net("Kopi Kenangan", 70, true, false), net("Guest", 55, false, false), net("HP-Print-3A", 30, true, false)],
                 scanning: false,
                 denied: false,
+                failed: false,
             }),
             wifi_busy: None,
             wifi_error: None,
@@ -283,6 +312,8 @@ impl Live {
                 prefs::Screen { name: "Built-in Display".into(), width: 2560, height: 1600, hz: 165, primary: false },
             ],
             wallpaper: "Aroot Waves (Dark).png".into(),
+            desk: crate::ui::desk::Preview::sample(crate::config::WidgetStyle::Default),
+            desk_full: None,
             apptitle: crate::system::apptitle::CATALOG
                 .iter()
                 .enumerate()
