@@ -119,6 +119,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--takeover") {
         // "Take over Windows" (ADR-023): on | off | status. Through the running instance when
         // there is one (it asks about signing out), here otherwise.
+        util::console();
         let code = shell::takeover::cli(args.get(i + 1).map(|s| s.as_str()), running_instance());
         std::process::exit(code);
     }
@@ -126,6 +127,7 @@ fn main() {
         // Which chords Windows lets Aroot register right now, and the switch's state: each chord
         // is registered and released at once (nothing pressed, no hook). Writes
         // takeover-probe.txt (`<dir>`, default the shots folder), prints and logs it.
+        util::console();
         let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
         shell::takeover::probe(&dir);
         return;
