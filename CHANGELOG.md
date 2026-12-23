@@ -156,6 +156,18 @@ section here before its tag is pushed.
   at the next click.
 - A second display no longer goes black right after a game, after sleep or right after turning the setting on.
 - A game on another virtual desktop is recognised again when you switch back to it.
+- A full-screen snip or Alt+Tab is no longer taken for a game that hides the menu bar and the Dock.
+- Windows' own notification banners come back when Aroot can't show any (notification access taken away, the helper
+  missing, config.ini reset); System Settings says why. A notification is no longer lost while Aroot is busy.
+- Edits made by hand in config.ini are no longer overwritten before "Reload Aroot", and it applies all of them at once.
+- Displays that went off for a game are turned on again after a crash also with the Windows taskbar left alone, and
+  again later when Windows refused the first time.
+- Restoring the macOS look gives each display its own picture back.
+- Spotlight finds files whose name looks like a web address, such as deploy.sh.
+- Every file dropped on a Dock app is opened, as far as Windows' command line allows, not only the first 64.
+- The traffic lights come back by themselves after a game and after Mission Control.
+- The certificate step of the notification takeover, which runs as administrator, accepts only the certificate that
+  Aroot just made.
 
 ## [1.2.0] - 2026-12-20
 

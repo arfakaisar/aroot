@@ -19,6 +19,9 @@ Hard rules. Any change that breaks one of these needs an ADR.
    `QUNS_RUNNING_D3D_FULL_SCREEN` / presentation mode → every window hidden, rendering + flyout timers stopped.
    The shell's report (`ABN_FULLSCREENAPP`) counts only while some game's window still fills a monitor: a report the
    shell never takes back, or one about a fullscreen app, hides nothing ([[ADR-018 Fullscreen report needs a window]]).
+   Exception: a full-screen snip (`XamlWindow` of SnippingTool.exe) and Explorer's Alt+Tab / Task View
+   (`XamlExplorerHostIslandWindow` of explorer.exe), known by class **and** program: while one is in front everything stays as
+   it was, hidden over a game too. Listed, or in D3D exclusive mode, it still counts as a game (`decide::is_cover`).
    Exception: a window covering its monitor whose class is a desktop app's (browser, Electron, Store app, video
    player) and that is not listed is a fullscreen app, not a game: the bar hides and the Dock comes up from the
    bottom edge ([[ADR-017 Dock over fullscreen apps]]). The menu bar comes down from the top edge only over windows that

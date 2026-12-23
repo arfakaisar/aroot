@@ -24,6 +24,10 @@ app posts a toast ──► Windows' notification center (Explorer, as always; b
 - **Click on our banner / row**: the app opens by its AUMID (`IApplicationActivationManager::ActivateApplication`,
   falling back to `shell:AppsFolder\<AUMID>` for desktop apps), and the toast leaves Windows' center.
 - **Close, Clear, Clear All** in Aroot's center: `RemoveNotification(id)` in Windows' center too (the helper does it).
+  All ids go in one message, from a worker: the helper may be reading Windows' list for some seconds.
+- **A message that doesn't arrive** (Aroot was busy, Windows' list couldn't be read) isn't lost: the helper keeps the toast
+  as untold and compares again after 2 s, at most 5 times per wake-up from Windows, then with the next toast.
+- **The app's icon** is loaded on a worker; the first toast of an app waits for it. Nothing is loaded in game mode.
 - **A toast leaving Windows' center** (the app withdrew it, or it was cleared there): it leaves ours.
 - **Game mode**: no banner, the toast only goes into the list (as tray balloons and `--notify`). Windows shows no
   banner either (it is off per app).
@@ -65,9 +69,11 @@ What was tested on build 26300 (Home, Developer Mode off, no admin):
 | Self-signed package, certificate in **LocalMachine**\TrustedPeople | the documented route ([Grant package identity by packaging with external location](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/grant-identity-to-nonpackaged-apps), [troubleshooting signature errors](https://learn.microsoft.com/en-us/windows/msix/msix-troubleshooting-guide)); not run here because it needs UAC |
 
 So `--identity install` does: write + sign (once) → if the certificate is not in LocalMachine\TrustedPeople, run
-`aroot --identity trust <cer>` elevated (**one UAC prompt, the first time only**; the elevated step accepts only a
-self-signed `CN=Aroot` certificate) → `AddPackageByUriAsync` per user (no admin). `remove` unregisters the package
-and, if our certificate is in the machine store, takes it out with `aroot --identity untrust` (one UAC prompt).
+`aroot --identity trust <cer> <sha256>` elevated (**one UAC prompt, the first time only**; the `.cer` lies in a folder
+the user can write to, so the elevated step accepts only the certificate with that hash, and only one that is `CN=Aroot`,
+signed with its own key, for code signing only and not a CA; a certificate trusted earlier stays as it is) → `AddPackageByUriAsync` per user (no admin). `remove` unregisters the package
+and, if our certificate is in the machine store, takes it out with `aroot --identity untrust` (one UAC prompt; when it is
+declined the saved files stay, so `status` keeps telling the truth).
 With a certificate from a public CA, the release would ship the package signed once and the UAC step would go
 (see ADR-023 consequences).
 
@@ -86,8 +92,16 @@ Unit-tested on a throwaway key under `HKCU\Software\Aroot-test`, never on the re
 3. `ShowBanner=0` for every app Windows lists (with backup).
 4. The app saves `notify_takeover=true` and starts the helper (`--listen <window> <pid>`).
 
-If the helper reports `no-identity` or `access=denied`, it says so (`TakeoverState.helper`, the log) and exits;
-there is no polling fallback.
+If the helper reports `no-identity` or `access=denied` (also when access is taken away later), it says so
+(`TakeoverState.helper`, the log) and exits; there is no polling fallback.
+
+## When the helper can't run
+Windows' banners must never stay off with nobody showing ours. Windows tells Aroot when the helper's process ends
+(`RegisterWaitForSingleObject`). It is started once more after 3 s; when it ends again within 10 minutes, or its exe is
+missing, the takeover turns itself off, Windows' banners come back and the reason stands under the switch.
+
+At start the backup decides, not only config.ini: banners off but `notify_takeover=false` (the file was deleted, reset or
+edited) → they are restored; config.ini not readable → Aroot shows the banners for that session.
 
 ## Why a background task (tested on build 26300, 2026-12-13)
 - `UserNotificationListener.NotificationChanged` subscribes fine from the identity helper but is **never raised** in
@@ -99,8 +113,8 @@ there is no polling fallback.
   `windows.backgroundTasks` "general", entry point `Aroot.NotificationTask`), the same pattern the Windows App SDK
   uses for desktop apps. Windows loads it in the package's own `backgroundTaskHost.exe` on every toast; it only
   posts `WM_HELPER_SYNC` (let through UIPI with `ChangeWindowMessageFilterEx`) to the helper, which then reads the
-  list itself. The helper registers the task when it starts and unregisters it when Aroot quits, so nothing runs
-  for toasts while Aroot is closed. Identity package 1.2.0.0. Measured: a toast reaches the helper in < 1 s; the
+  list itself. The helper registers the task when it starts (in place of an older registration) and takes its own away
+  when Aroot quits, so nothing runs for toasts while Aroot is closed. Identity package 1.2.0.0. Measured: a toast reaches the helper in < 1 s; the
   helper idles at 0.000 s CPU / 10 s, 3 MB.
 
 ## Safety

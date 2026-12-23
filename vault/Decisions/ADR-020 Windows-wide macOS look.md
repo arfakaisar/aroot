@@ -44,7 +44,8 @@ What is **not** done, and why:
 **Backup and Restore.** Before the first value is changed, every value Apply is about to touch is read and saved
 to `%APPDATA%\aroot\look-backup.json` (key, value name, type, data; a value that did not exist is saved as
 `"type": "none"` and deleted again on Restore). A later Apply only adds values that are not in the backup yet, so
-the backup always holds what Windows had before Aroot's first change. Restore writes everything back, reloads the
+the backup always holds what Windows had before Aroot's first change. Displays with pictures of their own are saved per
+display (`IDesktopWallpaper`) and get them back; a picture Windows refuses keeps the backup. Restore writes everything back, reloads the
 cursors and the wallpaper with the same two calls, broadcasts "ImmersiveColorSet" and deletes the backup. The same
 happens from `aroot --restore-look`, which `scripts\uninstall.ps1` runs. Restore is greyed out while there is no
 backup. A backup file that can't be read is never overwritten: Apply refuses and says so (it may hold the only copy).

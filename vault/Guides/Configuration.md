@@ -6,7 +6,8 @@ tags: [guide]
 File: `%APPDATA%\aroot\config.ini` (plain `key=value`, `#` comments). Most keys are set in the **Settings window**
 (logo menu → *Aroot Settings…*, or *Dock Settings…* in the dock's menu): every control applies at once. The file
 itself opens from Settings → Workflow → *All Aroot settings*; after editing it by hand use *Reload Aroot* (hold Alt
-on *Aroot Settings…*).
+on *Aroot Settings…*). Until then an edit stays in the file also when Aroot saves something else: only a key changed in both
+places takes Aroot's value.
 
 | Key | Default | Meaning |
 |---|---|---|

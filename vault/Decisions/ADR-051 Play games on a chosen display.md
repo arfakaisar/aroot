@@ -41,7 +41,8 @@ When a game in front has filled another display for 1 s, every display but the c
 
 **The user's layout is never at risk.** The change is applied but not saved in Windows' display database. The displays
 come back when the game ends, when Aroot quits, in the crash path, by the guard ([[ADR-030 Taskbar guard and helper processes]])
-and at the next start (`displays_off.txt` marks that somebody still has to). Win+P always works.
+and at the next start (`displays_off.txt` marks that somebody still has to). When Windows refuses, the mark stays and the next
+of these tries again. The guard is started for this also when the taskbar is left alone, and in shell mode. Win+P always works.
 
 ## Safety
 - No handle to the game, no message to it, its window is not moved. For the game it is as if a cable was pulled.

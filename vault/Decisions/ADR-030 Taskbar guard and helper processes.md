@@ -24,8 +24,8 @@ cleanly, gives the taskbar back.
 - **What it holds**: one handle to Aroot itself with `SYNCHRONIZE` only, and Aroot's event `Local\aroot.Guard.<pid>`.
   Nothing of any other process. One wait on the two, without a timeout: no timer, no window, no COM, no settings
   read, 0 CPU. Its working set is trimmed before it waits.
-- **When**: started once per run, the first time Aroot hides the taskbar (`hide_taskbar` on). Never in shell mode
-  (there is no taskbar there).
+- **When**: started once per run, the first time Aroot hides the taskbar (`hide_taskbar` on), or displays go
+  off for a game ([[ADR-051 Play games on a chosen display]]). In shell mode only for the displays (there is no taskbar there).
 - **Detached**: `--guard <pid>` only starts `--guard <pid> --wait` and ends, so the guard is not Aroot's child
   ("End process tree" on Aroot leaves it) and it leaves Aroot's job when the job allows it.
 - **Never two** for one Aroot: a mutex named after the pid.
