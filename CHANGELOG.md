@@ -156,6 +156,19 @@ section here before its tag is pushed.
   at the next click.
 - A second display no longer goes black right after a game, after sleep or right after turning the setting on.
 - A game on another virtual desktop is recognised again when you switch back to it.
+- The app switcher never offers a game, also one that is not in the list.
+- Turning "Single-colour icons" off gives the tray icons their colours back at once.
+- Mission Control follows windows that open or close while it is up, and its shortcut turns it back while it is closing.
+- A Dock icon could stay a letter after the Dock was called to another display. The app switcher shows new app icons,
+  and tries those that could not be loaded again.
+- Projects and Spotlight commands open in Windows PowerShell when PowerShell 7 is not installed.
+- System Settings: the keyboard works again after a Wi-Fi password or DNS servers, text can be pasted, the arrow keys
+  move "Delay until repeat", Battery and Network stay current, and Back works after a search.
+- Desktop icons keep their places when the file with them cannot be read for a moment. Holding Return or Delete acts
+  once, and renaming a shortcut keeps it a shortcut.
+- Force Quit never moves its question to another app of the same name.
+- Touchpads scroll the Force Quit list and the widget options at a normal pace.
+- Notes that could not be saved come back in the order they were written.
 
 ## [1.2.0] - 2026-12-20
 
