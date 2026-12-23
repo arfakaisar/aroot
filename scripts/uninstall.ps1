@@ -64,10 +64,10 @@ if ($restorer) {
 Remove-ItemProperty $runKey -Name 'aroot' -ErrorAction SilentlyContinue
 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
 if ($Purge -and (Test-Path $settings)) {
-    if ((Test-Path $stateFile) -or (Test-Path $lookBackup) -or (Test-Path $takeoverBackup) -or (Test-Path $tuneBackup) -or (Test-Path $appTitleBackup)) {
-        # The original taskbar state / Windows look could not be restored yet: keep it so it is not lost.
-        Get-ChildItem $settings -Exclude 'taskbar_state.txt', 'look-backup.json', 'takeover-backup.json', 'tune-backup.json', 'apptitle-backup.json' | Remove-Item -Recurse -Force
-        Write-Warning "Kept $stateFile (taskbar settings not restored yet). Turn taskbar auto-hide off in Settings > Personalization > Taskbar if needed."
+    if ((Test-Path $stateFile) -or (Test-Path $lookBackup) -or (Test-Path $takeoverBackup) -or (Test-Path $tuneBackup) -or (Test-Path $appTitleBackup) -or (Test-Path $notifyBackup) -or (Test-Path $styleRecord)) {
+        # Something of Windows could not be put back yet: keep its record so it is not lost.
+        Get-ChildItem $settings -Exclude 'taskbar_state.txt', 'look-backup.json', 'takeover-backup.json', 'tune-backup.json', 'apptitle-backup.json', 'notify-backup.json', 'window-style.txt' | Remove-Item -Recurse -Force
+        Write-Warning "Kept in $settings what is not restored yet (see below)."
     } else {
         Remove-Item -Recurse -Force $settings
     }
@@ -85,7 +85,10 @@ if (Test-Path $appTitleBackup) {
     Write-Warning "Some apps' title bar settings could not be restored (quit them first); $appTitleBackup is kept (run aroot --app-titlebars restore)."
 }
 if (Test-Path $stateFile) {
-    Write-Warning 'The Windows taskbar state could not be restored automatically (is Explorer running?).'
+    Write-Warning "The Windows taskbar state could not be restored automatically (is Explorer running?); $stateFile is kept. Turn taskbar auto-hide off in Settings > Personalization > Taskbar if needed."
+}
+if (Test-Path $styleRecord) {
+    Write-Warning "Some windows' own look could not be put back; $styleRecord is kept (they are as before once those apps are started again)."
 }
 if (Test-Path $takeoverBackup) {
     Write-Warning "Explorer's keyboard shortcuts could not be restored; $takeoverBackup is kept (run aroot --takeover off again)."
