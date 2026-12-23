@@ -111,7 +111,7 @@ pub(super) fn dropped_files(obj: Option<&windows::Win32::System::Com::IDataObjec
         if let Ok(mut med) = obj.GetData(&fmt) {
             let hdrop = HDROP(med.u.hGlobal.0);
             let n = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-            for i in 0..n.min(64) {
+            for i in 0..n {
                 // Length first, then a buffer that fits it. A path that still comes back cut
                 // (or is absurdly long) is skipped: a cut at `\` would name its parent folder,
                 // and that folder would go to the Trash or be moved.
@@ -129,6 +129,26 @@ pub(super) fn dropped_files(obj: Option<&windows::Win32::System::Com::IDataObjec
         }
     }
     out
+}
+
+/// The files an app is started with, each quoted, and how many of them: a command line is short,
+/// and an app opens a window for each.
+fn open_args(files: &[String]) -> (String, usize) {
+    const FILES: usize = 64;
+    const CHARS: usize = 30_000;
+    let (mut s, mut n, mut len) = (String::new(), 0, 0);
+    for f in files.iter().take(FILES) {
+        len += f.encode_utf16().count() + 3;
+        if len > CHARS {
+            break;
+        }
+        if n > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("\"{f}\""));
+        n += 1;
+    }
+    (s, n)
 }
 
 impl windows::Win32::System::Ole::IDropTarget_Impl for DockDrop_Impl {
@@ -353,7 +373,10 @@ impl App {
                                 match self.open_with(i) {
                                     // Open the files with this app (each quoted).
                                     Some(OpenWith::Exe(p)) => {
-                                        let args = files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ");
+                                        let (args, n) = open_args(&files);
+                                        if n < files.len() {
+                                            log(&format!("dock drop: {n} of {} files opened (more don't fit on a command line)", files.len()));
+                                        }
                                         shell::open_async(&p, Some(&args));
                                     }
                                     Some(OpenWith::Aumid(a)) => shell::open_files_with_app(a, files),
@@ -384,5 +407,22 @@ impl App {
                 eff
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_on_a_command_line() {
+        let f = |n: usize, len: usize| vec!["x".repeat(len); n];
+        assert_eq!(open_args(&[]), (String::new(), 0));
+        assert_eq!(open_args(&["C:\\a b.txt".into(), "C:\\c.txt".into()]), ("\"C:\\a b.txt\" \"C:\\c.txt\"".into(), 2));
+        assert_eq!(open_args(&f(100, 10)).1, 64);
+        // Long paths: as many as fit.
+        let (args, n) = open_args(&f(60, 1000));
+        assert_eq!(n, 29);
+        assert!(args.len() <= 30_000);
     }
 }

@@ -18,6 +18,8 @@ pub(super) struct IconWatch {
     due: Option<Instant>,
     /// The last look.
     looked: Option<Instant>,
+    /// Before this `todo.retry` waits: the drive isn't there yet.
+    retry_due: Option<Instant>,
     todo: Todo,
 }
 
@@ -41,6 +43,14 @@ impl Todo {
             Change::Icon => (self.trash, self.files) = (true, true),
             Change::Apps => (self.files, self.apps) = (true, true),
         }
+    }
+
+    /// What this look does. `early`: another event brought it on, the retry waits on.
+    fn take(&mut self, early: bool) -> Todo {
+        let mut t = std::mem::take(self);
+        self.retry = t.retry && early;
+        t.retry &= !early;
+        t
     }
 }
 
@@ -84,6 +94,8 @@ impl App {
     /// A drive arrived or the PC woke up: what couldn't be loaded is tried again.
     pub(super) fn retry_icons(&mut self, ms: u32) {
         self.icon_watch.todo.retry = true;
+        let due = Instant::now() + Duration::from_millis(ms as u64);
+        self.icon_watch.retry_due = self.icon_watch.retry_due.max(Some(due));
         self.arm_icon_watch(ms);
     }
 
@@ -109,8 +121,17 @@ impl App {
         if self.game_mode {
             return;
         }
-        self.icon_watch.looked = Some(Instant::now());
-        let t = std::mem::take(&mut self.icon_watch.todo);
+        let now = Instant::now();
+        self.icon_watch.looked = Some(now);
+        // (A timer that comes a little early is no other event.)
+        let left = self.icon_watch.retry_due.map_or(Duration::ZERO, |d| d.saturating_duration_since(now));
+        let early = left > Duration::from_millis(50);
+        let t = self.icon_watch.todo.take(early);
+        if self.icon_watch.todo.retry {
+            self.arm_icon_watch(left.as_millis() as u32);
+        } else {
+            self.icon_watch.retry_due = None;
+        }
         if t.trash {
             self.dock.refresh_trash(true);
         }
@@ -157,5 +178,20 @@ mod tests {
         assert!(t.trash && t.files && !t.apps && !t.retry);
         t.note(Change::Apps);
         assert_eq!(t, Todo { trash: true, files: true, apps: true, retry: false });
+    }
+
+    #[test]
+    fn a_retry_waits_for_its_own_time() {
+        // Woken up, and an icon event before the drive is back.
+        let mut t = Todo { retry: true, ..Default::default() };
+        t.note(Change::Icon);
+        assert_eq!(t.take(true), Todo { trash: true, files: true, ..Default::default() });
+        assert_eq!(t, Todo { retry: true, ..Default::default() });
+        assert_eq!(t.take(false), Todo { retry: true, ..Default::default() });
+        assert_eq!(t, Todo::default());
+        // Nothing to try again: nothing waits.
+        let mut t = Todo { files: true, ..Default::default() };
+        assert_eq!(t.take(true), Todo { files: true, ..Default::default() });
+        assert_eq!(t, Todo::default());
     }
 }
