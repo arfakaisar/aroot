@@ -211,7 +211,6 @@ pub(super) fn perform(h: &Hit, action: Action, fg: HWND, hold: usize) {
                     git: *git,
                     branch: None,
                     vault: vault.clone(),
-                    places: Vec::new(),
                 };
                 let s = crate::features::settings::Settings::load();
                 crate::features::projects::open(&p, &s);

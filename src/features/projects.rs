@@ -14,8 +14,6 @@ pub struct Project {
     pub git: bool,
     pub branch: Option<String>,
     pub vault: Option<String>,
-    /// Roblox place files (`build/*.rbxl`, `*.rbxl`) of a Rojo project.
-    pub places: Vec<String>,
 }
 
 fn is_vault(p: &Path) -> bool {
@@ -50,34 +48,6 @@ fn git_branch(dir: &Path) -> Option<String> {
     })
 }
 
-fn places(dir: &Path) -> Vec<String> {
-    let rojo = std::fs::read_dir(dir).map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".project.json"))).unwrap_or(false);
-    if !rojo {
-        return Vec::new();
-    }
-    let rbxl = |d: &Path| -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(d)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rbxl")))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort();
-        v
-    };
-    // `build/` holds the working places; a root .rbxl is often a copy of the published game,
-    // which must not be opened by accident. Root files are offered only when build/ has none.
-    let built = rbxl(&dir.join("build"));
-    if built.is_empty() {
-        rbxl(dir)
-    } else {
-        built
-    }
-}
-
 /// A project from its folder; `vault` when already looked up.
 fn project(dir: &Path, vault: Option<Option<PathBuf>>) -> Project {
     let git = dir.join(".git").exists();
@@ -88,7 +58,6 @@ fn project(dir: &Path, vault: Option<Option<PathBuf>>) -> Project {
         git,
         branch: if git { git_branch(dir) } else { None },
         vault: vault.map(|p| p.to_string_lossy().into_owned()),
-        places: places(dir),
     }
 }
 
@@ -284,7 +253,7 @@ mod tests {
     fn projects_real() {
         let s = super::Settings::load();
         for p in super::scan(&s) {
-            println!("{:<22} branch={:<14} vault={:?} places={:?}", p.name, p.branch.as_deref().unwrap_or("-"), p.vault, p.places);
+            println!("{:<22} branch={:<14} vault={:?}", p.name, p.branch.as_deref().unwrap_or("-"), p.vault);
         }
     }
 }

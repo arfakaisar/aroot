@@ -96,7 +96,6 @@ pub fn early_start() {
 /// (Windows keeps it at the bottom). Call on the UI thread. Our placeholder is destroyed first
 /// (that is the only way to clear the shell window), and a new service window keeps the taskman
 /// role.
-#[allow(dead_code)] // called by the desktop window component when it is built in
 pub fn set_desktop_hwnd(hwnd: HWND) {
     DESKTOP.store(hwnd.0 as isize, Ordering::Relaxed);
     if !super::is_shell() || hwnd.is_invalid() {

@@ -43,10 +43,6 @@ const DONE_OK: isize = 1;
 /// The switch itself was turned (`set_takeover`), not only its parts.
 const DONE_SWITCH: isize = 2;
 const DONE_ON: isize = 4;
-/// Ask about signing out when this part is pending (`set_takeover_part`): Quick Settings,
-/// Notification Center.
-const DONE_ASK_QS: isize = 8;
-const DONE_ASK_NC: isize = 16;
 
 /// Tells the app that one takeover change ended, exactly once and whatever became of its job:
 /// one that never ran (no thread could be started) or died half way counts as failed, so
@@ -327,11 +323,10 @@ impl App {
     /// the notification takeover changed): the parts follow, on the worker. true = a change was
     /// sent (a sign-out finishes it).
     pub(super) fn takeover_parts_changed(&mut self) -> bool {
-        self.takeover_parts_follow(None)
+        self.takeover_parts_follow()
     }
 
-    /// `ask`: the part whose sign-out alert may follow.
-    fn takeover_parts_follow(&mut self, ask: Option<takeover::Part>) -> bool {
+    fn takeover_parts_follow(&mut self) -> bool {
         if !self.cfg.takeover || !takeover::written() {
             return false;
         }
@@ -340,12 +335,7 @@ impl App {
         if takeover::parts_written() == want && TAKEOVER_JOBS.with(|j| j.get()) == 0 {
             return false;
         }
-        let flags = match ask {
-            Some(takeover::Part::QuickSettings) => DONE_ASK_QS,
-            Some(takeover::Part::NotificationCenter) => DONE_ASK_NC,
-            None => 0,
-        };
-        self.takeover_job(true, want, flags);
+        self.takeover_job(true, want, 0);
         true
     }
 
@@ -397,48 +387,8 @@ impl App {
             if st == takeover::State::Pending && !crate::shell::is_shell() {
                 crate::ui::dialog::request(crate::ui::dialog::DLG_TAKEOVER_SIGN_OUT);
             }
-        } else if ok && !crate::shell::is_shell() {
-            let part = if r & DONE_ASK_QS != 0 {
-                Some(takeover::Part::QuickSettings)
-            } else if r & DONE_ASK_NC != 0 {
-                Some(takeover::Part::NotificationCenter)
-            } else {
-                None
-            };
-            if part.is_some_and(|p| takeover::part_state(p) == takeover::State::Pending) {
-                crate::ui::dialog::request(crate::ui::dialog::DLG_TAKEOVER_SIGN_OUT);
-            }
         }
         self.refresh_settings(false);
-    }
-
-    /// A part's choice and whether it is in effect (false while refused: the Notification
-    /// Center part with the notification takeover on). For a Settings row.
-    #[allow(dead_code)]
-    pub fn takeover_part(&self, part: takeover::Part) -> (bool, bool) {
-        let chosen = match part {
-            takeover::Part::QuickSettings => self.cfg.takeover_quick_settings,
-            takeover::Part::NotificationCenter => self.cfg.takeover_notification_center,
-        };
-        let (p, _) = takeover::select_parts(self.cfg.takeover_quick_settings, self.cfg.takeover_notification_center, self.cfg.notify_takeover);
-        (chosen, p.has(part))
-    }
-
-    /// Choose a part (a Settings row): config.ini saved, the policy written or restored while
-    /// the switch is on, then the "Sign out to finish" alert.
-    #[allow(dead_code)]
-    pub fn set_takeover_part(&mut self, part: takeover::Part, on: bool) {
-        let slot = match part {
-            takeover::Part::QuickSettings => &mut self.cfg.takeover_quick_settings,
-            takeover::Part::NotificationCenter => &mut self.cfg.takeover_notification_center,
-        };
-        if *slot == on {
-            return;
-        }
-        *slot = on;
-        self.save_cfg();
-        self.flush_cfg();
-        self.takeover_parts_follow(Some(part));
     }
 
     /// "Take over Windows" on or off (`aroot --takeover`, and the Settings switch): values
@@ -549,18 +499,6 @@ impl App {
         }
         crate::shell::explorer_on_exit();
         self.command(CMD_QUIT, 0, &MenuCtx::DockBg);
-    }
-
-    /// Use Aroot as the Windows shell: write or remove the Winlogon value, then offer to sign
-    /// out when the next sign-in will differ from now. No longer in System Settings (ADR-023:
-    /// shell mode stays a developer flag, `--shell`); kept for that.
-    #[allow(dead_code)]
-    pub(super) fn toggle_shell_setting(&mut self) {
-        let ok = if crate::shell::shell_setting_on() { crate::shell::disable_shell_setting() } else { crate::shell::enable_shell_setting() };
-        self.refresh_settings(false);
-        if ok && crate::shell::shell_setting_on() != crate::shell::is_shell() {
-            crate::ui::dialog::request(crate::ui::dialog::DLG_SHELL_SIGN_OUT);
-        }
     }
 
     /// The Apple menu's last items: in shell mode Quit leaves Explorer behind, and there is a

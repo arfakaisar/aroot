@@ -40,9 +40,6 @@ pub const TIMER_UI_SHOW: usize = 50;
 // ---- menu commands (all >= CMD_BASE are routed to `Workflow::command`)
 pub const CMD_BASE: u32 = 5000;
 const CMD_P_OPEN: u32 = 5005;
-const CMD_P_VAULT: u32 = 5006;
-const CMD_P_STUDIO: u32 = 5007;
-const CMD_P_EXPLORER: u32 = 5008;
 const CMD_P_PLAIN: u32 = 5009;
 const CMD_CAPTURE: u32 = 5010;
 /// Open workflow.ini (also from the calendar without a dates note).
@@ -354,21 +351,6 @@ impl Workflow {
             CMD_P_PLAIN => {
                 if let Some(p) = self.projects.get(d) {
                     projects::open_terminal(p);
-                }
-            }
-            CMD_P_VAULT => {
-                if let Some(v) = self.projects.get(d).and_then(|p| p.vault.clone()) {
-                    projects::open_vault(&v);
-                }
-            }
-            CMD_P_STUDIO => {
-                if let Some(place) = self.projects.get(d / 16).and_then(|p| p.places.get(d % 16)) {
-                    crate::system::shell::open_async(place, None);
-                }
-            }
-            CMD_P_EXPLORER => {
-                if let Some(p) = self.projects.get(d) {
-                    crate::system::shell::open_async(&p.path, None);
                 }
             }
             CMD_CAPTURE => {

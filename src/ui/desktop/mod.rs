@@ -1356,7 +1356,6 @@ pub fn active() -> bool {
 }
 
 /// One of the desktop's windows (for the shell-mode core's fullscreen detection).
-#[allow(dead_code)]
 pub fn owns(h: HWND) -> bool {
     !h.is_invalid() && DESKTOP.with(|c| c.try_borrow().map(|d| d.as_ref().is_some_and(|d| d.owns(h))).unwrap_or(false))
 }
