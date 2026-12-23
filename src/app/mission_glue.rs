@@ -183,12 +183,13 @@ impl App {
         mission::hide_now();
         if open {
             self.arm_conceal(400);
+            self.one_shot(TIMER_PLATES, 150);
         }
     }
 
     /// Mission Control's frame: the window it picked comes to the front (the dock's way: a
-    /// minimized one through the genie), and a Dock it brought up may slide away again once it is
-    /// gone.
+    /// minimized one through the genie). Once it is gone a Dock it brought up may slide away
+    /// again, and the traffic lights come back (nothing else asks for them).
     pub(super) fn mission_frame(&mut self) -> bool {
         let t = mission::frame();
         if let Some(h) = t.activate {
@@ -196,6 +197,7 @@ impl App {
         }
         if t.closed {
             self.arm_conceal(400);
+            self.traffic_update(false);
         }
         t.more
     }

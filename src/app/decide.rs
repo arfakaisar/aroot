@@ -20,6 +20,9 @@ pub(super) enum Kind {
     Shell,
     /// The lock screen: says nothing about what runs behind it.
     Lock,
+    /// One of Windows' own covers (`is_cover`): says nothing about what is behind it either, as
+    /// long as it fills its display.
+    Cover,
     /// A desktop app: filling its display it is an app in full screen.
     App,
     /// Anything else: filling its display it is taken for a game.
@@ -35,6 +38,21 @@ const LOCK_EXE: &str = "LockApp.exe";
 /// in front on ours then.) `exe` is asked only for a window of that class.
 pub(super) fn is_lock(class: &str, exe: impl FnOnce() -> Option<String>) -> bool {
     class == LOCK_CLASS && exe().is_some_and(|n| n.eq_ignore_ascii_case(LOCK_EXE))
+}
+
+/// Windows' own full-screen covers, by class and program: the frozen screen of a snip, and what
+/// Explorer lays over everything (Alt+Tab, Task View). Other programs' windows have these classes
+/// too.
+const COVERS: [(&str, &str); 2] = [("XamlWindow", "SnippingTool.exe"), ("XamlExplorerHostIslandWindow", "explorer.exe")];
+
+/// May a window of this class be a cover? (Then its program decides.)
+pub(super) fn cover_class(class: &str) -> bool {
+    COVERS.iter().any(|c| c.0 == class)
+}
+
+/// One of Windows' own covers? `exe` is asked only for a window of such a class.
+pub(super) fn is_cover(class: &str, exe: impl FnOnce() -> Option<String>) -> bool {
+    COVERS.iter().find(|c| c.0 == class).is_some_and(|c| exe().is_some_and(|n| n.eq_ignore_ascii_case(c.1)))
 }
 
 /// A desktop app's window, by class: browsers, Electron/Chromium apps, Store apps, video
@@ -91,7 +109,7 @@ pub(super) trait World {
     fn front(&mut self) -> Option<Win>;
     /// A window seen before (None: closed).
     fn window(&mut self, id: isize) -> Option<Win>;
-    /// The windows over a whole display, ours, the shell's and the lock screen left out. `all`:
+    /// The windows over a whole display, ours, the shell's, the lock screen and covers left out. `all`:
     /// every one; otherwise it may stop at the first sure game.
     fn covering(&mut self, all: bool) -> Vec<Win>;
     /// Every display (rcMonitor, scale).
@@ -187,7 +205,7 @@ pub(super) struct Look {
 /// What to do about it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Step {
-    /// The lock screen, or nobody here: everything stays as it is.
+    /// The lock screen or a cover, or nobody here: everything stays as it is.
     Keep,
     /// Everything stays hidden; look again after this.
     Wait(Duration),
@@ -413,6 +431,11 @@ pub(super) fn step(w: &mut impl World, seen: &mut Seen, st: &State, now: Instant
     let front = w.front();
     let fg = front.as_ref();
     if fg.is_some_and(|f| f.kind == Kind::Lock) {
+        return (Step::Keep, Look::default());
+    }
+    // A snip or Alt+Tab, over the desktop or over a game: it is gone in a moment, and the window
+    // in front then is looked at. (Exclusive full screen hides everything, whatever is in front.)
+    if fg.is_some_and(|f| f.kind == Kind::Cover && f.fills && !f.listed) && !w.exclusive() {
         return (Step::Keep, Look::default());
     }
     let l = look(w, seen, st, fg);

@@ -150,6 +150,8 @@ impl decide::World for Live<'_> {
             Kind::Shell
         } else if decide::is_lock(&class, || a.procs.name(sysinfo::window_pid(fg))) {
             Kind::Lock
+        } else if decide::is_cover(&class, || a.procs.name(sysinfo::window_pid(fg))) {
+            Kind::Cover
         } else if decide::app_class(&class) {
             Kind::App
         } else {
@@ -193,7 +195,8 @@ impl decide::World for Live<'_> {
             app: &'a App,
             det: RECT,
             all: bool,
-            found: Vec<(Win, bool)>,
+            /// (With the class of one that its program may rule out.)
+            found: Vec<(Win, Option<String>)>,
         }
         unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
             let c = &mut *(lp.0 as *mut Ctx);
@@ -215,15 +218,15 @@ impl decide::World for Live<'_> {
                 return TRUE;
             }
             let kind = if decide::app_class(&class) { Kind::App } else { Kind::Other };
-            // The lock screen? Its name is asked below.
-            let maybe_lock = class == decide::LOCK_CLASS;
+            // The lock screen, or a snip? Its name is asked below.
+            let ask = class == decide::LOCK_CLASS || decide::cover_class(&class);
             let fills = covers_monitor(h, &c.det);
             c.found.push((
                 Win { id: h.0 as isize, pid: sysinfo::window_pid(h), kind, listed: false, mon: mi.rcMonitor, fills, zoomed: IsZoomed(h).as_bool(), shown: true, cloaked: false },
-                maybe_lock,
+                ask.then_some(class),
             ));
             // A sure game, whatever else fills a monitor: enough.
-            (c.all || !(fills && kind == Kind::Other) || maybe_lock).into()
+            (c.all || !(fills && kind == Kind::Other) || ask).into()
         }
         let mut c = Ctx { app: self.app, det: self.det, all, found: Vec::new() };
         unsafe {
@@ -232,19 +235,22 @@ impl decide::World for Live<'_> {
         let found = c.found;
         // Names only where they matter: a fullscreen app (ADR-017) is no game unless listed, and
         // neither is a window that only reaches every edge (maximized where Aroot reserves no
-        // space); the lock screen is none at all.
-        let unsure = |w: &Win, lock: bool| lock || !w.fills || w.kind == Kind::App;
-        if found.iter().any(|(w, lock)| unsure(w, *lock)) {
+        // space); the lock screen is none at all, and Windows' own covers only when listed.
+        let unsure = |w: &Win, ask: &Option<String>| ask.is_some() || !w.fills || w.kind == Kind::App;
+        if found.iter().any(|(w, ask)| unsure(w, ask)) {
             self.app.procs.begin_pass();
         }
         let mut out = Vec::new();
-        for (mut w, lock) in found {
-            if unsure(&w, lock) {
+        for (mut w, ask) in found {
+            if unsure(&w, &ask) {
                 let name = self.app.procs.name(w.pid);
-                if lock && decide::is_lock(decide::LOCK_CLASS, || name.clone()) {
+                if ask.as_deref().is_some_and(|c| decide::is_lock(c, || name.clone())) {
                     continue;
                 }
-                w.listed = name.is_some_and(|n| self.app.cfg.is_game(&n.to_lowercase()));
+                w.listed = name.as_ref().is_some_and(|n| self.app.cfg.is_game(&n.to_lowercase()));
+                if !w.listed && ask.is_some_and(|c| decide::is_cover(&c, || name)) {
+                    continue;
+                }
             }
             out.push(w);
         }
@@ -298,10 +304,11 @@ impl App {
             self.procs.name(pid).unwrap_or_default()
         };
         let new = Stage { home: Some(home), games, front, pid, name, stats_closed: old.stats_closed };
+        // (Also when nothing else changed: another game may have come up behind this one.)
+        sysinfo::set_game_pids(pids);
         if new == old {
             return;
         }
-        sysinfo::set_game_pids(pids);
         STAGE.with(|s| *s.borrow_mut() = new.clone());
         let entering = old.home.is_none();
         if entering {
@@ -656,6 +663,11 @@ impl App {
         self.one_shot(TIMER_GAME1, 500);
     }
 
+    /// `h` is one of Windows' own covers (a snip, Alt+Tab; its program by name, no handle).
+    pub(super) fn is_cover_surface(&mut self, h: HWND) -> bool {
+        decide::is_cover(&sysinfo::class_name(h), || self.procs.name(sysinfo::window_pid(h)))
+    }
+
     /// The front app moved or changed size (its coalesced LOCATIONCHANGE): true when whether
     /// it fills its monitor changed since the last evaluation (F11 in a browser, a game going
     /// borderless after its splash screen). Rectangles only.
@@ -925,6 +937,8 @@ impl App {
                 crate::ui::desk::network();
             }
             self.icons_catch_up();
+            // The traffic lights went with the game; not every way here has a focus change behind it.
+            self.one_shot(TIMER_PLATES, 150);
             self.start_anim();
         }
     }
@@ -935,8 +949,8 @@ impl App {
 /// dashes and underscores. Only the snapshot's name is used (the game's process is never opened).
 pub(super) fn pretty_game_name(exe: &str) -> String {
     let mut s = exe.trim();
-    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
-        s = &s[..s.len() - 4];
+    if let Some((stem, _)) = s.len().checked_sub(4).and_then(|n| s.split_at_checked(n)).filter(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case(".exe")) {
+        s = stem;
     }
     // Unreal / engine build suffixes, then trailing launcher words.
     const SUFFIXES: [&str; 12] = [

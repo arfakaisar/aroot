@@ -108,6 +108,10 @@ impl App {
             if fg.is_invalid() || self.is_own(fg) || sysinfo::is_shell_window(fg) {
                 return false;
             }
+            // A snip or Alt+Tab over everything: the Dock stays as it is.
+            if self.is_cover_surface(fg) {
+                return self.cover;
+            }
             let root = GetAncestor(fg, GA_ROOT);
             let root = if root.is_invalid() { fg } else { root };
             if !IsWindowVisible(root).as_bool() || IsIconic(root).as_bool() || sysinfo::is_cloaked(root) {

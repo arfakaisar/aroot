@@ -22,6 +22,7 @@ const LOCK: isize = 4;
 const DESKTOP: isize = 5;
 const DOCK: isize = 6;
 const GAME2: isize = 7;
+const COVER: isize = 8;
 
 struct W {
     id: isize,
@@ -105,6 +106,16 @@ impl Sim {
         self.close(LOCK).focus(front)
     }
 
+    /// A snip begins: the frozen screen over a whole display.
+    fn snip(&mut self, on: RECT) -> &mut Self {
+        self.open(COVER, "XamlWindow", "SnippingTool.exe", on)
+    }
+
+    /// Alt+Tab, or Task View.
+    fn alt_tab(&mut self, on: RECT) -> &mut Self {
+        self.open(COVER, "XamlExplorerHostIslandWindow", "explorer.exe", on)
+    }
+
     fn close(&mut self, id: isize) -> &mut Self {
         self.wins.retain(|w| w.id != id);
         if self.front == id {
@@ -142,6 +153,8 @@ impl Sim {
             Kind::Shell
         } else if is_lock(w.class, || Some(w.exe.into())) {
             Kind::Lock
+        } else if is_cover(w.class, || Some(w.exe.into())) {
+            Kind::Cover
         } else if app_class(w.class) {
             Kind::App
         } else {
@@ -240,6 +253,20 @@ fn only_lockapps_core_window_is_the_lock_screen() {
     assert!(!is_lock(LOCK_CLASS, || exe("Minecraft.Windows.exe")), "a Store game stays a game");
     assert!(!is_lock(LOCK_CLASS, || None), "in doubt it is judged as ever");
     assert!(!is_lock("UnrealWindow", || panic!("the program is asked only for that class")));
+}
+
+#[test]
+fn covers_are_known_by_class_and_program() {
+    let exe = |n: &str| Some(n.to_string());
+    assert!(is_cover("XamlWindow", || exe("snippingtool.exe")));
+    assert!(is_cover("XamlExplorerHostIslandWindow", || exe("explorer.exe")));
+    // Neither alone, nor crossed.
+    assert!(!is_cover("XamlWindow", || exe("explorer.exe")));
+    assert!(!is_cover("XamlWindow", || exe("game.exe")));
+    assert!(!is_cover("XamlExplorerHostIslandWindow", || exe("game.exe")));
+    assert!(!is_cover("XamlWindow", || None), "in doubt it is judged as ever");
+    assert!(!is_cover("UnrealWindow", || panic!("the program is asked only for those classes")));
+    assert!(cover_class("XamlWindow") && !cover_class("UnrealWindow"));
 }
 
 #[test]
@@ -583,6 +610,79 @@ fn the_primary_changes_during_a_game() {
     assert_eq!(s.plug(&[ALONE, desk]).stage(), Some(ALONE.0));
     assert_eq!(s.close(GAME).chat(ALONE.0).look(), NOTHING);
     assert_eq!(s.bar, ALONE.0);
+}
+
+// ------------------------------------------------------------ a snip, Alt+Tab
+
+#[test]
+fn a_cover_changes_nothing() {
+    for cover in [Sim::snip, Sim::alt_tab] {
+        // Over the desktop and over an app, also with Windows' report about it.
+        let mut s = Sim::new(&[DESK, LAPTOP]);
+        s.chat(DESK.0).look();
+        cover(&mut s, DESK.0).st.report = true;
+        assert_eq!(s.look(), Step::Keep);
+        assert!(!s.st.game_mode && s.st.staged.is_none());
+        s.st.report = false;
+        assert_eq!(s.close(COVER).focus(CHAT).look(), NOTHING);
+        // Still there behind the next window, and the report comes late: no game.
+        let mut s = Sim::new(&[DESK]);
+        cover(&mut s, DESK.0).chat(DESK.0).st.report = true;
+        assert_eq!(s.look(), NOTHING);
+        // An app in full screen stays in full screen.
+        let mut s = Sim::new(&[DESK]);
+        s.video(DESK.0).look();
+        assert_eq!(cover(&mut s, DESK.0).look(), Step::Keep);
+        assert_eq!(s.st.full_app, Some(EDGE));
+        assert_eq!(s.close(COVER).focus(EDGE).look(), Step::Show { full: Some(EDGE) });
+    }
+}
+
+#[test]
+fn a_cover_over_a_game_leaves_the_game_alone() {
+    for cover in [Sim::snip, Sim::alt_tab] {
+        // Everything stays hidden over a game on the only display ...
+        let mut s = Sim::new(&[DESK]);
+        assert_eq!(s.game(DESK.0).look(), HIDDEN);
+        assert_eq!(cover(&mut s, DESK.0).look(), Step::Keep);
+        assert!(s.st.game_mode);
+        assert_eq!(s.close(COVER).focus(GAME).look(), HIDDEN);
+        // ... and the bar and the Dock stay beside it with a second one, wherever the cover is.
+        for on in [DESK.0, LAPTOP.0] {
+            let mut s = Sim::new(&[DESK, LAPTOP]);
+            assert_eq!(s.game(DESK.0).stage(), Some(LAPTOP.0));
+            assert_eq!(cover(&mut s, on).look(), Step::Keep);
+            assert_eq!(s.st.staged, Some(LAPTOP.0));
+            assert_eq!(s.close(COVER).focus(GAME).stage(), Some(LAPTOP.0));
+            assert_eq!(s.moves, 1);
+        }
+        // The game quits under it: seen with the next window in front.
+        let mut s = Sim::new(&[DESK]);
+        s.game(DESK.0).look();
+        cover(&mut s, DESK.0).look();
+        assert_eq!(s.close(GAME).close(COVER).focus(DESKTOP).look(), NOTHING);
+    }
+}
+
+#[test]
+fn a_listed_or_exclusive_cover_is_a_game() {
+    for class in ["XamlWindow", "XamlExplorerHostIslandWindow"] {
+        // The class alone says nothing: a game's window, a listed one's.
+        let mut s = Sim::new(&[DESK]);
+        assert_eq!(s.open(COVER, class, "game.exe", DESK.0).look(), HIDDEN);
+        assert_eq!(s.open(COVER, class, "listed.exe", DESK.0).look(), HIDDEN);
+    }
+    // The user put the program itself on the list.
+    let listed = Win { id: 1, pid: 1, kind: Kind::Cover, listed: true, mon: DESK.0, fills: true, zoomed: false, shown: true, cloaked: false };
+    assert!(listed.is_game());
+    for cover in [Sim::snip, Sim::alt_tab] {
+        let mut s = Sim::new(&[DESK]);
+        cover(&mut s, DESK.0).exclusive = true;
+        assert_eq!(s.look(), HIDDEN);
+    }
+    // One that covers no display is a window like any other.
+    let mut s = Sim::new(&[DESK]);
+    assert_eq!(s.snip(r(500, 0, 900, 80)).look(), NOTHING);
 }
 
 // ------------------------------------------------------------ the wait before the stage
