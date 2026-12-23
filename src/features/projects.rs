@@ -192,7 +192,7 @@ fn wt_default_profile() -> Option<String> {
     })
 }
 
-/// A PowerShell 7 window in the project running `script` (`;`-separated statements). On a
+/// A PowerShell window (7 if it is installed) in the project running `script` (`;`-separated statements). On a
 /// worker: the project folder may be on a network drive.
 pub fn open_pwsh(p: &Project, script: &str) {
     let (path, script) = (p.path.clone(), script.to_string());
@@ -202,15 +202,31 @@ pub fn open_pwsh(p: &Project, script: &str) {
     }
 }
 
+/// The PowerShell a terminal can start by name: 7 where it is installed, else Windows' own. For a
+/// worker (`PATH` may lead to a network drive).
+pub fn powershell() -> &'static str {
+    if std::env::var_os("PATH").is_some_and(|p| on_path("pwsh.exe", &p)) {
+        "pwsh"
+    } else {
+        "powershell"
+    }
+}
+
+fn on_path(exe: &str, path: &std::ffi::OsStr) -> bool {
+    // (The Store's version is an alias, which can't be opened like a file.)
+    std::env::split_paths(path).any(|d| d.is_absolute() && std::fs::symlink_metadata(d.join(exe)).is_ok())
+}
+
 fn open_pwsh_now(path: &str, script: &str) {
     if wt_available() {
         // In wt's command line `;` separates wt commands: escape it.
         let s = script.replace(';', "\\;");
         let prof = wt_default_profile().map(|g| format!("-p \"{g}\" ")).unwrap_or_default();
+        let ps = powershell();
         let args = if s.is_empty() {
-            format!("-w new {prof}-d \"{path}\" pwsh -NoExit")
+            format!("-w new {prof}-d \"{path}\" {ps} -NoExit")
         } else {
-            format!("-w new {prof}-d \"{path}\" pwsh -NoExit -Command \"{s}\"")
+            format!("-w new {prof}-d \"{path}\" {ps} -NoExit -Command \"{s}\"")
         };
         if run("wt.exe", &args, path) {
             return;
@@ -253,6 +269,15 @@ pub fn open_note(file: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_program_is_found_on_the_path() {
+        let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        let path = std::ffi::OsString::from(format!("C:\\nowhere;;relative;{win}\\System32"));
+        assert!(super::on_path("cmd.exe", &path));
+        assert!(!super::on_path("no-such-shell.exe", &path));
+        assert!(!super::on_path("cmd.exe", std::ffi::OsStr::new("")));
+    }
+
     /// Prints the Projects menu for the real workflow.ini: `cargo test -- --ignored --nocapture projects_real`
     #[test]
     #[ignore]
