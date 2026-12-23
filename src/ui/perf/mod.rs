@@ -744,15 +744,10 @@ pub fn render_png(dir: &std::path::Path) {
                 let pad = (40.0 * s) as i32;
                 let surf = Surface::new(&g, w + 2 * pad, h + 2 * pad)?;
                 let rt: ID2D1RenderTarget = (*surf.rt).clone();
-                let paper = if dark { (col(0.10, 0.16, 0.30, 1.0), col(0.30, 0.12, 0.26, 1.0)) } else { (col(0.62, 0.78, 0.95, 1.0), col(0.96, 0.80, 0.70, 1.0)) };
                 unsafe {
                     rt.BeginDraw();
-                    rt.Clear(Some(&paper.0));
-                    if let Some(br) = linear(&rt, pt(0.0, 0.0), pt(surf.w as f32, surf.h as f32), &[(0.0, paper.0), (1.0, paper.1)]) {
-                        rt.FillRectangle(&rf(0.0, 0.0, surf.w as f32, surf.h as f32), &br);
-                    }
-                    let mid = col((paper.0.r + paper.1.r) / 2.0, (paper.0.g + paper.1.g) / 2.0, (paper.0.b + paper.1.b) / 2.0, 1.0);
-                    set_sim_backdrop(Some(mid));
+                    rt.Clear(None);
+                    set_sim_backdrop(Some(stand_in(&rt, dark, surf.w, surf.h)));
                     draw(&g, &rt, &fonts, &pal, v, rf(pad as f32, pad as f32, (pad + w) as f32, (pad + h) as f32), s, *hot);
                     set_sim_backdrop(None);
                     rt.EndDraw(None, None)?;

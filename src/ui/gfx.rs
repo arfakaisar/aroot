@@ -753,6 +753,17 @@ pub unsafe fn linear(rt: &ID2D1RenderTarget, p0: Vector2, p1: Vector2, stops: &[
     rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: p0, endPoint: p1 }, None, &coll).ok()
 }
 
+/// Off-screen renders (PNG checks only): a stand-in wallpaper, a diagonal gradient over all of
+/// the `w` x `h` surface. Gives its middle colour, for `set_sim_backdrop`.
+pub unsafe fn stand_in(rt: &ID2D1RenderTarget, dark: bool, w: i32, h: i32) -> D2D1_COLOR_F {
+    let (a, b) = if dark { (col(0.10, 0.16, 0.30, 1.0), col(0.30, 0.12, 0.26, 1.0)) } else { (col(0.62, 0.78, 0.95, 1.0), col(0.96, 0.80, 0.70, 1.0)) };
+    let all = rf(0.0, 0.0, w as f32, h as f32);
+    if let Some(br) = linear(rt, pt(0.0, 0.0), pt(all.right, all.bottom), &[(0.0, a), (1.0, b)]) {
+        rt.FillRectangle(&all, &br);
+    }
+    col((a.r + b.r) / 2.0, (a.g + b.g) / 2.0, (a.b + b.b) / 2.0, 1.0)
+}
+
 /// Run `f` with a geometry-shaped clip.
 pub unsafe fn with_clip<G: Interface>(rt: &ID2D1RenderTarget, geom: &G, f: impl FnOnce()) {
     let Ok(g) = geom.cast::<ID2D1Geometry>() else { return f() };
