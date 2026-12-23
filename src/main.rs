@@ -481,6 +481,7 @@ fn dev_command(args: &[String]) -> bool {
         let dark = args.iter().any(|a| a == "--dark");
         let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|k| args.get(k + 1)).cloned();
         let dir = after("--out").map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        ui::backdrop::pretend_face(true);
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
