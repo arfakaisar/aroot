@@ -47,6 +47,8 @@ pub fn keep_only(at: (i32, i32)) {
     if ON.swap(true, Ordering::AcqRel) {
         return;
     }
+    // (With the taskbar left alone nobody else has started it.)
+    super::guard::start_for_displays();
     SOLO.run(move || {
         let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         // (Taken back before it began.)
@@ -81,22 +83,23 @@ pub fn give_back() {
     SOLO.run(give_back_now);
 }
 
-/// The same, done when it returns (quitting).
+/// The same, done when it returns (quitting). If Windows refuses, the mark stays and the next call
+/// tries again, with Windows' own layout: the saved one may be old by then.
 pub fn give_back_now() {
-    if !ON.swap(false, Ordering::AcqRel) {
+    if !ON.swap(false, Ordering::AcqRel) && !left_dark() {
         return;
     }
-    let saved = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let Some(Saved((p, m))) = saved else {
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let r = match saved.take() {
+        Some(Saved((p, m))) => match apply(&p, &m) {
+            0 => 0,
+            // A display of that layout is gone: Windows' own one for those that are left.
+            _ => restore_own(),
+        },
+        None if left_dark() => restore_own(),
         // Asked for, not begun.
-        let _ = std::fs::remove_file(mark());
-        return;
+        None => return,
     };
-    let mut r = apply(&p, &m);
-    if r != 0 {
-        // A display of that layout is gone: Windows' own one for those that are left.
-        r = restore_own();
-    }
     if r == 0 {
         let _ = std::fs::remove_file(mark());
     } else {
@@ -130,8 +133,13 @@ pub fn left_dark() -> bool {
 /// Turns on what an Aroot that is gone left off (its guard, the next start).
 pub fn light_up() {
     let r = restore_own();
-    let _ = std::fs::remove_file(mark());
-    log(&format!("one display alone: an earlier Aroot left displays off, turned on again ({r})"));
+    if r == 0 {
+        let _ = std::fs::remove_file(mark());
+        log("one display alone: an earlier Aroot left displays off, turned on again");
+    } else {
+        // (The mark stays: the next start tries again.)
+        log(&format!("one display alone: an earlier Aroot left displays off, they could not be turned on again: {r}"));
+    }
 }
 
 /// The layout Windows has saved for the displays that are connected.

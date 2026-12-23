@@ -3,8 +3,8 @@
 //! "End task", a crash its own cleanup did not survive). Aroot's own cleanup stays the normal
 //! way; after a clean quit the guard ends without touching anything.
 //!
-//! - Started once per run, the first time Aroot hides the taskbar. Never in shell mode (there
-//!   is no taskbar).
+//! - Started once per run, the first time Aroot hides the taskbar or turns displays off for a game
+//!   (ADR-051). In shell mode only for the displays (there is no taskbar).
 //! - It holds one right on one process: `SYNCHRONIZE` on Aroot itself. One wait on two handles
 //!   (Aroot's "clean quit" event and Aroot), no timer, no window, no COM, no settings read.
 //! - Two steps: `--guard <pid>` only starts `--guard <pid> --wait` and ends, so the guard is not
@@ -34,12 +34,23 @@ fn event_name(pid: u32) -> Vec<u16> {
     wide(&format!("Local\\aroot.Guard.{pid}"))
 }
 
+/// Shell mode's guard: it leaves the taskbar alone.
+const NO_TASKBAR: &str = "--no-taskbar";
+
 /// Start the guard, once per run. Returns at once: the process starts on a short-lived thread.
 pub fn start() {
+    if !crate::shell::is_shell() {
+        start_for_displays();
+    }
+}
+
+/// The same for displays that go off (ADR-051), also in shell mode.
+pub fn start_for_displays() {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if crate::shell::is_shell() || STARTED.swap(true, Ordering::Relaxed) {
+    if STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
+    let shell = crate::shell::is_shell();
     let pid = std::process::id();
     let name = event_name(pid);
     match unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) } {
@@ -50,7 +61,7 @@ pub fn start() {
         }
     }
     let spawned = std::thread::Builder::new().name("aroot-guard-start".into()).spawn(move || {
-        if let Err(e) = spawn(&["--guard", &pid.to_string()]) {
+        if let Err(e) = spawn(&command(pid, false, shell)) {
             log(&format!("guard: not started: {e}"));
         }
     });
@@ -69,9 +80,16 @@ pub fn clean_quit() {
     }
 }
 
+/// The guard's command line. `wait`: the one that stays.
+fn command(pid: u32, wait: bool, no_taskbar: bool) -> Vec<String> {
+    let mut v = vec!["--guard".to_string(), pid.to_string()];
+    v.extend([(wait, "--wait"), (no_taskbar, NO_TASKBAR)].into_iter().filter(|a| a.0).map(|a| a.1.to_string()));
+    v
+}
+
 /// Our own exe with `args`: outside the job Aroot may run in when that job allows it (a job's
 /// end would take the guard along), no console, none of our standard handles.
-fn spawn(args: &[&str]) -> std::io::Result<std::process::Child> {
+fn spawn(args: &[String]) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe()?;
@@ -219,11 +237,12 @@ fn watch(pid: u32) -> End {
     }
 }
 
-/// `aroot --guard <pid> [--wait]`. The exit code says nothing (nobody waits for it).
+/// `aroot --guard <pid> [--wait] [--no-taskbar]`. The exit code says nothing (nobody waits for it).
 pub fn cli(args: &[String]) {
     let Some(pid) = args.first().and_then(|a| a.parse::<u32>().ok()).filter(|p| *p != 0) else { return };
+    let no_taskbar = args.iter().any(|a| a == NO_TASKBAR);
     if !args.iter().any(|a| a == "--wait") {
-        if let Err(e) = spawn(&["--guard", &pid.to_string(), "--wait"]) {
+        if let Err(e) = spawn(&command(pid, true, no_taskbar)) {
             log(&format!("guard: not started: {e}"));
         }
         return;
@@ -236,7 +255,7 @@ pub fn cli(args: &[String]) {
         // Displays it had turned off for a game (ADR-051).
         crate::system::solo::light_up();
     }
-    if end != End::Died || Live.other_aroot() || !Live.pending() {
+    if no_taskbar || end != End::Died || Live.other_aroot() || !Live.pending() {
         return;
     }
     log("guard: Aroot ended without cleaning up; the Windows taskbar goes back");
@@ -318,6 +337,12 @@ mod tests {
         let d = Dry::new(false, true, u32::MAX);
         assert!(!finish(End::Died, &d));
         assert_eq!((d.count("restore"), d.count("pause")), (TRIES, TRIES - 1));
+    }
+
+    #[test]
+    fn the_command_line_says_what_to_guard() {
+        assert_eq!(command(7, false, false), ["--guard", "7"]);
+        assert_eq!(command(7, true, true), ["--guard", "7", "--wait", "--no-taskbar"]);
     }
 
     /// A process of ours that lives until its standard input closes.
