@@ -85,6 +85,26 @@ pub(super) fn log_displays() {
     }
 }
 
+/// How the device is made. Drivers start threads of their own to prepare work ahead (20 of them here,
+/// a good part of our CPU time); `AROOT_GPU_THREADS=0` asks them not to. A trial for developer
+/// builds, to measure with: the work then falls to the UI thread, and Windows' documentation advises
+/// against it for general use.
+fn flags(no_threads: bool) -> D3D11_CREATE_DEVICE_FLAG {
+    if no_threads {
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+    } else {
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT
+    }
+}
+
+fn no_threads() -> bool {
+    let on = cfg!(aroot_dev) && std::env::var("AROOT_GPU_THREADS").is_ok_and(|v| v == "0");
+    if on {
+        crate::util::log("glass gpu: without the driver's own threads (AROOT_GPU_THREADS=0)");
+    }
+    on
+}
+
 /// The hardware device for glass on the primary monitor (where the Dock and the bar live).
 pub(crate) unsafe fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
@@ -110,7 +130,7 @@ unsafe fn on_adapter(a: Option<&IDXGIAdapter1>) -> Result<(ID3D11Device, ID3D11D
         // A chosen adapter goes with "unknown": its own driver.
         if a.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
         HMODULE::default(),
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        flags(no_threads()),
         Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0]),
         D3D11_SDK_VERSION,
         Some(&mut device),
@@ -126,6 +146,12 @@ mod tests {
 
     fn t(software: bool, drives: bool) -> Traits {
         Traits { software, drives }
+    }
+
+    #[test]
+    fn the_drivers_threads_stay_by_default() {
+        assert_eq!(flags(false), D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+        assert_eq!(flags(true).0, D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | 8);
     }
 
     #[test]
