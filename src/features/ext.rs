@@ -108,6 +108,9 @@ pub trait Asker: Send {
     /// Start answering `query` (request `id`). UI thread; must not block, and must not call
     /// [`set_asker`], [`ask_label`] or [`ask`] (the asker is locked meanwhile; [`answer`] is fine).
     fn ask(&mut self, id: u64, query: &str) -> bool;
+    /// Nobody waits for the answer any more (its card closed, Spotlight closed, a game started):
+    /// end the work. UI thread; must not block.
+    fn cancel(&mut self) {}
 }
 
 /// What an [`Asker`] shows in Spotlight's answer card for request `id`.
@@ -142,6 +145,15 @@ pub fn ask(id: u64, query: &str) -> bool {
     match ASKER.lock() {
         Ok(mut g) => g.as_mut().is_some_and(|a| a.ask(id, query)),
         Err(_) => false,
+    }
+}
+
+/// The answer isn't wanted any more (Spotlight, UI thread).
+pub fn cancel_ask() {
+    if let Ok(mut g) = ASKER.lock() {
+        if let Some(a) = g.as_mut() {
+            a.cancel();
+        }
     }
 }
 

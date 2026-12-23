@@ -171,7 +171,7 @@ pub(super) struct Glass {
 impl Glass {
     pub(super) fn look(self) -> GlassLook {
         if self.clear {
-            GlassLook::Dock
+            GlassLook::Widget
         } else {
             GlassLook::Regular
         }
@@ -305,8 +305,12 @@ fn tint_plate(target: Rgb, text: D2D1_COLOR_F, g: Glass, wall: Rgb) -> D2D1_COLO
     at(hi)
 }
 
-/// What glass `g` shows over `wall`.
+/// What glass `g` shows over `wall`: Liquid Glass's face, or DWM's where that isn't running.
 fn glass_over(g: Glass, wall: Rgb) -> Rgb {
+    if backdrop::shader_rim() || cfg!(test) {
+        let bg = color(wall, 1.0);
+        return rgb(backdrop::liquid_px(&backdrop::liquid_face(g.look(), g.dark, 160.0), bg, bg));
+    }
     let fx = backdrop::face(g.look(), g.dark);
     let face = backdrop::apply_matrix(&fx.face, color(wall, 1.0));
     over(rgb(fx.fill), fx.fill.a, rgb(face))

@@ -11,6 +11,9 @@ date: 2026-12-01
 re-implementations, and a test program run on this PC (Windows 11 build 26200). Related: [[Rendering and Glass]],
 [[HIG Visual System]], [[ADR-001 Composition blur]], [[ADR-003 Software Direct2D]].
 
+> **§6 is what Aroot draws now.** The lens direction, the rim, the saturation and the lens size in §1, §4 and §5 were
+> corrected on 2026-12-23 ([[ADR-052 Glass as macOS 27 draws it]]); they stay for the history.
+
 ## 1. What Apple actually renders
 Numbers marked *(RE)* were reverse-engineered from QuartzCore on macOS 26.6 / 27.2 (spacedouut/liquid-glass,
 ShatteredGlass, a dump of a live `NSGlassEffectView`). They are private and may change between releases.
@@ -198,3 +201,23 @@ Judged with `--liquid-render` at 100, 150 and 200 %, light and dark, over white,
   2 DIP: the Dock on a white window has an edge again. Tried and dropped: a separate line 1.75 DIP inside the rim
   (reads as a double border) and a 4 DIP falloff (a grey haze). The glass menu bar has none (no edge).
 - The mean face over white drops by 1 to 4 code values; the text contrast tests (>= 4.5:1) still pass.
+
+## 6. macOS 27 recipes, 2026-12-23
+D = the shorter side in pt; encoded sRGB, 0..1. Sources: QuartzCore variants and native macOS 27 frames; the widget row is an estimate.
+
+| Surface | black / white / saturation | Held back to (white) | Blur | Lens: amount / depth | Shadow |
+|---|---|---|---|---|---|
+| Menu, panel, card, dark | .125 / 1.125 / 1.3 | .60 (D 64) to .35 (D 104) | 1.2 to 4, plus frost | min(D/2, 60) / min(D/4, 20) | yes |
+| Menu, panel, card, light | .40 / 1.03 / 1.2, white fill .23 | .94 | same | same | yes |
+| Dock, dark | .05 / .92 / 1.25, black fill .02 | .75 | 1 | .18 D / .08 D | none |
+| Dock, light | .15 / .90 / 1.25 | 1 | 1 | same | none |
+| Control Center module | .125 / .73 / 1.1 (screen dimmed 10 % counted in) | 1 | 2 | 80 / min(.225 D, 25) | none |
+| Widget (estimate) | dark .05 / .80 / 1.2, light .125 / 1.08 / 1.15 | 1 | 1 | as a menu | none |
+
+**What it does to grey** (0..255; over white / 127 / black): Dock dark 176 / 107 / 12, Dock light 230 / 134 / 38, module
+186 / 109 / 32, dark card up to D 64 185 / 134 / 32, dark panel D 200 122 / 115 / 32. The adaptive fill then darkens or lightens
+glass that holds text as far as 4.5:1 needs.
+
+**Rim**: a line along the top and the bottom, both alike, in the backdrop's hue: Dock .46 / .26 / .09 of it per half pt. It fades
+towards the sides; there a 1 px dark line leaves .4 (Dock), .22 (dark menu) or .69 (light menu) of the backdrop.
+**Control Center**: no slab; 64 pt grid; wide switches are capsules, other modules about 22 to 32 pt round.

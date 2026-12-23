@@ -11,6 +11,37 @@ impl Panel {
     }
 }
 
+/// The Control Center as it stands on the screen: its pieces of live glass over the picture `bg`
+/// (BGRA, opaque) and the content on top (`--liquid-render`).
+pub fn render_cc_over(g: &Gfx, bg: &[u8], (w, h): (u32, u32), dark: bool, s: f32, path: &std::path::Path) -> Result<()> {
+    let mut p = Panel::offscreen(g, dark)?;
+    p.sample(dark);
+    p.kind = Some(PanelKind::Control);
+    p.view = CcView::Main;
+    p.mon = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    p.set_scale(s);
+    p.anchor = (w as i32 - 24, w as i32 - 24);
+    p.top = (38.0 * s) as i32;
+    p.relayout(g, &Palette::new(dark, crate::ui::backdrop::tint(), crate::config::Accent::Blue));
+    let (sx, sy) = (p.sx, p.sy);
+    let still = |(x, y, tw, th, radius): (i32, i32, i32, i32, f32)| crate::ui::liquid::StillGlass { rect: (sx + x, sy + y, tw, th), radius, look: crate::ui::backdrop::Look::Tile, dark: true, opacity: 1.0, scale: s };
+    let glasses: Vec<_> = p.tiles().into_iter().map(still).collect();
+    let base = crate::ui::liquid::render_still(bg, w, h, &glasses, false)?;
+    let mut out: Vec<u32> = base.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], 255])).collect();
+    let top = p.surf.pixels();
+    for (k, px) in top.iter().enumerate() {
+        let (x, y) = (sx + k as i32 % p.surf.w, sy + k as i32 / p.surf.w);
+        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || px >> 24 == 0 {
+            continue;
+        }
+        let o = &mut out[(y as u32 * w + x as u32) as usize];
+        let (a, b) = (px.to_le_bytes(), o.to_le_bytes());
+        let mix = |i: usize| (a[i] as u32 + b[i] as u32 * (255 - a[3] as u32) / 255).min(255) as u8;
+        *o = u32::from_le_bytes([mix(0), mix(1), mix(2), 255]);
+    }
+    crate::ui::gfx::write_png(path, w, h, &out, false)
+}
+
 /// `aroot --cc-render <dir>`: render the Control Center (the module grid and every detail
 /// view, light and dark, with sample data and with what this PC really has) to PNGs, without
 /// creating a window, touching the taskbar or changing any setting. Returns a text report

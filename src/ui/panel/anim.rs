@@ -282,6 +282,30 @@ impl Panel {
         }
     }
 
+    /// Control Center's modules are pieces of glass of their own, without a panel behind them (macOS
+    /// 26 on). Only Liquid Glass can: DWM's fallback and the opaque looks keep the panel, and so
+    /// do the views inside it.
+    pub(super) fn tiled(&self) -> bool {
+        self.kind == Some(PanelKind::Control) && self.view == CcView::Main && crate::ui::backdrop::shader_rim() && !crate::ui::backdrop::solid() && !crate::ui::appearance::high_contrast()
+    }
+
+    /// The pieces of glass in the content window's pixels, bloom included.
+    pub(super) fn tiles(&self) -> Vec<(i32, i32, i32, i32, f32)> {
+        let m = self.margin;
+        let (k, ox, oy) = self.bloom_k().unwrap_or((1.0, 0.0, 0.0));
+        let at = |r: &D2D_RECT_F, rad: f32| {
+            let x = |v: f32| (ox + (v + m - ox) * k).round() as i32;
+            let y = |v: f32| (oy + (v + m - oy) * k).round() as i32;
+            (x(r.left), y(r.top), x(r.right) - x(r.left), y(r.bottom) - y(r.top), rad * k)
+        };
+        let els = self.els.iter().filter_map(|e| match e {
+            El::Card(r) => Some(at(r, TILE_RADIUS * self.s)),
+            El::Pill(r) => Some(at(r, (r.bottom - r.top) / 2.0)),
+            _ => None,
+        });
+        els.collect()
+    }
+
     /// Position the windows: the glass at its current height, the content window big enough for
     /// the whole animation (its extra rows are transparent, so clicks go through them).
     pub(super) fn place(&mut self) {
@@ -303,7 +327,17 @@ impl Panel {
         let (gx, gy) = ((self.sx as f32 + gl.left).round() as i32, (self.sy as f32 + gl.top).round() as i32);
         let (gr, gb) = ((self.sx as f32 + gl.right).round() as i32, (self.sy as f32 + gl.bottom).round() as i32);
         let _ = (x, y);
-        self.host.place(gx, gy, gr - gx, gb - gy, panel_radius(self.kind) * s, true);
+        if self.tiled() {
+            // Room for the dimmed screen around them (none over the menu bar).
+            let (f, up) = ((60.0 * s).round() as i32, (6.0 * s).round() as i32);
+            let (dx, dy) = (self.sx - (gx - f), self.sy - (gy - up));
+            let list = self.tiles().into_iter().map(|(x, y, w, h, r)| (x + dx, y + dy, w, h, r)).collect();
+            let t = crate::ui::liquid::Tiles { list, area: (f, up, gr - gx, gb - gy), fade: f as f32 };
+            self.host.place_tiles((gx - f, gy - up, gr - gx + 2 * f, gb - gy + up + f), t, true);
+        } else {
+            self.host.one_shape();
+            self.host.place(gx, gy, gr - gx, gb - gy, panel_radius(self.kind) * s, true);
+        }
         unsafe {
             crate::ui::motion::prof_phase(crate::ui::motion::PH_PLACE, || {
                 let _ = SetWindowPos(self.fg, Some(HWND_TOPMOST), self.sx, self.sy, sw, sh, SWP_NOACTIVATE);
@@ -311,6 +345,9 @@ impl Panel {
         }
     }
 }
+
+/// Corner radius of a module that is a piece of glass of its own (DIP).
+pub(super) const TILE_RADIUS: f32 = 22.0;
 
 /// Left edge of a panel `w` wide under the menu bar item at `item` (left, right), on a display
 /// from `mon`.0 to `mon`.1. Battery, Wi‑Fi and the calendar start where their item starts; the

@@ -77,8 +77,8 @@ impl App {
             return None;
         }
         let (plate, radius) = self.dock.plate();
-        let (rim, contour) = ((self.pal.rim, self.pal.rim_fill), self.pal.contour);
-        Some(Source { plate, radius, x: x as f32, w, s: self.dock_space().1, rim, contour })
+        let contour = crate::ui::gfx::side_dark(crate::ui::gfx::Glass::Regular, self.pal.dark);
+        Some(Source { plate, radius, x: x as f32, w, s: self.dock_space().1, contour })
     }
 
     /// `pour_source` for Dock item `i`.

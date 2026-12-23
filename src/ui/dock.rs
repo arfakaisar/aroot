@@ -859,7 +859,7 @@ impl Dock {
         // The whole look (not only dark + opacity): turning transparency off or a contrast theme
         // must re-bake it.
         // (The scale too: a plate as tall at another one has another shadow.)
-        let key = (pal.look_key() ^ (self.geo.s.to_bits() as u64).rotate_left(23), self.geo.bg_h as u32);
+        let key = (pal.look_key() ^ (self.geo.s.to_bits() as u64).rotate_left(23) ^ (crate::ui::backdrop::shader_rim() as u64) << 5, self.geo.bg_h as u32);
         if matches!(&self.bg_cache, Some((_, _, _, k)) if *k == key) {
             return;
         }
@@ -2667,7 +2667,8 @@ unsafe fn with_fade(rt: &ID2D1RenderTarget, r: D2D_RECT_F, mask: &ID2D1LinearGra
 /// a two-part depth shadow (a tight contact shadow and a wide soft one). No specular edge on an
 /// opaque plate (Reduce Transparency), nothing but the plain plate in a contrast theme.
 unsafe fn plate_light(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, pal: &Palette) {
-    if pal.hc {
+    // (Liquid Glass: the shader has the light, and macOS 27's Dock throws no shadow.)
+    if pal.hc || (pal.opaque.is_none() && crate::ui::backdrop::shader_rim()) {
         return;
     }
     let Ok(brush) = rt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None) else { return };

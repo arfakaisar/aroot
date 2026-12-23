@@ -40,8 +40,7 @@ pub struct Source {
     pub w: f32,
     /// Display scale.
     pub s: f32,
-    /// The outline of glass in this look (`gfx::Palette`): rim light, its other side's share, contour.
-    pub rim: (f32, f32),
+    /// The dark line outside the glass's sides in this look (`gfx::side_dark`).
     pub contour: f32,
 }
 
@@ -217,7 +216,6 @@ impl Run {
             join: k * mix(0.35, 1.1, foot),
             fade: FADE * s,
             light,
-            rim: src.rim,
             contour: src.contour,
             s,
         }
@@ -270,7 +268,7 @@ mod tests {
     use super::*;
 
     fn src(x: f32) -> Source {
-        Source { plate: RECT { left: 600, top: 1000, right: 1400, bottom: 1056 }, radius: 18.0, x, w: 44.0, s: 1.0, rim: (0.34, 0.8), contour: 0.1 }
+        Source { plate: RECT { left: 600, top: 1000, right: 1400, bottom: 1056 }, radius: 18.0, x, w: 44.0, s: 1.0, contour: 0.1 }
     }
 
     const MENU: RECT = RECT { left: 875, top: 760, right: 1125, bottom: 990 };

@@ -56,7 +56,7 @@ mod wifi;
 
 use draw::*;
 #[cfg(aroot_dev)]
-pub use shots::render_cc_shots;
+pub use shots::{render_cc_over, render_cc_shots};
 #[cfg(aroot_dev)]
 pub use notifications::{render_nc_shot, NcShot};
 #[cfg(aroot_dev)]
@@ -347,6 +347,8 @@ struct DispUi {
 #[derive(Clone)]
 enum El {
     Card(D2D_RECT_F),
+    /// A card with round ends (Control Center: a wide switch).
+    Pill(D2D_RECT_F),
     /// Now Playing artwork (or a placeholder note when there is none).
     Art(D2D_RECT_F),
     /// `lay` = the text laid out once (in `relayout`), drawn as is on every frame.
@@ -425,7 +427,7 @@ impl El {
 
     fn shift_by(&mut self, dx: f32, d: f32) {
         let r = match self {
-            El::Card(r) | El::Art(r) | El::Mark(r) | El::Slot(r) | El::Lift(r) => r,
+            El::Card(r) | El::Pill(r) | El::Art(r) | El::Mark(r) | El::Slot(r) | El::Lift(r) => r,
             El::Scrub { r, .. } | El::Tint { r, .. } | El::Badge { r, .. } => r,
             El::Text { r, .. } | El::Glyph { r, .. } | El::Circle { r, .. } | El::Row { r, .. } | El::Dismiss { r, .. } | El::Switch { r, .. } | El::Slider { r, .. } | El::Seg { r, .. } => r,
             El::Battery { r, .. } | El::Day { r, .. } | El::Spinner { r, .. } | El::Button { r, .. } | El::Icon { r, .. } => r,

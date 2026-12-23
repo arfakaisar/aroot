@@ -559,6 +559,7 @@ impl Spot {
 
     /// After the fade (or at once): hide the windows.
     pub(super) fn hidden(&mut self) {
+        self.end_ask();
         self.open = false;
         self.shown = false;
         self.fade = Fade::None;
@@ -1031,8 +1032,16 @@ impl Spot {
         self.refresh();
     }
 
+    /// Whoever still works on the card's answer stops: nobody reads it any more.
+    fn end_ask(&self) {
+        if self.view.card.as_ref().is_some_and(|c| !c.done) {
+            crate::features::ext::cancel_ask();
+        }
+    }
+
     /// Esc on the card: back to the results.
     pub(super) fn close_card(&mut self) -> bool {
+        self.end_ask();
         self.leave_reply();
         if self.shown && !crate::ui::appearance::reduce_motion() {
             // Grow back into the field (`frame` hands over once it gets there).
