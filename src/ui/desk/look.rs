@@ -535,6 +535,20 @@ mod tests {
         }
     }
 
+    /// A live wallpaper lies in front of the one Windows knows: the plate was made for another colour
+    /// than what the glass has behind it, and white content still reads.
+    #[test]
+    fn white_content_reads_over_a_wallpaper_the_plate_does_not_know() {
+        let g = Glass { clear: true, dark: true };
+        for known in [[0.05, 0.05, 0.08], [0.3, 0.4, 0.6]] {
+            for real in [[1.0, 0.93, 0.5], [1.0, 1.0, 1.0], [0.95, 0.6, 0.4]] {
+                let v = veil_on(known, g);
+                let bg = lum(over(rgb(v), v.a, glass_over(g, real)));
+                assert!(contrast(1.0, bg) >= 4.5, "{known:?} {real:?}: {bg}");
+            }
+        }
+    }
+
     #[test]
     fn the_tint_keeps_the_wallpapers_hue() {
         let amber = tint_target([0.85, 0.62, 0.35]);
@@ -544,9 +558,13 @@ mod tests {
         // Grey stays grey.
         let g = tint_target([0.5, 0.5, 0.5]);
         assert!((g[0] - g[2]).abs() < 0.01);
-        // A dark wallpaper needs no veil; a white one gets the most.
+        // A dark wallpaper needs no veil. Over a bright one the glass darkens by itself, and with the
+        // little the veil adds white content reads.
         assert_eq!(veil([0.05, 0.05, 0.08]).a, 0.0);
-        assert!(veil([1.0, 1.0, 1.0]).a > 0.3);
+        for wall in [[1.0, 1.0, 1.0], [1.0, 0.93, 0.5], [0.95, 0.6, 0.4]] {
+            let v = veil(wall);
+            assert!(lum(over(rgb(v), v.a, clear_glass(wall))) <= CLEAR_LUM_MAX + 0.002, "{wall:?}");
+        }
         // A nearly white wallpaper tints next to nothing.
         let w = tint_target([0.925, 0.93, 0.95]);
         assert!(w[2] - w[0] < 0.08, "{w:?}");

@@ -45,3 +45,8 @@ were wrong:
 - Control Center needs one extra pass per module while it is open and something behind it changes.
 - `liquid_faces_match_macos` and `lens_follows_the_size_and_looks_inside` hold the measured numbers.
 - Check by eye: `aroot --liquid-render <dir> <image...>` also draws a widget, three modules and the whole Control Center.
+
+## Addition: dark widgets measure what is behind them
+Seen live on 2026-12-23: over a live wallpaper white widget text was hard to read. The plate is worked out from Windows'
+wallpaper, and a live one lies in front of that. Dark widget glass now has the adaptive fill of menus (`LiquidFace.adapt`),
+which reads the real backdrop. Light widgets keep the plate alone: their content turns white when an app is in front.

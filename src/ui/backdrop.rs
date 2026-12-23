@@ -245,9 +245,12 @@ pub fn liquid_face_at(look: Look, dark: bool, d: f32, t: f32) -> LiquidFace {
     let up = ((t - TINT_DEFAULT) / (1.0 - TINT_DEFAULT)).clamp(0.0, 1.0);
     let dark = dark || look == Look::Tile;
     let (rem, limit, base, adapt) = match look {
-        // The Dock and the widgets hold no text of their own on the glass (a widget lays a plate under it).
+        // The Dock holds no text on its glass.
         Look::Dock => (if dark { LQ_DOCK.0 } else { LQ_DOCK.1 }, if dark { 0.75 } else { 1.0 }, if dark { 0.02 } else { 0.0 }, 0.0),
-        Look::Widget => (if dark { LQ_WIDGET.0 } else { LQ_WIDGET.1 }, 1.0, 0.0, 0.0),
+        // White content lies on a dark widget at every moment: its glass measures what is really behind
+        // it. The widget's own plate knows only Windows' wallpaper, not a live one in front of that. On
+        // light glass the content turns white when an app is in front: there the plate alone decides.
+        Look::Widget => (if dark { LQ_WIDGET.0 } else { LQ_WIDGET.1 }, 1.0, 0.0, if dark { 1.0 } else { 0.0 }),
         Look::Tile => (LQ_TILE, 1.0, 0.0, 1.0),
         _ if dark => (LQ_DARK, 0.60 - 0.25 * ((d - 64.0) / 40.0).clamp(0.0, 1.0), 0.0, 1.0),
         _ => (LQ_LIGHT, 0.94, LQ_FILL.0 + (LQ_FILL.1 - LQ_FILL.0) * k, 1.0),
