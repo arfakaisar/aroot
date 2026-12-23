@@ -3,6 +3,42 @@
 use super::*;
 use crate::system::appbar;
 
+/// What Liquid Glass's renderer should do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Renderer {
+    Run,
+    /// A game runs: later.
+    Wait,
+    /// Every surface is solid (transparency effects off, a contrast theme, the energy saver): no
+    /// device and no exclusion from screen captures until one is glass again.
+    Solid,
+    /// Switched off, or DWM's glass here (Remote Desktop).
+    Off,
+}
+
+fn renderer(on: bool, solid: bool, game: bool) -> Renderer {
+    match (on, solid, game) {
+        (false, ..) => Renderer::Off,
+        (_, true, _) => Renderer::Solid,
+        (_, _, true) => Renderer::Wait,
+        _ => Renderer::Run,
+    }
+}
+
+/// The Dock's liquid edge, baked from the wallpaper: only on DWM's glass, and not in the moment
+/// before Liquid Glass starts (after a game, a display change): decoding and baking takes most of a
+/// fifth of a second. `active` = the renderer runs, `expected` = it can. `guest` = the Dock shows
+/// beside a game: that glass stays DWM's for as long as the game runs.
+fn edge_wanted(setting: bool, opaque: bool, active: bool, next: Renderer, expected: bool, guest: bool) -> bool {
+    let soon = expected && (next == Renderer::Run || next == Renderer::Wait && !guest);
+    setting && !opaque && !active && !soon
+}
+
+thread_local! {
+    /// The renderer is off only because every surface is solid.
+    static FOR_SOLID: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Where window `h` is (None: nowhere).
 fn window_rect(h: HWND) -> Option<RECT> {
     let mut r = RECT::default();
@@ -420,11 +456,21 @@ impl App {
     /// (`start_liquid` sets new ones).
     pub(super) fn restart_liquid(&mut self) {
         // (No capture while a game runs on another display either, ADR-026.)
-        if self.cfg.liquid_glass && !self.game_mode && !self.staged() && !super::session::remote() {
-            crate::ui::liquid::restart();
-        } else {
-            crate::ui::liquid::shutdown();
+        let next = self.renderer();
+        let solid = FOR_SOLID.replace(next == Renderer::Solid);
+        match next {
+            // (Aroot may have started with solid surfaces: no parameters yet.)
+            Renderer::Run if solid => self.start_liquid(),
+            Renderer::Run => {
+                crate::ui::liquid::restart();
+            }
+            _ => crate::ui::liquid::shutdown(),
         }
+    }
+
+    fn renderer(&self) -> Renderer {
+        let on = self.cfg.liquid_glass && self._backdrop.is_some() && !super::session::remote();
+        renderer(on, backdrop::solid(), self.game_mode || self.staged())
     }
 
     /// Reload Aroot changed `liquid_glass` / `glass_fps`: a new renderer with them (or none).
@@ -436,15 +482,18 @@ impl App {
             self.pend.liquid = true;
             return;
         }
-        if let (true, Some(b)) = (self.cfg.liquid_glass && !super::session::remote(), self._backdrop.as_ref()) {
+        let next = self.renderer();
+        FOR_SOLID.set(next == Renderer::Solid);
+        if let (Renderer::Run, Some(b)) = (next, self._backdrop.as_ref()) {
             crate::ui::liquid::start(&b.compositor(), self.cfg.liquid_fps, false);
         }
     }
 
     /// The dock's liquid edge: only on real glass (not Reduce Transparency, solid or contrast
-    /// themes), and never together with Liquid Glass.
+    /// themes), and never together with Liquid Glass (`edge_wanted`).
     pub(super) fn lens_wanted(&self) -> bool {
-        self.cfg.dock_lens && self.pal.opaque.is_none() && !crate::ui::liquid::active()
+        use crate::ui::liquid;
+        edge_wanted(self.cfg.dock_lens, self.pal.opaque.is_some(), liquid::active(), self.renderer(), liquid::expected(), self.staged())
     }
 
     /// After a display, power or DWM reset: composition visuals can come back empty and the liquid
@@ -493,7 +542,16 @@ impl App {
 
     pub(super) fn apply_palette(&mut self) {
         let was = (self.pal.dark, self.pal.hc, self.pal.opaque.is_some());
+        // Solid surfaces became glass again: the renderer first, the hosts take it with the palette.
+        if !backdrop::solid() && FOR_SOLID.take() {
+            self.start_liquid();
+        }
         let lens_switched = self.set_palette();
+        if backdrop::solid() && crate::ui::liquid::active() {
+            // Every host is solid now: the renderer goes, and what it kept out of screen captures shows.
+            crate::ui::liquid::shutdown();
+            FOR_SOLID.set(true);
+        }
         // The window colours under the bar and the wallpaper tone only depend on the appearance:
         // the steps of a Glass slider drag (one per frame lands here) don't redo them; its
         // release does.
@@ -597,5 +655,35 @@ impl App {
         self.start_anim();
         // `hide_ui` suspended the traffic light plates: back on the windows that want them.
         self.traffic_update(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn when_the_renderer_runs() {
+        assert_eq!(renderer(true, false, false), Renderer::Run);
+        assert_eq!(renderer(true, false, true), Renderer::Wait);
+        assert_eq!(renderer(true, true, false), Renderer::Solid);
+        assert_eq!(renderer(true, true, true), Renderer::Solid);
+        assert_eq!(renderer(false, true, false), Renderer::Off);
+    }
+
+    #[test]
+    fn the_edge_is_not_baked_for_a_moment() {
+        let edge = |active, next, expected, guest| edge_wanted(true, false, active, next, expected, guest);
+        // A game ended: the renderer starts in a moment. In full game mode nothing shows either.
+        assert!(!edge(false, Renderer::Run, true, false));
+        assert!(!edge(false, Renderer::Wait, true, false));
+        assert!(!edge(true, Renderer::Run, true, false));
+        // The Dock beside a game, the setting off, a renderer that can't start: DWM's glass stays.
+        assert!(edge(false, Renderer::Wait, true, true));
+        assert!(edge(false, Renderer::Off, true, false));
+        assert!(edge(false, Renderer::Run, false, false));
+        // Never on solid surfaces, nor when it is off.
+        assert!(!edge_wanted(true, true, false, Renderer::Solid, true, false));
+        assert!(!edge_wanted(false, false, false, Renderer::Off, true, false));
     }
 }
