@@ -46,6 +46,8 @@ pub(super) struct Cap {
     anim_ms: u32,
     clock: Clock,
     sent: Vec<Sent>,
+    /// Notes that could not be written, as they were put back at the start of the field.
+    back: String,
     seq: u64,
     pub sync_queued: bool,
     /// The IME writes a word right now.
@@ -119,6 +121,7 @@ pub(super) unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Res
         anim_ms: 0,
         clock: Clock::new(),
         sent: Vec::new(),
+        back: String::new(),
         seq: 0,
         sync_queued: false,
         composing: false,
@@ -433,6 +436,7 @@ impl Cap {
         self.sent.push(Sent { id: self.seq, text: v.text.clone(), pick: v.pick, to: t.name.clone() });
         v.begin();
         v.send();
+        self.back.clear();
         v.set_panel(Panel::None);
         unsafe {
             let _ = KillTimer(Some(self.fg), TIMER_DONE);
@@ -470,7 +474,9 @@ impl Cap {
                     if now.is_empty() {
                         self.view.pick = s.pick;
                     }
-                    back = Some(join(s.text, &now));
+                    let (front, text) = put_back(&self.back, s.text, &now);
+                    self.back = front;
+                    back = Some(text);
                     self.view.set_panel(Panel::Message(why));
                 }
             }
@@ -485,6 +491,20 @@ impl Cap {
             self.view.hot = p;
             self.refresh();
         }
+    }
+}
+
+/// A note comes back into the field, where `now` stands: after those that came back before it
+/// (`before`, if they are still at the start), before what was typed since. (All that came back,
+/// the whole text.)
+fn put_back(before: &str, note: String, now: &str) -> (String, String) {
+    match now.strip_prefix(before).filter(|_| !before.is_empty()) {
+        Some(typed) => {
+            let front = join(before.to_string(), &note);
+            let text = join(front.clone(), typed.trim_start_matches(['\r', '\n']));
+            (front, text)
+        }
+        None => (note.clone(), join(note, now)),
     }
 }
 
@@ -732,6 +752,17 @@ mod tests {
     fn a_note_that_comes_back_never_replaces_the_next_one() {
         assert_eq!(join("one".into(), ""), "one");
         assert_eq!(join("one\r\nmore".into(), "two"), "one\r\nmore\r\ntwo");
+    }
+
+    #[test]
+    fn notes_come_back_in_the_order_they_were_written() {
+        let (front, text) = put_back("", "one".into(), "typed since");
+        assert_eq!((front.as_str(), text.as_str()), ("one", "one\r\ntyped since"));
+        let (front, text) = put_back(&front, "two".into(), &text);
+        assert_eq!((front.as_str(), text.as_str()), ("one\r\ntwo", "one\r\ntwo\r\ntyped since"));
+        // The first one was changed meanwhile: it counts as typed.
+        let (front, text) = put_back("one", "two".into(), "On");
+        assert_eq!((front.as_str(), text.as_str()), ("two", "two\r\nOn"));
     }
 
     /// The hidden EDIT, its keys and a real save, with windows that are never shown.
