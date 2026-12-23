@@ -424,6 +424,10 @@ impl App {
         let keys = self.keys_reach_front();
         let bring = win && self.front_item().is_some();
         let mut v = window_menu(win, keys, bring, extras, if list { self.window_list() } else { Vec::new() });
+        // An administrator app's window takes no Zoom from us, only the way back from it.
+        if win && !keys && unsafe { !IsZoomed(self.last_fg).as_bool() } {
+            v.iter_mut().filter(|m| m.cmd == CMD_ZOOM).for_each(|m| m.enabled = false);
+        }
         // Mission Control after Bring All to Front, with its shortcut.
         if let Some(i) = v.iter().position(|m| m.cmd == CMD_BRING_ALL) {
             let mut mc = MenuItem::new("Mission Control", CMD_MISSION);
@@ -477,7 +481,7 @@ impl App {
                 }
                 items.extend([
                     MenuItem::submenu("Dock", self.dock_settings_flat()),
-                    MenuItem::new("About Aroot", CMD_ABOUT_AROOT),
+                    MenuItem::new("About Aroot", CMD_ABOUT_AROOT).alt(MenuItem::new("Show Welcome…", CMD_WELCOME)),
                     MenuItem::new("Aroot Settings…", CMD_EDIT_CONFIG).alt(MenuItem::new("Reload Aroot", CMD_RELOAD)),
                     MenuItem::new("Open Aroot at Login", CMD_AUTOSTART).checked(shell::autostart_enabled()),
                 ]);
@@ -581,6 +585,9 @@ impl App {
         match seg {
             Seg::Extra(i) => self.extra_menu(i as usize),
             Seg::TrayMore => self.tray_menu_items(),
+            Seg::Live => self.live.items(),
+            // (Its right click; the left one opens the calendar.)
+            Seg::Clock => self.live.clock_items(),
             s => self.bar_menu_items(s),
         }
     }
@@ -588,8 +595,9 @@ impl App {
     /// Show a menu for the user (never a `--menu-test` dry run).
     pub(super) fn show_menu(&mut self, items: Vec<MenuItem>, anchor: (i32, i32), up: bool, center: bool) {
         self.test_dry = false;
-        // On the anchor's monitor at its scale (Dock menus while the Dock visits another one).
-        let (mon, s) = if self.dock_away.is_some() { self.space_at(anchor) } else { (self.mon, self.scale) };
+        // On the anchor's monitor at its scale (Dock menus while the Dock is on another one).
+        let (mon, s) = if self.dock_away.or(self.dock_own).is_some() { self.space_at(anchor) } else { (self.mon, self.scale) };
+        self.pour_menu(up.then_some(anchor.0));
         self.menu.show(&self.gfx, &self.pal, items, anchor, up, center, mon, s);
         self.start_anim();
     }
@@ -637,6 +645,7 @@ impl App {
                     _ => None,
                 };
                 let recents = if stack.is_none() { self.jump_items(i) } else { Vec::new() };
+                let play_on = self.play_on_item(i);
                 let it = &self.dock.items[i];
                 let mut v = Vec::new();
                 if it.kind == Kind::Trash {
@@ -681,9 +690,10 @@ impl App {
                     if !opts.is_empty() {
                         v.push(MenuItem::submenu("Options", opts));
                     }
+                    v.extend(play_on);
                     if running {
                         v.push(MenuItem::sep());
-                        v.push(MenuItem::new("Show All Windows", CMD_SHOW_APP_WINDOWS));
+                        v.push(MenuItem::new("Show All Windows", CMD_SHOW_APP_WINDOWS).enabled(!self.staged()));
                         v.push(MenuItem::new("Hide", CMD_HIDE_ITEM).alt(MenuItem::new("Hide Others", CMD_HIDE_OTHERS_ITEM)));
                         v.push(MenuItem::new("Quit", CMD_CLOSE_ALL));
                     } else if launchable {
@@ -747,7 +757,8 @@ impl App {
         if self.game_mode {
             self.menu.hide_now();
         } else {
-            // macOS: the menu fades out (after the chosen row blinked).
+            // macOS: the menu fades out (after the chosen row blinked), a Dock menu flows back.
+            self.pour_menu_back();
             self.menu.close();
         }
         self.menu_ctx = None;

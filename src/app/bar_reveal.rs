@@ -74,7 +74,7 @@ impl BarReveal {
 
 /// A window in full screen that is surely an app, by its class and program: browsers and
 /// Electron apps, video players, Terminal, desktop WinUI apps. Narrower than the Dock's rule
-/// (`game_mode::is_app_window`): a Store window, a Java window or an unknown Qt program may be a
+/// (`decide::app_class`): a Store window, a Java window or an unknown Qt program may be a
 /// game or an emulator, so no bar comes down over those.
 fn sure_app(class: &str, exe: &str) -> bool {
     if exe.is_empty() {
@@ -132,7 +132,7 @@ fn desktop_rect() -> RECT {
     }
 }
 
-fn button_held() -> bool {
+pub(super) fn button_held() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 

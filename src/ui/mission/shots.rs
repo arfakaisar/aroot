@@ -1,8 +1,11 @@
 //! Off-screen renders of Mission Control (`--mission-render <dir>`): the layout for sample window
-//! sets, the desktop strip (`mission-spaces-*.png`) and this PC's windows on the primary display, as PNGs, plus mission-render.txt. DWM
-//! thumbnails can't be drawn off-screen, so stand-ins take their place (title, app name). Nothing
-//! is shown and no running instance is touched.
+//! sets, the desktop strip (`mission-spaces-*.png`), two displays of different size and scale at
+//! once with a window dragged from one to the other (`mission-displays*.png`), App Exposé
+//! (`mission-expose-*.png`) and this PC's windows on the primary display, as PNGs, plus
+//! mission-render.txt. DWM thumbnails can't be drawn off-screen, so stand-ins take their place
+//! (title, app name). Nothing is shown and no running instance is touched.
 
+use super::screen::{centre_in, frame_rect, pose, slots, Way};
 use super::strip::{State, Strip};
 use super::*;
 use crate::system::spaces::{Desktop, Snapshot};
@@ -100,38 +103,70 @@ struct Shot<'a> {
     hover: Option<usize>,
     reduce: bool,
     desks: Desks,
+    expose: Option<Expose>,
 }
 
-/// Render one shot to `path`; returns its report lines.
-fn shot(g: &Gfx, pal: &Palette, sh: &Shot, path: &std::path::Path) -> Result<String> {
+/// App Exposé instead of Mission Control.
+#[derive(Clone)]
+struct Expose {
+    name: &'static str,
+    icon: &'static str,
+    /// Its minimized windows: title and size (pixels).
+    minis: Vec<(String, (f32, f32))>,
+    /// On its way from Mission Control, where these other windows were shown too.
+    from: Option<(f32, Vec<W>)>,
+    /// Not the display in use: only its windows.
+    second: bool,
+    note: Option<&'static str>,
+}
+
+/// What came out: the slots, the room they are in, the windows' own frames.
+type Painted = (Vec<Rect>, layout::Params, Vec<Rect>);
+
+/// The icon of an app as it is on this PC.
+fn icon(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, source: &str, s: f32) -> Option<expose::Icon> {
+    let cell = (expose::ICON * s).round();
+    expose::Icon::new(g, rt, pal, source, &crate::ui::icons::load(source, cell as i32)?, cell)
+}
+
+/// Draw one display's shot with the target's origin at its top left corner.
+fn paint(g: &Gfx, pal: &Palette, sh: &Shot, rt: &ID2D1RenderTarget) -> Result<Painted> {
     let d = &sh.desks;
     let f = &draw::Fonts::new(g, sh.s, d.z)?;
     let strip = Strip::new(d.snap.list.len(), sh.w as f32, sh.w as f32 / sh.h as f32, sh.s * d.z);
     let (w, h, s) = (sh.w as f32, sh.h as f32, sh.s);
+    let us = s * d.z;
     let real: Vec<Rect> = sh.wins.iter().map(|x| x.2).collect();
-    let (sl, p) = slots(&real, (w, h - 1.0), s * d.z, strip.bottom(), sh.dock.map(|d| d.t));
-    let surf = Surface::new(g, sh.w, sh.h)?;
-    let rt: ID2D1RenderTarget = (*surf.rt).clone();
+    let dock_top = sh.dock.map(|d| d.t);
+    let (mut sl, mut p) = slots(&real, (w, h - 1.0), us, strip.bottom(), dock_top);
+    let (mut minis, mut line) = (Vec::new(), None);
+    if let Some(x) = &sh.expose {
+        let sizes: Vec<(f32, f32)> = x.minis.iter().map(|m| m.1).collect();
+        p = slots(&[], (w, h - 1.0), us, expose::HEAD_H * us, dock_top).1;
+        let plan = expose::plan(&real, &sizes, p, us);
+        (sl, minis, line) = (plan.wins, plan.minis, plan.line);
+    }
     let radius = |i: usize| WIN_RADIUS * s * (sl[i].w() / real[i].w().max(1.0)).min(1.0);
     unsafe {
-        rt.BeginDraw();
         // A stand-in wallpaper (the live backdrop is DWM's blurred wallpaper).
         let (a, b) = (col(0.20, 0.26, 0.45, 1.0), col(0.55, 0.30, 0.42, 1.0));
-        let wall = linear(&rt, pt(0.0, 0.0), pt(w, h), &[(0.0, a), (0.55, col(0.32, 0.30, 0.52, 1.0)), (1.0, b)]);
+        let wall = linear(rt, pt(0.0, 0.0), pt(w, h), &[(0.0, a), (0.55, col(0.32, 0.30, 0.52, 1.0)), (1.0, b)]);
         if let Some(br) = &wall {
             rt.FillRectangle(&rf(0.0, 0.0, w, h), br);
         }
         // The desktop as it is, under the backdrop while it fades in.
         if sh.v < 1.0 {
             for (i, x) in sh.wins.iter().enumerate().rev() {
-                draw::stand_in(g, &rt, x.2, WIN_RADIUS * s, &x.0, &x.1, s, i, 1.0);
+                draw::stand_in(g, rt, x.2, WIN_RADIUS * s, &x.0, &x.1, s, i, 1.0);
             }
             if let Some(br) = &wall {
                 br.SetOpacity(sh.v);
                 rt.FillRectangle(&rf(0.0, 0.0, w, h), br);
             }
         }
-        let hot = sh.hover.and_then(|i| sl.get(i).map(|slot| draw::Hot { slot: *slot, radius: radius(i), title: &sh.wins[i].0 }));
+        // (Windows first, then the minimized ones.)
+        let title = |i: usize| sh.wins.get(i).map(|x| x.0.as_str()).or_else(|| Some(sh.expose.as_ref()?.minis.get(i - sh.wins.len())?.0.as_str())).unwrap_or("");
+        let hot = sh.hover.and_then(|i| sl.iter().chain(&minis).nth(i).map(|slot| draw::Hot { slot: *slot, radius: if i < sl.len() { radius(i) } else { 3.0 * s }, title: title(i) }));
         // Stand-in wallpapers on the tiles.
         let pics: Vec<Option<ID2D1Bitmap>> = strip
             .tiles
@@ -141,7 +176,7 @@ fn shot(g: &Gfx, pal: &Palette, sh: &Shot, path: &std::path::Path) -> Result<Str
                 let (tw, th) = (t.w() as i32, t.h() as i32);
                 let c = |k: i32, of: i32, a: u32, b: u32| a + (b - a) * k as u32 / of.max(1) as u32;
                 let px: Vec<u32> = (0..tw * th).map(|k| 0xFF00_0000 | c(k / tw, th, 40, 150) << (8 * (i % 3)) | c(k % tw, tw, 50, 160) << (8 * ((i + 1) % 3)) | 0x30 << (8 * ((i + 2) % 3))).collect();
-                (d.pics && i % 4 != 2).then(|| spaces::tile_bitmap(&rt, tw, th, &px)).flatten()
+                (d.pics && i % 4 != 2).then(|| spaces::tile_bitmap(rt, tw, th, &px)).flatten()
             })
             .collect();
         let state = State { strip: &strip, snap: &d.snap, can: true, hover: d.hover, aim: d.aim, zone: d.zone, note: d.note };
@@ -151,23 +186,58 @@ fn shot(g: &Gfx, pal: &Palette, sh: &Shot, path: &std::path::Path) -> Result<Str
             }
             sample(["one", "seven", "three", "stacked"][i % 4]).into_iter().rev().map(|x| Rect::new(x.2 .0, x.2 .1, x.2 .2, x.2 .3)).collect()
         };
+        // On the way from Mission Control its top goes first, then the app's comes.
+        let u = sh.expose.as_ref().and_then(|x| x.from.as_ref()).map(|f| f.0);
+        let ic = sh.expose.as_ref().and_then(|x| icon(g, rt, pal, x.icon, us));
+        let head = match &sh.expose {
+            Some(x) if u.is_none_or(|u| u >= 0.5) => {
+                if x.second && real.is_empty() {
+                    draw::Head::None
+                } else {
+                    draw::Head::App { name: x.name, icon: ic.as_ref(), note: x.note }
+                }
+            }
+            _ => draw::Head::Strip(state.view(|i| pics[i].as_ref(), shares)),
+        };
         let scene = draw::Scene {
             w,
             h: h - 1.0,
-            s: s * d.z,
+            s: us,
             look: draw::Look::new(pal, TINT),
-            strip: state.view(|i| pics[i].as_ref(), shares),
-            empty: sh.wins.is_empty(),
+            head,
+            head_opacity: u.map_or(1.0, |u| (2.0 * u - 1.0).abs()),
+            line: line.map(|l| (l, u.unwrap_or(1.0))),
+            empty: sh.wins.is_empty() && minis.is_empty() && !sh.expose.as_ref().is_some_and(|x| x.second),
             hot: if sh.v >= 1.0 { hot } else { None },
             opacity: sh.v,
             clear: false,
         };
-        draw::overlay(g, &rt, f, &scene);
-        // The thumbnails (front window drawn last, as registered).
+        draw::overlay(g, rt, f, &scene);
+        // The thumbnails (front window drawn last, as registered). From Mission Control: where all
+        // of them were.
+        let others: &[W] = sh.expose.as_ref().and_then(|x| x.from.as_ref()).map_or(&[], |f| &f.1);
+        let was = if u.is_some() {
+            let all: Vec<Rect> = real.iter().copied().chain(others.iter().map(|o| o.2)).collect();
+            slots(&all, (w, h - 1.0), us, strip.bottom(), dock_top).0
+        } else {
+            Vec::new()
+        };
         for i in (0..sh.wins.len()).rev() {
-            let (r, op) = if sh.reduce { (sl[i], sh.v) } else { (real[i].lerp(&sl[i], sh.v), 1.0) };
+            let way = Way { real: real[i], slot: sl[i], mini: false, was: was.get(i).copied(), leaving: false };
+            let (r, op) = pose(&way, sh.v, u, sh.reduce, 0.0);
             let rad = WIN_RADIUS * s + (radius(i) - WIN_RADIUS * s) * sh.v;
-            draw::stand_in(g, &rt, r, rad, &sh.wins[i].0, &sh.wins[i].1, s, i, op);
+            draw::stand_in(g, rt, r, rad, &sh.wins[i].0, &sh.wins[i].1, s, i, op);
+        }
+        for (i, o) in others.iter().enumerate().rev() {
+            let at = was[real.len() + i];
+            let (r, op) = pose(&Way { real: o.2, slot: at, mini: false, was: Some(at), leaving: true }, 1.0, u, sh.reduce, 0.0);
+            draw::stand_in(g, rt, r, 4.0 * s, &o.0, &o.1, s, i + 3, op);
+        }
+        for (i, slot) in minis.iter().enumerate() {
+            let way = Way { real: Rect::default(), slot: *slot, mini: true, was: None, leaving: false };
+            let (r, op) = pose(&way, sh.v, u, sh.reduce, 26.0 * s);
+            let m = &sh.expose.as_ref().expect("minis only there").minis[i];
+            draw::stand_in(g, rt, r, 3.0 * s, &m.0, sh.expose.as_ref().map_or("", |x| x.name), s, i, op);
         }
         // The Dock stays above the overlay.
         if let Some(d) = sh.dock {
@@ -182,8 +252,49 @@ fn shot(g: &Gfx, pal: &Palette, sh: &Shot, path: &std::path::Path) -> Result<Str
                 rt.DrawText(&t, &fmt, &d2(&d), &br, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
             }
         }
-        rt.EndDraw(None, None)?;
     }
+    Ok((sl, p, real))
+}
+
+/// Two displays next to each other as they are on the desk (`at` = the second one's corner), a
+/// window in the hand on both.
+fn pair(g: &Gfx, pal: &Palette, shots: [&Shot; 2], at: (i32, i32), held: Option<(&W, Rect)>, path: &std::path::Path) -> Result<()> {
+    let [a, b] = shots;
+    let (w, h) = (a.w.max(at.0 + b.w), a.h.max(at.1 + b.h));
+    let surf = Surface::new(g, w, h)?;
+    let rt: ID2D1RenderTarget = (*surf.rt).clone();
+    let one = |sh: &Shot, o: (f32, f32)| -> Result<()> {
+        unsafe {
+            rt.SetTransform(&windows_numerics::Matrix3x2::translation(o.0, o.1));
+            rt.PushAxisAlignedClip(&rf(0.0, 0.0, sh.w as f32, sh.h as f32), D2D1_ANTIALIAS_MODE_ALIASED);
+            let r = paint(g, pal, sh, &rt).map(|_| ());
+            if let Some((x, at)) = &held {
+                draw::stand_in(g, &rt, at.moved(-o.0, -o.1), 4.0, &x.0, &x.1, 1.5, 2, 1.0);
+            }
+            rt.PopAxisAlignedClip();
+            r
+        }
+    };
+    unsafe {
+        rt.BeginDraw();
+        rt.Clear(Some(&col(0.05, 0.05, 0.06, 1.0)));
+        let done = one(a, (0.0, 0.0)).and_then(|()| one(b, (at.0 as f32, at.1 as f32)));
+        rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+        rt.EndDraw(None, None)?;
+        done?;
+    }
+    surf.save_png(path)
+}
+
+/// Render one shot to `path`; returns its report lines.
+fn shot(g: &Gfx, pal: &Palette, sh: &Shot, path: &std::path::Path) -> Result<String> {
+    let surf = Surface::new(g, sh.w, sh.h)?;
+    let rt: ID2D1RenderTarget = (*surf.rt).clone();
+    let s = sh.s;
+    unsafe { rt.BeginDraw() };
+    let painted = paint(g, pal, sh, &rt);
+    unsafe { rt.EndDraw(None, None)? };
+    let (sl, p, real) = painted?;
     surf.save_png(path)?;
 
     // Report: area, gaps, scales.
@@ -240,8 +351,7 @@ fn current() -> (Vec<W>, RECT, f32) {
             continue;
         }
         let Some(fr) = frame_rect(h) else { continue };
-        let (cx, cy) = ((fr.left + fr.right) / 2, (fr.top + fr.bottom) / 2);
-        if cx < mon.left || cx >= mon.right || cy < mon.top || cy >= mon.bottom {
+        if !centre_in(&fr, &mon) {
             continue;
         }
         let r = Rect::new((fr.left - mon.left) as f32, (fr.top - mon.top) as f32, (fr.right - mon.left) as f32, (fr.bottom - mon.top) as f32);
@@ -291,11 +401,11 @@ pub fn render_png(dir: &std::path::Path) {
         ("one-note", &light, Desks { zone: true, note: Some("Windows didn’t change the desktop."), ..solo() }),
     ];
     for (name, p, desks) in cases {
-        put(&format!("spaces-{name}"), p, Shot { w, h, s, wins: &three, dock: Some(dock_at(w as f32, h as f32, s)), v: 1.0, hover: None, reduce: false, desks });
+        put(&format!("spaces-{name}"), p, Shot { w, h, s, wins: &three, dock: Some(dock_at(w as f32, h as f32, s)), v: 1.0, hover: None, reduce: false, desks, expose: None });
     }
     let mut run = |name: &str, w: i32, h: i32, s: f32, wins: &[W], dock: bool, v: f32, hover: Option<usize>, reduce: bool| {
         let dock = dock.then(|| dock_at(w as f32, h as f32, s));
-        put(name, &pal, Shot { w, h, s, wins, dock, v, hover, reduce, desks: solo() });
+        put(name, &pal, Shot { w, h, s, wins, dock, v, hover, reduce, desks: solo(), expose: None });
     };
     for set in ["one", "three", "seven", "stacked", "twelve"] {
         let wins = scaled(set, w as f32, h as f32);
@@ -312,5 +422,59 @@ pub fn render_png(dir: &std::path::Path) {
     run("empty", w, h, s, &[], true, 1.0, None, false);
     let (cur, mon, cs) = current();
     run("current", mon.right - mon.left, mon.bottom - mon.top, cs, &cur, true, 1.0, if cur.is_empty() { None } else { Some(0) }, false);
+    // App Exposé: windows and minimized ones, only one kind, on its way from Mission Control.
+    let docs = |k: usize| -> Vec<W> {
+        let at = [(0.06, 0.08, 0.62, 0.78), (0.42, 0.20, 0.97, 0.90), (0.20, 0.34, 0.60, 0.84)];
+        let names = ["Documents", "Downloads", "Pictures"];
+        at.iter().zip(names).take(k).map(|(&(l, t, r, b), n)| (n.to_string(), "File Explorer".into(), Rect::new(l * w as f32, t * h as f32, r * w as f32, b * h as f32))).collect()
+    };
+    let mini = |n: &str, a: f32, b: f32| (n.to_string(), (a, b));
+    let app = |minis: Vec<(String, (f32, f32))>| Expose { name: "File Explorer", icon: "C:\\Windows\\explorer.exe", minis, from: None, second: false, note: None };
+    let two = || vec![mini("Music", 1700.0, 1000.0), mini("Videos", 900.0, 1100.0)];
+    let many: Vec<_> = (0..11).map(|i| mini("A minimized window", 900.0 + (i * 331 % 1200) as f32, 700.0 + (i * 97 % 500) as f32)).collect();
+    let others = scaled("seven", w as f32, h as f32);
+    let way = |u: f32| Expose { from: Some((u, others[1..4].to_vec())), ..app(two()) };
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(&str, &Palette, Vec<W>, Option<usize>, Expose, f32)> = vec![
+        ("both", &pal, docs(3), Some(1), app(two()), 1.0),
+        ("light", &light, docs(2), Some(3), app(two()), 1.0),
+        ("contrast", &contrast, docs(2), Some(0), app(two()), 1.0),
+        ("text150", &light, docs(3), Some(0), app(two()), 1.5),
+        ("windows", &pal, docs(3), Some(0), app(Vec::new()), 1.0),
+        ("note", &light, docs(1), None, Expose { note: Some("This window can’t be moved to another display."), ..app(Vec::new()) }, 1.0),
+        ("minimized", &pal, Vec::new(), Some(0), app(two()), 1.0),
+        ("many", &pal, docs(3), Some(6), app(many), 1.0),
+        ("shift1", &pal, docs(3), None, way(0.3), 1.0),
+        ("shift2", &pal, docs(3), None, way(0.8), 1.0),
+    ];
+    for (name, p, wins, hover, x, z) in cases {
+        let dock = Some(dock_at(w as f32, h as f32, s));
+        let sh = Shot { w, h, s, wins: &wins, dock, v: 1.0, hover, reduce: false, desks: Desks { z, ..desks(3) }, expose: Some(x) };
+        match shot(&g, p, &sh, &dir.join(format!("mission-expose-{name}.png"))) {
+            Ok(t) => report.push_str(&t),
+            Err(e) => report.push_str(&format!("expose {name}: failed: {e}\n")),
+        }
+    }
+    // Two displays at once: 2560 x 1600 at 150 % with the Dock, 1920 x 1080 at 100 % beside it.
+    let (a, b) = (scaled("three", 2560.0, 1600.0), scaled("seven", 1920.0, 1080.0));
+    let left = |wins, desks, expose, v| Shot { w: 2560, h: 1600, s: 1.5, wins, dock: Some(dock_at(2560.0, 1600.0, 1.5)), v, hover: None, reduce: false, desks, expose };
+    let right = |wins, desks, expose, v, hover| Shot { w: 1920, h: 1080, s: 1.0, wins, dock: None, v, hover, reduce: false, desks, expose };
+    let own = |set: &str, n: usize, w: f32, h: f32| -> Vec<W> { scaled(set, w, h).into_iter().zip(["Projects", "This PC"]).skip(2 - n).map(|((_, _, r), t)| (t.to_string(), "File Explorer".into(), r)).collect() };
+    let (ea, eb) = (own("seven", 1, 2560.0, 1600.0), own("three", 2, 1920.0, 1080.0));
+    let at = (2560, 300);
+    let hand = Rect::new(2330.0, 700.0, 2980.0, 1110.0);
+    #[allow(clippy::type_complexity)]
+    let sets: Vec<(&str, Shot, Shot, Option<(&W, Rect)>)> = vec![
+        ("", left(&a, desks(3), None, 1.0), right(&b, desks(3), None, 1.0, Some(4)), None),
+        ("-enter", left(&a, desks(3), None, 0.5), right(&b, desks(3), None, 0.5, None), None),
+        ("-drag", left(&a[..2], desks(3), None, 1.0), right(&b, desks(3), None, 1.0, None), Some((&a[2], hand))),
+        ("-expose", left(&ea, desks(3), Some(app(two())), 1.0), right(&eb, desks(3), Some(Expose { second: true, ..app(Vec::new()) }), 1.0, Some(0)), None),
+    ];
+    for (name, l, r, held) in sets {
+        match pair(&g, &pal, [&l, &r], at, held, &dir.join(format!("mission-displays{name}.png"))) {
+            Ok(()) => report.push_str(&format!("mission-displays{name}.png: 2560x1600 @ 1.50 and 1920x1080 @ 1.00\n")),
+            Err(e) => report.push_str(&format!("displays{name}: failed: {e}\n")),
+        }
+    }
     let _ = std::fs::write(dir.join("mission-render.txt"), report);
 }

@@ -1,14 +1,18 @@
 //! Motion: frame pacing on the compositor clock, the UI thread's QoS while something moves,
 //! Apple-style springs, and a frame profiler (`AROOT_PROF=1`).
 //!
-//! Pacing: every animation frame waits for the compositor clock (the display's vsync), so each
-//! frame lands on its own refresh and motion steps are even. A timer at 120 fps on a 165 Hz
-//! panel showed some frames for one refresh and some for two (visible judder).
+//! Pacing: every animation frame waits for the refresh of the fastest display on which something
+//! moves (`displays`): the compositor clock, or that display's own vblank when a faster one drives
+//! the clock (`vblank`). Each frame lands on its own refresh and steps by whole refreshes
+//! (`steady`). A timer at 120 fps on a 165 Hz panel showed some frames for one refresh and some for
+//! two (visible judder).
 //!
 //! QoS: the process runs under EcoQoS at rest (E-cores, low clock). While frames run, the UI
 //! thread opts out (HighQoS) so a frame fits in one refresh; at rest it follows the process
 //! again. Nothing runs at rest, so idle costs stay 0.
 
+mod displays; // whose refresh the frames follow
+mod steady; // the time a frame is drawn for
 mod vblank;
 
 use std::cell::Cell;
@@ -19,7 +23,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::*;
 
-pub use vblank::{set_display_rates, vblank_pacing, wait_frame};
+pub use displays::{displays_under, due};
+pub use steady::{frame_begin, frame_end, now, since};
+pub use vblank::{displays_changed, follow, pace_hz, vblank_pacing, wait_frame};
 
 type WaitClock = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
 type Boost = unsafe extern "system" fn(BOOL) -> HRESULT;
@@ -73,23 +79,26 @@ pub fn wait_vsync(timeout_ms: u32) -> bool {
     }
 }
 
-/// HighQoS for this (UI) thread while frames run; `false` hands it back to the process
-/// setting (EcoQoS when `eco_mode` is on).
-///
-/// Also boosts the compositor clock meanwhile: with Dynamic Refresh Rate (165 Hz laptops) the
-/// desktop idles at 60 Hz and the animation frames would follow it (measured: 61 fps).
-pub fn high_qos(on: bool) {
-    if !on {
-        // Frames stopped (or a game-mode frame, which wakes the vblank helper again).
-        vblank::rest();
-    }
-    if HIGH.with(|h| h.replace(on)) == on {
-        return;
-    }
+/// Ask DWM for the panel's full rate, or take that back (`vblank::boost`).
+fn boost_clock(on: bool) {
     if let Some(f) = boost_fn() {
         unsafe {
             let _ = f(BOOL::from(on));
         }
+    }
+}
+
+/// HighQoS for this (UI) thread while frames run; `false` hands it back to the process
+/// setting (EcoQoS when `eco_mode` is on). The compositor clock is boosted meanwhile where the
+/// frames follow it (`vblank::boost`).
+pub fn high_qos(on: bool) {
+    if !on {
+        // Frames stopped (or a game-mode frame, which wakes the vblank helper again).
+        vblank::rest();
+        steady::rest();
+    }
+    if HIGH.with(|h| h.replace(on)) == on {
+        return;
     }
     vblank::set_high(on);
     thread_high_qos(on);
@@ -195,7 +204,7 @@ pub fn step(x: &mut f32, v: &mut f32, target: f32, curve: Curve, dt: f32, eps: f
 }
 
 /// Seconds since the last call on this clock (clamped to one long frame: a stall doesn't
-/// teleport anything).
+/// teleport anything). Inside an animation frame: whole refreshes (`steady`).
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     last: Option<Instant>,
@@ -207,8 +216,8 @@ impl Clock {
     }
 
     pub fn dt(&mut self) -> f32 {
-        let now = Instant::now();
-        let dt = self.last.map(|l| (now - l).as_secs_f32()).unwrap_or(1.0 / 120.0);
+        let now = steady::now();
+        let dt = self.last.map(|l| now.saturating_duration_since(l).as_secs_f32()).unwrap_or(1.0 / 120.0);
         self.last = Some(now);
         dt.clamp(0.0, 0.05)
     }
@@ -296,6 +305,21 @@ struct Prof {
     gap_max: Duration,
     /// Frames that took longer than one refresh to come after the previous one.
     late: u32,
+    /// How far the gaps were from a whole number of refreshes, summed: the unevenness of the
+    /// wake-ups that `steady` keeps out of the motion.
+    uneven: f32,
+}
+
+impl Prof {
+    fn new(since: Instant, last: Option<Instant>) -> Prof {
+        Prof { since, last, frames: 0, work: Duration::ZERO, work_max: Duration::ZERO, gap_max: Duration::ZERO, late: 0, uneven: 0.0 }
+    }
+}
+
+/// Distance (s) of a gap from the nearest whole number of periods.
+fn off_beat(gap: f32, period: f32) -> f32 {
+    let n = (gap / period.max(1e-4)).round().max(1.0);
+    (gap - n * period).abs()
 }
 
 /// `AROOT_PROF=1`: log how long a one-off step took (e.g. building a menu before it opens).
@@ -325,10 +349,11 @@ pub fn prof_frame(start: Instant, period: Duration) {
     let now = Instant::now();
     let work = now - start;
     PROF.with(|p| {
-        let mut s = p.get().unwrap_or(Prof { since: now, last: None, frames: 0, work: Duration::ZERO, work_max: Duration::ZERO, gap_max: Duration::ZERO, late: 0 });
+        let mut s = p.get().unwrap_or(Prof::new(now, None));
         if let Some(l) = s.last {
             let gap = start - l;
             s.gap_max = s.gap_max.max(gap);
+            s.uneven += off_beat(gap.as_secs_f32(), period.as_secs_f32());
             if gap > period.mul_f32(1.5) {
                 s.late += 1;
             }
@@ -340,15 +365,16 @@ pub fn prof_frame(start: Instant, period: Duration) {
         if now - s.since >= Duration::from_secs(2) {
             let secs = (now - s.since).as_secs_f32();
             crate::util::log(&format!(
-                "prof: {:.0} fps, work avg {:.2} ms max {:.2} ms, gap max {:.1} ms, late {} (period {:.2} ms)",
+                "prof: {:.0} fps, work avg {:.2} ms max {:.2} ms, gap max {:.1} ms, late {}, uneven {:.2} ms (period {:.2} ms)",
                 s.frames as f32 / secs,
                 s.work.as_secs_f32() * 1000.0 / s.frames.max(1) as f32,
                 s.work_max.as_secs_f32() * 1000.0,
                 s.gap_max.as_secs_f32() * 1000.0,
                 s.late,
+                s.uneven * 1000.0 / s.frames.max(1) as f32,
                 period.as_secs_f32() * 1000.0
             ));
-            s = Prof { since: now, last: s.last, frames: 0, work: Duration::ZERO, work_max: Duration::ZERO, gap_max: Duration::ZERO, late: 0 };
+            s = Prof::new(now, s.last);
         }
         p.set(Some(s));
     });
@@ -367,7 +393,7 @@ pub fn prof_idle() {
                 let secs = s.last.map(|l| (l - s.since).as_secs_f32()).unwrap_or(0.0).max(0.001);
                 let phases: Vec<String> = ph.iter().zip(PH_NAMES).filter(|(d, _)| !d.is_zero()).map(|(d, n)| format!("{n} {:.2}", d.as_secs_f32() * 1000.0 / s.frames as f32)).collect();
                 crate::util::log(&format!(
-                    "prof run: {} frames in {:.0} ms ({:.0} fps), work avg {:.2} ms max {:.2} ms, gap max {:.1} ms, late {} | per frame: {}",
+                    "prof run: {} frames in {:.0} ms ({:.0} fps), work avg {:.2} ms max {:.2} ms, gap max {:.1} ms, late {}, uneven {:.2} ms | per frame: {}",
                     s.frames,
                     secs * 1000.0,
                     (s.frames - 1) as f32 / secs,
@@ -375,6 +401,7 @@ pub fn prof_idle() {
                     s.work_max.as_secs_f32() * 1000.0,
                     s.gap_max.as_secs_f32() * 1000.0,
                     s.late,
+                    s.uneven * 1000.0 / s.frames as f32,
                     phases.join(", ")
                 ));
             }
@@ -413,6 +440,14 @@ mod tests {
             }
             assert_eq!(peak > 1.005, over, "bounce {b}: peak {peak}");
         }
+    }
+
+    #[test]
+    fn unevenness_of_gaps() {
+        let p = 1.0 / 75.0;
+        assert!(off_beat(p, p) < 1e-6 && off_beat(3.0 * p, p) < 1e-6);
+        assert!((off_beat(p + 0.002, p) - 0.002).abs() < 1e-6 && (off_beat(2.0 * p - 0.001, p) - 0.001).abs() < 1e-5);
+        assert!((off_beat(0.001, p) - (p - 0.001)).abs() < 1e-6, "woken twice in one refresh");
     }
 
     #[test]

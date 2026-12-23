@@ -42,6 +42,21 @@ const LINGER: Duration = Duration::from_secs(4);
 /// Nothing under glass changed for this long, and for at least `SLOW_AFTER` frames.
 const SLOW_QUIET: Duration = Duration::from_millis(1500);
 const SLOW_AFTER: u32 = 8;
+/// While slow, a change that is followed by another within this long (two frames at the slow rate)
+/// brings the full rate back. One on its own (a clock, a badge, a spinner that turned once) only draws
+/// the glass: a new session each time cost more than the change.
+const AGAIN: Duration = Duration::from_millis(600);
+/// After a change on its own, and then no frame at all for this long: the last picture may have
+/// been left out (it came too soon after the one before). Longer than a clock's second.
+const LONE_STILL: Duration = Duration::from_millis(1500);
+/// Nobody touched the PC for this long: ambient motion is followed at half its rate.
+const AWAY: Duration = Duration::from_secs(60);
+
+/// How many times longer the ambient intervals are now: on battery twice, with nobody there twice
+/// as well. (With the energy saver on glass is solid and nothing is captured, `backdrop::solid`.)
+pub(super) fn stretch(battery: bool, idle: Duration) -> i64 {
+    (if battery { 2 } else { 1 }) * (if idle >= AWAY { 2 } else { 1 })
+}
 
 /// The capture intervals (100 ns units) for ambient motion on a monitor at `hz`: (Dock and panels,
 /// desktop glass). Whole numbers of display frames, so the steps are even; a quarter frame less
@@ -73,11 +88,13 @@ pub(super) struct Pace {
     /// The last frame (not our own redraw), and frames since `hit`.
     frame: Instant,
     misses: u32,
+    /// Slow, and something under glass changed: once so far.
+    lone: Option<Instant>,
 }
 
 impl Pace {
     pub fn new(now: Instant) -> Pace {
-        Pace { rate: Rate::Full, stir: now, since: now, hit: now, top: None, frame: now, misses: 0 }
+        Pace { rate: Rate::Full, stir: now, since: now, hit: now, top: None, frame: now, misses: 0, lone: None }
     }
 
     pub fn rate(&self) -> Rate {
@@ -87,12 +104,18 @@ impl Pace {
     /// Glass is placed, faded or pointed at, or a window moves or comes to the front: full rate.
     pub fn stir(&mut self, now: Instant) {
         self.stir = now;
+        self.lone = None;
         self.rate = Rate::Full;
     }
 
     /// Was it stirred a moment ago?
     pub fn stirred(&self, now: Instant) -> bool {
         now.duration_since(self.stir) < AMBIENT_AFTER
+    }
+
+    /// Whether the motion stopped has to be looked at by a timer (`settle`).
+    pub fn watched(&self) -> bool {
+        self.rate.resting() || self.lone.is_some()
     }
 
     /// A capture session started, or its first (whole) frame came: says nothing about changes.
@@ -114,6 +137,14 @@ impl Pace {
                 self.top = Some(now);
             }
             self.misses = 0;
+            if self.rate == Rate::Slow {
+                let again = self.lone.is_some_and(|t| now.duration_since(t) <= AGAIN);
+                self.lone = (!again).then_some(now);
+                if !again {
+                    self.frame = now;
+                    return self.rate;
+                }
+            }
             self.rate = if now.duration_since(self.since.max(self.stir)) < AMBIENT_AFTER {
                 Rate::Full
             } else if self.top.is_some_and(|t| now.duration_since(t) < LINGER) {
@@ -123,6 +154,10 @@ impl Pace {
             };
         } else {
             self.misses = self.misses.saturating_add(1);
+            // Frames go on coming, so nothing was left out.
+            if !own && self.lone.is_some_and(|t| now.duration_since(t) > AGAIN) {
+                self.lone = None;
+            }
             // (Not while somebody works with the glass: our own redraws under the pointer are
             // misses too, and every move of it would start a session at full rate again.)
             if quiet && self.misses >= SLOW_AFTER && !self.stirred(now) {
@@ -135,16 +170,18 @@ impl Pace {
         self.rate
     }
 
-    /// Looked at by a one-shot timer while resting. Some = look again in this long; None = the
-    /// screen is still (or this isn't resting): full rate, for one last frame and whatever is next.
+    /// Looked at by a one-shot timer while `watched`. Some = look again in this long; None = the
+    /// screen is still (or nothing is watched): full rate, for one last frame and whatever is next.
     pub fn settle(&mut self, now: Instant) -> Option<Duration> {
-        if !self.rate.resting() {
+        if !self.watched() {
             return None;
         }
+        let still = if self.rate == Rate::Slow { LONE_STILL } else { STILL };
         let age = now.duration_since(self.frame);
-        if age < STILL {
-            return Some(STILL - age);
+        if age < still {
+            return Some(still - age);
         }
+        self.lone = None;
         self.rate = Rate::Full;
         self.since = now;
         None
@@ -229,12 +266,53 @@ mod tests {
         let mut p = Pace::new(t0);
         assert_eq!(run(&mut p, t0, 16, 1490, 16, false, false), Rate::Full);
         assert_eq!(run(&mut p, t0, 1500, 1530, 16, false, false), Rate::Slow);
-        // Slow until a change reaches glass, then full at once (and ambient if it goes on).
+        // Slow until changes reach glass, then full with the second one (and ambient if they go on).
         assert_eq!(run(&mut p, t0, 1750, 9000, 250, false, false), Rate::Slow);
+        assert_eq!(p.seen(t0 + ms(9000), true, false, false), Rate::Slow);
         assert_eq!(p.seen(t0 + ms(9250), true, false, false), Rate::Full);
         assert_eq!(run(&mut p, t0, 9266, 11_000, 16, true, false), Rate::Ambient);
         // From ambient too.
         assert_eq!(run(&mut p, t0, 11_050, 13_000, 50, false, false), Rate::Slow);
+    }
+
+    #[test]
+    fn a_change_now_and_then_stays_slow() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 5000, 16, false, false), Rate::Slow);
+        // A spinner elsewhere, a clock under the glass once a second: no new session.
+        for k in 0..8u64 {
+            assert_eq!(p.seen(t0 + ms(6000 + k * 1000), true, false, false), Rate::Slow);
+            assert!(p.watched());
+            assert_eq!(run(&mut p, t0, 6250 + k * 1000, 6750 + k * 1000, 250, false, false), Rate::Slow);
+            assert_eq!(p.settle(t0 + ms(6800 + k * 1000)), None);
+            assert_eq!(p.rate(), Rate::Slow);
+        }
+        // The clock alone: its next second comes before the timer gives up.
+        for k in 0..5u64 {
+            assert_eq!(p.seen(t0 + ms(20_000 + k * 1000), true, false, false), Rate::Slow);
+            assert!(p.settle(t0 + ms(20_999 + k * 1000)).is_some());
+        }
+        // The last change and then nothing: one more look at full rate.
+        assert_eq!(p.settle(t0 + ms(25_500)), None);
+        assert_eq!(p.rate(), Rate::Full);
+        assert!(!p.watched());
+        // Somebody comes: at once, the change before doesn't count any more.
+        assert_eq!(run(&mut p, t0, 30_000, 35_000, 16, false, false), Rate::Slow);
+        p.seen(t0 + ms(35_100), true, false, false);
+        p.stir(t0 + ms(35_110));
+        assert!(p.rate() == Rate::Full && !p.watched());
+    }
+
+    #[test]
+    fn slower_on_battery_and_with_nobody_there() {
+        let min = Duration::from_secs(60);
+        assert_eq!([stretch(false, ms(0)), stretch(true, ms(0)), stretch(false, min), stretch(true, min)], [1, 2, 2, 4]);
+        // Even then frames come sooner than the screen would count as still.
+        for hz in [50u32, 60, 75, 144, 165] {
+            let (top, under) = rest_intervals(hz, 10_000_000 / hz as i64);
+            assert!(Duration::from_nanos(top.max(under) as u64 * 4 * 100) < STILL);
+        }
     }
 
     #[test]

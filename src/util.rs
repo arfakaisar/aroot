@@ -19,7 +19,8 @@ pub fn debug() -> bool {
 }
 
 /// Simple log to %APPDATA%\aroot\aroot.log. Past ~256 KB it rotates to aroot.old.log,
-/// so the lines before a problem are never lost.
+/// so the lines before a problem are never lost. One write per line: threads and processes that
+/// log at the same time keep their lines whole.
 pub fn log(msg: &str) {
     let dir = crate::config::dir();
     let path = dir.join("aroot.log");
@@ -29,11 +30,8 @@ pub fn log(msg: &str) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let _ = writeln!(
-            f,
-            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] {msg}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-        );
+        let line = format!("[{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}] {msg}\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -105,6 +103,23 @@ pub fn console() {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+
+    #[test]
+    fn lines_logged_at_once_stay_whole_and_out_of_the_real_log() {
+        let dir = crate::config::dir();
+        assert!(std::env::var_os("APPDATA").is_none_or(|a| !dir.starts_with(a)), "{dir:?}");
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                s.spawn(move || (0..40).for_each(|n| log(&format!("whole line {t}/{n} end"))));
+            }
+        });
+        let text = std::fs::read_to_string(dir.join("aroot.log")).unwrap();
+        let ours: Vec<&str> = text.lines().filter(|l| l.contains("whole line")).collect();
+        assert!(!ours.is_empty());
+        for l in ours {
+            assert!(l.starts_with("[2") && l.ends_with(" end") && l.matches("whole line").count() == 1, "{l:?}");
+        }
+    }
 
     #[test]
     fn fixed_text_is_cut_not_overrun() {

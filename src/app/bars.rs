@@ -71,7 +71,7 @@ fn assign(have: &[RECT], want: &[RECT]) -> Vec<Option<usize>> {
 /// The app in full screen on a display: `holds` = the one there was, if it still fills the
 /// display; `front` = the window in front, when it is on this display, and whether it fills it.
 /// Working on another display leaves full screen alone; another window in front here ends it.
-fn full_next(holds: Option<isize>, front: Option<(isize, bool)>) -> Option<isize> {
+pub(super) fn full_next(holds: Option<isize>, front: Option<(isize, bool)>) -> Option<isize> {
     match front {
         Some((h, true)) => Some(h),
         Some((_, false)) => None,
@@ -172,7 +172,9 @@ impl ExtraBar {
 
     /// Its display is gone (or needs no bar any more): the reserved space and the windows go.
     fn destroy(self) {
-        shell::appbar_remove(self.bar.fg);
+        crate::system::appbar::remove(self.bar.fg);
+        // Before its window goes, if Explorer is quick (else Explorer finds that out itself).
+        crate::system::appbar::flush(Duration::from_millis(50));
         self.bar.publish_rect(false);
         let (bg, fg, travel) = (self.bar.bg, self.bar.fg, self.bar.travel_hwnd);
         unsafe {
@@ -260,7 +262,7 @@ impl App {
                 Some(mut e) => {
                     if e.mon != mon {
                         // Free the old display's edge before another bar takes it.
-                        shell::appbar_remove(e.bar.fg);
+                        crate::system::appbar::remove(e.bar.fg);
                         register.push(e.bar.fg);
                         e.full = None;
                         e.bar.front = 0;
@@ -308,7 +310,7 @@ impl App {
         self.bars = bars;
         if !self.ui_hidden {
             for fg in &register {
-                shell::appbar_register(*fg, WM_APP_APPBAR);
+                crate::system::appbar::register(*fg, WM_APP_APPBAR);
             }
         }
         if !register.is_empty() {
@@ -745,16 +747,23 @@ impl App {
         }
     }
 
-    /// One animation step of every bar, each drawn on its own. true = one still moves.
-    pub(super) fn tick_bars(&mut self) -> bool {
+    /// One animation step of every bar, each drawn on its own. true = one still moves; `on` gets
+    /// the displays where one does.
+    pub(super) fn tick_bars(&mut self, on: &mut Vec<RECT>) -> bool {
         let mut moving = false;
         for k in 0..=self.bars.len() {
             if k > 0 && !self.bars[k - 1].shown {
                 continue;
             }
-            if self.nth_bar(k).is_some_and(|b| b.tick()) {
+            let mon = if k == 0 { self.home_space().0 } else { self.bars[k - 1].mon };
+            // (While a faster display sets the pace it draws as often as its own refresh.)
+            let due = !self.nth_bar(k).is_some_and(|b| b.animating()) || crate::ui::motion::due(&mon);
+            if !due || self.nth_bar(k).is_some_and(|b| b.tick()) {
                 moving = true;
-                self.with_bar(k, |a| a.render_bar());
+                on.push(mon);
+                if due {
+                    self.with_bar(k, |a| a.render_bar());
+                }
             }
         }
         // A bar over an app in full screen that is out of sight now.

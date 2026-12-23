@@ -5,7 +5,7 @@ date: 2026-12-19
 ---
 # ADR-029 Glass that follows its backdrop
 
-Builds on [[ADR-012 Live refraction via screen capture]]. Chromatic dispersion stays out (ADR-011, ADR-012).
+Builds on [[ADR-012 Live refraction via screen capture]]. Chromatic dispersion stays out (ADR-011, ADR-012; a choice since [[ADR-050 Coloured glass edge]]).
 
 ## Context
 - On macOS small glass (menu bar, Dock, widgets) turns light or dark with what is behind it; ours kept the theme.

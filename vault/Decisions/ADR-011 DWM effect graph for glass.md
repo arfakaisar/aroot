@@ -56,4 +56,4 @@ See [[Liquid Glass Analysis]].
 - **`DisplacementMap` / `Transform2D` on the backdrop.** DWM does not support them.
 - **`TryCreateBlurredWallpaperBackdropBrush` for the bar.** It shows the system wallpaper image, which is wrong
   when Wallpaper Engine runs.
-- **Chromatic dispersion.** Apple does not use it.
+- **Chromatic dispersion.** Apple does not use it. (Since 2026-12-21 a choice, off by default: [[ADR-050 Coloured glass edge]].)

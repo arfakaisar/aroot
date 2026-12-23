@@ -42,7 +42,7 @@ Windows adaptations, and a gap audit with file:line:
 | Menu bar height | 24 DIP (HIG), was 26 | HIG states 24 pt |
 | Wired network | When the route to the internet goes over Ethernet, the Wi‑Fi status item shows the classic macOS Ethernet glyph ‹•••› (dots dimmed without internet), and the Wi‑Fi panel lists the wired link above the networks | Current macOS has no wired status item; Arfa works on a cable and the Wi‑Fi arcs told him the wrong link. Windows shows the wired icon in the same place |
 | Second screen off | A screen other than the primary that nobody used for `screen_off_min` (5) turns black (OLED pixels off); the pointer or a window there wakes it at once | Windows only turns all displays off together; Arfa works on the monitor with the laptop OLED beside it. macOS display sleep is global too |
-| Dock on other displays | The Dock visits the display whose bottom edge the pointer rests on, then returns to the primary once it slid away | macOS moves it and keeps it there; Aroot keeps one home (AppBar, smart hide, genie target) so the primary stays as it was |
+| Dock's display | The Dock moves to the display whose bottom edge the pointer rests on and stays, as on macOS. `dock_display` can also give it one display for good ([[ADR-036 Dock on its own display]]) | macOS has no fixed choice; useful with a laptop beside a monitor |
 | Full screen | A fullscreen app (not a game) hides the menu bar and the Dock; resting on the bottom edge brings the Dock, on the top edge that display's menu bar, on a solid face ([[ADR-017 Dock over fullscreen apps]], [[ADR-032 Menu bar over fullscreen apps]]) | As macOS, after a short rest because apps have their own buttons at the top. No bar over Store, Java and unknown Qt windows, which may be games. Games hide everything (safety) |
 | Reordering the menu bar | Alt + drag moves a status item or a tray icon; the clock and Control Center stay at the right end | Alt plays Command here: Ctrl + click already shows or hides a tray icon |
 | Spotlight's display | Opens on the display in use: the Dock's while it visits one, otherwise the pointer's | macOS opens it on the active display; Arfa works across the monitor and the laptop |
@@ -90,6 +90,45 @@ Windows adaptations, and a gap audit with file:line:
 | Interactive glass light | Over Control Center, Notification Center and calendar panels the Liquid Glass light turns toward the pointer and catches the rim near it; a press blooms where it lands (2026-12-17) | Apple's interactive glass answers touch on iOS; on a Mac the pointer plays the finger. Subtle (≤ 10 % hover, 16 % press), Liquid Glass only |
 | Control Center sliders | No knob: a thick 24 DIP capsule whose white fill grows from the left, the symbol inside at the start; held, it swells slightly (wave 12) | macOS 26/27 Control Center sliders |
 | Main-menu mark | Aroot's four rounded squares at the bar's symbol size (a custom PNG via `logo_image`), never the Apple logo. Wave 12 tried a sprout; Arfa wants the squares back (2026-12-15) | The leftmost bar item needs a system-menu mark; Apple's logo is theirs |
+| Dock hand-over between displays | The old Dock is a still picture on glass of its own that slides out in 200 ms while the real one comes up | macOS moves both at once; two real Docks would double icons, AppBars and state for a fifth of a second (ADR-039) |
+| Dock hand-over with Reduce Motion | Cross-fade in place on both displays, no slide | Same meaning without movement |
+| Preview card and the way to it | While the pointer heads up for the open card, another icon waits 120 ms; sliding along the Dock switches at once | The card belongs to one icon, and the way to it crosses others, as with submenus |
+| Slow folder in a Dock stack | The menu opens after at most 80 ms with a disabled 'Loading…' row and fills in place | Immediate feedback without holding up the Dock |
+| Popups over the Dock | Dock menus, stacks and window previews pour out of the Dock's glass and flow back into it; the plain fade with Reduce Motion, Reduce Transparency, contrast themes and without Liquid Glass | macOS fades them. Dock and popup are the same glass, so the motion shows which icon the popup belongs to; the content is readable as soon as before (ADR-048) |
+| Coloured glass edge | A choice, off by default: thin colour fringes and a peach-violet-aqua sheen in the rim only | Asked for; macOS glass is colourless, so it is never the default (ADR-050) |
+| Icon tiles | Round and irregular icons go on the neutral tile at every size; only pictures whose corners are filled count as filled squares | One icon must not change its look with its size (ADR-049) |
+| Live capsule | One capsule left of the menu bar's right group, only while something runs; headphones before timer before music | One place for everything that runs, and nothing when nothing does |
+| Live capsule motion | Only its width and a change of content move; no equaliser, no scrolling title | A moving symbol would keep the menu bar drawing all day (no idle work) |
+| Live capsule and app menus | The title is cut first, then goes, then the capsule | The front app's menus always come first |
+| Countdown | Whole minutes, seconds only in the last minute or when paused | One wake-up per minute instead of sixty |
+| Timer end during a game | Chime at once, banner after the game | The user asked for the sound; nothing may show over a game |
+| App buttons in previews | White, grey and black symbols take the text colour, coloured ones keep theirs | Most are drawn white for the dark taskbar; a red leave button means something |
+| Now Playing module | A click on the artwork or title opens the Now Playing view; "Open <player>" in it brings the player forward | Every other module opens its view the same way |
+| Which player is shown | The player shown stays while it plays; one picked or controlled here also stays while paused, until another starts | Windows makes the newest video the current session, which took the buttons away from the music |
+| Muted microphone | Red circle when all default microphones are muted; with only one of two muted the switch is off and the row names the one still on | A half-muted microphone must not look muted |
+| App volumes | Per-app sliders in Control Center > Sound; games are named only | macOS has no per-app volume, Windows users expect it; the safety rule keeps Aroot away from games |
+| Edit Controls | A view of the Control Center panel with a minus and a resize button on each module and a list to add from | Stays inside one small panel, and a module being arranged can't be switched by accident |
+| Notification stacks | The newest card says "4 more from App" and two card edges show behind it; what a card covers of the next one is clipped off | The cards are glass: text would show through an overlap |
+| Banner actions | Open, Mute 1 Hour and Dismiss in a row that opens after 140 ms of rest; no Options menu and no Reply | Only what Aroot can really do; Windows gives no way to press a toast's own buttons |
+| Keyboard and banners | A banner never takes the focus; its actions are also on the card in the Notification Center | Taking the focus would interrupt typing and games |
+| Hover in a contrast theme | A card gets a border in the highlight colour instead of a fill | The highlight fill would hide the card's text |
+| Mission Control on several displays | One overlay per display; the same desktop strip on each | Windows switches the desktop on all displays together, so there are no separate Spaces per display (ADR-045) |
+| Dragging to another desktop | Not possible; the window goes back with a message | Windows allows it only for an app's own windows (ADR-045) |
+| App Exposé shortcut | Ctrl+Down only inside Mission Control; otherwise Show All Windows in the Dock menu | Editors and spreadsheets use Ctrl+Down (ADR-045) |
+| Quick Capture look | Spotlight's dark capsule field at 30 % of the display height, 560 DIP wide, 64 DIP high, corners stay when it grows | One look for one kind of thing; macOS has no direct counterpart |
+| Quick Capture confirmation | The round task box fills and draws its check mark, "Saved to <name>", then it closes after 0.9 s unless typing goes on | As in Reminders; shows where the note went without a dialog |
+| Quick Capture target | Pop-up button in the field; Tab and Shift+Tab step through a list below it | Keyboard first; the list is only there when needed |
+| Target colours | The first target has the accent colour, the others system colours by order; contrast themes use one colour | Tells targets apart like lists in Reminders; the name is always shown too |
+| Keys before results (Spotlight) | A key waits up to 1 s for the results of the text in the field | Never acts on something the user did not ask for |
+| Welcome window | Ordinary opaque window with only a close light, not topmost | Windows' permission prompts must be able to come in front; minimize and zoom would do nothing |
+| Hover preview in System Settings | Visual Dock options show on the real Dock after 150 ms of rest, marked by a thin ring; only a click saves | The Dock is visible beside the window, so the real thing is a better preview than a picture |
+| System Settings window size | Fixed width, height adjustable by the top and bottom edges | As in System Settings on the Mac |
+| Animation pace | Frames follow the fastest display on which something moves; slower displays draw at their own rate | macOS gives each display its own refresh; Windows' compositor clock only follows the fastest (ADR-040) |
+| Live glass on battery or with nobody there | Follows a live wallpaper at half the rate, a quarter with both | Saves power where nobody is watching closely; touching the PC brings the normal rate back |
+| Display names | Settings names displays as they call themselves; a laptop's panel is "Built-in Display"; two of the same name get (1) and (2) | macOS names displays, and Windows' DISPLAY numbers can change |
+| Zoom on administrator windows | Dimmed while the window is not maximized | Windows refuses the command from a normal app; a menu item that does nothing is worse than a dimmed one |
+| Locking the PC | Open menus, panels, Spotlight and Mission Control close; the menu bar and Dock keep their place; no animation starts until the session is back | The lock screen covers everything; what was moving halfway must not finish in front of the user after signing in |
+| Remote Desktop | Windows' own glass and Reduce Motion unless reduce_motion=off | Every frame would cross the network |
 
 ## Build order (deep first, then wide)
 Each area is finished, checked by eye and shown to Arfa before the next one starts.

@@ -58,6 +58,7 @@ impl App {
         let glyph = self.bar.as_ref().filter(|_| shown).map(|b| b.glyph);
         wifisignal::watch(matches!(glyph, Some(Glyph::Wifi(1..) | Glyph::WifiAlert)), self.dock.fg);
         inuse::watch(glyph.is_some(), self.dock.fg);
+        self.live_watch(glyph.is_some());
         if glyph.is_none() {
             self.kill(TIMER_INPUT);
         }

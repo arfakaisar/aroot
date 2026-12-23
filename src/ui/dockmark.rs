@@ -96,9 +96,80 @@ pub fn bounds(cell: &D2D_RECT_F, inset: f32, m: &Mark) -> Option<D2D_RECT_F> {
     }
 }
 
+/// A mark baked for icon cells of `size` px. Text layout, picture upload and capsules are paid
+/// once per mark, not on every frame of a bouncing or magnifying icon.
+struct Baked {
+    mark: Mark,
+    size: u32,
+    look: u64,
+    bmp: ID2D1Bitmap,
+    /// Where the bitmap goes, from the cell's top left corner.
+    at: D2D_RECT_F,
+}
+
+/// The marks on the Dock's icons, baked: the last used first.
+#[derive(Default)]
+pub struct Cache(Vec<Baked>);
+
+/// More than the marks of a full Dock at both of its sizes.
+const CACHE_MAX: usize = 32;
+
+impl Cache {
+    /// Draw `m` on the icon at `cell`: from the bitmap for the resting icon size (as it is), or
+    /// the one for the magnified size (`rest`, `big`), scaled with the icon.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw(&mut self, g: &Gfx, pal: &Palette, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, cell: &D2D_RECT_F, (rest, big): (f32, f32), inset: f32, m: &Mark, opacity: f32) {
+        let w = cell.right - cell.left;
+        let size = if w <= rest + 0.5 { rest } else { big.max(rest) };
+        let Some((b, at)) = self.piece(g, pal, rt, size, inset, m) else { return draw(g, pal, rt, brush, cell, inset, m, opacity) };
+        let k = w / size;
+        let d = rf(cell.left + at.left * k, cell.top + at.top * k, cell.left + at.right * k, cell.top + at.bottom * k);
+        rt.DrawBitmap(&b, Some(&d), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+
+    /// `m` baked for an icon cell of `size` px, and where the bitmap goes from the cell's corner.
+    pub unsafe fn piece(&mut self, g: &Gfx, pal: &Palette, rt: &ID2D1RenderTarget, size: f32, inset: f32, m: &Mark) -> Option<(ID2D1Bitmap, D2D_RECT_F)> {
+        let look = pal.look_key();
+        let i = match self.0.iter().position(|b| b.size == size.to_bits() && b.look == look && b.mark == *m) {
+            Some(i) => i,
+            None => match bake(g, pal, rt, size, inset, m) {
+                Some((bmp, at)) => {
+                    self.0.truncate(CACHE_MAX - 1);
+                    self.0.push(Baked { mark: m.clone(), size: size.to_bits(), look, bmp, at });
+                    self.0.len() - 1
+                }
+                None => return None,
+            },
+        };
+        self.0[..=i].rotate_right(1);
+        let b = &self.0[0];
+        Some((b.bmp.clone(), b.at))
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// `m` on a cell of `size` px as a bitmap (whole pixels from the cell's corner), and its place.
+unsafe fn bake(g: &Gfx, pal: &Palette, rt: &ID2D1RenderTarget, size: f32, inset: f32, m: &Mark) -> Option<(ID2D1Bitmap, D2D_RECT_F)> {
+    let b = bounds(&rf(0.0, 0.0, size, size), inset, m)?;
+    let at = rf(b.left.floor(), b.top.floor(), b.right.ceil(), b.bottom.ceil());
+    let (w, h) = (at.right - at.left, at.bottom - at.top);
+    let brt = rt.CreateCompatibleRenderTarget(Some(&D2D_SIZE_F { width: w, height: h }), None, None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE).ok()?;
+    brt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    let brush = brt.CreateSolidColorBrush(&col(0.0, 0.0, 0.0, 0.0), None).ok()?;
+    brt.BeginDraw();
+    brt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+    draw(g, pal, &brt, &brush, &rf(-at.left, -at.top, size - at.left, size - at.top), inset, m, 1.0);
+    brt.EndDraw(None, None).ok()?;
+    Some((brt.GetBitmap().ok()?, at))
+}
+
 /// Draw `m` on the icon at `cell`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn draw(g: &Gfx, pal: &Palette, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, cell: &D2D_RECT_F, inset: f32, m: &Mark, opacity: f32) {
+unsafe fn draw(g: &Gfx, pal: &Palette, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, cell: &D2D_RECT_F, inset: f32, m: &Mark, opacity: f32) {
     let px = ((cell.right - cell.left) / 56.0).max(1.0);
     let fill = |r: &D2D_RECT_F, c: D2D1_COLOR_F| {
         brush.SetColor(&with_a(c, c.a * opacity));

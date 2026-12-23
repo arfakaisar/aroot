@@ -39,6 +39,19 @@ pub unsafe fn draw_glass(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r
     }
 }
 
+/// The edge of a `draw_glass` capsule (or circle) in a contrast theme, whose button colour is
+/// often the background's: without it a button is only a word.
+///
+/// # Safety
+/// `rt` must be between `BeginDraw` and `EndDraw`.
+pub unsafe fn contrast_edge(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D_RECT_F, pal: &Palette, s: f32) {
+    if pal.hc {
+        let (i, w) = (s.max(1.0) / 2.0, s.max(1.0));
+        brush.SetColor(&pal.text);
+        rt.DrawRoundedRectangle(&rr(r.left + i, r.top + i, r.right - i, r.bottom - i, (r.bottom - r.top) / 2.0 - i), brush, w, None);
+    }
+}
+
 /// A macOS push button / pop-up face on a sheet (white with a shadow in light mode).
 ///
 /// # Safety

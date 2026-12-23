@@ -34,7 +34,10 @@ impl Panel {
         }
         let fx_moving = self.fx_step(dt);
         let bar_fades = self.list_bar_step();
-        running |= self.bloom.is_some() || fx_moving || bar_fades;
+        let gliding = self.edit_step(dt);
+        // Notification Center: cards fanning out, closing up, coming and going.
+        let cards = self.nc_step(dt);
+        running |= self.bloom.is_some() || fx_moving || bar_fades || gliding || self.nc_moving();
         // (Spinners step on their own one-shot timer: `spin_tick`.)
         if self.fade.is_some() {
             let (a, r) = self.fade_now();
@@ -45,7 +48,10 @@ impl Panel {
                 self.fade = None;
             }
         }
-        if self.hanim.is_some() || self.xfade.is_some() || bloom_frame {
+        if cards {
+            // (Lays out, places and draws; the slide in included.)
+            self.relayout(g, pal);
+        } else if self.hanim.is_some() || self.xfade.is_some() || bloom_frame {
             let done_h = self.hanim.map(|(t, _)| t.elapsed().as_secs_f32() >= VIEW_ANIM_SECS).unwrap_or(true);
             let done_x = self.xfade.as_ref().map(|(t, _, _)| t.elapsed().as_secs_f32() >= VIEW_ANIM_SECS).unwrap_or(true);
             if done_h {
@@ -58,8 +64,9 @@ impl Panel {
             // Every frame moves the glass; the last one also shrinks the window to its final size.
             self.place();
             self.render(g, pal);
-        } else if self.wifi_animating() || fx_moving || bar_fades {
-            // The wrong-password shake, control micro-animations, a list's scroll bar (bounded).
+        } else if self.wifi_animating() || fx_moving || bar_fades || gliding {
+            // The wrong-password shake, control micro-animations, a list's scroll bar, modules
+            // gliding to their new place (bounded).
             running |= self.wifi_animating();
             self.render(g, pal);
         } else if let Some(a) = fade_a {
@@ -78,7 +85,8 @@ impl Panel {
             El::Switch { id, on, .. } => (*id, *on as u8 as f32, 0.0),
             El::Slider { id, v, .. } => (*id, 0.0, v.unwrap_or(0.0)),
             El::Seg { id, sel, .. } => (*id, 0.0, sel.map(|i| i as f32).unwrap_or(-1.0)),
-            El::Row { id, .. } | El::Button { id, .. } => (*id, 0.0, 0.0),
+            El::Row { id, .. } | El::Button { id, .. } | El::Scrub { id, .. } | El::Badge { id, .. } => (*id, 0.0, 0.0),
+            El::Nc(n) => (n.rect_id().map_or(0, |r| r.1), 0.0, 0.0),
             _ => return None,
         };
         if id == 0 {
@@ -248,6 +256,7 @@ impl Panel {
             let _ = KillTimer(Some(self.fg), DRAG_TIMER);
             let _ = KillTimer(Some(self.fg), FORGET_TIMER);
             let _ = KillTimer(Some(self.fg), SCROLL_TIMER);
+            let _ = KillTimer(Some(self.fg), playing::PLAY_TIMER);
         }
     }
 
@@ -282,7 +291,7 @@ impl Panel {
         let y = self.top;
         self.sx = x - self.margin as i32;
         self.sy = y - self.margin as i32;
-        let tall = self.hanim.map(|(_, from)| from.max(self.h)).unwrap_or(self.h);
+        let tall = self.hanim.map(|(_, from)| from.max(self.h)).unwrap_or(self.h).max(self.nc_tall());
         let sw = (self.w + self.margin * 2.0) as i32;
         let sh = (tall + self.margin * 2.0).ceil() as i32;
         let _ = self.surf.resize(sw, sh);

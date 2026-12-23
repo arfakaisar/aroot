@@ -26,7 +26,7 @@ thread_local! {
     /// Lone Win: when it went down, and whether another key came with it.
     static WIN: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
     /// Show Desktop minimized these (front to back): Win+D again brings them back.
-    static DESKTOP_SHOWN: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static DESKTOP_SHOWN: RefCell<Vec<Cleared>> = const { RefCell::new(Vec::new()) };
     /// The last time Spotlight was toggled by the Win key (the hotkey and the taskman request
     /// can both report one press).
     static LAST_WIN_SPOT: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -70,6 +70,40 @@ pub(super) fn is_shell_timer(id: usize) -> bool {
     matches!(id, TIMER_SHELL_HEALTHY | TIMER_SHELL_STARTUP | TIMER_SHELL_WIN | TIMER_TAKEOVER_RETRY)
 }
 
+/// A window Show Desktop asked to minimize. `went` = it did: one that never does (it refuses, or
+/// hangs) stays on screen without the user having brought it back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cleared {
+    h: isize,
+    went: bool,
+}
+
+/// What Win+D does, in the order to do it.
+#[derive(Debug, PartialEq)]
+enum DesktopStep {
+    Restore(Vec<isize>),
+    Minimize(Vec<isize>),
+}
+
+/// `up` = the app windows on screen now, front first; `saved` = what the last Win+D put away,
+/// front first; `away` = is it still minimized? The step, and what to remember.
+fn desktop_step(up: &[isize], saved: &[Cleared], away: impl Fn(isize) -> bool) -> (DesktopStep, Vec<Cleared>) {
+    let stuck = |h: isize| saved.iter().any(|c| c.h == h && !c.went);
+    let mut new: Vec<isize> = up.iter().copied().filter(|&h| !stuck(h)).collect();
+    let mut back: Vec<isize> = saved.iter().map(|c| c.h).filter(|&h| away(h)).collect();
+    if new.is_empty() && !back.is_empty() {
+        back.reverse();
+        return (DesktopStep::Restore(back), Vec::new());
+    }
+    if new.is_empty() {
+        // Only windows that stayed last time: asked once more.
+        new = up.to_vec();
+        return (DesktopStep::Minimize(new.clone()), new.into_iter().map(|h| Cleared { h, went: false }).collect());
+    }
+    let keep = new.iter().map(|&h| Cleared { h, went: false }).chain(saved.iter().copied().filter(|c| !c.went && up.contains(&c.h))).collect();
+    (DesktopStep::Minimize(new), keep)
+}
+
 impl App {
     /// End of `App::new` (windows up): tell the sign-in screen, start the crash-counter clock and
     /// the login items, set the work area.
@@ -95,7 +129,18 @@ impl App {
         }
         let top = if self.ui_hidden { 0 } else { self.bar.as_ref().map(|b| b.h).unwrap_or(0) };
         let bottom = if self.ui_hidden || self.cfg.dock_mode != DockMode::Always { 0 } else { self.dock.geo.reserve() };
-        let others: Vec<(RECT, i32)> = self.bars.iter().filter(|_| !self.ui_hidden).map(|e| (e.mon, e.bar.h)).collect();
+        let mut others: Vec<(RECT, i32, i32)> = self.bars.iter().filter(|_| !self.ui_hidden).map(|e| (e.mon, e.bar.h, 0)).collect();
+        // The Dock on a display of its own takes its room there.
+        let bottom = match self.dock_own {
+            Some((mon, _)) => {
+                match others.iter_mut().find(|o| o.0 == mon) {
+                    Some(o) => o.2 = bottom,
+                    None => others.push((mon, 0, bottom)),
+                }
+                0
+            }
+            None => bottom,
+        };
         crate::shell::services::apply_work_area(top, bottom, &others);
         self.shell_tray_rects();
     }
@@ -323,6 +368,11 @@ impl App {
         });
     }
 
+    /// A takeover change is still on its way (config.ini follows when it ends).
+    pub(super) fn takeover_running() -> bool {
+        TAKEOVER_JOBS.with(|j| j.get()) > 0
+    }
+
     /// A takeover change finished on the worker (`OP_TAKEOVER_DONE`).
     fn takeover_done(&mut self, r: isize) {
         let left = TAKEOVER_JOBS.with(|j| j.get());
@@ -412,17 +462,17 @@ impl App {
         }
     }
 
-    /// Win+D (macOS Show Desktop): every app window minimized; again = they come back (the ones
-    /// still minimized), the front one last so it is in front again.
-    fn show_desktop(&mut self) {
-        let back: Vec<HWND> = DESKTOP_SHOWN.with(|d| std::mem::take(&mut *d.borrow_mut()));
-        let back: Vec<HWND> = back.into_iter().filter(|&h| unsafe { IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() }).collect();
-        if !back.is_empty() {
-            for &h in back.iter().rev() {
-                crate::system::shell::restore_window(h);
-            }
-            return;
+    /// WM_APP_MINIMIZE: a window that Show Desktop put away really went (see `Cleared`).
+    pub(super) fn desktop_window_minimized(&self, started: bool, h: isize) {
+        if started {
+            DESKTOP_SHOWN.with(|d| d.borrow_mut().iter_mut().filter(|c| c.h == h).for_each(|c| c.went = true));
         }
+    }
+
+    /// Win+D (macOS Show Desktop): every app window minimized; again = they come back (the ones
+    /// still minimized), the front one last so it is in front again. With a window opened or
+    /// brought back in between the desktop is not shown any more: then Win+D shows it again.
+    fn show_desktop(&mut self) {
         let cfg = &self.cfg;
         let procs = &mut self.procs;
         procs.begin_pass();
@@ -439,11 +489,15 @@ impl App {
                 }
             }
         }
-        let wins = crate::ui::dock::z_sorted(&wins);
-        for &h in &wins {
-            shell::minimize_window(h);
+        let up: Vec<isize> = crate::ui::dock::z_sorted(&wins).into_iter().map(|h| h.0 as isize).collect();
+        let away = |h: isize| unsafe { IsIconic(HWND(h as *mut _)).as_bool() };
+        let (step, keep) = desktop_step(&up, &DESKTOP_SHOWN.with(|d| std::mem::take(&mut *d.borrow_mut())), away);
+        // (Before the windows are asked: their answers are noted in it.)
+        DESKTOP_SHOWN.with(|d| *d.borrow_mut() = keep);
+        match step {
+            DesktopStep::Restore(v) => v.into_iter().for_each(|h| shell::restore_window(HWND(h as *mut _))),
+            DesktopStep::Minimize(v) => v.into_iter().for_each(|h| shell::minimize_window(HWND(h as *mut _))),
         }
-        DESKTOP_SHOWN.with(|d| *d.borrow_mut() = wins);
     }
 
     /// Our own messages (`WM_APP_SHELL`).
@@ -523,6 +577,34 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win_d_shows_the_desktop_unless_it_is_shown() {
+        let c = |h, went| Cleared { h, went };
+        let none = |_| false;
+        // Everything goes, the front one first.
+        let (step, saved) = desktop_step(&[1, 2, 3], &[], none);
+        assert_eq!(step, DesktopStep::Minimize(vec![1, 2, 3]));
+        assert_eq!(saved, [c(1, false), c(2, false), c(3, false)]);
+        let went = [c(1, true), c(2, true), c(3, true)];
+        // Again: back, the front one last.
+        assert_eq!(desktop_step(&[], &went, |_| true), (DesktopStep::Restore(vec![3, 2, 1]), vec![]));
+        // One was closed meanwhile.
+        assert_eq!(desktop_step(&[], &went, |h| h != 2).0, DesktopStep::Restore(vec![3, 1]));
+        // One was brought back, or a new one opened: the desktop again, and then only that one back.
+        assert_eq!(desktop_step(&[1], &went, |h| h != 1), (DesktopStep::Minimize(vec![1]), vec![c(1, false)]));
+        assert_eq!(desktop_step(&[9], &went, |_| true), (DesktopStep::Minimize(vec![9]), vec![c(9, false)]));
+        // A window that never minimizes doesn't stop the others from coming back.
+        let stuck = [c(1, false), c(2, true)];
+        assert_eq!(desktop_step(&[1], &stuck, |h| h == 2), (DesktopStep::Restore(vec![2]), vec![]));
+        // Nor is it taken for one the user brought back later.
+        let (step, saved) = desktop_step(&[5, 1], &stuck, |h| h == 2);
+        assert_eq!((step, saved), (DesktopStep::Minimize(vec![5]), vec![c(5, false), c(1, false)]));
+        // Alone on screen it is asked again (it only hung last time).
+        assert_eq!(desktop_step(&[1], &[c(1, false)], none), (DesktopStep::Minimize(vec![1]), vec![c(1, false)]));
+        // Nothing open at all.
+        assert_eq!(desktop_step(&[], &[], none), (DesktopStep::Minimize(vec![]), vec![]));
+    }
 
     #[test]
     fn a_takeover_change_always_reports_once() {

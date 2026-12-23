@@ -170,6 +170,8 @@ pub enum Act {
     Clip(String),
     /// Run a command line in a terminal (`> …`).
     Shell(String),
+    /// Start a timer (milliseconds).
+    Timer(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -696,6 +698,12 @@ const CALC_MAX_CHARS: usize = 512;
 /// Calculator / conversion / developer answers: (the top hit, more answers).
 fn quick_hits(q: &str) -> (Option<Hit>, Vec<Hit>) {
     let short = q.chars().count() <= CALC_MAX_CHARS;
+    if let Some(ms) = short.then(|| crate::features::timer::phrase(q)).flatten() {
+        let name = format!("Start a Timer for {}", crate::features::timer::words(ms));
+        let mut h = Hit::new(Kind::Command, name, "A banner and a chime tell you when it is over", Act::Timer(ms), Icon::Glyph('\u{E916}', ORANGE), "timer");
+        h.score = 2000;
+        return (Some(h), Vec::new());
+    }
     if let Some(c) = short.then(|| quick::calc(q)).flatten() {
         let mut h = Hit::new(Kind::Calc, format!("= {}", c.shown), format!("{}  ·  Return copies the result", q.trim()), Act::Copy(c.copy.clone()), Icon::Glyph('\u{E8EF}', ORANGE), "calc");
         h.copy = c.copy;
@@ -1718,6 +1726,16 @@ mod tests {
         assert_eq!(match_score("wi-fi", "wi fi"), Some(980));
         assert_eq!(match_score("wi-fi", "wifi"), Some(980));
         assert_eq!(match_score("roblox player", "bl"), None);
+    }
+
+    #[test]
+    fn a_timer_phrase_is_the_top_hit() {
+        let h = quick_hits("timer 10 min").0.unwrap();
+        assert!(matches!(h.act, Act::Timer(600_000)) && h.name == "Start a Timer for 10 minutes");
+        // The word alone, or a duration without it, is no timer.
+        for q in ["timer", "10 min", "timer app"] {
+            assert!(!matches!(quick_hits(q).0.map(|h| h.act), Some(Act::Timer(_))), "{q}");
+        }
     }
 
     #[test]

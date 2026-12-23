@@ -34,6 +34,237 @@ URIs over simulated keys.
 - [x] Desktop switch (Win+Ctrl+→/←, full-res captures): each desktop slides with its own bar (logo + status), both
   directions; app menus come back on arrival; idle 0.000 s
 
+## Pass of 2026-12-21 (built, unit-tested and rendered; not yet seen live)
+
+### Dock between displays
+- [ ] Two displays, Dock visible: rest the pointer on the other display's bottom edge. The old Dock slides down while
+  the new one comes up, with no blink of the glass at the start. Try Liquid Glass on and off, light and dark, and both
+  directions between displays of different scale.
+- [ ] The same with Reduce Motion on (cross-fade, no slide) and with Reduce Transparency on.
+- [ ] With a display below the old one: nothing of the sliding Dock shows on it.
+- [ ] Start a fullscreen game right after calling the Dock: everything is gone at once.
+- [ ] Drag a file from Explorer to the other display's bottom edge and hold it: the Dock comes, and the file can be
+  dropped on an app, a folder or the Recycle Bin.
+- [ ] Delete a file, then empty the Recycle Bin: the icon follows within about a second, also from an app other than
+  Explorer.
+- [ ] Click a pinned folder: the list opens at once with icons. Try one on a sleeping or network drive ('Loading…',
+  then the list). A second click closes it.
+- [ ] Open a window preview and move diagonally up to it across a neighbouring icon: the card stays. Slide along the
+  Dock: cards switch at once.
+- [ ] Click an icon to minimize its window while the Dock is magnified: the genie ends in that icon.
+- [ ] Hidden Dock (smart or auto-hide): pill and bottom edge still react, on 100 % and 150 % or more scale.
+- [ ] Change the icon of a pinned shortcut, then open any app: the Dock shows the new icon.
+- [ ] Pin an app from a USB drive, restart without the drive, then plug it in: its icon appears.
+
+### Coloured glass edge
+- [ ] Settings > Appearance > Coloured glass edge: every glass on the screen changes at once, both ways. The menu bar
+  stays as it is.
+- [ ] Look at the Dock, a menu, Control Center and widgets over a bright, a dark and a colourful window: a soft line,
+  no stripes; text reads as before.
+- [ ] Right-click a Dock icon with it on: no seam where the menu leaves the Dock.
+
+### Glass that pours out of the Dock
+- [ ] Right-click a Dock icon: the menu rises as a drop, the neck parts, the text is readable as fast as before. Esc
+  or a click elsewhere: it flows back.
+- [ ] Rest on an icon with open windows: the card pours out behind the magnified icon; leave it and it flows back.
+- [ ] Sweep quickly along the icons with cards showing: the card moves without a neck flickering.
+- [ ] Open a menu and close it at once, several times fast: no jump, nothing left on the screen.
+- [ ] Click a folder stack, and one at the far left or right of the display: the neck stands on its own icon.
+- [ ] +N more in a preview card: the card goes and the menu pours.
+- [ ] The same on the 200 % display and on the 100 % one, over light and dark windows.
+- [ ] Smart hide with a window over the Dock: close a Dock menu; the glass flows back first, then the Dock slides
+  away.
+- [ ] Turn on Reduce Motion, Reduce Transparency, a contrast theme, Liquid Glass off, then the new switch off: each
+  time the plain fade.
+- [ ] Start a game or lock the PC with a Dock menu open: everything is gone at once.
+- [ ] Release build after the merge (needs the regenerated shaders).
+
+### Dock icons
+- [ ] With the default config: Dock icons look sharper and nothing else about the Dock changed.
+- [ ] Discord, Clock and Excel sit on the neutral tile like other icons. This is a visible change; confirm it is
+  wanted.
+- [ ] Open the switcher twice: the second time shows icons at once.
+- [ ] Set `dock_compositor=true` with Liquid Glass on. Then try: pointer along the Dock, click, right click, drag to
+  reorder, drag off, drop a file on an app and on the Trash.
+- [ ] Same option: auto-hide in and out, move the Dock to the other display and back, sleep and wake, start and leave
+  a game. No missing or doubled icons should stay.
+- [ ] Same option: open menus, previews and Spotlight over the Dock and check that they are above the icons.
+- [ ] Compare Task Manager for aroot.exe, dwm.exe and the GPU with the option on and off while moving along the Dock.
+- [ ] Set it back to false: the Dock is drawn as before at once.
+
+### Live capsule and timer
+- [ ] Play music: the capsule grows in with artwork and title. Pause: it dims and leaves after a minute. Change
+  tracks: it doesn't flicker away in between.
+- [ ] `aroot --timer 2m`: "2 min", then "1:00" counting in seconds; at the end a chime and the banner "Timer Done".
+- [ ] Right-click the clock and start a timer, then pause, resume, add 5 minutes and cancel it from the capsule.
+- [ ] Type "timer 10 min" in Spotlight and press Return.
+- [ ] Start a timer, restart Aroot: it goes on. Let one end while Aroot is closed: only the banner comes at the next
+  start.
+- [ ] Wait 10 s after start, then connect Bluetooth headphones: name and battery for about 7 s. Already connected ones
+  are not announced at start.
+- [ ] Start a timer, then a full-screen game: nothing shows, only the chime sounds, and the banner comes after the
+  game.
+- [ ] With a game on another display the capsule reads "until 14:05" and doesn't count.
+- [ ] An app with many menus on a narrow display: the capsule gives way before any menu does.
+- [ ] Turn on Show badges and progress, restart a player that has taskbar buttons, hover its Dock icon: its buttons
+  show and work, and play turns into pause at once.
+- [ ] Reduce Motion, a contrast theme and a 150 % display: capsule and preview buttons look right.
+- [ ] Two displays: the capsule shows on both bars and its menu opens under the one that was clicked.
+
+### Control Center
+- [ ] Play music in Spotify, then start a video in a browser: Now Playing stays on Spotify and its buttons control
+  Spotify. Pause Spotify in its own window: the video takes over.
+- [ ] Pause the music from the Control Center while the video goes on: the music stays shown. Pause and restart the
+  video: the video takes over.
+- [ ] Click the artwork in the Control Center: the view opens, the time runs, dragging the scrubber jumps there and
+  does not spring back.
+- [ ] With two players open, pick the other one under "Playing From": title, artwork and buttons change to it.
+- [ ] Play a live stream: no scrubber is shown.
+- [ ] Control Center > Sound with two apps playing: move each slider, mute one with its speaker symbol, and compare
+  with Windows' Volume Mixer.
+- [ ] Click Mute Microphone and check in Windows' Sound settings that both the default and the communications device
+  are muted, then turn it off again.
+- [ ] With a listed game running that has sound: the Sound view names it and offers no slider.
+- [ ] Edit Controls: drag a module, resize one, add Mute Microphone, remove one, close, restart Aroot: the arrangement
+  is kept. Reset brings the default back.
+- [ ] In Edit Controls use only the keyboard: Tab to a module, arrow keys move it, Delete removes it, Esc goes back.
+- [ ] Look at the new views with transparency off, animations off and a contrast theme.
+
+### Notifications
+- [ ] Get five or more notifications from one app: the stack shows two edges. Click it: it fans out smoothly. Show
+  Less closes it.
+- [ ] Fill the list beyond the screen: scroll with wheel and touchpad to the last card. Both ends fade and the scroll
+  bar shows.
+- [ ] Hover a banner for a moment: the actions open and the banners below move down. Move away: it closes, and the
+  banner leaves soon after.
+- [ ] Sweep the pointer quickly over a banner: the actions do not open.
+- [ ] Swipe a banner away starting on one of its buttons.
+- [ ] Mute 1 Hour on a banner: it leaves, the next one from that app is only listed, and Unmute brings banners back.
+  Restart Aroot within the hour: still muted.
+- [ ] Open the Notification Center while banners are up: they leave, and a new notification slides into the list.
+- [ ] Keyboard: Up, Down, Right, Left, Delete, the menu key, Return, Tab, Escape.
+- [ ] Repeat with Reduce Motion, transparency off, a Windows contrast theme and larger text.
+- [ ] Watch the fan-out on the 165 Hz display for dropped frames.
+- [ ] Start a game: no banners and no open panel. CPU stays at 0% when idle.
+
+### Mission Control
+- [ ] Two displays: Ctrl+Up opens on both, each with its own windows and wallpaper. Clicking a window or empty space
+  on the second display works and it does not close by itself when the pointer changes display.
+- [ ] Arrow keys go past the last window onto the other display; Tab goes through all windows, then the desktops.
+- [ ] In Mission Control press Ctrl+Right to go to another desktop, then Esc: you stay on that desktop. Also try with
+  an empty desktop.
+- [ ] Drag a normal window to the other display, then a maximized one, then between displays with different scaling:
+  right size and place, and Mission Control stays open.
+- [ ] Drag a window and press Esc: it glides back. Drop one on a desktop tile: it goes back with a message. Drag an
+  administrator app's window: it goes back with a message.
+- [ ] Dock icon > Show All Windows with some windows minimized: they show in the row below; picking one restores it
+  through the genie.
+- [ ] Ctrl+Down and Ctrl+Up inside Mission Control: windows glide between the two views; Ctrl+Down again closes.
+- [ ] The Dock (also when set to hide) is above the overlay on its display, and slides away again after closing.
+- [ ] With a listed game in full screen: nothing opens and Show All Windows is greyed out. With a listed game in a
+  window on another display: that display is left alone.
+- [ ] Light and dark, Reduce Motion, transparency off, a contrast theme, larger text.
+
+### Spotlight and Quick Capture
+- [ ] Spotlight: search for something, close, reopen, type a new query fast and press Return at once. The new result
+  must open.
+- [ ] Spotlight: Ctrl+Shift+Return on an app. The administrator prompt comes to the front, and the Dock keeps working
+  while it waits.
+- [ ] Spotlight: choose a minimized window. It comes back with the genie.
+- [ ] Quick Capture: Ctrl+Alt+Space over a light and a dark wallpaper. Check the glass, the shadow, and the panel
+  growing out of the field with Tab.
+- [ ] Quick Capture: write three lines with Shift+Return, save, and look at the note in Obsidian.
+- [ ] Quick Capture: save, then type the next note at once. The window stays and no letters are lost.
+- [ ] Quick Capture: type with a Japanese or Chinese IME. The candidate window sits at the caret, and Return first
+  confirms the word.
+- [ ] Quick Capture: drag to select, double-click a word, scroll a long note, click the round box and the target
+  button.
+- [ ] Quick Capture: make the note read-only and save. The text comes back with a message.
+- [ ] Remove all capture= lines from workflow.ini. The set-up row appears, and Return opens the file.
+- [ ] With a game on one display: the shortcut does nothing while the game is in front and works again on the other
+  display.
+- [ ] Try Reduce Motion, transparency off, a contrast theme and a larger text size.
+
+### Settings and welcome window
+- [ ] Settings > General: click "Open Aroot at login" twice; the switch moves each time and matches Task Manager >
+  Startup apps
+- [ ] Drag Settings by its title bar from the laptop display to the external one and back: the drag is not
+  interrupted, text is sharp, and the window fits the display
+- [ ] Drag the bottom edge of Settings: the height changes, the width does not
+- [ ] Rest on the Size and Magnification sliders and an icon style: the Dock shows it, goes back on leaving, and
+  config.ini is unchanged
+- [ ] Do the same with the Dock hidden: it comes up, then hides again
+- [ ] Alt in the logo menu > Show Welcome…: go through all steps, change something in each and press Skip; the old
+  values are back
+- [ ] In the welcome window, drag Magnification to Off, release, and reopen Settings: it is off
+- [ ] Use the welcome window with the keyboard only: Tab, arrows, Space, Return, Esc
+- [ ] Turn on "Show all notifications in Aroot" in the welcome window: Windows' prompt is in front, and the row shows
+  the spinner, then the result
+- [ ] Start a game with the welcome window open: it is gone at once and comes back at the same step afterwards
+- [ ] On a test account without %APPDATA%\aroot\config.ini: the welcome window appears shortly after the first start
+  and not on the second
+- [ ] Look at the welcome window with Reduce Motion, a contrast theme and 150 % text size
+
+### Pacing and glass
+- [ ] With both displays on and awake: cargo test paces_on -- --ignored --nocapture. Each display should report about
+  its own rate (75 and 165) and steps close to 1.0 refresh.
+- [ ] Dock on the 75 Hz monitor, laptop panel connected: magnify the Dock with AROOT_PROF=1. About 75 fps, small
+  'uneven' figure.
+- [ ] Dock on the laptop panel: about 165 fps. Open a menu on the other display at the same time: both stay smooth.
+- [ ] Minimize a window from one display to a Dock on the other: the genie is smooth across both.
+- [ ] Drag a dark, then a white window under the Dock and the glass bar: they fade evenly with no flicker and the fade
+  always finishes.
+- [ ] Move the pointer over interactive glass and leave: the light eases in and out and nothing keeps running
+  afterwards.
+- [ ] Live wallpaper with AROOT_DEBUG=1: 'liquid stats DISPLAYn' shows x1, x2 after 60 s without input, x2 on battery,
+  x4 with both. Touching the mouse brings x1 back at the next look.
+- [ ] Click between apps on one display: the other display's stats show no extra sessions started.
+- [ ] Drag a window from one display to the other: the glass on the second is live as soon as the window arrives.
+- [ ] Pause the live wallpaper: the glass matches the last picture within about 2 s, then no CPU.
+- [ ] Run scripts/measure-cpu.ps1 before and after installing, same wallpaper and Dock, and compare Mcycles/s.
+- [ ] Start a game: no aroot-vblank thread and no capture. Leave it: motion and glass return.
+- [ ] Unplug and plug the monitor, and sleep/wake: animations go on at the right rate.
+
+### Displays and Explorer
+- [ ] Start with dock_display=DISPLAY1 in config.ini: after a moment the file has the display's id and name, and the
+  Dock is on the same display.
+- [ ] Settings > Desktop & Dock: both display pop-ups list real names. Pick the second display, unplug it (the Dock
+  goes to the main display and the row still shows its name), plug it in again (the Dock returns).
+- [ ] Plug and unplug a display several times quickly: the Dock, bar and widgets end in the right place and animations
+  keep running. Look for 'Explorer took ... ms' in aroot.log.
+- [ ] Maximize a window on each display with a menu bar: it stops at the bar, also right after start and after a
+  hot-plug.
+- [ ] Restart Explorer from Task Manager, also right after switching windows: tray icons return and maximized windows
+  still stop at the menu bar.
+- [ ] Sleep and wake, and toggle HDR with a menu open: glass looks right, nothing jumps, the menu stays open for HDR.
+- [ ] Quit Aroot: the taskbar is back with its own auto-hide setting and the reserved space is gone. Do the same with
+  a sign-out.
+- [ ] Win+D with three windows, bring one back from the Dock, Win+D again: the desktop shows. Once more: only that
+  window returns.
+- [ ] Task Manager as administrator: Quit from the Dock menu, the x in its preview, Hide then Show All, and a dimmed
+  Window > Zoom.
+- [ ] A game on one display with the Dock on another: entering and leaving full screen hides and shows the right
+  things.
+
+### Lock screen and games
+- [ ] Two displays: press Win+L, wait 10 s, sign in. The menu bar and Dock have not moved, the glass is there, and
+  aroot.log has one 'session: back after N s' line and no 'game:' line
+- [ ] The same with a menu, Control Center or Spotlight open: it is closed after signing in
+- [ ] Sleep and wake (docked, and with the external display plugged in or out while asleep): at most one relayout, no
+  black or missing glass
+- [ ] Game on the main display, Dock and bar on the laptop: lock and unlock. Nothing moves and the stats panel comes
+  back
+- [ ] Game on the main display with Discord in front on the laptop: close the game from its own exit; the bar and Dock
+  go home within a second without a click. Repeat by minimizing the game
+- [ ] Game open, switch to another virtual desktop and back with another window in front: the bar and Dock are beside
+  the game again
+- [ ] aroot.log has one 'game: ...' line per game start, with the right program, class and reason
+- [ ] screen_off_min=5: play a game for over 5 minutes, quit; no display goes black before 5 more minutes. Repeat
+  after sleep and after changing 0 to 5
+- [ ] A display that is dark: lock and unlock, it is lit again
+- [ ] Remote Desktop into the PC: glass is the plain Windows blur and nothing animates; back at the PC both return
+- [ ] Fast user switching to another account and back: bar, Dock and glass as before
+
 ## Pass of 2026-12-20 (built, unit-tested and rendered; not yet seen live)
 - [ ] Glass at rest over a live wallpaper: the Dock's rim and the widgets still look smooth (about 20 and 10 frames a
       second); pointer onto the Dock after 5 s of rest: no hitch, no jump; a window dragged under the Dock for more than
@@ -689,3 +920,30 @@ missing, a running app left saved, Firefox's `prefs.js` copy put back and a crea
   `unchanged skipped`; within ~2 s the frame count drops to the slow rate (~20 frames / 5 s) and aroot's CPU is well
   under 0.1 s / 10 s. Then drag a window, or scroll a page, under the dock or menu bar: the glass follows it
   (first change within one slow frame, ≤ 250 ms, then every frame at full rate; `renders` rises again), and the slow rate returns ~1.5 s after it stops.
+
+## The Dock moves between displays (`dock_display=follow`, ADR-036)
+- [ ] Rest on the other display's bottom edge: the Dock slides out here and up there, sharp from its first frame, and stays.
+- [ ] A scroll bar or button at the bottom of a maximized window there can be used without calling the Dock.
+- [ ] A fullscreen video there while working here: the Dock comes when called and goes again once the pointer left.
+- [ ] Unplug the display it is on: it is on the main one; plug it in again: it goes back. Restart Aroot: the same display.
+- [ ] Minimize on the 165 Hz display with the Dock there: the genie as smooth as the Dock (`AROOT_PROF=1`).
+- [ ] After a day over a live wallpaper: threads (about 40) and handles (about 1000) in Task Manager have not grown.
+
+## Dock on its own display (`dock_display`, ADR-036)
+- [ ] Laptop chosen, monitor is the main display: the Dock never comes up on the monitor, also not from its bottom edge.
+- [ ] Unplug the monitor and plug it in again: the Dock stays on the laptop, the menu bar goes back to the monitor.
+- [ ] Full screen (F11) on the laptop: the Dock goes, resting on the bottom edge brings it; still away while working on the
+  monitor. Full screen on the monitor: the Dock on the laptop stays.
+- [ ] A game on the laptop: menu bar and Dock on the monitor while it runs, the Dock back on the laptop after.
+- [ ] Laptop unused for `screen_off_min`: black without a Dock; the pointer brings both back.
+- [ ] Minimize a window on the monitor: the genie goes to the Dock on the laptop. `AROOT_PROF=1`: about 165 fps while only
+  the Dock moves, the monitor's rate for menus.
+
+## Play games on a chosen display (`game_display`, ADR-051)
+- [ ] Silver Palace with the AOC chosen: after it jumps to the laptop, the laptop goes dark and the game is on the AOC, sharp
+  and at the AOC's resolution; sound and mouse work.
+- [ ] Quit the game: the laptop is back within a few seconds, the menu bar, Dock and windows where they were.
+- [ ] Win+P > Extend while playing: the laptop stays on (the game may go back to it).
+- [ ] Alt+Tab to another app and back while the laptop is dark: nothing changes.
+- [ ] Sleep and wake, and unplug the AOC, while the laptop is dark.
+- [ ] End Aroot in Task Manager while the laptop is dark: the guard turns it on again.

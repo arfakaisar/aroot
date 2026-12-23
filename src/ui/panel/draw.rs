@@ -221,20 +221,28 @@ impl Panel {
         for e in els {
             match e {
                 El::List(a) => {
-                    list = Some(a);
-                    rt.PushAxisAlignedClip(&a.view, D2D1_ANTIALIAS_MODE_ALIASED);
+                    list = Some((a, self.list_clip(rt, a)));
                 }
                 El::ListEnd => {
-                    if let Some(a) = list.take() {
+                    if let Some((a, layer)) = list.take() {
+                        if layer {
+                            rt.PopLayer();
+                        } else {
+                            rt.PopAxisAlignedClip();
+                        }
                         if live {
                             self.draw_list_bar(rt, brush, pal, a);
                         }
-                        rt.PopAxisAlignedClip();
                     }
                 }
                 El::Card(r) => platter(g, rt, brush, *r, crate::ui::radii::CARD * s, s, pal),
                 El::Art(r) => {
-                    let rad = 8.0 * s;
+                    // (The Now Playing view's large one lies on the panel like a sleeve.)
+                    let large = r.bottom - r.top > 100.0 * s;
+                    let rad = if large { 14.0 } else { 8.0 } * s;
+                    if large && !pal.hc && self.art_bmp.is_some() {
+                        soft_shadow(rt, brush, *r, rad, s, if pal.dark { 1.0 } else { 0.7 }, 5.0 * s);
+                    }
                     match (&self.art_bmp, g.rounded(*r, rad)) {
                         (Some((_, bmp)), Some(geom)) => with_clip(rt, &geom, || {
                             rt.DrawBitmap(bmp, Some(r), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
@@ -246,13 +254,47 @@ impl Panel {
                         }
                     }
                 }
+                El::Scrub { r, len, pos, id } => {
+                    let k = if live && *id != 0 && self.drag == Some(*id) { 1.0 } else { hov(*id) };
+                    self.draw_scrub(rt, brush, pal, r, (*len, *pos), k);
+                }
+                El::Tint { r, c } => self.draw_tint(g, rt, pal, r, *c),
+                El::Badge { r, kind, id } => {
+                    pushed(r, 0.08 * press(*id));
+                    draw_badge(rt, brush, pal, r, *kind, hov(*id), s);
+                    rt.SetTransform(&tf);
+                }
+                El::Slot(r) if pal.hc => frame(rt, brush, r, pal.text, s),
+                El::Slot(r) => {
+                    brush.SetColor(&with_a(pal.hover, pal.hover.a * 0.8));
+                    rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, crate::ui::radii::CARD * s), brush);
+                }
+                El::Lift(r) => {
+                    // Modules are see-through: held over others, one needs a ground of its own.
+                    let rad = crate::ui::radii::CARD * s;
+                    if !pal.hc {
+                        soft_shadow(rt, brush, *r, rad, s, 1.6, 6.0 * s);
+                    }
+                    brush.SetColor(&pal.opaque.unwrap_or(if pal.dark { col(0.20, 0.21, 0.24, 0.94) } else { col(0.90, 0.92, 0.95, 0.94) }));
+                    match g.glass_shape(*r, rad) {
+                        Some(shape) => rt.FillGeometry(&shape, brush, None),
+                        None => rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush),
+                    }
+                }
+                // A whole module in Edit Controls: the highlight lies over its picture, and a contrast
+                // theme's solid one would hide it.
+                El::Row { r, id } if pal.hc && modules::is_module(*id) => {
+                    if hov(*id) > 0.5 {
+                        frame(rt, brush, r, pal.accent, s);
+                    }
+                }
                 El::Row { r, id } => {
                     let a = hov(*id);
                     if a > 0.003 {
                         // Held: about twice the hover.
                         brush.SetColor(&with_a(pal.hover, pal.hover.a * (a + held(*id))));
-                        // Notification Center rows are whole cards (their corners).
-                        let rad = if self.kind == Some(PanelKind::Notifications) {
+                        // Edit Controls' modules are whole cards (their corners).
+                        let rad = if modules::is_module(*id) {
                             crate::ui::radii::CARD
                         } else if panel_radius(self.kind) <= crate::ui::radii::MENU {
                             crate::ui::radii::MENU_ITEM
@@ -275,7 +317,9 @@ impl Panel {
                 }
                 El::Glyph { r, ch, size, dim } => glyph(*ch, r, *size, if *dim { pal.text2 } else { pal.text }),
                 El::Dismiss { r, row, id } => {
-                    let a = hov(*row).max(hov(*id));
+                    // (Also with the keyboard on the card.)
+                    let focus = live && (self.kbd_focus == Some(*row) || self.kbd_focus == Some(*id));
+                    let a = hov(*row).max(hov(*id)).max(focus as u8 as f32);
                     if a > 0.003 {
                         let c = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
                         crate::ui::notify::draw_close(rt, brush, pal, c, (r.right - r.left) / 2.0, s, hov(*id) > 0.5, a);
@@ -294,7 +338,13 @@ impl Panel {
                     }
                     if k_on > 0.001 {
                         // Focus is on in its own colour (macOS: Do Not Disturb's indigo).
-                        let base = if *ch == G_MOON && !pal.hc { indigo(pal) } else { pal.accent };
+                        let base = match *ch {
+                            _ if pal.hc => pal.accent,
+                            G_MOON => indigo(pal),
+                            // (A muted microphone is something to notice.)
+                            modules::G_MIC_OFF => pal.red,
+                            _ => pal.accent,
+                        };
                         // Pending = the switch was asked for but not confirmed yet: half strength.
                         let acc = if *pending { with_a(base, 0.5) } else { base };
                         brush.SetColor(&with_a(acc, acc.a * k_on));
@@ -437,6 +487,7 @@ impl Panel {
                         _ => wg::button::Role::Plain,
                     };
                     let tc = wg::button::draw_glass(rt, brush, r, role, hov(*id), pal);
+                    wg::button::contrast_edge(rt, brush, r, pal, s);
                     if let Some(fmt) = self.font(Font::Body, Align::Center) {
                         brush.SetColor(&tc);
                         draw_str(rt, t, fmt, r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -444,8 +495,11 @@ impl Panel {
                     rt.SetTransform(&tf);
                 }
                 El::Wifi(w) => self.draw_wifi_el(g, rt, brush, pal, w, live),
+                // (Only what shows: a long list has cards above and below its view.)
+                El::Nc(n) if list.is_none_or(|(a, _)| n.rect().bottom > a.view.top && n.rect().top < a.view.bottom) => self.draw_nc(g, rt, brush, pal, n, live),
+                El::Nc(_) => {}
                 El::Icon { r, icon } => {
-                    let key = (notifications::icon_glyph_size(r) * 10.0) as u32;
+                    let key = (super::icon_glyph_size(r) * 10.0) as u32;
                     let f = self.glyphs.iter().find(|(k, _)| *k == key).map(|(_, f)| f);
                     crate::ui::notify::draw_icon_cached(&self.nc_icons, g, rt, brush, pal, icon, *r, f);
                 }
@@ -490,6 +544,43 @@ unsafe fn glass_bead(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: wi
     }
 }
 
+/// Contrast themes: a module's place or highlight as an outline.
+unsafe fn frame(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: &D2D_RECT_F, c: D2D1_COLOR_F, s: f32) {
+    let i = 1.0 * s;
+    brush.SetColor(&c);
+    rt.DrawRoundedRectangle(&rr(r.left + i, r.top + i, r.right - i, r.bottom - i, crate::ui::radii::CARD * s - i), brush, 2.0 * s, None);
+}
+
+/// Edit Controls: the button on a module's corner, a grey bead with a minus, or with the two
+/// arrow heads of "make it larger or smaller". `k` = hovered.
+unsafe fn draw_badge(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, r: &D2D_RECT_F, kind: modules::Badge, k: f32, s: f32) {
+    let c = pt((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let rad = (r.right - r.left) / 2.0;
+    let ell = |rad: f32| D2D1_ELLIPSE { point: c, radiusX: rad, radiusY: rad };
+    // Its edge first, so it stands off the module it sits on.
+    brush.SetColor(&if pal.hc { pal.text } else { col(0.0, 0.0, 0.0, if pal.dark { 0.35 } else { 0.12 }) });
+    rt.FillEllipse(&ell(rad), brush);
+    let (rest, over) = if pal.dark { (0.42, 0.52) } else { (0.97, 1.0) };
+    let v = rest + (over - rest) * k.clamp(0.0, 1.0);
+    brush.SetColor(&if pal.hc { mix(pal.control, pal.accent, k) } else { col(v, v, v, 1.0) });
+    rt.FillEllipse(&ell(rad - 1.0 * s), brush);
+    brush.SetColor(&if pal.hc { mix(pal.text, pal.on_accent, k) } else if pal.dark { col(1.0, 1.0, 1.0, 0.95) } else { col(0.0, 0.0, 0.0, 0.72) });
+    let w = 1.5 * s;
+    match kind {
+        modules::Badge::Remove => rt.DrawLine(pt(c.X - 3.6 * s, c.Y), pt(c.X + 3.6 * s, c.Y), brush, w, None),
+        modules::Badge::Resize => {
+            // Corners at the top left and the bottom right, joined by the diagonal.
+            let (d, a) = (3.2 * s, 3.4 * s);
+            for k in [-1.0f32, 1.0] {
+                let (x, y) = (c.X + k * d, c.Y + k * d);
+                rt.DrawLine(pt(x, y), pt(x - k * a, y), brush, w, None);
+                rt.DrawLine(pt(x, y), pt(x, y - k * a), brush, w, None);
+            }
+            rt.DrawLine(pt(c.X - d, c.Y - d), pt(c.X + d, c.Y + d), brush, w * 0.8, None);
+        }
+    }
+}
+
 /// System indigo (HIG colours), Focus / Do Not Disturb.
 fn indigo(pal: &Palette) -> D2D1_COLOR_F {
     if pal.dark {
@@ -504,10 +595,15 @@ fn indigo(pal: &Palette) -> D2D1_COLOR_F {
 /// the top), the specular rim of the glass (`glass_rim`, both diagonals) and a faint contour
 /// just outside that sets it off the panel. Continuous corners like the panel. No blur and no
 /// lens (software drawing only, ADR-012). Opaque surfaces (transparency off, contrast themes)
-/// keep the plain card with a hairline.
+/// keep the plain card with a hairline. The opacity set on `brush` counts for all of it.
 pub(super) unsafe fn platter(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: D2D_RECT_F, rad: f32, s: f32, pal: &Palette) {
+    let a = brush.GetOpacity();
     if pal.opaque.is_some() {
-        draw_card(rt, r, rad, s, pal);
+        // (`draw_card`'s opaque look.)
+        brush.SetColor(&pal.card);
+        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
+        brush.SetColor(&pal.hairline);
+        rt.DrawRoundedRectangle(&rr(r.left + 0.5, r.top + 0.5, r.right - 0.5, r.bottom - 0.5, rad - 0.5), brush, 1.0, None);
         return;
     }
     let Some(shape) = g.glass_shape(r, rad) else {
@@ -521,14 +617,17 @@ pub(super) unsafe fn platter(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1Solid
     }
     let (top, bottom) = if pal.dark { (0.115, 0.07) } else { (0.44, 0.24) };
     match linear(rt, pt(0.0, r.top), pt(0.0, r.bottom), &[(0.0, col(1.0, 1.0, 1.0, top)), (1.0, col(1.0, 1.0, 1.0, bottom))]) {
-        Some(b) => rt.FillGeometry(&shape, &b, None),
+        Some(b) => {
+            b.SetOpacity(a);
+            rt.FillGeometry(&shape, &b, None);
+        }
         None => {
             brush.SetColor(&col(1.0, 1.0, 1.0, (top + bottom) / 2.0));
             rt.FillGeometry(&shape, brush, None);
         }
     }
     let (tl, br) = if pal.dark { (0.30, 0.14) } else { (0.95, 0.60) };
-    glass_rim(g, rt, r, rad, s, tl, br);
+    glass_rim(g, rt, r, rad, s, tl * a, br * a);
 }
 
 /// Run `f` inside a layer: an optional clip geometry and a group opacity (1.0 and no clip =

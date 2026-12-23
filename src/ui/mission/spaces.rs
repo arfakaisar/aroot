@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
-use super::strip::{Hit, State, Strip, View};
+use super::strip::{Hit, Strip};
 use super::switch::{Act, Goal, Guard, Switch, Why};
 use super::*;
 use crate::system::spaces::{self, Id, Snapshot, Watch};
@@ -32,11 +32,16 @@ const WM_CHANGED: u32 = WM_APP + 311;
 const WM_ART: u32 = WM_APP + 312;
 const TIMER: usize = 1;
 
-/// What the worker found out: the windows of other desktops, and each desktop's wallpaper at tile
-/// size (None: the overlay has that picture already).
+/// What the worker found out: the windows of other desktops, and for each display every desktop's
+/// wallpaper at tile size (None: that display has the picture already).
 struct Art {
-    size: (i32, i32),
     placed: Vec<(Id, RECT)>,
+    screens: Vec<ScreenArt>,
+}
+
+struct ScreenArt {
+    mon: RECT,
+    size: (i32, i32),
     pics: Vec<(Id, String, Option<Vec<u32>>)>,
 }
 
@@ -46,24 +51,21 @@ static WORKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Spaces {
     pub snap: Snapshot,
-    pub strip: Strip,
     watch: Option<Watch>,
     sw: Switch,
     /// Ctrl+← / → while Ctrl is held: the desktop to go to.
-    aim: Option<usize>,
-    zone: bool,
-    note: Option<&'static str>,
+    pub aim: Option<usize>,
+    /// A message, and the display it belongs on.
+    pub note: Option<(usize, &'static str)>,
+    /// The display used last: messages go there.
+    at: usize,
     /// The overlay is transparent under Windows' slide.
     under: bool,
     /// Arrived, and the app is handing in that desktop's windows: the focus comes back with them.
     arriving: bool,
     /// The desktop whose windows are shown.
-    shown: Option<Id>,
-    elsewhere: Vec<isize>,
-    /// Windows per desktop, front first, as shares of the display.
-    placed: Vec<(Id, Rect)>,
-    pics: Vec<(String, ID2D1Bitmap)>,
-    pic_of: Vec<(Id, String)>,
+    pub shown: Option<Id>,
+    pub elsewhere: Vec<isize>,
     /// The pictures are out of date, but the worker is still busy.
     again: bool,
 }
@@ -72,19 +74,15 @@ impl Spaces {
     pub fn new() -> Spaces {
         Spaces {
             snap: Snapshot::default(),
-            strip: Strip::new(1, 1.0, 1.0, 1.0),
             watch: None,
             sw: Switch::default(),
             aim: None,
-            zone: false,
             note: None,
+            at: 0,
             under: false,
             arriving: false,
             shown: None,
             elsewhere: Vec::new(),
-            placed: Vec::new(),
-            pics: Vec::new(),
-            pic_of: Vec::new(),
             again: false,
         }
     }
@@ -99,14 +97,15 @@ impl Spaces {
         self.arriving || self.sw.busy() && self.sw.pressed()
     }
 
-    fn pic(&self, i: usize) -> Option<&ID2D1Bitmap> {
-        let id = self.snap.list.get(i)?.id;
-        let key = &self.pic_of.iter().find(|p| p.0 == id)?.1;
-        self.pics.iter().find(|p| p.0 == *key).map(|p| &p.1)
+    /// A switch is under way.
+    pub fn busy(&self) -> bool {
+        self.arriving || self.sw.busy()
     }
 
-    fn state(&self, hover: Option<Hit>) -> State<'_> {
-        State { strip: &self.strip, snap: &self.snap, can: self.can(), hover, aim: self.aim, zone: self.zone, note: self.note }
+    /// Nothing half chosen, no message.
+    pub fn quiet(&mut self) {
+        self.aim = None;
+        self.note = None;
     }
 }
 
@@ -125,7 +124,7 @@ fn say(w: Why) -> &'static str {
 }
 
 /// A frame on screen as shares of the monitor. None = on another one.
-fn share(r: &RECT, m: &RECT) -> Option<Rect> {
+pub(super) fn share(r: &RECT, m: &RECT) -> Option<Rect> {
     let (w, h) = ((m.right - m.left).max(1) as f32, (m.bottom - m.top).max(1) as f32);
     let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
     let on = cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom;
@@ -134,31 +133,33 @@ fn share(r: &RECT, m: &RECT) -> Option<Rect> {
 }
 
 impl Mission {
-    fn mon(&self) -> RECT {
-        // (The overlay leaves out the monitor's last row.)
-        RECT { left: self.ox, top: self.oy, right: self.ox + self.w, bottom: self.oy + self.h + 1 }
-    }
-
     /// It opens: read the desktops and follow them until `close_spaces`.
     pub(super) fn open_spaces(&mut self, elsewhere: Vec<isize>) {
         self.sp.sw = Switch::default();
         // (Without Explorer nothing answers the shortcuts, and the list is an old one.)
-        self.sp.watch = if crate::shell::is_shell() { None } else { Watch::new(self.fg, WM_CHANGED) };
+        self.sp.watch = if crate::shell::is_shell() { None } else { Watch::new(self.keys_to(), WM_CHANGED) };
         self.sp.elsewhere = elsewhere;
         self.read_spaces();
     }
 
-    fn read_spaces(&mut self) {
+    pub(super) fn read_spaces(&mut self) {
         self.sp.snap = if self.sp.can() { spaces::read() } else { Snapshot::default() };
         self.sp.shown = self.sp.snap.current_id();
         self.lay_strip();
-        self.ask_art();
+        // (App Exposé shows no desktops.)
+        if self.app.is_none() {
+            self.ask_art();
+        }
     }
 
+    /// The same desktops on every display: Windows switches them all together.
     fn lay_strip(&mut self) {
-        let m = self.mon();
-        let aspect = (m.right - m.left) as f32 / (m.bottom - m.top).max(1) as f32;
-        self.sp.strip = Strip::new(self.sp.snap.list.len(), self.w as f32, aspect, self.s * self.z);
+        let n = self.sp.snap.list.len();
+        for sc in &mut self.screens {
+            let m = sc.mon();
+            let aspect = (m.right - m.left) as f32 / (m.bottom - m.top).max(1) as f32;
+            sc.strip = Strip::new(n, sc.w as f32, aspect, sc.us());
+        }
     }
 
     /// The desktops as they are now. The strip always has as many tiles as the list: it is drawn
@@ -168,7 +169,7 @@ impl Mission {
         self.sp.snap = snap;
         if !same {
             self.sp.aim = None;
-            if !matches!(self.hover, Some(Hit::Win(_))) {
+            if !matches!(self.hover, Some((_, Hit::Win(_)))) {
                 self.hover = None;
             }
             self.pressed = None;
@@ -180,7 +181,7 @@ impl Mission {
     /// The enter is over: a change of the desktops meanwhile found nobody to show it.
     pub(super) fn catch_up(&mut self) {
         if self.sp.can() && !self.sp.sw.busy() && spaces::read() != self.sp.snap {
-            self.tell_app(NEED_WINDOWS);
+            self.outdated();
         }
     }
 
@@ -189,13 +190,11 @@ impl Mission {
         let sp = &mut self.sp;
         sp.sw.cancel();
         sp.watch = None;
-        sp.aim = None;
-        sp.zone = false;
-        sp.note = None;
+        sp.quiet();
+        sp.at = 0;
         sp.under = false;
         sp.arriving = false;
         sp.again = false;
-        sp.placed.clear();
         sp.elsewhere.clear();
         self.arm_deadline();
     }
@@ -211,10 +210,10 @@ impl Mission {
         unsafe {
             match self.sp.sw.deadline() {
                 Some(t) => {
-                    SetTimer(Some(self.fg), TIMER, t.saturating_sub(now()).clamp(10, 60_000) as u32, None);
+                    SetTimer(Some(self.keys_to()), TIMER, t.saturating_sub(now()).clamp(10, 60_000) as u32, None);
                 }
                 None => {
-                    let _ = KillTimer(Some(self.fg), TIMER);
+                    let _ = KillTimer(Some(self.keys_to()), TIMER);
                 }
             }
         }
@@ -226,14 +225,25 @@ impl Mission {
         }
     }
 
+    /// The desktops changed without us: their windows are other ones now.
+    fn outdated(&mut self) {
+        if self.app.is_none() {
+            self.tell_app(NEED_WINDOWS);
+        } else if spaces::read().current_id() != self.sp.shown && self.begin_close(End::Lost) {
+            // App Exposé was about the windows on the desktop that is gone.
+            self.frames();
+        }
+    }
+
     fn ask(&mut self, goal: Goal) {
-        if !self.open || self.phase != Phase::Shown || !self.sp.can() || self.sp.sw.busy() {
+        // (Nor with a window in the hand: Ctrl may be let go during a drag.)
+        if self.app.is_some() || !self.open || self.phase != Phase::Shown || !self.sp.can() || self.sp.sw.busy() || self.drag.is_some() {
             return;
         }
         self.sp.note = None;
         let a = self.sp.sw.start(goal, &self.sp.snap);
         self.act(a);
-        self.render();
+        self.render_all();
     }
 
     fn act(&mut self, a: Act) {
@@ -244,7 +254,9 @@ impl Mission {
             Act::Under => {
                 // The slide covers the screen: what it uncovers is the desktop, and the windows
                 // spread out from there.
-                self.drop_entries();
+                for sc in &mut self.screens {
+                    sc.drop_entries();
+                }
                 self.hover = None;
                 self.pressed = None;
                 self.sp.under = true;
@@ -261,29 +273,28 @@ impl Mission {
             }
             Act::Stop(w) => {
                 log(&format!("mission control: desktop not changed ({w:?})"));
-                if unsafe { GetForegroundWindow() } != self.fg {
+                if unsafe { GetForegroundWindow() } != self.keys_to() {
                     // Something else took over: never fight for the front.
                     if self.begin_close(End::Lost) {
-                        unsafe {
-                            let _ = PostMessageW(Some(self.ctrl), WM_APP_MISSION, WPARAM(0), LPARAM(0));
-                        }
+                        self.frames();
                     }
                     return;
                 }
-                self.sp.note = Some(say(w));
+                self.sp.note = Some((self.sp.at, say(w)));
                 if self.sp.snap.current_id() != self.sp.shown {
                     self.tell_app(NEED_WINDOWS);
                 }
-                self.render();
+                self.render_all();
             }
         }
         self.arm_deadline();
     }
 
-    /// What a click or Return on `h` does. Some = close that way.
-    pub(super) fn choose(&mut self, h: Hit) -> Option<End> {
+    /// What a click or Return on `h` of display `k` does. Some = close that way.
+    pub(super) fn choose(&mut self, k: usize, h: Hit) -> Option<End> {
+        self.sp.at = k;
         match h {
-            Hit::Win(i) => self.entries.get(i).map(|e| End::Pick(e.hwnd)),
+            Hit::Win(i) => self.screens[k].entries.get(i).map(|e| End::Pick(e.hwnd)),
             Hit::Space(i) if self.sp.snap.current == Some(i) => Some(End::Cancel),
             Hit::Space(i) => {
                 let to = self.sp.snap.list.get(i)?.id;
@@ -310,7 +321,8 @@ impl Mission {
 
     /// Delete on a chosen desktop closes it.
     pub(super) fn delete(&mut self) {
-        if let Some(Hit::Space(i) | Hit::Close(i)) = self.hover {
+        if let Some((k, Hit::Space(i) | Hit::Close(i))) = self.hover {
+            self.sp.at = k;
             self.close_space(i);
         }
     }
@@ -319,12 +331,13 @@ impl Mission {
     /// no shortcut is sent while one is held.
     pub(super) fn aim(&mut self, d: isize) {
         let n = self.sp.snap.list.len();
-        let Some(cur) = self.sp.snap.current.filter(|_| n > 1 && !self.sp.sw.busy() && self.phase == Phase::Shown) else { return };
+        let Some(cur) = self.sp.snap.current.filter(|_| n > 1 && self.app.is_none() && !self.sp.sw.busy() && self.phase == Phase::Shown) else { return };
         let to = self.sp.aim.unwrap_or(cur).saturating_add_signed(d).min(n - 1);
         if self.sp.aim != Some(to) {
             self.sp.aim = Some(to);
             self.sp.note = None;
-            self.render();
+            self.sp.at = self.hover.map_or(0, |h| h.0);
+            self.render_strips();
         }
     }
 
@@ -336,49 +349,55 @@ impl Mission {
         if let Some(to) = to {
             self.ask(Goal::Go { to, stay: true });
         }
-        self.render();
+        self.render_strips();
     }
 
-    /// The pointer moved over the strip or off it (the only desktop's + shows there).
-    pub(super) fn set_zone(&mut self, on: bool) -> bool {
-        std::mem::replace(&mut self.sp.zone, on) != on
+    pub(super) fn render_strips(&mut self) {
+        for k in 0..self.screens.len() {
+            let head = self.screens[k].head();
+            self.render(k, Some(head));
+        }
     }
 
-    pub(super) fn strip_view(&self) -> View<'_> {
-        let m = self.mon();
-        let sp = &self.sp;
-        sp.state(self.hover).view(
-            |i| sp.pic(i),
-            |i| {
-                if sp.snap.current_id() == sp.shown && sp.snap.current == Some(i) {
-                    let abs = |r: &Rect| RECT { left: r.l as i32 + m.left, top: r.t as i32 + m.top, right: r.r as i32 + m.left, bottom: r.b as i32 + m.top };
-                    return self.entries.iter().filter_map(|e| share(&abs(&e.real), &m)).collect();
-                }
-                let Some(id) = sp.snap.list.get(i).map(|d| d.id) else { return Vec::new() };
-                sp.placed.iter().rev().filter(|p| p.0 == id).map(|p| p.1).collect()
-            },
-        )
+    /// The pointer moved over the strip of display `k` or off it (the only desktop's + shows there).
+    /// true = it changed.
+    pub(super) fn set_zone(&mut self, k: usize, on: bool) -> bool {
+        let on = on && self.app.is_none();
+        let mut changed = false;
+        for (i, sc) in self.screens.iter_mut().enumerate() {
+            let on = on && i == k;
+            changed |= std::mem::replace(&mut sc.zone, on) != on;
+        }
+        changed
     }
 
     // ------------------------------------------------------------ the tiles' pictures
 
     fn ask_art(&mut self) {
-        let Some(t) = self.sp.strip.tiles.first() else { return };
+        /// A display, its tiles' size, the pictures it has.
+        type Job = (RECT, (i32, i32), Vec<String>);
+        let jobs: Vec<Job> = self.screens.iter().filter_map(|k| Some((k.mon(), k.strip.tiles.first()?, k))).map(|(m, t, k)| (m, (t.w().round() as i32, t.h().round() as i32), k.pics.iter().map(|p| p.0.clone()).collect())).collect();
+        if jobs.is_empty() {
+            return;
+        }
         if WORKING.swap(true, Ordering::AcqRel) {
             self.sp.again = true;
             return;
         }
         self.sp.again = false;
-        let size = (t.w().round() as i32, t.h().round() as i32);
-        let mon = self.mon();
         let desks: Vec<(Id, Option<String>)> = self.sp.snap.list.iter().map(|d| (d.id, d.wallpaper.clone())).collect();
-        let known: Vec<String> = self.sp.pics.iter().map(|p| p.0.clone()).collect();
         let wins = self.sp.elsewhere.clone();
-        let to = self.fg.0 as isize;
+        let to = self.keys_to().0 as isize;
         let started = crate::system::spawn_com("aroot-spaces", false, move || {
             let own: Vec<Option<String>> = desks.iter().map(|d| d.1.clone()).collect();
-            let pics = crate::ui::desktop::wall_tiles(mon, &own, size, &known);
-            let art = Art { size, placed: spaces::locate(&wins), pics: desks.iter().zip(pics).map(|(d, (key, px))| (d.0, key, px)).collect() };
+            let screens = jobs
+                .into_iter()
+                .map(|(mon, size, known)| {
+                    let pics = crate::ui::desktop::wall_tiles(mon, &own, size, &known);
+                    ScreenArt { mon, size, pics: desks.iter().zip(pics).map(|(d, (key, px))| (d.0, key, px)).collect() }
+                })
+                .collect();
+            let art = Art { placed: spaces::locate(&wins), screens };
             if let Ok(mut a) = ART.lock() {
                 *a = Some(art);
             }
@@ -398,29 +417,34 @@ impl Mission {
         if self.phase == Phase::Idle {
             return;
         }
-        let m = self.mon();
-        self.sp.placed = art.placed.iter().filter_map(|(id, r)| Some((*id, share(r, &m)?))).collect();
-        let (w, h) = art.size;
-        for (id, key, px) in art.pics {
-            if let Some(px) = px.filter(|p| p.len() == (w * h) as usize && !self.sp.pics.iter().any(|k| k.0 == key)) {
-                if let Some(b) = tile_bitmap(&self.surf.rt, w, h, &px) {
-                    self.sp.pics.push((key.clone(), b));
-                }
-            }
-            self.sp.pic_of.retain(|p| p.0 != id);
-            self.sp.pic_of.push((id, key));
-        }
-        // Only what the desktops of today use is kept for the next time.
         let snap = &self.sp.snap;
-        self.sp.pic_of.retain(|p| snap.index(&p.0).is_some());
-        let used = &self.sp.pic_of;
-        self.sp.pics.retain(|p| used.iter().any(|u| u.1 == p.0));
+        for sc in &mut self.screens {
+            let m = sc.mon();
+            sc.placed = art.placed.iter().filter_map(|(id, r)| Some((*id, share(r, &m)?))).collect();
+        }
+        for a in art.screens {
+            let Some(sc) = self.screens.iter_mut().find(|s| s.mon() == a.mon) else { continue };
+            let (w, h) = a.size;
+            for (id, key, px) in a.pics {
+                if let Some(px) = px.filter(|p| p.len() == (w * h) as usize && !sc.pics.iter().any(|k| k.0 == key)) {
+                    if let Some(b) = tile_bitmap(&sc.surf.rt, w, h, &px) {
+                        sc.pics.push((key.clone(), b));
+                    }
+                }
+                sc.pic_of.retain(|p| p.0 != id);
+                sc.pic_of.push((id, key));
+            }
+            // Only what the desktops of today use is kept for the next time.
+            sc.pic_of.retain(|p| snap.index(&p.0).is_some());
+            let used = &sc.pic_of;
+            sc.pics.retain(|p| used.iter().any(|u| u.1 == p.0));
+        }
         if self.sp.again {
             self.ask_art();
         }
         // (The last frame of the enter draws the strip anyway.)
-        if self.phase == Phase::Shown && self.open && !self.sp.under {
-            self.render();
+        if self.phase == Phase::Shown && self.open && !self.sp.under && self.app.is_none() {
+            self.render_strips();
         }
     }
 
@@ -438,45 +462,57 @@ impl Mission {
             self.set_snap(snap);
             self.act(a);
             if self.phase == Phase::Shown && self.open && !self.sp.under {
-                self.render();
+                self.render_all();
             }
         } else if snap != self.sp.snap {
             // Changed by somebody else, or late.
-            self.tell_app(NEED_WINDOWS);
+            self.outdated();
         }
     }
 
-    /// Another desktop's windows: Mission Control opens on it again.
-    fn rebuild(&mut self, wins: Wins) -> Option<HWND> {
-        if !self.open || self.phase != Phase::Shown || self.sp.sw.busy() {
+    /// Another desktop's windows: Mission Control opens on it again. `front` = the window Windows
+    /// activated when it went there.
+    fn rebuild(&mut self, wins: Wins, front: HWND) -> Option<HWND> {
+        if !self.open || self.phase != Phase::Shown || self.sp.sw.busy() || self.app.is_some() || self.drag.is_some() {
             return None;
         }
-        self.drop_entries();
         self.sp.elsewhere = wins.elsewhere;
+        let was = self.sp.shown;
         self.read_spaces();
+        if self.sp.shown != was {
+            // The window that was in front stayed behind: a cancel brings back this desktop's own,
+            // never one that would make Windows go back there.
+            self.prev = front_of(front, &wins.here).or_else(|| front_of(self.prev, &wins.here)).unwrap_or_default();
+        }
         self.hover = None;
         self.pressed = None;
-        self.set_windows(&wins.here);
-        unsafe {
-            for h in [self.bg, self.row, self.fg] {
-                if h != self.bg || self.visual.is_some() {
-                    let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-            }
+        for (k, sc) in self.screens.iter_mut().enumerate() {
+            sc.load(&wins.here, false, k == 0, false);
+            sc.raise();
         }
         if std::mem::take(&mut self.sp.under) && !Self::reduce() {
             self.v = 0.0;
-            self.phase = Phase::Enter { t0: Instant::now(), from: 0.0 };
-            self.render();
+            self.start(Phase::Enter(0.0));
+            self.render_all();
             self.apply(0.0);
         } else {
             // It stayed on screen (no slide): the windows change in place.
             self.apply(1.0);
             self.point();
-            self.render();
+            self.render_all();
         }
-        Some(self.fg)
+        Some(self.keys_to())
     }
+}
+
+/// `front` when it is one of `here` or belongs to one (a dialog of an app); none otherwise: a game,
+/// the desktop, one of our own windows.
+fn front_of(front: HWND, here: &[Win]) -> Option<HWND> {
+    if front.is_invalid() {
+        return None;
+    }
+    let owner = unsafe { GetAncestor(front, GA_ROOTOWNER) };
+    here.iter().any(|w| w.hwnd == front || w.hwnd == owner).then_some(front)
 }
 
 pub(super) fn tile_bitmap(rt: &ID2D1RenderTarget, w: i32, h: i32, px: &[u32]) -> Option<ID2D1Bitmap> {
@@ -511,7 +547,7 @@ pub fn press(game: bool) {
         m.set_snap(spaces::read());
         let guard = if game {
             Guard::Game
-        } else if !m.sp.sw.pressed() && unsafe { GetForegroundWindow() } != m.fg {
+        } else if !m.sp.sw.pressed() && unsafe { GetForegroundWindow() } != m.keys_to() {
             Guard::Focus
         } else if spaces::modifiers_held() {
             Guard::Held
@@ -538,7 +574,9 @@ pub fn slide(up: bool) {
 
 /// The windows of the desktop in use now (`NEED_WINDOWS`). true = shown, frames may be needed.
 pub fn arrived(wins: Wins) -> bool {
-    let fg = with(|m| m.rebuild(wins)).flatten();
+    // (Read before the overlay takes the focus back.)
+    let front = unsafe { GetForegroundWindow() };
+    let fg = with(|m| m.rebuild(wins, front)).flatten();
     if let Some(fg) = fg {
         // Windows gave the focus to a window of that desktop. (Outside the borrow, as in `open`.)
         take_front(fg);
@@ -560,5 +598,16 @@ mod tests {
         // Hanging over the edge: cut. On another display: not here.
         assert_eq!(share(&r(900, -100, 2000, 500), &m), Some(Rect::new(0.0, 0.0, 0.5, 0.5)));
         assert_eq!(share(&r(0, 0, 900, 500), &m), None);
+    }
+
+    /// Esc after a switch: back to a window of this desktop, or to none.
+    #[test]
+    fn esc_goes_to_a_window_of_this_desktop() {
+        let h = |v: usize| HWND(v as *mut _);
+        let here: Vec<Win> = [0x7FFF_0010, 0x7FFF_0020].map(|v| Win { hwnd: h(v), title: String::new(), app: String::new() }).into();
+        assert_eq!(front_of(h(0x7FFF_0020), &here), Some(h(0x7FFF_0020)));
+        assert_eq!(front_of(h(0x7FFF_0030), &here), None, "a window that stayed behind");
+        assert_eq!(front_of(HWND::default(), &here), None);
+        assert_eq!(front_of(h(0x7FFF_0020), &[]), None, "an empty desktop");
     }
 }

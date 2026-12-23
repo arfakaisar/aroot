@@ -1,20 +1,20 @@
-//! Pacing on the primary display's own vblank (ADR-016).
+//! Pacing on one display's own vblank (ADR-016, ADR-040).
 //!
 //! With monitors at different refresh rates the compositor clock follows the fastest one
-//! (measured: 165 Hz laptop + 75 Hz primary monitor = a 165 Hz clock). The dock and the menu
-//! bar live on the primary: there the clock gave 2.2 frames per refresh (uneven steps, twice
-//! the work). Then frames wait for the primary display's own vblank (a DXGI output: no device,
-//! no GPU work) on a helper thread, so the UI thread can time out (a display that is off may
-//! never signal). The helper exits 2 s after the frames stop and holds nothing at rest or in
-//! game mode.
+//! (measured: 165 Hz laptop + 75 Hz primary monitor = a 165 Hz clock). What moves on a slower one
+//! got 2.2 frames per refresh from it (uneven steps, twice the work). Then frames wait for that
+//! display's own vblank (a DXGI output: no device, no GPU work) on a helper thread, so the UI
+//! thread can time out (a display that is off may never signal). Which display that is, `follow`
+//! is told with every frame (`displays`). The helper exits 2 s after the frames stop and holds
+//! nothing at rest or in game mode.
 //!
 //! The UI thread only ever waits for a helper that has delivered a vblank (`Pacer`). While one
 //! starts, or after a vblank that didn't come, frames go on with the compositor clock and come
 //! back to the vblank as soon as it ticks again. One that keeps failing is left alone for a
 //! while (2 s, doubling up to 64 s) and tried again by a later frame: no timer, nothing at rest.
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -170,9 +170,17 @@ impl Spin {
 
 // ---------------------------------------------------------------- shared with the helper
 
+/// The display followed is slower than the compositor clock: its own vblank paces.
 static ON: AtomicBool = AtomicBool::new(false);
+/// Rate of the display followed, and of the fastest one (the compositor clock's).
 static HZ: AtomicU32 = AtomicU32::new(60);
-/// Counts display changes (from 1). A helper serves one of them and leaves at the next.
+static TOP: AtomicU32 = AtomicU32::new(60);
+/// The slower display the helper waits on (HMONITOR) and its rate. They stay while a faster one is
+/// followed for a while: coming back to it needs no new helper.
+static OUT: AtomicIsize = AtomicIsize::new(0);
+static OUT_HZ: AtomicU32 = AtomicU32::new(60);
+/// Counts display changes and changes of `OUT` (from 1). A helper serves one of them and leaves at
+/// the next.
 static GEN: AtomicU32 = AtomicU32::new(1);
 /// The `GEN` of the running helper, 0 = none.
 static HELPER: AtomicU32 = AtomicU32::new(0);
@@ -189,8 +197,11 @@ static RUN: AtomicBool = AtomicBool::new(false);
 static EVENTS: OnceLock<(isize, isize)> = OnceLock::new();
 
 thread_local! {
-    /// (The UI thread's: the only one that paces frames.)
+    /// The pacer of `OUT` (the UI thread's: the only one that paces frames), and those of the other
+    /// slower displays: one that is off stays left alone.
     static PACER: RefCell<Pacer> = const { RefCell::new(Pacer::new()) };
+    static OTHERS: RefCell<Vec<(isize, Pacer)>> = const { RefCell::new(Vec::new()) };
+    static BOOSTED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn events() -> Option<(HANDLE, HANDLE)> {
@@ -213,30 +224,94 @@ fn delivers(gen: u32, what: u32) -> bool {
 
 // ---------------------------------------------------------------- UI thread
 
-/// After a display change: pace on the primary's vblank when another monitor is faster
-/// (`primary_hz` < `fastest_hz`), else on the compositor clock.
-pub fn set_display_rates(primary_hz: u32, fastest_hz: u32) {
-    HZ.store(primary_hz.max(20), Ordering::Relaxed);
-    ON.store(fastest_hz > primary_hz + 2, Ordering::Relaxed);
-    // A new output: the next frame starts a helper for it (one still waiting on an output that
-    // went away holds nobody up and leaves when that wait returns).
-    let gen = (GEN.load(Ordering::Relaxed) + 1) & 0x3FFF_FFFF;
-    GEN.store(gen.max(1), Ordering::Release);
+/// After a display change: the displays and their rates are read again. Frames follow the primary
+/// until something moves elsewhere (`follow`). A new output: the next frame starts a helper for it
+/// (one still waiting on an output that went away holds nobody up and leaves when that wait returns).
+pub fn displays_changed() {
+    super::displays::reload();
+    OTHERS.with(|o| o.borrow_mut().clear());
     PACER.with(|p| *p.borrow_mut() = Pacer::new());
+    OUT.store(0, Ordering::Relaxed);
+    new_gen();
+    aim();
 }
 
-/// Frames follow the primary display's vblank (not the compositor clock).
+/// The frames that follow show motion in each of `areas` (screen px): they take the clock of the
+/// fastest display among those. true = that is another one than before (`pace_hz` changed).
+pub fn follow(areas: &[RECT]) -> bool {
+    let changed = super::displays::pick(areas);
+    if changed {
+        aim();
+    }
+    changed
+}
+
+/// Refresh rate (Hz) of the display the frames follow.
+pub fn pace_hz() -> u32 {
+    HZ.load(Ordering::Relaxed)
+}
+
+fn new_gen() {
+    let gen = (GEN.load(Ordering::Relaxed) + 1) & 0x3FFF_FFFF;
+    GEN.store(gen.max(1), Ordering::Release);
+}
+
+/// Take the clock of the display followed now.
+fn aim() {
+    let Some((d, top)) = super::displays::current() else { return };
+    let hz = d.hz.max(20);
+    HZ.store(hz, Ordering::Relaxed);
+    TOP.store(top.max(20), Ordering::Relaxed);
+    let slow = top > hz + 2;
+    ON.store(slow, Ordering::Relaxed);
+    if slow && OUT.load(Ordering::Relaxed) != d.mon {
+        // Another output: another helper. The pacer goes with its display.
+        let was = OUT.swap(d.mon, Ordering::Relaxed);
+        OUT_HZ.store(hz, Ordering::Relaxed);
+        new_gen();
+        OTHERS.with(|o| {
+            let o = &mut *o.borrow_mut();
+            let next = o.iter().position(|p| p.0 == d.mon).map_or(Pacer::new(), |k| o.swap_remove(k).1);
+            let mut old = PACER.with(|p| std::mem::replace(&mut *p.borrow_mut(), next));
+            old.rest();
+            if was != 0 {
+                o.push((was, old));
+            }
+        });
+    }
+    boost();
+}
+
+/// Frames follow a slower display's vblank (not the compositor clock).
 pub fn vblank_pacing() -> bool {
     ON.load(Ordering::Relaxed) && PACER.with(|p| p.borrow().wants(Instant::now()))
 }
 
-/// Wait for the next frame of the primary display. false = nothing ticked in `timeout_ms`:
+/// With Dynamic Refresh Rate (165 Hz laptops) the desktop idles at 60 Hz and the animation frames
+/// would follow it (measured: 61 fps): the compositor clock is boosted while frames run on it. Not
+/// for motion on a slower display beside it, which gains nothing.
+fn boost() {
+    let want = HIGH.load(Ordering::Relaxed) && !ON.load(Ordering::Relaxed);
+    if BOOSTED.with(|b| b.replace(want)) != want {
+        super::boost_clock(want);
+    }
+}
+
+/// The compositor clock's next tick.
+fn wait_top(timeout_ms: u32) -> bool {
+    let ok = super::wait_vsync(timeout_ms);
+    super::steady::waited(if ok { TOP.load(Ordering::Relaxed) } else { 0 });
+    ok
+}
+
+/// Wait for the next frame of the display followed. false = nothing ticked in `timeout_ms`:
 /// the caller paces with its timer.
 pub fn wait_frame(timeout_ms: u32) -> bool {
     if !ON.load(Ordering::Relaxed) {
-        return super::wait_vsync(timeout_ms);
+        rest();
+        return wait_top(timeout_ms);
     }
-    let Some((tick, run)) = events() else { return super::wait_vsync(timeout_ms) };
+    let Some((tick, run)) = events() else { return wait_top(timeout_ms) };
     let gen = GEN.load(Ordering::Relaxed);
     let plan = PACER.with(|p| {
         let p = &mut *p.borrow_mut();
@@ -250,7 +325,7 @@ pub fn wait_frame(timeout_ms: u32) -> bool {
         }
         let plan = p.next(now, delivers(gen, TICKING));
         if p.report() {
-            crate::util::log("frame pacing: no vblank from the primary display, using the compositor clock for now");
+            crate::util::log("frame pacing: no vblank from the display in use, taking the compositor clock for now");
         }
         if !p.wants(now) {
             park();
@@ -258,13 +333,15 @@ pub fn wait_frame(timeout_ms: u32) -> bool {
         plan
     });
     if plan == Plan::Compositor {
-        return super::wait_vsync(timeout_ms);
+        return wait_top(timeout_ms);
     }
     // The next vblank after this frame's work, not one that passed meanwhile.
     let came = unsafe {
         let _ = ResetEvent(tick);
         WaitForSingleObject(tick, timeout_ms) == WAIT_OBJECT_0
     };
+    // (No vblank: the frame that goes at once steps by the real time.)
+    super::steady::waited(if came && !delivers(gen, LOST) { OUT_HZ.load(Ordering::Relaxed) } else { 0 });
     if delivers(gen, LOST) {
         // It woke us to say so: the next frame takes the other clock.
         return true;
@@ -277,7 +354,7 @@ pub fn wait_frame(timeout_ms: u32) -> bool {
             deliver(gen, STARTING);
             p.missed(Instant::now());
         } else if p.ticked() {
-            crate::util::log("frame pacing: back on the primary display's vblank");
+            crate::util::log("frame pacing: back on the vblank of the display in use");
         }
     });
     true
@@ -293,7 +370,8 @@ fn start(gen: u32, run: HANDLE) -> bool {
         return true;
     }
     deliver(gen, STARTING);
-    let ok = std::thread::Builder::new().name("aroot-vblank".into()).spawn(move || helper(gen)).is_ok();
+    let (mon, hz) = (OUT.load(Ordering::Relaxed), OUT_HZ.load(Ordering::Relaxed));
+    let ok = std::thread::Builder::new().name("aroot-vblank".into()).spawn(move || helper(gen, mon, hz)).is_ok();
     if !ok {
         HELPER.store(0, Ordering::Release);
     }
@@ -320,22 +398,21 @@ pub(super) fn rest() {
 /// The UI thread went to HighQoS or back.
 pub(super) fn set_high(on: bool) {
     HIGH.store(on, Ordering::Relaxed);
+    boost();
 }
 
 // ---------------------------------------------------------------- helper thread
 
-/// The DXGI output that shows the primary monitor.
-fn primary_output() -> Option<IDXGIOutput> {
+/// The DXGI output that shows monitor `mon`.
+fn output_for(mon: isize) -> Option<IDXGIOutput> {
     use windows::Win32::Graphics::Dxgi::*;
-    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
     unsafe {
-        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let f = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
         let mut i = 0;
         while let Ok(a) = f.EnumAdapters1(i) {
             let mut j = 0;
             while let Ok(o) = a.EnumOutputs(j) {
-                if o.GetDesc().is_ok_and(|d| d.AttachedToDesktop.as_bool() && d.Monitor == mon) {
+                if o.GetDesc().is_ok_and(|d| d.AttachedToDesktop.as_bool() && d.Monitor.0 as isize == mon) {
                     return Some(o);
                 }
                 j += 1;
@@ -359,7 +436,7 @@ fn follow_qos(now: &mut bool) {
     }
 }
 
-fn helper(gen: u32) {
+fn helper(gen: u32, mon: isize, hz: u32) {
     let Some((tick, run)) = events() else { return };
     let current = || GEN.load(Ordering::Acquire) == gen;
     let mut high = false;
@@ -384,9 +461,9 @@ fn helper(gen: u32) {
             return;
         }
         if out.is_none() {
-            out = primary_output();
+            out = output_for(mon);
         }
-        let ok = out.as_ref().is_some_and(|o| unsafe { o.WaitForVBlank() }.is_ok()) && !spin.note(Instant::now(), HZ.load(Ordering::Relaxed));
+        let ok = out.as_ref().is_some_and(|o| unsafe { o.WaitForVBlank() }.is_ok()) && !spin.note(Instant::now(), hz);
         if !current() {
             return;
         }
@@ -502,5 +579,44 @@ mod tests {
         assert!(!run(&|i| Duration::from_secs_f64(i as f64 / 75.0)));
         // Woken late: several waits find their vblank close by, the rate stays the display's.
         assert!(!run(&|i| Duration::from_secs_f64(i as f64 / 75.0) + MS * if i % 5 == 0 { 12 } else { 0 }));
+    }
+
+    /// The real displays of this PC, one after the other as if something moved there: frames come at
+    /// that display's rate and step by its refreshes. (Only waits: no window, nothing drawn.)
+    #[test]
+    #[ignore = "waits on the displays of this PC (they have to be on)"]
+    fn paces_on_every_display() {
+        use super::super::{displays, displays_under, steady};
+        displays_changed();
+        let everything = RECT { left: -100_000, top: -100_000, right: 100_000, bottom: 100_000 };
+        let all = displays_under(&everything);
+        assert!(!all.is_empty() && wait_frame(100), "no display is on");
+        // Twice round: coming back to a display takes its clock again.
+        for r in all.iter().chain(all.iter()) {
+            follow(&[*r]);
+            let (d, top) = displays::current().unwrap();
+            assert_eq!(d.rect, *r);
+            // (A new helper: some frames on the compositor clock.)
+            for _ in 0..80 {
+                assert!(wait_frame(100));
+            }
+            let (t0, n) = (Instant::now(), 300);
+            let (mut last, mut step) = (None::<Instant>, Vec::new());
+            for _ in 0..n {
+                assert!(wait_frame(100));
+                steady::frame_begin();
+                let at = super::super::now();
+                steady::frame_end();
+                if let Some(l) = last.replace(at) {
+                    step.push((at - l).as_secs_f64() * d.hz as f64);
+                }
+            }
+            let fps = n as f64 / t0.elapsed().as_secs_f64();
+            step.sort_by(f64::total_cmp);
+            let (lo, hi) = (step[step.len() / 20], step[step.len() * 19 / 20]);
+            println!("{} Hz (fastest {top}, own vblank {}): {fps:.2} frames/s, 90 % of the steps {lo:.3}..{hi:.3} refreshes", d.hz, vblank_pacing());
+            assert!((fps - d.hz as f64).abs() < d.hz as f64 * 0.05, "{fps} frames/s on a {} Hz display", d.hz);
+        }
+        rest();
     }
 }

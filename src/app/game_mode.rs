@@ -1,7 +1,9 @@
 //! Game mode: when a game is in front, and what entering / leaving it does (nothing runs
 //! meanwhile; work that came in is replayed once from `Pending`).
 
+use super::decide::{self, Kind, Seen, State, Step, Win};
 use super::*;
+use crate::system::fullscreen;
 
 /// A window that covers its whole monitor (a borderless or exclusive game, a fullscreen video).
 /// `home` = the dock's monitor. Maximized windows don't count when they have a caption, nor on
@@ -13,24 +15,9 @@ pub(super) fn covers_monitor(h: HWND, home: &RECT) -> bool {
     crate::system::fullscreen::window_fills(h, home)
 }
 
-/// Own fullscreen detection (both shell modes, `system/fullscreen.rs`): what it saw last.
-#[derive(Clone, Copy, Default)]
-struct OwnFs {
-    /// The front window and whether it filled its monitor at the last look: the front app's
-    /// moves re-evaluate game mode only when this changes.
-    last: (isize, bool),
-    /// The game window last seen filling its monitor in front. While it still fills it and the
-    /// window in front is on another monitor (or is one of ours), it is still a game in front of
-    /// someone (rule 4): the shell's report did this in companion mode (ADR-018), shell mode has
-    /// no report.
-    tracked: isize,
-    /// The window of the shell hook's `HSHELL_FULLSCREENENTER`, until its `EXIT`: counts like the
-    /// shell's report (and, like it, only while some window fills a monitor).
-    hint: isize,
-}
-
 thread_local! {
-    static OWN_FS: std::cell::Cell<OwnFs> = const { std::cell::Cell::new(OwnFs { last: (0, false), tracked: 0, hint: 0 }) };
+    /// Own fullscreen detection (both shell modes, `system/fullscreen.rs`): what it saw last.
+    static SEEN: std::cell::Cell<Seen> = const { std::cell::Cell::new(Seen { last: (0, false), tracked: 0, hint: 0, since: None }) };
 }
 
 /// A game on another display (ADR-025): game mode is on, but the game is not in front and the
@@ -79,6 +66,14 @@ pub(super) fn stage_home() -> Option<(RECT, f32)> {
     STAGE.with(|s| s.borrow().home)
 }
 
+/// A game beside the bar and the Dock is in front: it keeps every key.
+pub(super) fn stage_front() -> bool {
+    STAGE.with(|s| {
+        let s = s.borrow();
+        s.home.is_some() && s.front
+    })
+}
+
 /// `r` touches a display a game covers while the bar and Dock live elsewhere.
 pub(super) fn stage_touches_game(r: &RECT) -> bool {
     STAGE.with(|s| {
@@ -98,36 +93,6 @@ pub(super) fn stage_game_display(mon: &RECT) -> bool {
 /// Window › Game Stats.
 pub(super) const CMD_GAME_STATS: u32 = 248;
 
-/// Full game mode hands over to the stage only after the game has left a display free for this
-/// long. A game that ends (or changes its mode) gives its displays back one by one: without the
-/// wait everything came back on the stage display and, some 50 ms later, was built once more at
-/// home.
-const STAGE_SETTLE: Duration = Duration::from_millis(600);
-
-thread_local! {
-    /// Since when a game that had everything hidden leaves a display free.
-    static STAGE_WAIT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-/// What is left of `STAGE_SETTLE` (None = go on stage). Only full game mode waits: everything is
-/// hidden there anyway. Pure: unit tested.
-fn stage_settle(since: &mut Option<Instant>, now: Instant, full_game_mode: bool) -> Option<Duration> {
-    if !full_game_mode {
-        *since = None;
-        return None;
-    }
-    let left = STAGE_SETTLE.saturating_sub(now.saturating_duration_since(*since.get_or_insert(now)));
-    if left.is_zero() {
-        *since = None;
-        None
-    } else {
-        Some(left)
-    }
-}
-
-/// Where the bar and Dock go (rcMonitor, scale), the monitors games cover, the games' pids.
-type StageRoom = ((RECT, f32), Vec<RECT>, Vec<u32>);
-
 /// The monitor of the window in front. The desktop spans every display: the one clicked is
 /// the pointer's.
 pub(super) fn front_monitor(f: HWND) -> HMONITOR {
@@ -145,33 +110,6 @@ pub(super) fn monitor_rect(m: HMONITOR) -> Option<RECT> {
     unsafe { GetMonitorInfoW(m, &mut mi) }.as_bool().then_some(mi.rcMonitor)
 }
 
-fn set_tracked(own: &mut OwnFs, h: isize) {
-    own.tracked = h;
-    crate::system::fullscreen::WATCHED.store(h, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// A desktop app's window, by class: browsers, Electron/Chromium apps, Store apps, video
-/// players. Fullscreen, these are no game: the Dock stays reachable from the bottom edge
-/// (macOS full screen). Anything else covering its monitor is taken for a game, and a listed
-/// game or a D3D exclusive / presentation mode always is one.
-fn is_app_window(h: HWND) -> bool {
-    let c = sysinfo::class_name(h);
-    c.starts_with("Chrome_WidgetWin_")
-        || (c.starts_with("Qt") && c.ends_with("QWindowIcon"))
-        || matches!(
-            c.as_str(),
-            "MozillaWindowClass"
-                | "ApplicationFrameWindow"
-                | "WinUIDesktopWin32WindowClass"
-                | "CASCADIA_HOSTING_WINDOW_CLASS"
-                | "mpv"
-                | "MediaPlayerClassicW"
-                | "PotPlayer64"
-                | "PotPlayer"
-                | "SunAwtFrame"
-        )
-}
-
 /// The window's monitor is the dock's (`home`).
 pub(super) fn on_monitor(h: HWND, home: &RECT) -> bool {
     unsafe {
@@ -180,153 +118,158 @@ pub(super) fn on_monitor(h: HWND, home: &RECT) -> bool {
     }
 }
 
-/// The window is maximized on a monitor other than the dock's (`home`).
-fn maximized_elsewhere(h: HWND, home: &RECT) -> bool {
-    unsafe {
-        if !IsZoomed(h).as_bool() {
-            return false;
-        }
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && mi.rcMonitor != *home
+/// Windows as they are now, for the decisions (`decide.rs`). Rectangles, classes and program names
+/// from the process snapshot only: no process is opened.
+struct Live<'a> {
+    app: &'a mut App,
+    /// The monitor "maximized" is measured against (`App::det_mon`).
+    det: RECT,
+}
+
+impl Live<'_> {
+    /// `h` as it is now. Its place is read only for a window on screen.
+    fn read(&self, h: HWND, kind: Kind) -> Win {
+        let cloaked = sysinfo::is_cloaked(h);
+        let shown = !cloaked && unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+        let g = if shown { fullscreen::geometry(h) } else { None }.unwrap_or_default();
+        Win { id: h.0 as isize, pid: sysinfo::window_pid(h), kind, listed: false, mon: g.monitor, fills: fullscreen::fills(&g, &self.det), zoomed: g.zoomed, shown, cloaked }
     }
 }
 
-/// A window over a whole monitor.
-struct Cover {
-    h: HWND,
-    /// A game whatever its exe is called: it fills the monitor by the rule for the window in
-    /// front (`covers_monitor`) and is no app's. Without it, only a listed exe is a game: a
-    /// maximized window on a monitor where Aroot reserves no space reaches every edge too, and
-    /// stays an ordinary window.
-    game: bool,
-}
+impl decide::World for Live<'_> {
+    fn front(&mut self) -> Option<Win> {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return None;
+        }
+        let a = &mut *self.app;
+        let class = sysinfo::class_name(fg);
+        let kind = if a.is_own(fg) {
+            Kind::Own
+        } else if sysinfo::is_shell_class(&class) {
+            Kind::Shell
+        } else if decide::is_lock(&class, || a.procs.name(sysinfo::window_pid(fg))) {
+            Kind::Lock
+        } else if decide::app_class(&class) {
+            Kind::App
+        } else {
+            Kind::Other
+        };
+        if matches!(kind, Kind::Own | Kind::Shell | Kind::Lock) {
+            // (Only where it is matters.)
+            let mon = monitor_rect(front_monitor(fg)).unwrap_or_default();
+            return Some(Win { id: fg.0 as isize, pid: 0, kind, listed: false, mon, fills: false, zoomed: false, shown: true, cloaked: false });
+        }
+        // A window's process can't change while the window exists: look its name up once per
+        // foreground window (this runs on each focus change and twice after).
+        let listed = match a.game_listed {
+            Some((h, l)) if h == fg.0 as isize && unsafe { IsWindow(Some(fg)).as_bool() } => l,
+            _ => {
+                // New foreground: its pid may have been reused since the last snapshot.
+                a.procs.begin_pass();
+                let l = a.procs.name(sysinfo::window_pid(fg)).is_some_and(|n| a.cfg.is_game(&n.to_lowercase()));
+                a.game_listed = Some((fg.0 as isize, l));
+                l
+            }
+        };
+        // (In front it is judged by its place alone, also while it is still being shown.)
+        let g = fullscreen::geometry(fg).unwrap_or_default();
+        let fills = fullscreen::fills(&g, &self.det);
+        Some(Win { id: fg.0 as isize, pid: sysinfo::window_pid(fg), kind, listed, mon: g.monitor, fills, zoomed: g.zoomed, shown: true, cloaked: false })
+    }
 
-/// The windows over a whole monitor (any monitor, any app): what the shell's fullscreen
-/// report is about. Ours, the shell's own, hidden / cloaked / minimized ones and click-through
-/// overlays (performance counters, screen dimmers) don't count. `home` = the monitor detection
-/// measures against. `all` = every one (which monitors games cover); otherwise it stops at the
-/// first sure game.
-fn windows_covering_a_monitor(own: &dyn Fn(HWND) -> bool, home: RECT, all: bool) -> Vec<Cover> {
-    struct Ctx<'a> {
-        own: &'a dyn Fn(HWND) -> bool,
-        found: Vec<Cover>,
-        home: RECT,
-        all: bool,
+    fn window(&mut self, id: isize) -> Option<Win> {
+        let h = HWND(id as *mut _);
+        if !unsafe { IsWindow(Some(h)).as_bool() } {
+            return None;
+        }
+        let kind = if self.app.is_own(h) { Kind::Own } else { Kind::Other };
+        Some(self.read(h, kind))
     }
-    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let c = &mut *(lp.0 as *mut Ctx);
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
-            return true.into();
+
+    /// (Click-through overlays, performance counters and screen dimmers, don't count either.)
+    fn covering(&mut self, all: bool) -> Vec<Win> {
+        struct Ctx<'a> {
+            app: &'a App,
+            det: RECT,
+            all: bool,
+            found: Vec<(Win, bool)>,
         }
-        let mut r = RECT::default();
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowRect(h, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
-            return true.into();
+        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+            let c = &mut *(lp.0 as *mut Ctx);
+            if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return TRUE;
+            }
+            let mut r = RECT::default();
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetWindowRect(h, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                return TRUE;
+            }
+            // (The rectangle first: it rules out nearly every window without another call.)
+            if !fullscreen::covers(&r, &mi.rcMonitor, fullscreen::SLACK) {
+                return TRUE;
+            }
+            let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
+            let class = sysinfo::class_name(h);
+            if ex.contains(WS_EX_TRANSPARENT) || c.app.is_own(h) || sysinfo::is_shell_class(&class) || sysinfo::is_cloaked(h) {
+                return TRUE;
+            }
+            let kind = if decide::app_class(&class) { Kind::App } else { Kind::Other };
+            // The lock screen? Its name is asked below.
+            let maybe_lock = class == decide::LOCK_CLASS;
+            let fills = covers_monitor(h, &c.det);
+            c.found.push((
+                Win { id: h.0 as isize, pid: sysinfo::window_pid(h), kind, listed: false, mon: mi.rcMonitor, fills, zoomed: IsZoomed(h).as_bool(), shown: true, cloaked: false },
+                maybe_lock,
+            ));
+            // A sure game, whatever else fills a monitor: enough.
+            (c.all || !(fills && kind == Kind::Other) || maybe_lock).into()
         }
-        // (The rectangle first: it rules out nearly every window without another call.)
-        if !crate::system::fullscreen::covers(&r, &mi.rcMonitor, crate::system::fullscreen::SLACK) {
-            return true.into();
+        let mut c = Ctx { app: self.app, det: self.det, all, found: Vec::new() };
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut c as *mut _ as isize));
         }
-        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
-        if ex.contains(WS_EX_TRANSPARENT) || (c.own)(h) || sysinfo::is_shell_window(h) || sysinfo::is_cloaked(h) {
-            return true.into();
+        let found = c.found;
+        // Names only where they matter: a fullscreen app (ADR-017) is no game unless listed, and
+        // neither is a window that only reaches every edge (maximized where Aroot reserves no
+        // space); the lock screen is none at all.
+        let unsure = |w: &Win, lock: bool| lock || !w.fills || w.kind == Kind::App;
+        if found.iter().any(|(w, lock)| unsure(w, *lock)) {
+            self.app.procs.begin_pass();
         }
-        let game = covers_monitor(h, &c.home) && !is_app_window(h);
-        c.found.push(Cover { h, game });
-        // A sure game, whatever else fills a monitor: enough.
-        (c.all || !game).into()
+        let mut out = Vec::new();
+        for (mut w, lock) in found {
+            if unsure(&w, lock) {
+                let name = self.app.procs.name(w.pid);
+                if lock && decide::is_lock(decide::LOCK_CLASS, || name.clone()) {
+                    continue;
+                }
+                w.listed = name.is_some_and(|n| self.app.cfg.is_game(&n.to_lowercase()));
+            }
+            out.push(w);
+        }
+        out
     }
-    let mut c = Ctx { own, found: Vec::new(), home, all };
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut c as *mut _ as isize));
+
+    fn displays(&mut self) -> Vec<(RECT, f32)> {
+        super::dock_visit::other_monitors(RECT::default())
     }
-    c.found
+
+    fn primary(&mut self) -> RECT {
+        super::primary_monitor().0
+    }
+
+    fn exclusive(&mut self) -> bool {
+        unsafe { SHQueryUserNotificationState() }.is_ok_and(|q| q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE)
+    }
+
+    fn tray_menu_over(&mut self, front: &Win) -> Option<isize> {
+        let mon = self.app.mon;
+        self.app.over_holds(&mon, HWND(front.id as *mut _))
+    }
 }
 
 impl App {
-    /// A game fills some monitor (whatever is in front): what makes the shell's report count
-    /// (ADR-018). A fullscreen app (ADR-017: an app's window class, not listed) is no game, so a
-    /// browser in full screen on one display hides nothing on another; neither is a maximized
-    /// window on a display the bar is not on. Exe names come from the snapshot (no handle), and
-    /// only for such windows.
-    fn game_covers_a_monitor(&mut self) -> bool {
-        let found = windows_covering_a_monitor(&|h| self.is_own(h), self.det_mon(), false);
-        if found.iter().any(|c| c.game) {
-            return true;
-        }
-        if found.is_empty() {
-            return false;
-        }
-        self.procs.begin_pass();
-        found.iter().any(|&Cover { h, .. }| self.procs.name(sysinfo::window_pid(h)).is_some_and(|n| self.cfg.is_game(&n.to_lowercase())))
-    }
-
-    /// The monitors games cover (rcMonitor): every window filling a monitor that is no app's
-    /// or whose exe is listed, and the tracked game window. Rectangles, classes and snapshot
-    /// names only.
-    fn game_monitors(&mut self, tracked: isize) -> Vec<RECT> {
-        self.game_windows(tracked).0
-    }
-
-    /// `game_monitors`, and the games' process ids (the tracked window's first).
-    fn game_windows(&mut self, tracked: isize) -> (Vec<RECT>, Vec<u32>) {
-        let found = windows_covering_a_monitor(&|h| self.is_own(h), self.det_mon(), true);
-        let mut v: Vec<RECT> = Vec::new();
-        let mut pids: Vec<u32> = Vec::new();
-        let mut add = |h: HWND| {
-            if let Some(r) = monitor_rect(crate::system::fullscreen::monitor_of(h)) {
-                if !v.contains(&r) {
-                    v.push(r);
-                }
-            }
-            let p = sysinfo::window_pid(h);
-            if p != 0 && !pids.contains(&p) {
-                pids.push(p);
-            }
-        };
-        if tracked != 0 {
-            add(HWND(tracked as *mut _));
-        }
-        let mut apps = Vec::new();
-        for Cover { h, game } in found {
-            if game {
-                add(h);
-            } else {
-                apps.push(h);
-            }
-        }
-        if !apps.is_empty() {
-            self.procs.begin_pass();
-            for h in apps {
-                if self.procs.name(sysinfo::window_pid(h)).is_some_and(|n| self.cfg.is_game(&n.to_lowercase())) {
-                    add(h);
-                }
-            }
-        }
-        (v, pids)
-    }
-
-    /// The menu bar and the Dock may move off the game's display (ADR-026): (the free display
-    /// they go to, the monitors games cover, the games' pids). The display they are on stays
-    /// while it is free; else the primary if free; else the largest free one.
-    fn stage_room(&mut self, tracked: isize) -> Option<StageRoom> {
-        let (games, pids) = self.game_windows(tracked);
-        if games.is_empty() {
-            return None;
-        }
-        let free: Vec<(RECT, f32)> = super::dock_visit::other_monitors(RECT::default()).into_iter().filter(|m| !games.contains(&m.0)).collect();
-        let area = |r: &RECT| (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-        let now = stage_home().map(|h| h.0);
-        let prim = super::primary_monitor().0;
-        let home = free
-            .iter()
-            .find(|m| Some(m.0) == now)
-            .or_else(|| free.iter().find(|m| m.0 == prim))
-            .or_else(|| free.iter().max_by_key(|m| area(&m.0)))
-            .copied()?;
-        Some((home, games, pids))
-    }
-
     /// The bar and the Dock live on a free display while a game runs on another (ADR-026).
     pub(super) fn staged(&self) -> bool {
         stage_home().is_some()
@@ -335,7 +278,7 @@ impl App {
     /// The monitor fullscreen detection measures against: the primary's, also while the bar
     /// lives elsewhere (a maximized frameless window there must not start to count as a game
     /// because the AppBar moved away; it would move the bar back and forth).
-    fn det_mon(&self) -> RECT {
+    pub(super) fn det_mon(&self) -> RECT {
         if self.staged() {
             super::primary_monitor().0
         } else {
@@ -370,8 +313,9 @@ impl App {
             self.genie.release_gpu();
             crate::ui::liquid::shutdown();
             self.close_preview();
+            self.pour_end();
             self.preview_wait = None;
-            crate::ui::mission::hide_now();
+            self.mission_gone();
             crate::ui::desk::show(false);
             self.desk_dialog();
             self.forget_fills();
@@ -383,7 +327,7 @@ impl App {
             // Everything comes back (on `home`: the layout runs with the pending display work).
             self.pend.display = true;
             self.set_game_mode(false);
-        } else if old.home != new.home || self.bars_outdated() {
+        } else if old.home != new.home || self.bars_outdated() || self.dock_outdated() {
             // (Lays out on `home`; the glass hosts fall back to DWM's in there. Also when a game
             // came to or left a display with a menu bar of its own: no bar of ours beside it.)
             self.on_display_change();
@@ -391,6 +335,10 @@ impl App {
         // Our shortcuts never take a key from the game: only while something else is in front.
         if entering || old.front != new.front {
             self.register_hotkeys(!front);
+            if !front {
+                // A welcome window that waited for the game.
+                self.welcome_game(false);
+            }
         }
         if front && (self.menu.is_open() || self.panel.open) {
             self.close_menu(false);
@@ -418,6 +366,7 @@ impl App {
             return;
         }
         log("game on another display: over, menu bar and Dock back");
+        crate::system::health::check("game over");
         // (Liquid Glass and the glass hosts come back in there.)
         self.on_display_change();
         if std::mem::take(&mut self.pend.liquid) {
@@ -425,6 +374,7 @@ impl App {
             self.recover_glass();
         }
         crate::ui::desk::show(!self.ui_hidden);
+        self.screens_reset_use();
         self.register_hotkeys(true);
         self.retarget_location_hook();
         self.bar_fill(true);
@@ -432,13 +382,16 @@ impl App {
         self.render_all();
         self.start_anim();
         self.traffic_update(false);
+        self.welcome_game(false);
     }
 
     /// The stats panel as the state is now: on the stage display while a game runs there,
     /// unless turned off or closed for this game. Its 1 s reader lives only while it shows.
     pub(super) fn perf_sync(&mut self) {
+        // (The live capsule listens to nothing beside a game either.)
+        self.status_link();
         let st = STAGE.with(|s| s.borrow().clone());
-        let want = st.home.filter(|_| self.cfg.game_stats && !st.stats_closed && !self.ui_hidden && !self.game_mode);
+        let want = st.home.filter(|_| self.cfg.game_stats && !st.stats_closed && !self.ui_hidden && !self.game_mode && !super::session::away());
         let Some((mon, s)) = want else {
             crate::ui::perf::hide();
             return;
@@ -491,28 +444,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    /// Game mode with the game not in front (ADR-025): the monitors games cover, when some
-    /// display is free of them and the window in front (`front`: its monitor, None = one of
-    /// ours) is on such a display. None = full game mode.
-    fn guest_room(&mut self, tracked: isize, front: Option<HMONITOR>) -> Option<Vec<RECT>> {
-        let games = self.game_monitors(tracked);
-        // No game window found (a report only): nothing is known to be free.
-        if games.is_empty() {
-            return None;
-        }
-        let monitors = unsafe { GetSystemMetrics(SM_CMONITORS) }.max(0) as usize;
-        if monitors <= games.len() {
-            return None;
-        }
-        if let Some(m) = front {
-            let r = monitor_rect(m)?;
-            if games.contains(&r) {
-                return None;
-            }
-        }
-        Some(games)
     }
 
     /// Game mode, but the game is not in front and a display is free of it (ADR-025).
@@ -597,22 +528,6 @@ impl App {
         ANIM.with(|a| a.set(false));
     }
 
-    /// The fullscreen app on the Dock's monitor (`full_app`) stays in full screen while it still
-    /// fills that monitor and the window in front (`fg`; None = one of ours) is on another
-    /// display: as on macOS, working on one display leaves full screen on the other alone (the
-    /// menu bar stays away there, and a Dock visiting the other display isn't sent home).
-    fn full_app_holds(&self, fg: Option<HWND>) -> Option<isize> {
-        let a = self.full_app?;
-        let h = HWND(a as *mut _);
-        if !crate::system::fullscreen::still_fills(h, &self.det_mon()) || !on_monitor(h, &self.mon) {
-            return None;
-        }
-        if fg.is_some_and(|f| front_monitor(f) == crate::system::fullscreen::monitor_of(h)) {
-            return None;
-        }
-        Some(a)
-    }
-
     /// The fullscreen app is on the display of the window in front (it is that window, or one
     /// over it): its moves may end full screen. Two monitor lookups.
     pub(super) fn full_app_on_front_display(&self) -> bool {
@@ -630,218 +545,115 @@ impl App {
         }
     }
 
+    /// Look at what is in front and do what follows (`decide::step`): game mode, the menu bar and
+    /// the Dock beside a game, full screen. Nothing is judged while the session is locked
+    /// (`session.rs`): the lock screen fills a display too, but says nothing about what is behind it.
     pub(super) fn evaluate_game_mode(&mut self) {
-        let mut own = OWN_FS.with(|o| o.get());
+        if self.session_frozen() {
+            return;
+        }
+        let mut seen = SEEN.with(|o| o.get());
         // The shell hook's fullscreen notice, for a window that still exists.
-        if own.hint != 0 && unsafe { !IsWindow(Some(HWND(own.hint as *mut _))).as_bool() } {
-            own.hint = 0;
+        if seen.hint != 0 && unsafe { !IsWindow(Some(HWND(seen.hint as *mut _))).as_bool() } {
+            seen.hint = 0;
         }
-        let report = self.abn_fullscreen || own.hint != 0;
-        let mut game = report;
-        // Whether the front window fills its monitor (remembered for the location events).
-        let mut fg_fills = false;
-        // Something other than the shell's report says "game" (or "no game") about the window in
-        // front: the report itself then needs no second look.
-        let mut judged = false;
-        // A fullscreen app on the dock's monitor (not a game), see `is_app_window`.
-        let mut full = None;
-        // The window in front is a game itself (fills its monitor as one, or is listed).
-        let mut fg_game = false;
-        // The monitor of the window in front (None: one of ours, or none).
-        let mut front = None;
-        // D3D exclusive full screen or presentation mode: everything hides, whatever is in front.
-        let mut exclusive = false;
-        unsafe {
-            let fg = GetForegroundWindow();
-            if !fg.is_invalid() && !self.is_own(fg) && !sysinfo::is_shell_window(fg) {
-                // A window's process can't change while the window exists: look its name up
-                // once per foreground window (this runs on each focus change and twice after).
-                let listed = match self.game_listed {
-                    Some((h, l)) if h == fg.0 as isize && IsWindow(Some(fg)).as_bool() => l,
-                    _ => {
-                        // New foreground: its pid may have been reused since the last snapshot.
-                        self.procs.begin_pass();
-                        let l = self.procs.name(sysinfo::window_pid(fg)).is_some_and(|n| self.cfg.is_game(&n.to_lowercase()));
-                        self.game_listed = Some((fg.0 as isize, l));
-                        l
-                    }
-                };
-                // The shell reports a maximized frameless app on another monitor as fullscreen
-                // (no work-area cut there): in front, it is no game unless listed.
-                if report && maximized_elsewhere(fg, &self.det_mon()) {
-                    game = false;
-                }
-                if covers_monitor(fg, &self.det_mon()) {
-                    judged = true;
-                    fg_fills = true;
-                    if listed || !is_app_window(fg) {
-                        game = true;
-                        fg_game = true;
-                        set_tracked(&mut own, fg.0 as isize);
-                    } else {
-                        game = false;
-                        if on_monitor(fg, &self.mon) {
-                            full = Some(fg.0 as isize);
-                        }
-                        // An app in full screen on the free display while the game still fills
-                        // its own: the game goes on, and the bar and Dock stay (ADR-026).
-                        // With that setting off everything stays hidden, as in any game.
-                        if self.tracked_game_holds(&mut own, Some(fg)) {
-                            game = true;
-                        }
-                    }
-                }
-                if listed {
-                    game = true;
-                    fg_game = true;
-                    judged = true;
-                }
-                front = Some(front_monitor(fg));
-                // A game still filling another monitor (a chat window in front on this one).
-                if !judged && self.tracked_game_holds(&mut own, Some(fg)) {
-                    game = true;
-                    judged = true;
-                }
-                // A window in front on another display: the fullscreen app stays in full screen.
-                if full.is_none() {
-                    full = self.full_app_holds(Some(fg)).or_else(|| self.over_holds(&self.mon, fg));
-                }
-            } else if !fg.is_invalid() && sysinfo::is_shell_window(fg) {
-                game = false;
-                judged = true;
-                full = self.full_app_holds(Some(fg));
-                front = Some(front_monitor(fg));
-                // The desktop or taskbar of another display, with a game still filling its own:
-                // still a game (nothing of ours over it; ADR-025).
-                if full.is_none() && self.tracked_game_holds(&mut own, Some(fg)) {
-                    game = true;
-                }
-            } else if !fg.is_invalid() && self.is_own(fg) {
-                // Our Dock, a menu or Spotlight over the fullscreen app (on any display): it is
-                // still there.
-                if let Some(h) = self.full_app_holds(None) {
-                    game = false;
-                    full = Some(h);
-                }
-                // Our window over a game that still fills its monitor: still a game.
-                if full.is_none() && self.tracked_game_holds(&mut own, None) {
-                    game = true;
-                    judged = true;
-                }
-            } else if fg.is_invalid() && self.staged() && self.tracked_game_holds(&mut own, None) {
-                // No window in front, a moment while the focus changes hands: the game still
-                // fills its display (the shell's report moved with the AppBar, ADR-026).
-                game = true;
-                judged = true;
-            }
-            // The report alone, with a window in front that fills nothing: the shell sometimes
-            // never takes it back (its "left full screen" half is lost), and everything stayed
-            // hidden behind an ordinary window. It counts only while some window still fills a
-            // monitor (ADR-018), and only a game's: a fullscreen app on one display is no game
-            // for the others. The flag is kept, so a game coming back to the front is seen.
-            if game && !judged && !self.game_covers_a_monitor() {
-                game = false;
-            }
-            if let Ok(q) = SHQueryUserNotificationState() {
-                if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
-                    game = true;
-                    exclusive = true;
-                }
-            }
-            own.last = (fg.0 as isize, fg_fills);
-        }
-        OWN_FS.with(|o| o.set(own));
-        if game {
-            full = None;
-        }
-        // A game on another display (ADR-025): only when it isn't in front, it isn't exclusive,
-        // and a display it doesn't cover is the one in use.
-        // (No window in front, a moment while the focus changes hands: the game isn't either.)
-        let fg_valid = unsafe { !GetForegroundWindow().is_invalid() };
-        // The bar and Dock on a free display while it runs (ADR-026): not exclusive, setting on.
-        let stage = if game && !exclusive && self.cfg.game_other_display && !self.ui_hidden { self.stage_room(own.tracked) } else { None };
-        let room = if stage.is_none() && game && !fg_game && !exclusive && (fg_valid || self.game_guest()) { self.guest_room(own.tracked, front) } else { None };
+        let st = State {
+            away: false,
+            report: self.abn_fullscreen || seen.hint != 0,
+            main: self.mon,
+            det: self.det_mon(),
+            full_app: self.full_app,
+            staged: stage_home().map(|h| h.0),
+            game_mode: self.game_mode,
+            guest: self.game_guest(),
+            beside: self.cfg.game_other_display && !self.ui_hidden,
+        };
+        let (step, look) = decide::step(&mut Live { det: st.det, app: self }, &mut seen, &st, Instant::now());
+        // (Also read by the hook callback.)
+        fullscreen::WATCHED.store(seen.tracked, Ordering::Relaxed);
+        SEEN.with(|o| o.set(seen));
         if crate::util::debug() {
             let fg = unsafe { GetForegroundWindow() };
             log(&format!(
-                "game-eval fg={:?} class={} own={} abn={} hint={:#x} tracked={:#x} covers={} -> game={} full_app={} guest={:?} stage={:?}",
+                "game-eval fg={:?} class={} abn={} hint={:#x} tracked={:#x} covers={} full_app={} -> {step:?} by {:?}",
                 fg.0,
                 sysinfo::class_name(fg),
-                self.is_own(fg),
                 self.abn_fullscreen,
-                own.hint,
-                own.tracked,
-                fg_fills,
-                game,
-                full.is_some(),
-                room,
-                stage.as_ref().map(|s| s.0 .0)
+                seen.hint,
+                seen.tracked,
+                look.fills,
+                look.full.is_some(),
+                look.by
             ));
         }
-        let settle = STAGE_WAIT.with(|w| {
-            let mut since = w.get().filter(|_| stage.is_some());
-            let left = stage.as_ref().and_then(|_| stage_settle(&mut since, Instant::now(), self.game_mode));
-            w.set(since);
-            left
-        });
-        if let Some(left) = settle {
-            // Everything stays hidden; looked at again in a moment.
-            self.set_guest(None);
-            self.one_shot(TIMER_GAME1, left.as_millis() as u32 + 20);
-        } else if let Some((home, games, pids)) = stage {
-            if !self.game_mode && !self.staged() {
-                // The bar was away for an app in full screen: nothing later would bring it back.
-                self.set_full_app(None);
+        // Once per game: what was taken for one, and why.
+        if !self.game_mode && !self.staged() && matches!(step, Step::Stage { .. } | Step::Hide { .. }) {
+            self.log_game(&look);
+        }
+        match step {
+            Step::Keep => return,
+            Step::Wait(left) => {
+                // Everything stays hidden; looked at again in a moment.
+                self.set_guest(None);
+                self.one_shot(TIMER_GAME1, left.as_millis() as u32 + 20);
             }
-            self.full_app = None;
-            self.dock.no_pill = false;
-            self.set_stage(home, games, pids, fg_game);
-        } else if game {
-            // Quietly: game mode hides everything anyway.
-            self.full_app = None;
-            self.dock.no_pill = false;
-            self.set_game_mode(true);
-            self.end_stage(true);
-            self.set_guest(room);
-        } else if self.staged() {
-            self.end_stage(false);
-            self.set_full_app(full);
-        } else if self.game_mode {
-            // Leaving game mode shows what `full_app` allows (show_all, dock visibility).
-            self.full_app = full;
-            self.dock.no_pill = full.is_some();
-            self.set_game_mode(false);
-            if full.is_some() {
-                self.raise_dock();
+            Step::Stage { home, games, pids, front } => {
+                if !self.game_mode && !self.staged() {
+                    // The bar was away for an app in full screen: nothing later would bring it back.
+                    self.set_full_app(None);
+                }
+                self.full_app = None;
+                self.dock.no_pill = false;
+                self.set_stage(home, games, pids, front);
             }
-        } else {
-            self.set_full_app(full);
+            Step::Hide { guest } => {
+                // Quietly: game mode hides everything anyway.
+                self.full_app = None;
+                self.dock.no_pill = false;
+                self.set_game_mode(true);
+                self.end_stage(true);
+                self.set_guest(guest);
+            }
+            Step::Show { full } => {
+                if self.staged() {
+                    self.end_stage(false);
+                    self.set_full_app(full);
+                } else if self.game_mode {
+                    // Leaving game mode shows what `full_app` allows (show_all, dock visibility).
+                    self.full_app = full;
+                    self.dock.no_pill = self.dock_over_app();
+                    self.set_game_mode(false);
+                    if full.is_some() {
+                        self.raise_dock();
+                    }
+                } else {
+                    self.set_full_app(full);
+                }
+            }
         }
         self.bars_fullscreen();
+        self.dock_fullscreen();
         self.sync_strips();
+        self.play_on(&look, seen.last.0);
     }
 
-    /// The game window seen filling its monitor (`OwnFs::tracked`) still makes this a game:
-    /// it still fills its monitor and the window in front (`fg`; None = one of ours) is on
-    /// another monitor. A window in front on the game's own monitor makes it inactive (the user
-    /// works over it): it counts again once it comes to the front itself.
-    fn tracked_game_holds(&self, own: &mut OwnFs, fg: Option<HWND>) -> bool {
-        if own.tracked == 0 {
-            return false;
-        }
-        let h = HWND(own.tracked as *mut _);
-        if fg == Some(h) {
-            return false;
-        }
-        if self.is_own(h) || !crate::system::fullscreen::still_fills(h, &self.det_mon()) {
-            set_tracked(own, 0);
-            return false;
-        }
-        if fg.is_some_and(|f| front_monitor(f) == crate::system::fullscreen::monitor_of(h)) {
-            set_tracked(own, 0);
-            return false;
-        }
-        true
+    /// The window that made it a game, for the log: a wrong guess can be told from it (class and
+    /// program; the name comes from the process snapshot).
+    fn log_game(&mut self, look: &decide::Look) {
+        let Some((why, id)) = look.by else { return };
+        let h = HWND(id as *mut _);
+        let exe = self.procs.name(sysinfo::window_pid(h)).unwrap_or_else(|| "?".into());
+        let mon = monitor_rect(fullscreen::monitor_of(h)).unwrap_or_default();
+        let (w, hgt) = (mon.right - mon.left, mon.bottom - mon.top);
+        log(&format!("game: {exe} (window class {}) {}, {w}x{hgt} at {},{}", sysinfo::class_name(h), why.text(), mon.left, mon.top));
+    }
+
+    /// The game window that is behind another one was closed, hidden, minimized or moved with its
+    /// virtual desktop. Looked at again a little later: some of these come before the window is
+    /// really gone.
+    pub(super) fn on_game_gone(&mut self) {
+        self.evaluate_game_mode();
+        self.one_shot(TIMER_GAME1, 500);
     }
 
     /// The front app moved or changed size (its coalesced LOCATIONCHANGE): true when whether
@@ -853,17 +665,17 @@ impl App {
             return false;
         }
         let fills = covers_monitor(fg, &self.det_mon());
-        OWN_FS.with(|o| o.get().last != (fg.0 as isize, fills))
+        SEEN.with(|o| o.get().last != (fg.0 as isize, fills))
     }
 
     /// The shell hook's `HSHELL_FULLSCREENENTER` / `EXIT` (Windows sends them whether or not
     /// Explorer runs). Counts like the shell's report: a trigger to look, and "full screen"
     /// only while some window really fills a monitor (ADR-018).
     pub(super) fn on_fullscreen_hint(&mut self, h: HWND, enter: bool) {
-        if h.is_invalid() || self.is_own(h) {
+        if h.is_invalid() || self.is_own(h) || self.is_lock_surface(h) {
             return;
         }
-        OWN_FS.with(|o| {
+        SEEN.with(|o| {
             let mut v = o.get();
             if enter {
                 v.hint = h.0 as isize;
@@ -886,20 +698,27 @@ impl App {
         if was == full.is_some() {
             return;
         }
-        self.dock.no_pill = full.is_some();
-        self.revealed = false;
-        self.kill(TIMER_CONCEAL);
-        self.kill(TIMER_REVEAL);
+        // (A Dock on another display is none of this app's business: `dock_fullscreen`.)
+        let dock = self.dock_own.is_none();
+        if dock {
+            self.dock.no_pill = self.dock_over_app();
+            self.revealed = false;
+            self.kill(TIMER_CONCEAL);
+            self.kill(TIMER_REVEAL);
+        }
         if full.is_some() {
             // (A menu open on another display's bar stays.)
             if matches!(self.menu_ctx, Some(MenuCtx::Bar(_))) && self.open_bar() == 0 {
                 self.close_menu(false);
             }
-            self.close_preview();
+            if dock {
+                self.close_preview();
+                self.pour_end();
+                self.raise_dock();
+            }
             self.cancel_bar_drag();
             self.hide_tip();
             self.show_bar(false);
-            self.raise_dock();
         } else {
             self.show_bar(true);
             self.cover = self.compute_cover();
@@ -925,8 +744,15 @@ impl App {
         if on == self.game_mode {
             return;
         }
+        if on {
+            // A Dock option only shown while hovered goes back before anything is hidden.
+            self.preview_end();
+        }
         self.game_mode = on;
         GAME.store(on, Ordering::Relaxed);
+        // A Dock on its way to another display stays where it was (no frame would finish it).
+        self.dock_goes = None;
+        self.end_ghost();
         self.wf.set_game_mode(on);
         self.desk_dialog();
         if on {
@@ -947,6 +773,7 @@ impl App {
             self.genie.release_gpu();
             crate::ui::liquid::shutdown();
             self.close_preview();
+            self.pour_end();
             self.preview_wait = None;
             // A menu shortcut waiting to be sent (TIMER_KEYS) would reach the game: drop it.
             self.pending_keys.clear();
@@ -974,12 +801,13 @@ impl App {
             self.menu.hide_now();
             crate::ui::spotlight::hide_now();
             crate::ui::mission::hide_now();
-            crate::ui::switcher::hide_now();
+            crate::ui::switcher::forget();
             // Banners go with their timers; new notifications only go into the list.
             crate::ui::notify::hide_all();
             self.dock_keyboard(false);
             self.close_settings();
             crate::ui::dialog::close_all();
+            self.welcome_game(true);
             self.fold_tray(true);
             self.close_panel(false);
             self.panel.finish_close();
@@ -992,8 +820,10 @@ impl App {
             self.show_all(false);
             self.register_hotkeys(false);
         } else {
+            crate::system::health::check("game over");
             // A guest state ends with game mode (everything shows again below).
             Self::clear_guest();
+            self.welcome_game(false);
             let edited = self.desk_catch_up();
             // What came in while the game ran, each once; then one pass of everything below
             // (liquid edge, fill, app name, render).
@@ -1078,6 +908,7 @@ impl App {
             self.bar_fill(true);
             // Status items may have expired and dates moved on while the bar was away.
             self.arm_clock();
+            self.screens_reset_use();
             self.wf.minute_tick();
             self.desk_minute();
             self.extras_dirty = true;
@@ -1093,6 +924,7 @@ impl App {
                 // Weather that could not be loaded, now that the widgets show.
                 crate::ui::desk::network();
             }
+            self.icons_catch_up();
             self.start_anim();
         }
     }
@@ -1139,32 +971,6 @@ pub(super) fn pretty_game_name(exe: &str) -> String {
         exe.to_string()
     } else {
         out
-    }
-}
-
-#[cfg(test)]
-mod settle_tests {
-    use super::*;
-
-    #[test]
-    fn the_stage_waits_out_a_game_that_is_closing() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let mut since = None;
-        // A display came free: wait, and only once (later looks count from the first).
-        assert_eq!(stage_settle(&mut since, t0, true), Some(STAGE_SETTLE));
-        assert_eq!(stage_settle(&mut since, ms(50), true), Some(STAGE_SETTLE - Duration::from_millis(50)));
-        assert_eq!(stage_settle(&mut since, ms(599), true), Some(Duration::from_millis(1)));
-        assert_eq!(stage_settle(&mut since, ms(600), true), None);
-        assert_eq!(since, None, "the next time starts over");
-    }
-
-    #[test]
-    fn only_full_game_mode_waits() {
-        // From the desktop, and while on stage (the game moves, another app comes to the front).
-        let mut since = Some(Instant::now());
-        assert_eq!(stage_settle(&mut since, Instant::now(), false), None);
-        assert_eq!(since, None);
     }
 }
 

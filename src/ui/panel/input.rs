@@ -69,6 +69,15 @@ impl Panel {
         if let Some(r) = self.wifi_key(g, pal, vk, shift) {
             return r;
         }
+        // Edit Controls: ←/→ move the module, Delete takes it out.
+        if self.edit_key(g, pal, VIRTUAL_KEY(vk)) {
+            return None;
+        }
+        if self.kind == Some(PanelKind::Notifications) {
+            if let Some(r) = self.nc_key(g, pal, vk) {
+                return r;
+            }
+        }
         let ids: Vec<(D2D_RECT_F, u32)> = self.els.iter().filter_map(|e| e.rect_id()).collect();
         if ids.is_empty() {
             return None;
@@ -93,6 +102,7 @@ impl Panel {
                 self.render(g, pal);
                 None
             }
+            VK_LEFT | VK_RIGHT if self.np_key(g, pal, VIRTUAL_KEY(vk) == VK_LEFT) => None,
             VK_LEFT | VK_RIGHT => {
                 let id = self.kbd_focus?;
                 if id == A_MODE {
@@ -121,7 +131,7 @@ impl Panel {
                 self.list_follow_focus(id);
                 let (r, _) = scroll::find(&self.els, id)?;
                 // Power Mode: a click at the centre would always pick "Automatic"; ←/→ choose.
-                if self.slider(id).is_some() || id == A_MODE {
+                if self.slider(id).is_some() || id == A_MODE || id == playing::A_SCRUB {
                     return None;
                 }
                 let (x, y) = ((r.left + r.right) / 2.0 + self.margin, (r.top + r.bottom) / 2.0 + self.margin);
@@ -149,7 +159,8 @@ impl Panel {
             return;
         }
         let over = self.els.iter().find_map(|e| match e {
-            El::Slider { r, id, v: Some(v), .. } if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom => Some((*r, *id, *v)),
+            // (Not the pictures of sliders in Edit Controls: they have no id.)
+            El::Slider { r, id, v: Some(v), .. } if *id != 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom => Some((*r, *id, *v)),
             _ => None,
         });
         let Some((r, id, v)) = over else { return };
@@ -162,6 +173,13 @@ impl Panel {
     pub fn on_move(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32) {
         // The button was released somewhere we didn't see (capture lost): end the drag.
         let down = unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0;
+        if !down && self.edit_up(g, pal) {
+            return;
+        }
+        let at = self.local(x, y);
+        if self.edit_move(g, pal, at.0, at.1) {
+            return;
+        }
         if (self.drag.is_some() || self.mute_press.is_some()) && !down {
             self.cancel_drag(g, pal);
             return;
@@ -178,13 +196,13 @@ impl Panel {
             let (lx, _) = self.local(x, y);
             if (lx - px).abs() > 3.0 * self.s {
                 self.mute_press = None;
-                self.pressed = None;
+                let id = self.pressed.take().unwrap_or(A_VOL);
                 // Pressed on the knob (low volume): keep the grab offset so the value doesn't jump.
-                let grab = match self.slider(A_VOL) {
+                let grab = match self.slider(id) {
                     Some((r, v)) if (px - knob_x(&r, v)).abs() <= (r.bottom - r.top) / 2.0 => px - knob_x(&r, v),
                     _ => 0.0,
                 };
-                self.start_drag(A_VOL, grab, x);
+                self.start_drag(id, grab, x);
                 self.relayout_values(g, pal);
             }
             return;
@@ -230,10 +248,22 @@ impl Panel {
             self.pressed_net = self.net_rows.get((id - A_NET) as usize).cloned();
         } else if (A_BTDEV..A_OUT).contains(&id) {
             self.pressed_bt = self.bt_row_at(id);
-        } else if id >= A_OUT {
+        } else if (A_OUT..A_OUT + 100).contains(&id) {
             self.pressed_out = self.out_rows.get((id - A_OUT) as usize).cloned();
         }
-        if id != A_BRIGHT && id != A_VOL {
+        let at = self.local(x, y);
+        if self.edit_down(id, at.0, at.1) {
+            return;
+        }
+        if id == playing::A_SCRUB {
+            unsafe {
+                SetCapture(self.fg);
+            }
+            self.start_drag(id, 0.0, x);
+            self.relayout_values(g, pal);
+            return;
+        }
+        if id != A_BRIGHT && !self.is_volume(id) {
             return;
         }
         let Some((r, v)) = self.slider(id) else { return };
@@ -243,7 +273,7 @@ impl Panel {
         unsafe {
             SetCapture(self.fg);
         }
-        if id == A_VOL && lx < r.left + hgt {
+        if self.is_volume(id) && lx < r.left + hgt {
             // The speaker glyph (checked first: at low volume the knob covers it): a click toggles
             // mute, moving > 3 px turns it into a drag (decided in on_move / on_up).
             self.mute_press = Some(lx);
@@ -260,6 +290,10 @@ impl Panel {
     /// Right-click (Arfa tried it): on the Control Center's grid it opens the module's detail
     /// view, like a click on its title.
     pub fn on_rclick(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32) -> Option<Ext> {
+        if self.kind == Some(PanelKind::Notifications) {
+            self.nc_rclick(g, pal, x, y);
+            return None;
+        }
         // Bluetooth view: a paired device's actions.
         if self.kind == Some(PanelKind::Control) && self.view == CcView::Bluetooth && self.drag.is_none() {
             return self.bt_rclick(g, pal, x, y);
@@ -278,7 +312,8 @@ impl Panel {
             A_DARK | A_BRIGHT | A_DISPLAY_MORE => CcView::Display,
             A_VOL | A_SOUND_MORE | A_OUTPUT => CcView::Sound,
             A_MIRROR => CcView::Mirror,
-            _ => return None,
+            A_PREV | A_PLAY | A_NEXT | playing::A_NP => CcView::Playing,
+            n => self.module_view(n)?,
         };
         self.pressed = None;
         self.set_view(g, pal, v);
@@ -287,12 +322,15 @@ impl Panel {
 
     /// Returns an action for the app (if any).
     pub fn on_up(&mut self, g: &Gfx, pal: &Palette, x: f32, y: f32) -> Option<Ext> {
+        if self.edit_up(g, pal) {
+            return None;
+        }
         if self.mute_press.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
             }
-            self.pressed = None;
-            return self.click(g, pal, A_MUTE, 0.0);
+            let id = self.pressed.take().filter(|id| *id != A_VOL).unwrap_or(A_MUTE);
+            return self.click(g, pal, id, 0.0);
         }
         if let Some(id) = self.drag {
             // The value the pointer ends on (a held-back move included).
@@ -311,6 +349,7 @@ impl Panel {
 
     /// WM_CAPTURECHANGED / button released elsewhere: stop dragging, keep the value.
     pub fn cancel_drag(&mut self, g: &Gfx, pal: &Palette) {
+        self.edit_up(g, pal);
         let had = self.drag.is_some() || self.mute_press.is_some();
         if self.mute_press.take().is_some() {
             unsafe {
@@ -346,15 +385,25 @@ impl Panel {
                     self.vol = Some(v);
                 }
             }
+        } else if id == playing::A_SCRUB {
+            self.np_release();
+            self.np_arm();
         } else {
             self.flush_brightness();
         }
     }
 
     pub(super) fn drag_to(&mut self, id: u32, x: f32) {
-        let Some((r, _)) = self.slider(id) else { return };
         let (lx, _) = self.local(x, 0.0);
+        if id == playing::A_SCRUB {
+            self.np_hold(lx);
+            return;
+        }
+        let Some((r, _)) = self.slider(id) else { return };
         let v = value_at(&r, lx - self.grab);
+        if self.app_volume(id, v) {
+            return;
+        }
         if id == A_VOL {
             if let Some(a) = &self.audio {
                 if a.set_volume(v) {
@@ -375,8 +424,15 @@ impl Panel {
             Bright::Value(v) => Some(v),
             _ => None,
         };
+        self.np_values();
+        let apps: Vec<(u32, (f32, bool))> = self.els.iter().filter_map(|e| if let El::Slider { id, .. } = e { Some((*id, self.app_level(*id)?)) } else { None }).collect();
         for e in &mut self.els {
             if let El::Slider { v, id, ch, dim, .. } = e {
+                if let Some((_, (level, muted))) = apps.iter().find(|a| a.0 == *id) {
+                    (*v, *dim) = (Some(*level), *muted);
+                    *ch = if *muted { G_MUTE } else { G_VOL };
+                    continue;
+                }
                 if *id == A_VOL {
                     *v = self.vol.map(|v| v.0);
                     *ch = if muted { G_MUTE } else { G_VOL };
@@ -569,9 +625,7 @@ impl Panel {
                     _ => MediaCmd::Next,
                 };
                 if cmd == MediaCmd::PlayPause {
-                    if let Some(m) = &mut self.media {
-                        m.playing = !m.playing;
-                    }
+                    self.np_toggled();
                 }
                 controls::media_cmd(cmd);
             }
@@ -594,7 +648,13 @@ impl Panel {
             A_RETRY => self.retry(),
             A_CAL_NOTE => return Some(Ext::Workflow(crate::features::CMD_SETTINGS)),
             n if wifi::owns(n) => return self.wifi_click(g, pal, n),
-            n if notifications::owns(n) => return self.nc_click(n),
+            n if notifications::owns(n) => return self.nc_click(g, pal, n),
+            n if modules::owns(n) => return self.modules_click(g, pal, n),
+            n if sound::owns(n) => return self.sound_click(g, pal, n),
+            n if playing::owns(n) => {
+                self.np_click(g, pal, n);
+                return None;
+            }
             A_CAL_PREV => self.cal_offset -= 1,
             A_CAL_NEXT => self.cal_offset += 1,
             A_CAL_TODAY => {

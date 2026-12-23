@@ -32,6 +32,74 @@ pub(super) struct DockDrop {
     pub(super) _p: (),
 }
 
+/// Files dragged to another display's bottom edge (`dock_visit::Edge`): the Dock comes there for
+/// them. The strip itself takes none.
+#[windows::core::implement(windows::Win32::System::Ole::IDropTarget)]
+pub(super) struct EdgeDrop {
+    pub(super) hwnd: HWND,
+}
+
+impl EdgeDrop_Impl {
+    fn drag(&self, on: bool, effect: *mut windows::Win32::System::Ole::DROPEFFECT) {
+        with_app(|a| a.edge_drag(self.hwnd, on));
+        refuse(effect);
+        run_deferred();
+    }
+}
+
+fn refuse(effect: *mut windows::Win32::System::Ole::DROPEFFECT) {
+    unsafe {
+        if let Some(p) = effect.as_mut() {
+            *p = windows::Win32::System::Ole::DROPEFFECT_NONE;
+        }
+    }
+}
+
+impl windows::Win32::System::Ole::IDropTarget_Impl for EdgeDrop_Impl {
+    fn DragEnter(
+        &self,
+        obj: windows::core::Ref<windows::Win32::System::Com::IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        _: &POINTL,
+        effect: *mut windows::Win32::System::Ole::DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        self.drag(!dropped_files(obj.as_ref()).is_empty(), effect);
+        Ok(())
+    }
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
+        refuse(effect);
+        Ok(())
+    }
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        self.drag(false, std::ptr::null_mut());
+        Ok(())
+    }
+    fn Drop(
+        &self,
+        _: windows::core::Ref<windows::Win32::System::Com::IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        _: &POINTL,
+        effect: *mut windows::Win32::System::Ole::DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        self.drag(false, effect);
+        Ok(())
+    }
+}
+
+/// `with_app` for a drop target's call. OLE calls in from inside GetMessage: when the call started
+/// frames (the hidden Dock coming up, a mark, the row going back), GetMessage has to return for
+/// the first one.
+fn drag_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    let was = ANIM.with(|a| a.get());
+    let r = with_app(f);
+    if !was && ANIM.with(|a| a.get()) {
+        unsafe {
+            let _ = PostMessageW(Some(ctrl_hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
+    r
+}
+
 /// File paths in a dragged data object (CF_HDROP).
 pub(super) fn dropped_files(obj: Option<&windows::Win32::System::Com::IDataObject>) -> Vec<String> {
     use windows::Win32::System::Com::*;
@@ -72,7 +140,7 @@ impl windows::Win32::System::Ole::IDropTarget_Impl for DockDrop_Impl {
         effect: *mut windows::Win32::System::Ole::DROPEFFECT,
     ) -> windows::core::Result<()> {
         let files = dropped_files(obj.as_ref());
-        let e = with_app(|a| {
+        let e = drag_app(|a| {
             a.drop.keys = keys.0;
             a.dock_drop(DropEv::Enter(files, pt.x, pt.y))
         })
@@ -86,7 +154,7 @@ impl windows::Win32::System::Ole::IDropTarget_Impl for DockDrop_Impl {
         Ok(())
     }
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
-        let e = with_app(|a| {
+        let e = drag_app(|a| {
             a.drop.keys = keys.0;
             a.dock_drop(DropEv::Over(pt.x, pt.y))
         })
@@ -99,7 +167,7 @@ impl windows::Win32::System::Ole::IDropTarget_Impl for DockDrop_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> windows::core::Result<()> {
-        with_app(|a| a.dock_drop(DropEv::Leave));
+        drag_app(|a| a.dock_drop(DropEv::Leave));
         Ok(())
     }
     fn Drop(
@@ -109,7 +177,7 @@ impl windows::Win32::System::Ole::IDropTarget_Impl for DockDrop_Impl {
         pt: &POINTL,
         effect: *mut windows::Win32::System::Ole::DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let e = with_app(|a| {
+        let e = drag_app(|a| {
             a.drop.keys = keys.0;
             a.dock_drop(DropEv::Drop(pt.x, pt.y))
         })
@@ -230,19 +298,23 @@ impl App {
                 let (lx, ly) = ((x - self.dock.geo.ov_x) as f32, (y - self.dock.geo.ov_y) as f32);
                 self.dock.on_move(lx, ly);
                 let (at, eff) = self.drop_at(lx, ly);
-                self.dock.drop_hl = match at {
-                    DropAt::Item(i) => Some(i),
-                    _ => None,
+                let marks = match at {
+                    DropAt::Item(i) => (Some(i), None),
+                    DropAt::Gap(k) => (None, Some(k)),
+                    DropAt::None => (None, None),
                 };
-                self.dock.drop_gap = match at {
-                    DropAt::Gap(k) => Some(k),
-                    _ => None,
-                };
-                self.render_dock();
-                self.start_anim();
+                // These events come faster than frames, also while the pointer rests: the next
+                // frame shows the last one, and nothing is drawn when nothing changed.
+                if self.drop.at != Some((x, y)) || marks != (self.dock.drop_hl, self.dock.drop_gap) {
+                    self.drop.at = Some((x, y));
+                    (self.dock.drop_hl, self.dock.drop_gap) = marks;
+                    self.dock.nudge();
+                    self.start_anim();
+                }
                 eff
             }
             DropEv::Leave => {
+                self.drop.at = None;
                 self.drop.files.clear();
                 self.drop.open.clear();
                 self.drop.same_vol.clear();
@@ -258,6 +330,7 @@ impl App {
                 let (lx, ly) = ((x - self.dock.geo.ov_x) as f32, (y - self.dock.geo.ov_y) as f32);
                 let (at, mut eff) = self.drop_at(lx, ly);
                 let files = std::mem::take(&mut self.drop.files);
+                self.drop.at = None;
                 self.dock.drop_hl = None;
                 self.dock.drop_gap = None;
                 match at {

@@ -40,6 +40,10 @@ fn read_high_contrast() -> bool {
 }
 
 fn read_animations() -> bool {
+    // Over Remote Desktop every frame crosses the network (`app/session.rs` reads this again).
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        return false;
+    }
     let mut on = BOOL(1);
     unsafe {
         if SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() {

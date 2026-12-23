@@ -1,9 +1,14 @@
-//! Mission Control: every window on the display in use, side by side over a dimmed, blurred
-//! wallpaper (`mission_hotkey`, default Ctrl+↑; Window > Mission Control; `aroot --mission`).
-//! At its top the strip of Windows' virtual desktops (`spaces.rs`, `strip.rs`, `switch.rs`;
-//! ADR-035): click one to go there, + adds one, × closes one.
+//! Mission Control: the windows of every display side by side over a dimmed, blurred wallpaper
+//! (`mission_hotkey`, default Ctrl+↑; Window > Mission Control; `aroot --mission`), on all displays
+//! at once; one with a game is left alone (ADR-045). At its top the strip of Windows' virtual
+//! desktops (`spaces.rs`, `strip.rs`, `switch.rs`; ADR-035): click one to go there, + adds one,
+//! × closes one. A window dragged onto another display moves there (`drag.rs`).
 //!
-//! Windows (all hidden until opened, created on first use):
+//! App Exposé (`expose.rs`): the same for one app's windows, the minimized ones in a row below
+//! (a Dock icon's menu > Show All Windows; Ctrl+↓ in Mission Control).
+//!
+//! Windows, for each display (`screen.rs`; created on first use, those of the other displays only
+//! while it is open):
 //!  - `bg`: the backdrop, DWM's blurred wallpaper through Windows.UI.Composition (no pixels of
 //!    ours, no GPU in our process); a plain solid layer when Composition isn't there;
 //!  - `fg`: a per-pixel-alpha layered window: the tint, the desktop strip, the selection rim and
@@ -11,17 +16,21 @@
 //!  - `row`: the monitor's last pixel row. No window of ours covers a whole monitor, or the shell
 //!    would report a fullscreen app (game mode).
 //!
+//! The first display's `fg` holds the keyboard for all of them; the others take the mouse without
+//! being activated, so going from display to display never costs the focus.
+//!
 //! Motion: enter 200 ms ease-out (thumbnails travel from the real windows to their slots, the
-//! backdrop fades in), exit 170 ms back, then the picked window comes to the front. Reduce Motion:
-//! a crossfade in place. Frames run on the app's paced loop (`App::frame` calls `frame`) and only
-//! while something moves; nothing runs while it is open and still, or closed.
+//! backdrop fades in), exit 170 ms back, then the picked window comes to the front; windows
+//! rearrange in 240 ms. Reduce Motion: a crossfade in place. Frames run on the app's paced loop
+//! (`App::frame` calls `frame`) and only while something moves; nothing runs while it is open and
+//! still, or closed.
 //!
 //! Safety: thumbnails take window handles only (no process is opened); the app hands in the
 //! Dock's windows without listed games. Closed at once in game mode; the hotkey is
 //! `RegisterHotKey`, unregistered with the others.
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -41,24 +50,34 @@ use crate::ui::backdrop::Backdrop;
 use crate::ui::gfx::*;
 use crate::util::log;
 
+mod drag; // a window dragged onto another display
 mod draw; // the overlay layer (tint, desktop strip, rim, title capsule)
+mod expose; // App Exposé: one app's windows, the minimized ones in a row below
 mod layout; // where the windows go
+mod screen; // one display: its windows of ours, the thumbnails, drawing
 mod spaces; // virtual desktops: the strip's state, going to another one
 mod strip; // the desktop strip's geometry and what it shows
 mod switch; // the steps to another desktop (pure, tested)
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--mission-render)
 
+pub use expose::AppSet;
 use layout::Rect;
-pub use spaces::{arrived, press, slide, NEED_KEYS, NEED_WINDOWS, WM_APP_SPACES};
-use strip::Hit;
+use screen::Screen;
 #[cfg(aroot_dev)]
 pub use shots::render_png;
+pub use spaces::{arrived, press, slide, NEED_KEYS, NEED_WINDOWS, WM_APP_SPACES};
+use strip::Hit;
 
 /// `RegisterHotKey` id (on the app's control window, which routes WM_HOTKEY here).
 pub const HOTKEY_ID: i32 = 0xA240;
-/// To the app's control window: wParam 0 = frames are needed, 1 = open or close (`--mission`).
+/// To the app's control window: wParam 0 = frames are needed, 1 = open or close (`--mission`),
+/// or `ASK_*`.
 pub const WM_APP_MISSION: u32 = WM_APP + 120;
+/// App Exposé for the app of the window in lParam (0 = the app that was in front).
+pub const ASK_EXPOSE: usize = 2;
+/// Mission Control instead of App Exposé.
+pub const ASK_ALL: usize = 3;
 /// The macOS shortcut.
 pub const DEFAULT_HOTKEY: &str = "ctrl+up";
 
@@ -67,6 +86,8 @@ const CLASS: PCWSTR = w!("arootMission");
 // Motion (s), measured on macOS 27 recordings: ≈200 ms in, ≈170 ms out, ease-out, no overshoot.
 const ENTER: f32 = 0.20;
 const EXIT: f32 = 0.17;
+/// The windows rearrange (App Exposé from Mission Control and back, a drop).
+const SHIFT: f32 = 0.24;
 
 // Geometry (DIP).
 const SIDE: f32 = 88.0;
@@ -77,7 +98,7 @@ const GAP_X: f32 = 48.0;
 const GAP_Y: f32 = 60.0;
 /// Windows 11 frame corner radius (DIP), scaled down with the window.
 const WIN_RADIUS: f32 = crate::ui::radii::DWM_WINDOW;
-/// Most windows shown.
+/// Most windows shown on one display.
 const MAX_WINDOWS: usize = 48;
 
 /// Black over the blurred wallpaper (more without the blur).
@@ -92,15 +113,18 @@ pub struct Win {
 }
 
 /// The windows the app hands in.
+#[derive(Default)]
 pub struct Wins {
-    /// On the desktop in use.
+    /// On the desktop in use, on any display.
     pub here: Vec<Win>,
     /// App windows the shell hides, most of them on other desktops (`spaces::hidden_windows`,
     /// games left out).
     pub elsewhere: Vec<isize>,
+    /// App Exposé: `here` is this app's windows only, minimized ones included.
+    pub app: Option<AppSet>,
 }
 
-/// Where to open: the monitor, its DPI scale, and the Dock's rect when it sits there.
+/// A display to open on: the monitor, its DPI scale, and the Dock's rect when it sits there.
 pub struct Space {
     pub mon: RECT,
     pub s: f32,
@@ -118,24 +142,16 @@ pub struct Tick {
     pub closed: bool,
 }
 
-struct Entry {
-    hwnd: HWND,
-    title: String,
-    thumb: isize,
-    /// Part of the window shown (its visible frame).
-    src: RECT,
-    /// The window's frame on screen and its slot, relative to the overlay's top-left (pixels).
-    real: Rect,
-    slot: Rect,
-    radius: f32,
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Phase {
     Idle,
-    Enter { t0: Instant, from: f32 },
+    /// Spreading out, from this value.
+    Enter(f32),
     Shown,
-    Exit { t0: Instant, from: f32 },
+    /// Open; the windows go from one arrangement to another.
+    Shift,
+    /// Going back, from this value.
+    Exit(f32),
     /// The exit ended and the window to front was activated: hide on the next frame.
     Closing,
 }
@@ -152,33 +168,35 @@ enum End {
 struct Mission {
     gfx: Gfx,
     pal: Palette,
-    s: f32,
-    /// Windows' text size, for the strip and the labels.
-    z: f32,
-    fonts: draw::Fonts,
-    surf: Surface,
-    bg: HWND,
-    fg: HWND,
-    row: HWND,
     comp: Option<Compositor>,
-    visual: Option<(DesktopWindowTarget, SpriteVisual)>,
-    entries: Vec<Entry>,
-    /// Overlay window (monitor without its last row): screen origin and size.
-    ox: i32,
-    oy: i32,
-    w: i32,
-    h: i32,
+    /// The displays it is on; the first is the one in use, and stays (hidden) when it is closed.
+    screens: Vec<Screen>,
     phase: Phase,
+    /// When this phase's motion began: with its first frame (setting up may take a while).
+    t0: Option<Instant>,
     /// 0 = windows where they are, 1 = spread out.
     v: f32,
+    /// How far the rearrangement is (`Phase::Shift`).
+    u: f32,
     open: bool,
-    hover: Option<Hit>,
-    pressed: Option<Option<Hit>>,
-    /// Return or Space is down on this part of the desktop strip.
-    armed: Option<Hit>,
-    dock_top: Option<f32>,
+    /// Chosen: the display and what on it.
+    hover: Option<(usize, Hit)>,
+    /// The button went down there (on screen: `press_at`).
+    pressed: Option<(usize, Option<Hit>)>,
+    press_at: (i32, i32),
+    drag: Option<drag::Drag>,
+    /// A window was sent to another display: read the frames again.
+    moved: bool,
+    /// That window, and when: a maximized one comes to the front as it arrives.
+    sent: Option<(HWND, Instant)>,
+    /// Return or Space is down on this part of a desktop strip.
+    armed: Option<(usize, Hit)>,
+    /// App Exposé for this app (None = Mission Control).
+    app: Option<AppSet>,
+    /// The rearrangement also changes the top: from this app (None = from the desktop strip).
+    heads: bool,
+    from_app: Option<AppSet>,
     sp: spaces::Spaces,
-    last_mouse: (i32, i32),
     /// The window activated at the end.
     end: Option<HWND>,
     prev: HWND,
@@ -211,17 +229,23 @@ pub fn is_open() -> bool {
     with(|m| m.phase != Phase::Idle).unwrap_or(false)
 }
 
-/// One of the overlay's windows.
-pub fn owns(h: HWND) -> bool {
-    !h.is_invalid() && with(|m| h == m.bg || h == m.fg || h == m.row).unwrap_or(false)
+/// It shows one app's windows (App Exposé).
+pub fn is_expose() -> bool {
+    with(|m| m.open && m.app.is_some()).unwrap_or(false)
 }
 
-/// Open on `sp` with `wins`; `prev` comes back to the front when it is cancelled, `ctrl` (the
-/// app's control window) is asked for frames. false = nothing opened.
-pub fn open(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, sp: Space, wins: Wins, prev: HWND, ctrl: HWND) -> bool {
+/// One of the overlay's windows.
+pub fn owns(h: HWND) -> bool {
+    !h.is_invalid() && with(|m| m.screens.iter().any(|s| s.owns(h))).unwrap_or(false)
+}
+
+/// Open on the displays `on` (the one in use first) with `wins`; `prev` comes back to the front when
+/// it is cancelled, `ctrl` (the app's control window) is asked for frames. false = nothing opened.
+pub fn open(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, on: &[Space], wins: Wins, prev: HWND, ctrl: HWND) -> bool {
+    let Some(first) = on.first() else { return false };
     let exists = ST.with(|c| c.try_borrow().map(|g| g.is_some()).unwrap_or(true));
     if !exists {
-        match unsafe { create(g, pal, bd, sp.s) } {
+        match create(g, pal, bd, first.s) {
             Ok(m) => ST.with(|c| *c.borrow_mut() = Some(m)),
             Err(e) => {
                 log(&format!("mission control: cannot create the windows: {e}"));
@@ -229,10 +253,16 @@ pub fn open(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, sp: Space, wins: Wins
             }
         }
     }
-    let Some(fg) = with(|m| m.prepare(pal, bd, sp, wins, prev, ctrl)).flatten() else { return false };
+    let Some(fg) = with(|m| m.prepare(pal, bd, on, wins, prev, ctrl)).flatten() else { return false };
     // Outside the borrow: activation sends WM_ACTIVATE back to us.
     take_front(fg);
     true
+}
+
+/// While it is open: these windows instead (App Exposé from Mission Control, or back). false = not
+/// now.
+pub fn show(wins: Wins) -> bool {
+    with(|m| m.change(wins)).unwrap_or(false)
 }
 
 fn take_front(fg: HWND) {
@@ -253,6 +283,11 @@ pub fn close() {
 /// Hide at once, nothing activated (game mode, display change, `--ui-hide`).
 pub fn hide_now() {
     with(|m| m.hide());
+}
+
+/// Where it is: the fastest of its displays sets the pace of its frames.
+pub fn on_displays() -> Vec<RECT> {
+    with(|m| m.screens.iter().map(|s| RECT { left: s.ox, top: s.oy, right: s.ox + s.w, bottom: s.oy + s.h }).collect()).unwrap_or_default()
 }
 
 /// One animation frame (from `App::frame`).
@@ -331,121 +366,42 @@ pub fn hotkey_label(spec: &str) -> Option<String> {
     Some(out.join("+"))
 }
 
-// ---------------------------------------------------------------- windows
+// ---------------------------------------------------------------- the overlay
 
-unsafe fn create(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Result<Mission> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
-    let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-    // The backdrop is all Composition content: no redirection bitmap (nothing to paint).
-    let bg_ex = base | WS_EX_NOACTIVATE | if bd.is_some() { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) };
-    let bg = CreateWindowExW(bg_ex, CLASS, w!("aroot Mission Control backdrop"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    // The layer takes the keyboard (Esc, arrows, Return), so it can be activated.
-    let fg = CreateWindowExW(WS_EX_LAYERED | base, CLASS, w!("Mission Control"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None)?;
-    let row = CreateWindowExW(WS_EX_LAYERED | base | WS_EX_NOACTIVATE, CLASS, w!("aroot Mission Control edge"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None)?;
-    let _ = SetLayeredWindowAttributes(row, COLORREF(0), 0, LWA_ALPHA);
-    for h in [bg, fg, row] {
-        shell::exclude_from_peek(h);
-    }
+fn create(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Result<Mission> {
     let gfx = g.handle();
-    let fonts = draw::Fonts::new(&gfx, s, 1.0)?;
-    let surf = Surface::new(&gfx, 1, 1)?;
+    let first = unsafe { Screen::create(&gfx, bd.is_some(), s) }?;
     Ok(Mission {
         gfx,
         pal: *pal,
-        s,
-        z: 1.0,
-        fonts,
-        surf,
-        bg,
-        fg,
-        row,
         comp: bd.map(|b| b.compositor()),
-        visual: None,
-        entries: Vec::new(),
-        ox: 0,
-        oy: 0,
-        w: 1,
-        h: 1,
+        screens: vec![first],
         phase: Phase::Idle,
+        t0: None,
         v: 0.0,
+        u: 1.0,
         open: false,
         hover: None,
         pressed: None,
+        press_at: (0, 0),
+        drag: None,
+        moved: false,
+        sent: None,
         armed: None,
-        dock_top: None,
+        app: None,
+        heads: false,
+        from_app: None,
         sp: spaces::Spaces::new(),
-        last_mouse: (i32::MIN, i32::MIN),
         end: None,
         prev: HWND::default(),
         ctrl: HWND::default(),
     })
 }
 
-/// The blurred wallpaper on `bg` (DWM draws it; the host backdrop if that brush is missing, a
-/// solid colour with transparency effects off).
-fn backdrop_visual(comp: &Compositor, bg: HWND, w: i32, h: i32) -> Option<(DesktopWindowTarget, SpriteVisual)> {
-    let interop: ICompositorDesktopInterop = comp.cast().ok()?;
-    let target = unsafe { interop.CreateDesktopWindowTarget(bg, false) }.ok()?;
-    let sprite = comp.CreateSpriteVisual().ok()?;
-    let brush: CompositionBrush = if crate::ui::backdrop::solid() {
-        comp.CreateColorBrushWithColor(windows::UI::Color { A: 0xFF, R: 0x1C, G: 0x1C, B: 0x1E }).ok()?.cast().ok()?
-    } else {
-        match comp.TryCreateBlurredWallpaperBackdropBrush() {
-            Ok(b) => b.cast().ok()?,
-            Err(_) => unsafe {
-                let on: BOOL = TRUE;
-                let _ = DwmSetWindowAttribute(bg, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4);
-                comp.CreateHostBackdropBrush().ok()?.cast().ok()?
-            },
-        }
-    };
-    sprite.SetBrush(&brush).ok()?;
-    sprite.SetSize(Vector2 { X: w as f32, Y: h as f32 }).ok()?;
-    sprite.SetOpacity(0.0).ok()?;
-    target.SetRoot(&sprite).ok()?;
-    Some((target, sprite))
-}
-
-/// A window's visible frame on screen (without the invisible resize borders).
-fn frame_rect(h: HWND) -> Option<RECT> {
-    let mut r = RECT::default();
-    unsafe { DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, std::mem::size_of::<RECT>() as u32) }.ok()?;
-    (r.right - r.left > 8 && r.bottom - r.top > 8).then_some(r)
-}
-
-fn to_rect(r: &Rect) -> RECT {
-    RECT { left: r.l.round() as i32, top: r.t.round() as i32, right: r.r.round() as i32, bottom: r.b.round() as i32 }
-}
-
-/// The slots for windows at `real` (relative to the overlay), on an overlay `w` x `h` at scale
-/// `s` (the labels' size), below `top`, with the Dock's top edge at `dock_top` (relative) when it
-/// is there.
-fn slots(real: &[Rect], (w, h): (f32, f32), s: f32, top: f32, dock_top: Option<f32>) -> (Vec<Rect>, layout::Params) {
-    let bottom = match dock_top {
-        Some(t) => t - DOCK_GAP * s,
-        None => h - BOTTOM * s,
-    };
-    let p = layout::Params { area: Rect::new(SIDE * s, top, w - SIDE * s, bottom.max(top + 120.0 * s)), gap_x: GAP_X * s, gap_y: GAP_Y * s };
-    (layout::layout(real, &p), p)
-}
-
-/// Corner radius of a window's slot: the frame's (none when maximized) at the slot's scale.
-fn slot_radius(h: HWND, real: &Rect, slot: &Rect, s: f32) -> f32 {
-    let maximized = unsafe { IsZoomed(h).as_bool() };
-    if maximized {
-        return 0.0;
-    }
-    WIN_RADIUS * s * (slot.w() / real.w().max(1.0)).min(1.0)
+/// A window that can come back to the front: shown, not minimized, and on the desktop in use
+/// (activating one on another desktop makes Windows go there).
+fn can_return(h: HWND) -> bool {
+    !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && !sysinfo::is_cloaked(h)
 }
 
 impl Mission {
@@ -453,16 +409,29 @@ impl Mission {
         crate::ui::appearance::reduce_motion()
     }
 
-    fn tint(&self) -> f32 {
-        if self.visual.is_some() {
-            TINT
-        } else {
-            TINT_PLAIN
+    /// The window that has the keyboard, the timer and the messages of the workers.
+    fn keys_to(&self) -> HWND {
+        self.screens.first().map_or(HWND::default(), |s| s.fg)
+    }
+
+    /// Have the app run frames.
+    fn frames(&self) {
+        self.ask_app(0, 0);
+    }
+
+    fn ask_app(&self, what: usize, h: isize) {
+        unsafe {
+            let _ = PostMessageW(Some(self.ctrl), WM_APP_MISSION, WPARAM(what), LPARAM(h));
         }
     }
 
+    /// The desktop strip can be used.
+    fn strip_on(&self) -> bool {
+        self.app.is_none() && self.sp.can()
+    }
+
     /// Set everything up and show it (returns the window to activate).
-    fn prepare(&mut self, pal: &Palette, bd: Option<&Backdrop>, sp: Space, wins: Wins, prev: HWND, ctrl: HWND) -> Option<HWND> {
+    fn prepare(&mut self, pal: &Palette, bd: Option<&Backdrop>, on: &[Space], wins: Wins, prev: HWND, ctrl: HWND) -> Option<HWND> {
         if self.phase != Phase::Idle {
             return None;
         }
@@ -472,107 +441,118 @@ impl Mission {
         if let Some(b) = bd {
             self.comp = Some(b.compositor());
         }
-        let m = sp.mon;
-        // (The strip and the labels take at most what a small display leaves the windows.)
-        let z = crate::ui::textsize::zoom(sp.s, crate::ui::textsize::size(&m), (900.0, 560.0));
-        if (sp.s - self.s).abs() > 0.001 || (z - self.z).abs() > 0.001 {
-            (self.s, self.z) = (sp.s, z);
-            if let Ok(f) = draw::Fonts::new(&self.gfx, sp.s, z) {
-                self.fonts = f;
+        while self.screens.len() < on.len() {
+            match unsafe { Screen::create(&self.gfx, self.comp.is_some(), on[self.screens.len()].s) } {
+                Ok(s) => self.screens.push(s),
+                Err(e) => {
+                    log(&format!("mission control: not on every display: {e}"));
+                    break;
+                }
             }
         }
-        // The monitor without its last row (`row` covers that).
-        self.ox = m.left;
-        self.oy = m.top;
-        self.w = (m.right - m.left).max(1);
-        self.h = (m.bottom - m.top - 1).max(1);
-        self.dock_top = sp.dock.map(|d| (d.top - self.oy) as f32);
+        for (sc, sp) in self.screens.iter_mut().zip(on) {
+            sc.settle(&self.gfx, self.comp.as_ref(), sp);
+        }
+        self.app = wins.app;
+        self.heads = false;
+        self.from_app = None;
         self.open_spaces(wins.elsewhere);
-        self.set_windows(&wins.here);
+        let app = self.app.is_some();
+        for (k, sc) in self.screens.iter_mut().enumerate() {
+            sc.load(&wins.here, app, k == 0, false);
+        }
+        self.ask_icon();
         self.hover = None;
         self.pressed = None;
+        self.drag = None;
+        self.moved = false;
+        self.sent = None;
         self.armed = None;
         self.end = None;
         self.open = true;
         self.v = 0.0;
-        self.phase = Phase::Enter { t0: Instant::now(), from: 0.0 };
+        self.start(Phase::Enter(0.0));
 
-        // The backdrop and the layer, transparent at first.
-        self.visual = None;
-        if let Some(c) = &self.comp {
-            self.visual = backdrop_visual(c, self.bg, self.w, self.h);
-        }
-        unsafe {
-            if self.visual.is_some() {
-                let _ = SetWindowPos(self.bg, Some(HWND_TOPMOST), self.ox, self.oy, self.w, self.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-            let _ = SetWindowPos(self.row, Some(HWND_TOPMOST), m.left, m.bottom - 1, self.w, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        self.render();
+        // The layers, transparent at first.
+        self.render_all();
         self.apply(0.0);
-        unsafe {
-            let _ = SetWindowPos(self.fg, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        log(&format!("mission control: {} windows on {}x{} at {:.2}, {} desktops", self.entries.len(), self.w, self.h + 1, self.s, self.sp.snap.list.len().max(1)));
-        Some(self.fg)
-    }
-
-    /// Thumbnails and slots for the windows of the desktop in use, under the strip.
-    fn set_windows(&mut self, wins: &[Win]) {
-        let m = RECT { left: self.ox, top: self.oy, right: self.ox + self.w, bottom: self.oy + self.h + 1 };
-        // The windows on this monitor, front first (`z_sorted`), not minimized, and not on
-        // another desktop (cloaked: the Dock's list may be a moment older than a switch).
-        let order = crate::ui::dock::z_sorted(&wins.iter().map(|w| w.hwnd).collect::<Vec<_>>());
-        let mut picked: Vec<(&Win, RECT)> = Vec::new();
-        for h in order {
-            let Some(w) = wins.iter().find(|w| w.hwnd == h) else { continue };
-            if unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() } || sysinfo::is_cloaked(h) {
-                continue;
-            }
-            let Some(fr) = frame_rect(h) else { continue };
-            let (cx, cy) = ((fr.left + fr.right) / 2, (fr.top + fr.bottom) / 2);
-            if cx < m.left || cx >= m.right || cy < m.top || cy >= m.bottom {
-                continue;
-            }
-            picked.push((w, fr));
-            if picked.len() >= MAX_WINDOWS {
-                break;
-            }
-        }
-        // Back to front: the frontmost thumbnail is registered last (drawn on top).
-        let mut entries: Vec<Entry> = Vec::new();
-        for (w, fr) in picked.into_iter().rev() {
-            let Ok(t) = (unsafe { DwmRegisterThumbnail(self.fg, w.hwnd) }) else { continue };
-            let size = match unsafe { DwmQueryThumbnailSourceSize(t) } {
-                Ok(sz) if sz.cx > 4 && sz.cy > 4 => sz,
-                _ => {
-                    unsafe {
-                        let _ = DwmUnregisterThumbnail(t);
-                    }
-                    continue;
-                }
-            };
-            let real = Rect::new((fr.left - self.ox) as f32, (fr.top - self.oy) as f32, (fr.right - self.ox) as f32, (fr.bottom - self.oy) as f32);
-            let mut title = w.title.trim().to_string();
-            if title.is_empty() {
-                title = w.app.clone();
-            }
-            entries.push(Entry { hwnd: w.hwnd, title, thumb: t, src: crate::ui::preview::visible_source(w.hwnd, size), real, slot: real, radius: 0.0 });
-        }
-        let real: Vec<Rect> = entries.iter().map(|e| e.real).collect();
-        let (sl, _) = slots(&real, (self.w as f32, self.h as f32), self.s * self.z, self.sp.strip.bottom(), self.dock_top);
-        for (e, slot) in entries.iter_mut().zip(sl) {
-            e.radius = slot_radius(e.hwnd, &e.real, &slot, self.s);
-            e.slot = slot;
-        }
-        self.entries = entries;
-    }
-
-    /// The thumbnails given back.
-    fn drop_entries(&mut self) {
-        for e in self.entries.drain(..) {
+        for sc in &self.screens {
             unsafe {
-                let _ = DwmUnregisterThumbnail(e.thumb);
+                let _ = SetWindowPos(sc.fg, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+        let on: Vec<String> = self.screens.iter().map(|s| format!("{} on {}x{} at {:.2}", s.entries.len(), s.w, s.h + 1, s.s)).collect();
+        let what = if app { "app exposé" } else { "mission control" };
+        log(&format!("{what}: windows: {}; {} desktops", on.join(", "), self.sp.snap.list.len().max(1)));
+        Some(self.keys_to())
+    }
+
+    /// A phase whose motion begins with its first frame.
+    fn start(&mut self, p: Phase) {
+        self.phase = p;
+        self.t0 = None;
+    }
+
+    /// Other windows while it is open: they rearrange, the top changes with them.
+    fn change(&mut self, wins: Wins) -> bool {
+        if !self.open || self.phase != Phase::Shown || self.drag.is_some() || self.sp.busy() || wins.app.is_some() == self.app.is_some() {
+            return false;
+        }
+        self.from_app = std::mem::replace(&mut self.app, wins.app);
+        self.sp.quiet();
+        let app = self.app.is_some();
+        if app {
+            for sc in &mut self.screens {
+                sc.icon = None;
+                sc.zone = false;
+            }
+        } else {
+            self.sp.elsewhere = wins.elsewhere;
+            self.read_spaces();
+        }
+        for (k, sc) in self.screens.iter_mut().enumerate() {
+            sc.load(&wins.here, app, k == 0, true);
+        }
+        self.begin_shift(true);
+        self.ask_icon();
+        self.render_all();
+        self.apply(1.0);
+        self.frames();
+        true
+    }
+
+    /// The windows go from where they were (`Entry::was`) to their slots; `heads` = the top changes
+    /// too. Without that nobody joins or leaves: all of them have a place to start from.
+    fn begin_shift(&mut self, heads: bool) {
+        for sc in &mut self.screens {
+            for e in sc.entries.iter_mut().filter(|e| !heads && e.was.is_none()) {
+                e.was = Some(e.slot);
+            }
+        }
+        self.heads = heads;
+        self.hover = None;
+        self.pressed = None;
+        self.armed = None;
+        self.u = 0.0;
+        self.start(Phase::Shift);
+    }
+
+    /// The rearrangement is over (at `u` < 1: cut short).
+    fn end_shift(&mut self, u: f32) {
+        let reduce = Self::reduce();
+        for sc in &mut self.screens {
+            sc.stand(u, reduce);
+            if self.app.is_none() {
+                sc.line = None;
+                sc.icon = None;
+            }
+        }
+        self.from_app = None;
+        self.heads = false;
+        self.u = 1.0;
+        if std::mem::take(&mut self.moved) {
+            for sc in &mut self.screens {
+                sc.refresh();
             }
         }
     }
@@ -580,96 +560,57 @@ impl Mission {
     /// What the pointer rests on now.
     fn point(&mut self) {
         let mut p = POINT::default();
-        if unsafe { GetCursorPos(&mut p) }.is_ok() {
-            let (x, y) = (p.x - self.ox, p.y - self.oy);
-            self.hover = self.hit(x, y);
-            self.set_zone(self.in_strip(x, y));
+        if unsafe { GetCursorPos(&mut p) }.is_err() {
+            return;
         }
-    }
-
-    fn in_strip(&self, x: i32, y: i32) -> bool {
-        x >= 0 && x < self.w && y >= 0 && (y as f32) < self.sp.strip.h
-    }
-
-    /// Draw the layer and push it (at the current backdrop opacity). The selection shows only
-    /// while open and at rest.
-    fn render(&mut self) {
-        let _ = self.surf.resize(self.w, self.h);
-        let hot = match (self.phase, self.hover) {
-            (Phase::Shown, Some(Hit::Win(i))) if self.open => self.entries.get(i).map(|e| draw::Hot { slot: e.slot, radius: e.radius, title: &e.title }),
-            _ => None,
-        };
-        let scene = draw::Scene {
-            w: self.w as f32,
-            h: self.h as f32,
-            s: self.s * self.z,
-            look: draw::Look::new(&self.pal, self.tint()),
-            strip: self.strip_view(),
-            empty: self.entries.is_empty(),
-            hot,
-            opacity: 1.0,
-            clear: true,
-        };
-        let rt: &ID2D1RenderTarget = &self.surf.rt;
-        unsafe {
-            rt.BeginDraw();
-            draw::overlay(&self.gfx, rt, &self.fonts, &scene);
-            let _ = rt.EndDraw(None, None);
-        }
-        self.surf.present(self.fg, self.ox, self.oy, (self.v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    }
-
-    /// Put the windows and the backdrop at `v` (0 = where the windows are, 1 = spread out).
-    fn apply(&mut self, v: f32) {
-        self.v = v;
-        let reduce = Self::reduce();
-        for e in &self.entries {
-            let (r, op) = if reduce { (e.slot, v) } else { (e.real.lerp(&e.slot, v), 1.0) };
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: to_rect(&r),
-                rcSource: e.src,
-                opacity: (op.clamp(0.0, 1.0) * 255.0).round() as u8,
-                fVisible: true.into(),
-                fSourceClientAreaOnly: false.into(),
-            };
-            unsafe {
-                let _ = DwmUpdateThumbnailProperties(e.thumb, &props);
-            }
-        }
-        let a = v.clamp(0.0, 1.0);
-        if let Some((_, sprite)) = &self.visual {
-            let _ = sprite.SetOpacity(a);
-        }
-        Surface::set_alpha(self.fg, (a * 255.0).round() as u8);
-        unsafe {
-            let _ = SetLayeredWindowAttributes(self.row, COLORREF(0), (a * self.tint() * 255.0).round() as u8, LWA_ALPHA);
-        }
+        let Some(k) = self.screens.iter().position(|s| s.contains(p.x, p.y)) else { return };
+        let (x, y) = (p.x - self.screens[k].ox, p.y - self.screens[k].oy);
+        self.hover = self.hit(k, x, y).map(|h| (k, h));
+        self.set_zone(k, self.screens[k].in_strip(x, y));
     }
 
     fn step(&mut self) -> Tick {
+        let more = Tick { more: true, ..Default::default() };
+        if matches!(self.phase, Phase::Idle | Phase::Shown) {
+            return Tick::default();
+        }
+        // The motion begins now, or a moment ago: this frame already moves.
+        let begin = || {
+            let now = Instant::now();
+            now.checked_sub(Duration::from_millis(6)).unwrap_or(now)
+        };
+        let t = self.t0.get_or_insert_with(begin).elapsed().as_secs_f32();
         match self.phase {
             Phase::Idle | Phase::Shown => Tick::default(),
-            Phase::Enter { t0, from } => {
-                let t = t0.elapsed().as_secs_f32() / ENTER;
-                if t < 1.0 {
-                    self.apply(from + (1.0 - from) * ease_out(t));
-                    return Tick { more: true, ..Default::default() };
+            Phase::Enter(from) => {
+                if t < ENTER {
+                    self.apply(from + (1.0 - from) * ease_out(t / ENTER));
+                    return more;
                 }
-                self.apply(1.0);
                 self.phase = Phase::Shown;
-                // The pointer may already rest on a window.
-                self.point();
-                self.render();
-                self.catch_up();
+                self.rest();
                 Tick::default()
             }
-            Phase::Exit { t0, from } => {
+            Phase::Shift => {
+                if t < SHIFT {
+                    self.u = ease_out(t / SHIFT);
+                    self.apply(1.0);
+                    if self.heads {
+                        self.render_heads();
+                    }
+                    return more;
+                }
+                self.end_shift(1.0);
+                self.phase = Phase::Shown;
+                self.rest();
+                Tick::default()
+            }
+            Phase::Exit(from) => {
                 // A close during the enter goes back from where it got to, in less time.
-                let t = t0.elapsed().as_secs_f32() / (EXIT * from.clamp(0.4, 1.0));
+                let t = t / (EXIT * from.clamp(0.4, 1.0));
                 if t < 1.0 {
                     self.apply(from * (1.0 - ease_out(t)));
-                    return Tick { more: true, ..Default::default() };
+                    return more;
                 }
                 self.apply(0.0);
                 self.phase = Phase::Closing;
@@ -682,6 +623,15 @@ impl Mission {
         }
     }
 
+    /// Everything stands still again: what the pointer may already rest on shows, and what changed
+    /// meanwhile is caught up with.
+    fn rest(&mut self) {
+        self.apply(1.0);
+        self.point();
+        self.render_all();
+        self.catch_up();
+    }
+
     /// Start closing. false = it was not open.
     fn begin_close(&mut self, end: End) -> bool {
         if !self.open {
@@ -690,101 +640,174 @@ impl Mission {
         self.open = false;
         self.pressed = None;
         self.armed = None;
+        self.forget_drag();
         self.stop_switch();
-        let valid = |h: HWND| !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() };
+        if self.phase == Phase::Shift {
+            // From where the windows are now.
+            self.end_shift(self.u);
+        }
         self.end = match end {
             End::Pick(h) => Some(h),
-            End::Cancel => Some(self.prev).filter(|&h| valid(h)),
+            End::Cancel => Some(self.prev).filter(|&h| can_return(h)),
             End::Lost => None,
         };
+        for sc in &mut self.screens {
+            // (A window may have moved since it opened.)
+            sc.refresh();
+        }
         // The picked window's thumbnail goes on top of the others for the way back.
         if let End::Pick(h) = end {
-            if let Some(e) = self.entries.iter_mut().find(|e| e.hwnd == h) {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(e.thumb);
-                    if let Ok(t) = DwmRegisterThumbnail(self.fg, h) {
-                        e.thumb = t;
-                    }
-                }
+            for k in 0..self.screens.len() {
+                self.raise_thumb(k, h);
             }
         }
         let from = self.v;
+        self.start(Phase::Exit(from));
         // Without the rim and the title.
-        self.render();
+        self.render_all();
         self.apply(from);
-        self.phase = Phase::Exit { t0: Instant::now(), from };
         true
     }
 
-    /// Everything off and given back.
-    fn hide(&mut self) {
-        self.close_spaces();
-        self.drop_entries();
-        unsafe {
-            for h in [self.fg, self.row, self.bg] {
-                let _ = ShowWindow(h, SW_HIDE);
+    /// The thumbnail of `h` above the others of its display (the last one registered is on top).
+    fn raise_thumb(&mut self, k: usize, h: HWND) {
+        let sc = &mut self.screens[k];
+        if let Some(e) = sc.entries.iter_mut().find(|e| e.hwnd == h) {
+            e.unregister();
+            if let Ok(t) = unsafe { DwmRegisterThumbnail(sc.fg, h) } {
+                e.thumb = t;
             }
         }
-        if let Some((target, _)) = self.visual.take() {
-            let _ = target.Close();
+    }
+
+    /// Everything off and given back; only the first display's windows are kept for the next time.
+    fn hide(&mut self) {
+        self.forget_drag();
+        unsafe {
+            if self.screens.iter().any(|s| s.fg == GetCapture()) {
+                let _ = ReleaseCapture();
+            }
         }
-        self.surf.release();
+        self.close_spaces();
+        for sc in &mut self.screens {
+            sc.clear();
+        }
+        for sc in self.screens.drain(1..) {
+            sc.destroy();
+        }
         self.phase = Phase::Idle;
         self.open = false;
         self.hover = None;
         self.pressed = None;
         self.armed = None;
+        self.app = None;
+        self.from_app = None;
+        self.heads = false;
+        self.moved = false;
+        self.u = 1.0;
         self.v = 0.0;
     }
 
-    /// What is under a point of the overlay: a window's slot (with the rim's margin) or
+    // ------------------------------------------------------------ choosing
+
+    /// What is under a point of display `k`'s overlay: a window's slot (with the rim's margin) or
     /// something on the desktop strip.
-    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
-        let pad = 4.0 * self.s;
+    fn hit(&self, k: usize, x: i32, y: i32) -> Option<Hit> {
+        let sc = &self.screens[k];
+        let pad = 4.0 * sc.s;
         let (x, y) = (x as f32, y as f32);
-        let win = self.entries.iter().position(|e| e.slot.inflate(pad).contains(x, y)).map(Hit::Win);
-        win.or_else(|| self.sp.strip.hit(x, y, self.hover).filter(|_| self.sp.can()))
+        let win = sc.entries.iter().position(|e| e.slot.inflate(pad).contains(x, y)).map(Hit::Win);
+        let hover = self.hover.filter(|h| h.0 == k).map(|h| h.1);
+        win.or_else(|| sc.strip.hit(x, y, hover).filter(|_| self.strip_on()))
     }
 
-    fn set_hover(&mut self, i: Option<Hit>) {
-        if i != self.hover {
-            self.hover = i;
-            if self.phase == Phase::Shown && self.open {
-                self.render();
+    fn set_hover(&mut self, h: Option<(usize, Hit)>) {
+        if h == self.hover {
+            return;
+        }
+        let was = std::mem::replace(&mut self.hover, h);
+        if self.phase == Phase::Shown && self.open {
+            // Only what looks different: the one before, and this one.
+            let area = |m: &Mission, h: Option<(usize, Hit)>| h.map(|(k, h)| (k, m.screens[k].around(h)));
+            let (a, b) = (area(self, was), area(self, h));
+            for (k, r) in a.into_iter().chain(b.filter(|_| a != b)) {
+                self.render(k, Some(r));
             }
         }
     }
 
+    /// The window nearest to the top at `x` on display `k` (the way down from the strip).
+    fn topmost(&self, k: usize, x: f32) -> Option<(usize, Hit)> {
+        let es = &self.screens[k].entries;
+        let d = |e: &screen::Entry| e.slot.t + (e.slot.cx() - x).abs() * 0.5;
+        (0..es.len()).min_by(|&a, &b| d(&es[a]).total_cmp(&d(&es[b]))).map(|i| (k, Hit::Win(i)))
+    }
+
+    /// From `r` on display `k` in a direction to a window on another display.
+    fn across(&self, k: usize, r: &Rect, dir: (f32, f32)) -> Option<(usize, Hit)> {
+        let from = self.screens[k].global(r);
+        let all = self.screens.iter().enumerate().filter(|(o, _)| *o != k).flat_map(|(o, s)| s.entries.iter().enumerate().map(move |(i, e)| ((o, Hit::Win(i)), s.global(&e.slot))));
+        layout::next(&from, all, dir)
+    }
+
     /// Arrow keys: from window to window, up from the top row into the desktop strip, along it,
-    /// and back down.
+    /// and back down; past the last window of a display to the next display.
     fn walk(&mut self, dx: f32, dy: f32) {
-        let near = |x: f32| {
-            let d = |e: &Entry| e.slot.t + (e.slot.cx() - x).abs() * 0.5;
-            (0..self.entries.len()).min_by(|&a, &b| d(&self.entries[a]).total_cmp(&d(&self.entries[b]))).map(Hit::Win)
-        };
-        let strip = &self.sp.strip;
+        let on = self.strip_on();
         let next = match self.hover {
-            Some(Hit::Win(i)) => self.neighbour(i, dx, dy).map(Hit::Win).or_else(|| self.entries.get(i).filter(|_| dy < 0.0).map(|e| strip.nearest(e.slot.cx()))),
-            Some(h) if dy > 0.0 => near(match h {
-                Hit::Space(i) | Hit::Close(i) => strip.tiles.get(i).map_or(0.0, |t| t.cx()),
-                _ => strip.add.cx(),
+            None => (0..self.screens.len()).find_map(|k| self.topmost(k, 0.0)).or_else(|| {
+                let sc = &self.screens[0];
+                on.then(|| (0, sc.strip.nearest(sc.w as f32 / 2.0)))
             }),
-            Some(h) => (dx != 0.0).then(|| strip.beside(h, dx as isize)),
-            None => near(0.0).or_else(|| Some(strip.nearest(self.w as f32 / 2.0))),
+            Some((k, Hit::Win(i))) => {
+                let sc = &self.screens[k];
+                let Some(at) = sc.entries.get(i).map(|e| e.slot) else { return };
+                let same = sc.entries.iter().enumerate().filter(|(o, _)| *o != i).map(|(o, e)| (o, e.slot));
+                layout::next(&at, same, (dx, dy))
+                    .map(|o| (k, Hit::Win(o)))
+                    .or_else(|| (on && dy < 0.0).then(|| (k, sc.strip.nearest(at.cx()))))
+                    .or_else(|| self.across(k, &at, (dx, dy)))
+            }
+            Some((k, h)) => {
+                let strip = &self.screens[k].strip;
+                let at = match h {
+                    Hit::Space(i) | Hit::Close(i) => strip.tiles.get(i).copied().unwrap_or_default(),
+                    _ => strip.add,
+                };
+                if dy > 0.0 {
+                    self.topmost(k, at.cx()).or_else(|| self.across(k, &at, (dx, dy)))
+                } else {
+                    let side = (dx != 0.0).then(|| strip.beside(h, dx as isize)).filter(|&b| b != h).map(|b| (k, b));
+                    side.or_else(|| self.across(k, &at, (dx, dy)))
+                }
+            }
         };
-        if next.is_some_and(|h| matches!(h, Hit::Win(_)) || self.sp.can()) {
+        if next.is_some() {
             self.set_hover(next);
         }
     }
 
-    /// Tab: every window, then every desktop, then the +.
+    /// Tab: every window, display by display, then every desktop, then the +.
     fn tab(&mut self, back: bool) {
-        let all: Vec<Hit> = (0..self.entries.len()).map(Hit::Win).chain((0..self.sp.strip.tiles.len()).map(Hit::Space)).chain(self.sp.can().then_some(Hit::Add)).collect();
+        let mut all: Vec<(usize, Hit)> = Vec::new();
+        for (k, s) in self.screens.iter().enumerate() {
+            all.extend((0..s.entries.len()).map(|i| (k, Hit::Win(i))));
+        }
+        if self.strip_on() {
+            all.extend((0..self.screens[0].strip.tiles.len()).map(|i| (0, Hit::Space(i))));
+            all.push((0, Hit::Add));
+        }
         let n = all.len();
         if n == 0 {
             return;
         }
-        let at = self.hover.map(|h| if let Hit::Close(i) = h { Hit::Space(i) } else { h }).and_then(|h| all.iter().position(|a| *a == h));
+        // (The strip is the same on every display: one round through it is enough.)
+        let plain = |(k, h): (usize, Hit)| match h {
+            Hit::Win(_) => (k, h),
+            Hit::Close(i) => (0, Hit::Space(i)),
+            _ => (0, h),
+        };
+        let at = self.hover.map(plain).and_then(|h| all.iter().position(|a| *a == h));
         let next = match at {
             None => 0,
             Some(i) if back => (i + n - 1) % n,
@@ -793,37 +816,140 @@ impl Mission {
         self.set_hover(Some(all[next]));
     }
 
-    /// The next window in a direction from window `cur`.
-    fn neighbour(&self, cur: usize, dx: f32, dy: f32) -> Option<usize> {
-        let c = &self.entries.get(cur)?.slot;
-        let mut best: Option<(f32, usize)> = None;
-        for (i, e) in self.entries.iter().enumerate() {
-            if i == cur {
-                continue;
+    // ------------------------------------------------------------ keys and mouse
+
+    /// Ctrl+↓: App Exposé for the chosen window's app (else the one that was in front); in App
+    /// Exposé it closes, as on macOS. Some = close that way.
+    fn expose_key(&mut self) -> Option<End> {
+        if self.app.is_some() {
+            return Some(End::Cancel);
+        }
+        if self.phase == Phase::Shown {
+            let h = match self.hover {
+                Some((k, Hit::Win(i))) => self.screens[k].entries.get(i).map_or(0, |e| e.hwnd.0 as isize),
+                _ => 0,
+            };
+            self.ask_app(ASK_EXPOSE, h);
+        }
+        None
+    }
+
+    fn key_down(&mut self, vk: VIRTUAL_KEY, repeat: bool) -> Option<End> {
+        if !self.open {
+            return None;
+        }
+        let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        let ctrl = held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU);
+        let dir = match vk {
+            // (A window in the hand only goes back to its place.)
+            VK_ESCAPE if self.cancel_drag() => return None,
+            VK_ESCAPE => return Some(End::Cancel),
+            _ if self.drag.is_some() => return None,
+            VK_LEFT | VK_RIGHT if held(VK_CONTROL) => {
+                if ctrl {
+                    self.aim(if vk == VK_LEFT { -1 } else { 1 });
+                }
+                return None;
             }
-            let (ex, ey) = (e.slot.cx() - c.cx(), e.slot.cy() - c.cy());
-            let along = ex * dx + ey * dy;
-            if along <= 1.0 {
-                continue;
+            VK_DOWN if ctrl => return if repeat { None } else { self.expose_key() },
+            // (While `mission_hotkey` is Ctrl+↑ the app gets this one.)
+            VK_UP if ctrl => {
+                if self.app.is_some() && !repeat {
+                    self.ask_app(ASK_ALL, 0);
+                }
+                return None;
             }
-            let across = (ex * dy - ey * dx).abs();
-            let score = along + across * 2.0;
-            if best.is_none_or(|(b, _)| score < b) {
-                best = Some((score, i));
+            // On the desktop strip the key acts when it is let go: no shortcut goes out while
+            // it is down, and its repeats don't end up in a window over there.
+            VK_RETURN | VK_SPACE if !matches!(self.hover, Some((_, Hit::Win(_)))) => {
+                self.armed = if repeat { self.armed } else { self.hover };
+                return None;
+            }
+            VK_RETURN | VK_SPACE => return self.hover.and_then(|(k, h)| self.choose(k, h)),
+            VK_DELETE => {
+                self.delete();
+                return None;
+            }
+            VK_LEFT => (-1.0, 0.0),
+            VK_RIGHT => (1.0, 0.0),
+            VK_UP => (0.0, -1.0),
+            VK_DOWN => (0.0, 1.0),
+            VK_TAB => {
+                if self.phase == Phase::Shown {
+                    self.tab(held(VK_SHIFT));
+                }
+                return None;
+            }
+            _ => return None,
+        };
+        if self.phase == Phase::Shown {
+            self.walk(dir.0, dir.1);
+        }
+        None
+    }
+
+    fn key_up(&mut self, vk: VIRTUAL_KEY) -> Option<End> {
+        let armed = self.armed.take().filter(|_| matches!(vk, VK_RETURN | VK_SPACE));
+        let end = armed.filter(|&h| self.open && self.hover == Some(h)).and_then(|(k, h)| self.choose(k, h));
+        self.keys_up();
+        end
+    }
+
+    /// true = have the mouse captured: a drag may begin here, and goes on over the other displays.
+    fn mouse_down(&mut self, k: usize, x: i32, y: i32) -> bool {
+        if self.phase != Phase::Shown || !self.open {
+            return false;
+        }
+        let h = self.hit(k, x, y);
+        self.pressed = Some((k, h));
+        self.press_at = (x + self.screens[k].ox, y + self.screens[k].oy);
+        matches!(h, Some(Hit::Win(_))) && self.can_drag()
+    }
+
+    fn mouse_move(&mut self, k: usize, x: i32, y: i32) {
+        if (x, y) == self.screens[k].last_mouse {
+            return;
+        }
+        self.screens[k].last_mouse = (x, y);
+        let (sx, sy) = (x + self.screens[k].ox, y + self.screens[k].oy);
+        if self.drag_to(sx, sy) || self.phase != Phase::Shown || !self.open || !self.screens[k].contains(sx, sy) {
+            return;
+        }
+        let h = self.hit(k, x, y);
+        if self.set_zone(k, self.screens[k].in_strip(x, y)) {
+            for o in 0..self.screens.len() {
+                if self.screens[o].strip.tiles.is_empty() {
+                    let head = self.screens[o].head();
+                    self.render(o, Some(head));
+                }
             }
         }
-        best.map(|(_, i)| i)
+        self.set_hover(h.map(|h| (k, h)));
+    }
+
+    fn mouse_up(&mut self, k: usize, x: i32, y: i32) -> Option<End> {
+        if self.drop_at(x + self.screens[k].ox, y + self.screens[k].oy) {
+            return None;
+        }
+        let (at, was) = self.pressed.take()?;
+        if at != k || !self.open {
+            return None;
+        }
+        match (was, self.hit(k, x, y)) {
+            (Some(a), Some(b)) if a == b => self.choose(k, a),
+            (None, None) => Some(End::Cancel),
+            _ => None,
+        }
     }
 }
 
 /// Close as `end` and ask the app for frames.
 fn finish(end: End) {
-    let ctrl = with(|m| m.begin_close(end).then_some(m.ctrl)).flatten();
-    if let Some(c) = ctrl {
-        unsafe {
-            let _ = PostMessageW(Some(c), WM_APP_MISSION, WPARAM(0), LPARAM(0));
+    with(|m| {
+        if m.begin_close(end) {
+            m.frames();
         }
-    }
+    });
 }
 
 fn mouse_xy(lp: LPARAM) -> (i32, i32) {
@@ -831,8 +957,8 @@ fn mouse_xy(lp: LPARAM) -> (i32, i32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let is_fg = ST.with(|c| c.try_borrow().map(|g| g.as_ref().is_some_and(|m| m.fg == hwnd)).unwrap_or(false));
-    if !is_fg {
+    // The display whose layer this is.
+    let Some(k) = with(|m| m.screens.iter().position(|s| s.fg == hwnd)).flatten() else {
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             // The last row: a click there is a click on empty space.
@@ -843,133 +969,77 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_DPICHANGED => return LRESULT(0),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
-    }
+    };
     if spaces::message(msg, wp) {
         return LRESULT(0);
     }
+    let mut end = None;
     match msg {
+        expose::WM_ICON => {
+            with(|m| m.take_icon());
+        }
         WM_ACTIVATE => {
             // (A desktop switch of ours takes the focus along and brings it back.)
-            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !with(|m| m.sp.away()).unwrap_or(false) {
+            if k == 0 && (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !with(|m| m.sp.away()).unwrap_or(false) {
                 // Another window took the focus (a Dock click, a notification): close, and leave
-                // the focus where it went.
-                finish(End::Lost);
+                // the focus where it went. (Unless it is the one just dragged to another display:
+                // who has it is known in a moment.)
+                match with(|m| m.just_sent()) {
+                    Some(true) => {
+                        let _ = PostMessageW(Some(hwnd), drag::WM_FRONT, WPARAM(0), LPARAM(0));
+                    }
+                    _ => end = Some(End::Lost),
+                }
             }
-            return LRESULT(0);
         }
-        WM_MOUSEACTIVATE => return LRESULT(MA_ACTIVATE as isize),
-        WM_DPICHANGED => return LRESULT(0),
+        drag::WM_FRONT => {
+            if with(|m| m.takes_back(GetForegroundWindow())).unwrap_or(false) {
+                take_front(hwnd);
+            } else if GetForegroundWindow() != hwnd {
+                end = Some(End::Lost);
+            }
+        }
+        // The keyboard stays with the first display's layer.
+        WM_MOUSEACTIVATE => return LRESULT(if k == 0 { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
+        WM_DPICHANGED => {}
         WM_SETCURSOR => {
             SetCursor(LoadCursorW(None, IDC_ARROW).ok());
             return LRESULT(1);
         }
         WM_MOUSEMOVE => {
             let (x, y) = mouse_xy(lp);
-            with(|m| {
-                if (x, y) != m.last_mouse {
-                    m.last_mouse = (x, y);
-                    if m.phase == Phase::Shown && m.open {
-                        let h = m.hit(x, y);
-                        let zone = m.set_zone(m.in_strip(x, y));
-                        if h == m.hover && zone && m.sp.strip.tiles.is_empty() {
-                            m.render();
-                        }
-                        m.set_hover(h);
-                    }
-                }
-            });
-            return LRESULT(0);
+            with(|m| m.mouse_move(k, x, y));
         }
         WM_LBUTTONDOWN => {
             let (x, y) = mouse_xy(lp);
-            with(|m| {
-                if m.phase == Phase::Shown && m.open {
-                    m.pressed = Some(m.hit(x, y));
-                }
-            });
-            return LRESULT(0);
+            if with(|m| m.mouse_down(k, x, y)) == Some(true) {
+                SetCapture(hwnd);
+            }
         }
         WM_LBUTTONUP => {
             let (x, y) = mouse_xy(lp);
-            let end = with(|m| {
-                let p = m.pressed.take()?;
-                let now = m.hit(x, y);
-                match (p, now) {
-                    (Some(a), Some(b)) if a == b => m.choose(a),
-                    (None, None) => Some(End::Cancel),
-                    _ => None,
-                }
-            })
-            .flatten();
-            if let Some(e) = end {
-                finish(e);
+            end = with(|m| m.mouse_up(k, x, y)).flatten();
+            // (After the drop: losing the capture gives up a drag.)
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
             }
-            return LRESULT(0);
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let vk = VIRTUAL_KEY(wp.0 as u16);
-            let end = with(|m| {
-                if !m.open {
-                    return None;
+        WM_CAPTURECHANGED => {
+            with(|m| {
+                // (Also a press that was no drag yet: the button is no longer ours to follow.)
+                if !m.cancel_drag() {
+                    m.pressed = None;
                 }
-                let held = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
-                let dir = match vk {
-                    VK_ESCAPE => return Some(End::Cancel),
-                    VK_LEFT | VK_RIGHT if held(VK_CONTROL) => {
-                        if !held(VK_SHIFT) && !held(VK_MENU) {
-                            m.aim(if vk == VK_LEFT { -1 } else { 1 });
-                        }
-                        return None;
-                    }
-                    // On the desktop strip the key acts when it is let go: no shortcut goes out while
-                    // it is down, and its repeats don't end up in a window over there.
-                    VK_RETURN | VK_SPACE if !matches!(m.hover, Some(Hit::Win(_))) => {
-                        m.armed = if lp.0 & (1 << 30) == 0 { m.hover } else { m.armed };
-                        return None;
-                    }
-                    VK_RETURN | VK_SPACE => return m.hover.and_then(|h| m.choose(h)),
-                    VK_DELETE => {
-                        m.delete();
-                        return None;
-                    }
-                    VK_LEFT => (-1.0, 0.0),
-                    VK_RIGHT => (1.0, 0.0),
-                    VK_UP => (0.0, -1.0),
-                    VK_DOWN => (0.0, 1.0),
-                    VK_TAB => {
-                        m.tab(held(VK_SHIFT));
-                        return None;
-                    }
-                    _ => return None,
-                };
-                if m.phase == Phase::Shown {
-                    m.walk(dir.0, dir.1);
-                }
-                None
-            })
-            .flatten();
-            if let Some(e) = end {
-                finish(e);
-            }
-            return LRESULT(0);
+            });
         }
-        WM_KEYUP | WM_SYSKEYUP => {
-            let vk = VIRTUAL_KEY(wp.0 as u16);
-            let end = with(|m| {
-                let armed = m.armed.take().filter(|_| matches!(vk, VK_RETURN | VK_SPACE));
-                let end = armed.filter(|&h| m.open && m.hover == Some(h)).and_then(|h| m.choose(h));
-                m.keys_up();
-                end
-            })
-            .flatten();
-            if let Some(e) = end {
-                finish(e);
-            }
-            return LRESULT(0);
-        }
-        _ => {}
+        WM_KEYDOWN | WM_SYSKEYDOWN => end = with(|m| m.key_down(VIRTUAL_KEY(wp.0 as u16), lp.0 & (1 << 30) != 0)).flatten(),
+        WM_KEYUP | WM_SYSKEYUP => end = with(|m| m.key_up(VIRTUAL_KEY(wp.0 as u16))).flatten(),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
-    DefWindowProcW(hwnd, msg, wp, lp)
+    if let Some(e) = end {
+        finish(e);
+    }
+    LRESULT(0)
 }
 
 /// Windows from the app, as `open` takes them (title read here).

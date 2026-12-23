@@ -480,8 +480,9 @@ impl Surface {
         forget_chrome(&self.rt);
     }
 
-    /// Push the DIB to the layered window at screen (x, y) with a global opacity.
-    pub fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
+    /// Push the DIB to the layered window at screen (x, y) with a global opacity. false = Windows
+    /// refused it (the window still shows what it had).
+    pub fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) -> bool {
         unsafe {
             let dst = POINT { x, y };
             let size = SIZE { cx: self.w, cy: self.h };
@@ -493,8 +494,8 @@ impl Surface {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             crate::ui::motion::prof_phase(crate::ui::motion::PH_PRESENT, || {
-                let _ = UpdateLayeredWindow(hwnd, None, Some(&dst), Some(&size), Some(self.hdc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-            });
+                UpdateLayeredWindow(hwnd, None, Some(&dst), Some(&size), Some(self.hdc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok()
+            })
         }
     }
 }
@@ -532,6 +533,28 @@ impl Surface {
 }
 
 impl Surface {
+    /// Become a copy of `src`'s pixels (alpha included).
+    pub fn copy_from(&mut self, src: &Surface) -> Result<()> {
+        self.resize(src.w, src.h)?;
+        unsafe {
+            // (Direct2D batches nothing between EndDraw and here; GDI may.)
+            let _ = GdiFlush();
+            BitBlt(self.hdc, 0, 0, self.w, self.h, Some(src.hdc), 0, 0, SRCCOPY)
+        }
+    }
+
+    /// `present` of only the top `h` rows: the window ends there (sliding off the bottom of a
+    /// display that has another one below it).
+    pub fn present_top(&self, hwnd: HWND, x: i32, y: i32, h: i32, alpha: u8) -> bool {
+        let dst = POINT { x, y };
+        let size = SIZE { cx: self.w, cy: h.clamp(1, self.h) };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+        crate::ui::motion::prof_phase(crate::ui::motion::PH_PRESENT, || unsafe {
+            UpdateLayeredWindow(hwnd, None, Some(&dst), Some(&size), Some(self.hdc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok()
+        })
+    }
+
     /// Copy the rendered DIB into a window DC (WM_PAINT of a normal window).
     pub fn blit(&self, hdc: HDC) {
         unsafe {
@@ -543,6 +566,11 @@ impl Surface {
     /// menus and panels can be checked by eye without showing anything on the user's screen.
     #[cfg(aroot_dev)]
     pub fn save_png(&self, path: &std::path::Path) -> Result<()> {
+        write_png(path, self.w as u32, self.h as u32, &self.pixels(), true)
+    }
+
+    /// What was last drawn (premultiplied BGRA, top-down).
+    pub fn pixels(&self) -> Vec<u32> {
         unsafe {
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -558,7 +586,7 @@ impl Surface {
             };
             let mut data = vec![0u32; (self.w * self.h) as usize];
             GetDIBits(self.hdc, self.bmp, 0, self.h as u32, Some(data.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
-            write_png(path, self.w as u32, self.h as u32, &data, true)
+            data
         }
     }
 }
@@ -1433,7 +1461,7 @@ pub fn fade_alpha(start: Option<std::time::Instant>) -> (f32, bool) {
     match start {
         Some(t0) => {
             let dur = if crate::ui::appearance::reduce_motion() { 0.10 } else { 0.16 };
-            let t = t0.elapsed().as_secs_f32() / dur;
+            let t = crate::ui::motion::since(t0) / dur;
             (ease_out(t), t < 1.0)
         }
         None => (1.0, false),

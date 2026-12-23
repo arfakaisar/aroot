@@ -91,6 +91,16 @@ fn state_file() -> std::path::PathBuf {
     crate::config::dir().join("taskbar_state.txt")
 }
 
+/// The Windows taskbars one can see right now (`hide_taskbar=false`).
+pub fn visible_taskbars() -> Vec<RECT> {
+    let see = |h: &HWND| unsafe { IsWindowVisible(*h).as_bool() };
+    let rect = |h: HWND| {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(h, &mut r) }.is_ok().then_some(r)
+    };
+    tray_windows().into_iter().filter(see).filter_map(rect).collect()
+}
+
 fn tray_windows() -> Vec<HWND> {
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
         let (v, shell) = &mut *(lp.0 as *mut (Vec<HWND>, u32));
@@ -204,12 +214,20 @@ unsafe fn taskbar_state(tray: HWND, abd: &mut APPBARDATA, wait_ms: u32) -> Optio
     if IsHungAppWindow(tray).as_bool() {
         return None;
     }
+    // First of all, whether it answers at all: the call below would wait for it far longer than
+    // the caller can (4 s through the tray host).
+    let answers = || {
+        let mut res = 0usize;
+        SendMessageTimeoutW(tray, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, wait_ms, Some(&mut res)).0 != 0
+    };
+    if !answers() {
+        return None;
+    }
     let state = SHAppBarMessage(ABM_GETSTATE, abd) as u32;
     if state != 0 {
         return Some(state);
     }
-    let mut res = 0usize;
-    if SendMessageTimeoutW(tray, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, wait_ms, Some(&mut res)).0 == 0 {
+    if !answers() {
         return None;
     }
     Some(SHAppBarMessage(ABM_GETSTATE, abd) as u32)
@@ -359,6 +377,9 @@ unsafe fn emergency_autohide() -> bool {
 }
 
 // ---------------------------------------------------------------- appbar (reserved screen space)
+//
+// These calls wait for Explorer: the app goes through `system::appbar` (a thread of its own), only
+// the crash path calls them directly.
 
 /// The AppBar windows aroot is calling `SHAppBarMessage` for right now (0 = free slot). The tray
 /// host re-shares the answer block of these calls only (`tray::forward_own_appbar`). Lock-free:
@@ -576,64 +597,6 @@ pub fn wallpaper_path() -> Option<String> {
     }
 }
 
-/// Refresh rates (Hz) of the primary monitor and of the fastest active monitor. With mixed
-/// rates the compositor clock follows the fastest one, not the primary (where the dock and the
-/// menu bar are).
-pub fn monitor_rates() -> (u32, u32) {
-    unsafe extern "system" fn add(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
-        let v = &mut *(lp.0 as *mut Vec<(bool, u32)>);
-        let mut mi = MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
-            let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-            if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
-                v.push((mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0, dm.dmDisplayFrequency));
-            }
-        }
-        TRUE
-    }
-    let primary = refresh_rate();
-    let mut v: Vec<(bool, u32)> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
-    }
-    let fastest = v.iter().map(|m| m.1).max().unwrap_or(primary).max(primary);
-    (primary, fastest)
-}
-
-/// Every monitor: its rect, its device name without the `\\.\` prefix (`DISPLAY2`, stable while
-/// the display stays on the same output) and whether it is the primary.
-pub fn monitor_names() -> Vec<(RECT, String, bool)> {
-    unsafe extern "system" fn add(h: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
-        let v = &mut *(lp.0 as *mut Vec<(RECT, String, bool)>);
-        let mut mi = MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(h, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
-            let name = crate::util::from_wide(&mi.szDevice);
-            v.push((mi.monitorInfo.rcMonitor, name.trim_start_matches(r"\\.\").to_ascii_uppercase(), mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0));
-        }
-        TRUE
-    }
-    let mut v: Vec<(RECT, String, bool)> = Vec::new();
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
-    }
-    v
-}
-
-/// Refresh rate of the primary monitor (Hz).
-pub fn refresh_rate() -> u32 {
-    unsafe {
-        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
-        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
-            dm.dmDisplayFrequency
-        } else {
-            60
-        }
-    }
-}
-
-
 /// Bring a minimized window back the way the taskbar does: `WM_SYSCOMMAND` / `SC_RESTORE`
 /// (some apps, e.g. frameless Qt windows, ignore `ShowWindow(SW_RESTORE)` and stay minimized,
 /// so the Dock's genie played and nothing came back). A hung app can't read its queue: then the
@@ -725,8 +688,14 @@ pub fn restore_min_animation() {
 }
 
 pub fn close_window(hwnd: HWND) {
+    ask_to_close(hwnd);
+}
+
+/// Ask a window to close. An administrator app's window takes no WM_CLOSE from us (UIPI), but the
+/// title bar's own Close command is let through. false = it took neither.
+pub fn ask_to_close(hwnd: HWND) -> bool {
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() || PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)).is_ok()
     }
 }
 

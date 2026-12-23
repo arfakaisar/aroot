@@ -38,6 +38,10 @@ pub const HSHELL_FULLSCREENEXIT: u32 = 0x36;
 /// in game mode (one compare per event, nothing else).
 pub static WATCHED: AtomicIsize = AtomicIsize::new(0);
 
+/// The game window other displays are off for (0 = none, ADR-051): watched the same way, also
+/// while another window is in front of it on its own display.
+pub static PLAYED: AtomicIsize = AtomicIsize::new(0);
+
 /// What decides whether a window fills its monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Geometry {
@@ -113,10 +117,10 @@ pub fn monitor_of(h: HWND) -> HMONITOR {
     unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) }
 }
 
-/// Is `h` the watched game window (see `WATCHED`)?
+/// Is `h` a watched game window (see `WATCHED`, `PLAYED`)?
 pub fn is_watched(h: HWND) -> bool {
-    let w = WATCHED.load(Ordering::Relaxed);
-    w != 0 && w == h.0 as isize
+    let h = h.0 as isize;
+    h != 0 && (WATCHED.load(Ordering::Relaxed) == h || PLAYED.load(Ordering::Relaxed) == h)
 }
 
 #[cfg(test)]

@@ -51,12 +51,15 @@ reference recording `references/dockrefpc.mp4` (MyDockFinder on this PC, 46 s, 1
 - **Icons** of Store apps are their logos without a plate; on a light tile the variant made for light backgrounds, if
   the app has one.
 - Dock menu (right-click the dock background): Genie Effect, Window Previews, Smart Hide / Always Show / Auto-Hide.
-- **Other displays** (macOS: the Dock follows the pointer to a display's bottom edge): every monitor but the primary
-  has an invisible trigger strip, the middle 40 % of its bottom edge (`app/dock_visit.rs`). Resting there for
-  `reveal_delay_ms` (or clicking) brings the Dock up on that monitor at its scale, with its menus and previews. It
-  stays while the pointer is on it, then slides away and goes back to the primary, where its mode applies again.
-  The strips are windows (alpha 1/255), so no polling; they hide in game mode. A display change or a game ends a
-  visit.
+- **Other displays** (`dock_display=follow`, the default, as on macOS): the Dock moves to the display whose bottom edge
+  the pointer rests on and **stays there** until it is called to another ([[ADR-036 Dock on its own display]],
+  `app/dock_visit.rs`). Every display has an invisible trigger strip, the last pixel row of the middle 40 % of its bottom
+  edge; the one the Dock is on is hidden. 250 ms of rest (or `reveal_delay_ms` if longer), no button held. The strips
+  are windows (alpha 1/255), so no polling. None where another display goes on below or a Windows taskbar shows.
+  While the pointer rests, the icons for that display's scale and its glass capture get ready (`Dock::warm`,
+  `liquid::warm`); the Dock slides out in 120 ms and up over there in 200 ms.
+- **One display only** (`main` or a device name): no strips anywhere.
+- **During a game** without a stage (ADR-025) the Dock only visits a free display and goes back.
 - **Fullscreen apps** (a browser in F11, a video player; [[ADR-017 Dock over fullscreen apps]]): the menu bar hides,
   the Dock is hidden in every mode without the pill, and resting on the bottom edge brings it up over the app, as on
   macOS. Games (listed, D3D exclusive, any other window covering its monitor) still hide everything.

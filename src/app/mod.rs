@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::appmenus::{self, Role};
 use crate::ui::bar::{Bar, Seg};
-use crate::config::{Config, DockMode, Theme};
+use crate::config::{Config, DockDisplay, DockMode, Theme};
 use crate::ui::dock::{Dock, Kind, Launch, RunWin};
 use crate::ui::genie::Genie;
 use crate::ui::preview::{self, Preview};
@@ -50,6 +50,7 @@ use crate::system::shell;
 use crate::system::sysinfo::{self, ProcCache};
 use crate::util::log;
 
+mod aim;
 mod badge_glue;
 mod bar_drag;
 mod bar_glue;
@@ -57,9 +58,12 @@ mod bar_reveal;
 mod bar_tips;
 mod bars;
 mod blank;
+mod center_glue;
 mod commands;
+mod decide;
 mod desk_glue;
 mod desktop_glue;
+mod displays;
 #[cfg(aroot_dev)]
 mod dev;
 mod dispatch;
@@ -71,21 +75,31 @@ mod game_mode;
 mod genie_glue;
 pub(crate) mod glass_glue;
 mod hooks;
+mod icon_watch;
 mod jump_glue;
+mod live_glue;
 pub(crate) mod msgstats;
 mod menus;
+mod missed;
+mod mission_glue;
 mod notify_glue;
+mod play_on;
 mod player;
+mod pour_glue;
 pub use notify_glue::NOTIFY_TAKEOVER;
+mod session;
 mod settings_glue;
+mod settings_preview;
 mod shell_glue;
 mod smart_dock;
+mod stack_glue;
 mod status_glue;
 mod switcher_glue;
 mod traffic_glue;
 mod tray_glue;
 mod unibody;
 mod view;
+mod welcome_glue;
 mod winstyle_glue;
 
 #[cfg(aroot_dev)]
@@ -96,6 +110,7 @@ pub use hooks::ctrl_hwnd;
 use bar_glue::panel_kind;
 use commands::global_command;
 use drop::{DockDrop, OpenWith};
+use stack_glue::StackState;
 use flyouts::visible_flyout_candidates;
 use game_mode::covers_monitor;
 use hooks::{addr_cb, loc_event, moving, net_cb, netif_cb, route_cb, win_event, CTRL_HWND, FILL_PENDING, GAME, LOC_PENDING, MIN_EVENT_TICK, MOVING, PLATES_PENDING, RESCAN_PENDING};
@@ -203,8 +218,14 @@ const TIMER_LOCATION: usize = 27;
 const TIMER_SAVE: usize = 28;
 /// The pointer rests on another monitor's trigger strip: the Dock comes over.
 const TIMER_VISIT: usize = 29;
+/// The Dock moved to another display (`dock_mode=always`): its reserved room follows.
+const TIMER_DOCK_ROOM: usize = 31;
+/// The pointer crosses other icons on its way to the open preview card (`aim.rs`).
+const TIMER_AIM: usize = 340;
 /// Network interfaces settled after a change: read the internet link again.
 const TIMER_NETIF: usize = 30;
+/// A game on another display than the chosen one, or gone: look again (`play_on.rs`).
+const TIMER_PLAY_ON: usize = 32;
 const SAVE_DELAY_MS: u32 = 500;
 
 /// Keyboard access (HIG Ctrl+F2 / Ctrl+F3): Ctrl+Alt+F2 = menu bar, Ctrl+Alt+F3 = Dock.
@@ -270,6 +291,7 @@ const CMD_ABOUT_AROOT: u32 = 206;
 /// Show config.ini in File Explorer (the logo menu, when it couldn't be read).
 const CMD_SHOW_CONFIG: u32 = 207;
 const CMD_AUTOSTART: u32 = 202;
+const CMD_WELCOME: u32 = 519;
 const CMD_QUIT: u32 = 203;
 const CMD_TOGGLE_SQUIRCLE: u32 = 210;
 const CMD_TOGGLE_MAGNIFY: u32 = 211;
@@ -345,9 +367,13 @@ enum MenuCtx {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static ANIM: Cell<bool> = const { Cell::new(false) };
+    /// Frames were asked for since the last one was drawn (its "nothing moves" is out of date).
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+    /// The message loop that runs the animation frames has started (`run`).
+    static LOOP: Cell<bool> = const { Cell::new(false) };
     /// Pace frames to DWM compositions (vsync) instead of the timer (genie running).
     static VSYNC: Cell<bool> = const { Cell::new(false) };
-    /// Animation frame period: refresh rate of the primary monitor, capped by `max_fps`
+    /// Animation frame period: refresh rate of the display the frames follow, capped by `max_fps`
     /// (the timer's pace when no compositor clock or vblank ticks).
     static PERIOD: Cell<Duration> = const { Cell::new(Duration::from_micros(8333)) };
     /// Compositor ticks per animation frame (1 = every refresh; 2 when `max_fps` is below the
@@ -368,27 +394,14 @@ struct DropState {
     files: Vec<String>,
     /// Modifier keys of that drag (MK_SHIFT / MK_CONTROL: move / copy into a folder).
     keys: u32,
+    /// Where they were last (screen).
+    at: Option<(i32, i32)>,
     /// Every dragged file can be pinned (an app, a shortcut or a folder): a gap takes them.
     pinnable: bool,
     /// What each dock item opens dropped files with (by item key).
     open: HashMap<String, Option<OpenWith>>,
     /// Is a folder on the same volume as the dragged files (by folder)?
     same_vol: HashMap<String, bool>,
-}
-
-/// Stack list icons by (path, px).
-type StackIcons = HashMap<(String, i32), std::sync::Arc<icons::Pixels>>;
-
-/// Dock stacks (pinned folders).
-#[derive(Default)]
-struct StackState {
-    /// The open stack's folder and the files its menu lists (menu data indexes into it).
-    dir: String,
-    paths: Vec<String>,
-    /// List icons: a list opened again needs no shell calls.
-    icons: StackIcons,
-    /// A press on this stack's icon closed its open list: the click doesn't open it again.
-    skip_click: Option<String>,
 }
 
 /// Unibody menu bar: what met the bar at the last check, each window's colours from its last
@@ -451,11 +464,17 @@ pub struct App {
     last_mag: f32,
     /// Files being dragged over the dock.
     drop: DropState,
-    /// Which dock paths are folders (stacks), looked up once when they joined the dock: no disk
-    /// access per click or per drag step.
+    /// Which dock paths are folders (stacks), looked up once when they joined the dock (on a
+    /// worker, `sync_folders`): no disk access per click or per drag step.
     folders: HashMap<String, bool>,
     /// The open Dock stack and its icons.
     stack: StackState,
+    /// What the shell says about icons and the Recycle Bin.
+    icon_watch: icon_watch::IconWatch,
+    /// The pointer's way to the open preview card.
+    aim: aim::Aim,
+    /// The Dock's picture sliding out where it was called away from (made on first use).
+    ghost: Option<crate::ui::dock_ghost::DockGhost>,
     jump: jump_glue::Jump,
     /// Last launch from the dock (item key, when): a double click doesn't start a second copy.
     last_launch: Option<(String, Instant)>,
@@ -473,6 +492,9 @@ pub struct App {
     procs: ProcCache,
     game_mode: bool,
     abn_fullscreen: bool,
+    /// The shell's fullscreen report as the menu bar and as the Dock got it: they may be on
+    /// different displays, and one's "left" says nothing about the other's (`abn_fullscreen` = any).
+    abn_by: [bool; 2],
     /// An app (not a game) is fullscreen on the dock's monitor: the menu bar is away and the
     /// Dock comes up over it from the bottom edge (macOS full screen). See `game_mode.rs`.
     full_app: Option<isize>,
@@ -481,16 +503,29 @@ pub struct App {
     /// A status item or tray icon on its way to another place (Alt + drag).
     bar_drag: Option<bar_drag::BarDrag>,
     tips: bar_tips::BarTips,
+    /// The menu bar's live capsule and the timer (ADR-046).
+    live: live_glue::LiveState,
     /// The link to the internet (menu bar network icon, Ethernet row in the Wi‑Fi panel).
     link: Option<crate::system::netlink::Link>,
-    /// The Dock visits another monitor (its rect and scale) instead of the primary.
+    /// During a game: the Dock visits another monitor (its rect and scale).
     dock_away: Option<(RECT, f32)>,
+    /// The Dock's own display when that is not the menu bar's (`dock_display`, ADR-036).
+    dock_own: Option<(RECT, f32)>,
+    /// `dock_display=follow`: the display the Dock was last called to, by its id (kept while that
+    /// one is unplugged). None = with the menu bar.
+    dock_spot: Option<String>,
+    /// The Dock slides away here and comes up on this display next.
+    dock_goes: Option<RECT>,
+    /// An app (not a game) is in full screen on `dock_own` (`full_app` is the menu bar's display).
+    dock_full: Option<isize>,
     /// Trigger strips on the other monitors' bottom edges.
     edges: Vec<dock_visit::Edge>,
     /// The trigger strip the pointer rests on (TIMER_VISIT pending).
     visit_wait: Option<usize>,
     /// Monitors other than the primary: last use and the cover while off (`screen_off_min`).
     screens: Vec<blank::Screen>,
+    /// The displays of the last layout (`displays.rs`).
+    seen: displays::Seen,
     /// Work deferred while game mode lasts.
     pend: Pending,
     /// config.ini has changes not written yet (TIMER_SAVE).
@@ -524,6 +559,8 @@ pub struct App {
     preview: Preview,
     /// Dock item the pointer rests on, waiting for its previews.
     preview_wait: Option<String>,
+    /// The glass between a popup and the Dock it pours out of (`pour_glue.rs`).
+    pour: pour_glue::PourState,
     dock_bg_visible: bool,
     /// `--ui-hide N` is running: nothing shows the dock or bar (or reserves their space) until
     /// its timer ends.
@@ -620,8 +657,8 @@ impl App {
         crate::ui::appearance::set_motion_override(cfg.reduce_motion);
         let pal = Palette::new(want_dark(&cfg), cfg.glass_tint, cfg.accent);
         shell::set_menu_theme(pal.dark);
-        crate::features::capture::set_dark(pal.dark);
         backdrop::set_tint(cfg.glass_tint);
+        crate::ui::liquid::set_prism(cfg.glass_prism);
         crate::ui::apptile::set_style(cfg.icon_style);
         crate::ui::apptile::set_uniform(cfg.squircle_icons);
         crate::ui::appearance::set_highlight(cfg.highlight);
@@ -731,6 +768,9 @@ impl App {
             drop: DropState::default(),
             folders: HashMap::new(),
             stack: StackState::default(),
+            icon_watch: Default::default(),
+            aim: Default::default(),
+            ghost: None,
             jump: jump_glue::Jump::default(),
             last_launch: None,
             dock_kbd_menu: None,
@@ -745,15 +785,22 @@ impl App {
             procs: ProcCache::default(),
             game_mode: false,
             abn_fullscreen: false,
+            abn_by: [false; 2],
             full_app: None,
             reveal: Default::default(),
             bar_drag: None,
             tips: Default::default(),
+            live: Default::default(),
             link: None,
             dock_away: None,
+            dock_own: None,
+            dock_spot: None,
+            dock_goes: None,
+            dock_full: None,
             edges: Vec::new(),
             visit_wait: None,
             screens: Vec::new(),
+            seen: Default::default(),
             pend: Pending::default(),
             cfg_dirty: false,
             pending_setting: None,
@@ -780,6 +827,7 @@ impl App {
             genie,
             preview,
             preview_wait: None,
+            pour: Default::default(),
             dock_bg_visible: true,
             ui_hidden: false,
             last_location: None,
@@ -789,6 +837,12 @@ impl App {
             amenu: AppMenus::default(),
         };
 
+        if crate::system::solo::left_dark() {
+            // A previous session ended without turning the displays on again (ADR-051).
+            crate::system::solo::light_up();
+        }
+        // A Dock that follows starts where it was.
+        app.dock_spot = app.cfg.dock_last.clone().filter(|_| app.cfg.dock_display == DockDisplay::Follow);
         if app.cfg.hide_taskbar {
             shell::hide_taskbar();
         } else if shell::taskbar_state_saved() {
@@ -803,7 +857,10 @@ impl App {
         let liquid_soon = app.cfg.liquid_glass && app._backdrop.is_some();
         app.dock.lens.set_enabled(!liquid_soon && app.lens_wanted());
         app.sync_folders();
+        app.seen = displays::Seen::now();
         app.layout_all();
+        // Space is reserved before the windows are looked at (it would be anyway in a moment).
+        crate::system::appbar::flush(Duration::from_millis(600));
         app.update_wallpaper_tone();
         // Window style (ADR-021): undo what a session that ended without cleaning up left on
         // other apps' windows; the rescan below styles them again if the setting is on.
@@ -819,7 +876,9 @@ impl App {
             if let Err(e) = windows::Win32::System::Ole::RegisterDragDrop(dock_fg, &dt) {
                 log(&format!("dock drop target: {e}"));
             }
+            app.edge_drop_targets();
         }
+        app.watch_icons();
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         app.sys.hooks.push(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event), 0, 0, flags));
         app.sys.hooks.push(SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(win_event), 0, 0, flags));
@@ -861,7 +920,9 @@ impl App {
 
         app.arm_clock();
         app.register_hotkeys(true);
+        app.session_start();
         app.on_foreground();
+        app.sync_dock_comp();
         // Liquid Glass now that game mode is decided: with a game in front or on another display
         // it waits (`pend.liquid`) until the game is gone; else the hosts move onto it.
         if liquid_soon {
@@ -874,6 +935,7 @@ impl App {
         for h in visible_flyout_candidates() {
             app.check_flyout_hwnd(h);
         }
+        app.live_start();
         // on_foreground() may already have entered game mode (aroot started while a game is in
         // front): then stay hidden; leaving game mode shows everything.
         if !app.game_mode {
@@ -887,6 +949,8 @@ impl App {
         app.render_all();
         // Shell mode (ADR-022): ready signal, crash counter, login items, work area.
         app.shell_ready();
+        crate::system::health::check("start");
+        app.welcome_start();
         Ok(app)
     }
 
@@ -920,7 +984,10 @@ impl App {
     fn flush_cfg(&mut self) {
         if std::mem::take(&mut self.cfg_dirty) {
             self.kill(TIMER_SAVE);
+            // (Never a value that is only previewed.)
+            self.preview_swap();
             self.cfg.save();
+            self.preview_swap();
         }
     }
 
@@ -929,8 +996,12 @@ impl App {
             return;
         }
         self.cleaned_up = true;
+        self.session_stop();
+        // Displays that are off for a game come back first (ADR-051).
+        crate::system::solo::give_back_now();
         self.hide_tip();
         self.sync_strips();
+        self.unwatch_icons();
         crate::ui::traffic_plate::destroy_all();
         // The game stats panel and its frame-rate trace session (ADR-026): stopped now, not
         // left running with the process gone.
@@ -967,14 +1038,11 @@ impl App {
         shell::restore_min_animation();
         self.preview.hide();
         self.menu.hide_now();
+        self.pour_end();
         self.panel.hide();
-        if let Some(b) = &self.bar {
-            shell::appbar_remove(b.fg);
-        }
-        for e in &self.bars {
-            shell::appbar_remove(e.bar.fg);
-        }
-        shell::appbar_remove(self.dock.bg);
+        self.remove_appbars();
+        // (An Explorer that does not answer drops them by itself once this process is gone.)
+        crate::system::appbar::flush(Duration::from_secs(2));
         shell::restore_taskbar();
         self.shell_cleanup();
         // Other apps' windows as they were before Window style (ADR-021).
@@ -984,17 +1052,45 @@ impl App {
         // Everything is back: the taskbar's guard has nothing left to do (ADR-030).
         crate::system::guard::clean_quit();
     }
+
+    /// WM_ENDSESSION. `close_app`: an installer closes this app (Restart Manager) and the session
+    /// goes on. Aroot ends either way: a process left without windows would keep the next start
+    /// from running.
+    fn end_session(&mut self, close_app: bool) {
+        self.cleanup();
+        if close_app && crate::shell::is_shell() {
+            // The session needs a shell.
+            crate::shell::explorer_on_exit();
+        }
+        unsafe { PostQuitMessage(0) };
+    }
 }
 
 /// Re-read the display refresh rate (it changes with the power plan, a new primary
 /// monitor or a mode switch) and apply the `max_fps` cap.
 fn set_frame_period(max_fps: u32) {
-    let (primary, fastest) = shell::monitor_rates();
-    crate::ui::motion::set_display_rates(primary, fastest);
-    let hz = primary.max(30);
+    crate::ui::motion::displays_changed();
+    pace_frames(max_fps);
+}
+
+/// The frame period for the display the frames follow now (`motion::follow`).
+fn pace_frames(max_fps: u32) {
+    let hz = crate::ui::motion::pace_hz().max(30);
     let div = if max_fps == 0 { 1 } else { hz.div_ceil(max_fps.max(30)).max(1) };
     DIVISOR.with(|d| d.set(div));
     PERIOD.with(|p| p.set(Duration::from_secs_f64(div as f64 / hz as f64)));
+}
+
+/// Something of ours outside `App` moves with the animation frames (glass that turns light or dark):
+/// they run from now on. false = there is no frame loop (developer tools) or a game runs.
+pub(crate) fn want_frames() -> bool {
+    // (Nor behind the lock screen: `session`.)
+    if !LOOP.with(|l| l.get()) || game_mode() || session::away() {
+        return false;
+    }
+    ANIM.with(|a| a.set(true));
+    ASKED.with(|a| a.set(true));
+    true
 }
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -1013,6 +1109,17 @@ fn run_deferred() {
         for j in jobs {
             j();
         }
+    }
+}
+
+/// Run `f` once the handler that is at work now is done (`run_deferred`).
+unsafe fn when_free(hwnd: HWND, f: impl FnOnce() + 'static) {
+    let first = DEFERRED.with(|d| d.borrow().is_empty());
+    defer(f);
+    if first {
+        // A wake-up in case nothing else comes: once the handler is done, any message runs the
+        // queue.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -1052,6 +1159,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if role == ROLE_GENIE && msg == WM_NCHITTEST {
         return LRESULT(HTTRANSPARENT as isize);
     }
+    // The Dock's visuals (ADR-049) come and go with its window, whoever shows or hides that.
+    if role == ROLE_DOCK_FG && msg == WM_SHOWWINDOW {
+        crate::ui::dock::comp::follow(wp.0 != 0);
+    }
     // Menus and panels hang under the menu bar; their shadow margin reaches over
     // it. Over the bar they let the mouse through to it (same thread), so sliding to (or clicking)
     // the next title works everywhere along the bar, not only beside the open menu.
@@ -1081,17 +1192,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // until the running handler is done (`run_deferred`). Never posted back: a modal loop
             // running meanwhile would only take them again at once and spin.
             if msg >= WM_APP {
-                let first = DEFERRED.with(|d| d.borrow().is_empty());
-                defer(move || {
+                when_free(hwnd, move || {
                     if IsWindow(Some(hwnd)).as_bool() {
                         wndproc(hwnd, msg, wp, lp);
                     }
                 });
-                if first {
-                    // A wake-up in case nothing else comes: once the handler is done, any
-                    // message runs the queue.
-                    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-                }
                 LRESULT(0)
             } else if msg == WM_TIMER {
                 LRESULT(0)
@@ -1107,10 +1212,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 LRESULT(0)
             } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
+                // Windows' own news (displays, theme, power, end of session): noted.
+                missed::note(hwnd, role, msg, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
             }
         }
-        Outcome::NotReady => DefWindowProcW(hwnd, msg, wp, lp),
+        // Still starting: what changes meanwhile counts once everything is there.
+        Outcome::NotReady => missed::note(hwnd, role, msg, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
     }
 }
 
@@ -1142,8 +1249,14 @@ pub fn run() {
             .unwrap_or_default();
         let mut msg = MSG::default();
         let mut next = Instant::now();
+        let mut resting = true;
+        LOOP.with(|l| l.set(true));
         'outer: loop {
             if ANIM.with(|a| a.get()) {
+                // (Also when `want_frames` started them: no step over the time at rest.)
+                if std::mem::take(&mut resting) {
+                    with_app(|a| a.dock.reset_clock(PERIOD.with(|p| p.get()).as_secs_f32()));
+                }
                 // Not while a game runs (the Dock visiting another display, ADR-025): no HighQoS,
                 // no compositor clock boost.
                 crate::ui::motion::high_qos(!game_mode());
@@ -1156,7 +1269,11 @@ pub fn run() {
                 }
                 let now = Instant::now();
                 if now >= next {
+                    crate::ui::motion::frame_begin();
+                    // (Before the frame: what `frame` itself starts at its end counts too.)
+                    ASKED.with(|a| a.set(false));
                     let more = with_app(|a| a.frame()).unwrap_or(true);
+                    crate::ui::motion::frame_end();
                     run_deferred();
                     // Composition commits the frame's visual changes (glass size, clip, liquid
                     // surface) from the dispatcher queue: run it now, so they reach the same DWM
@@ -1171,7 +1288,8 @@ pub fn run() {
                     }
                     let period = PERIOD.with(|p| p.get());
                     crate::ui::motion::prof_frame(now, period);
-                    if !more {
+                    // (A message handled just now may have started something.)
+                    if !more && !ASKED.with(|a| a.get()) {
                         ANIM.with(|a| a.set(false));
                         VSYNC.with(|v| v.set(false));
                         crate::ui::motion::high_qos(false);
@@ -1179,13 +1297,13 @@ pub fn run() {
                         continue;
                     }
                     // Genie: wait for the next display frame, so every frame lands on its own vsync
-                    // (paced on the primary's vblank below when another monitor is faster).
+                    // (paced on its display's vblank below when another monitor is faster).
                     if VSYNC.with(|v| v.get()) && !crate::ui::motion::vblank_pacing() && with_app(|a| a.genie.pace()).unwrap_or(false) {
                         next = Instant::now();
                         continue;
                     }
                     // Everything else: on the compositor clock too (even steps on any refresh
-                    // rate), or on the primary display's vblank when a faster monitor drives the
+                    // rate), or on the vblank of the display in use when a faster monitor drives the
                     // clock. Messages that come in meanwhile wait at most one refresh.
                     let div = DIVISOR.with(|d| d.get());
                     let mut ticked = true;
@@ -1217,6 +1335,7 @@ pub fn run() {
                 }
             } else {
                 next = Instant::now();
+                resting = true;
                 // At rest (also when game mode stopped the frames from outside the loop).
                 crate::ui::motion::high_qos(false);
                 if !GetMessageW(&mut msg, None, 0, 0).as_bool() {

@@ -30,25 +30,34 @@ impl App {
         if let Some(b) = &self.bar {
             area.top = (b.y + b.h).max(area.top);
         }
-        area.bottom -= (self.dock.geo.reserve() as f32 * self.scale / self.dock_space().1.max(0.5)) as i32;
+        // (With a display of its own for good the Dock takes its place there. One that moves
+        // between displays leaves the widgets where they are.)
+        let reserve = self.dock.geo.reserve();
+        let own = self.dock_own.filter(|_| self.cfg.dock_display != DockDisplay::Follow);
+        if own.is_none() {
+            area.bottom -= (reserve as f32 * self.scale / self.dock_space().1.max(0.5)) as i32;
+        }
         let mut v = vec![desk::Mon { area, s: self.scale }];
-        v.extend(super::dock_visit::other_monitors(self.mon).into_iter().map(|(m, s)| desk::Mon { area: RECT { top: self.under_bar(&m), ..m }, s }));
+        v.extend(super::dock_visit::other_monitors(self.mon).into_iter().map(|(m, s)| {
+            let dock = if own.is_some_and(|o| o.0 == m) { reserve } else { 0 };
+            desk::Mon { area: RECT { top: self.under_bar(&m), bottom: m.bottom - dock, ..m }, s }
+        }));
         v
     }
 
     /// Where widgets can be (`widgets_display`): the main display (macOS), every display, or
-    /// one display by its device name (gone: the main display). The first is index 0.
+    /// one display by its id (gone: the main display). The first is index 0.
     pub(super) fn desk_mons(&self) -> Vec<desk::Mon> {
         let all = self.desk_mons_all();
         match &self.cfg.widgets_display {
             WidgetsDisplay::All => all,
             WidgetsDisplay::Main => all.into_iter().take(1).collect(),
             WidgetsDisplay::Id(id) => {
-                let rect = crate::system::shell::monitor_names().into_iter().find(|(_, n, _)| n.eq_ignore_ascii_case(id)).map(|(r, _, primary)| (r, primary));
+                let rect = crate::system::topology::find(id).map(|d| (d.rect, d.primary));
                 let pick = match rect {
                     // The main display keeps its menu bar and Dock insets.
                     Some((_, true)) | None => 0,
-                    Some((r, false)) => all.iter().position(|m| RECT { top: r.top, ..m.area } == r).unwrap_or(0),
+                    Some((r, false)) => all.iter().position(|m| m.area.left == r.left && m.area.right == r.right && m.area.top >= r.top && m.area.bottom <= r.bottom).unwrap_or(0),
                 };
                 all.get(pick).or(all.first()).copied().into_iter().collect()
             }
@@ -56,13 +65,13 @@ impl App {
     }
 
     /// Settings > Desktop & Dock: "Show widgets on" (0 = main, 1 = all, 2.. = the other
-    /// displays in `monitor_names` order without the primary).
+    /// displays, `topology::others`).
     pub(super) fn desk_display(&mut self, k: u8) {
         let want = match k {
             0 => WidgetsDisplay::Main,
             1 => WidgetsDisplay::All,
-            k => match crate::system::shell::monitor_names().into_iter().filter(|m| !m.2).nth(k as usize - 2) {
-                Some((_, id, _)) => WidgetsDisplay::Id(id),
+            k => match crate::system::topology::others().get(k as usize - 2) {
+                Some(d) => WidgetsDisplay::Id(d.key()),
                 None => return,
             },
         };

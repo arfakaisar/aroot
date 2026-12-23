@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::system::topology;
 use crate::util::log;
 
 mod deskopt; // a desktop widget's own options
@@ -406,9 +407,39 @@ impl BarDisplays {
     }
 }
 
+/// Which display the Dock is on (`dock_display`, ADR-036).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum DockDisplay {
+    /// The one it was last called to from its bottom edge, until called to another (macOS).
+    #[default]
+    Follow,
+    /// The main display, and only there.
+    Main,
+    /// This one by its id (`system::topology`), and only there; not connected = the main one.
+    Id(String),
+}
+
+impl DockDisplay {
+    fn parse(v: &str) -> DockDisplay {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "" | "follow" => DockDisplay::Follow,
+            "main" | "primary" => DockDisplay::Main,
+            _ => DockDisplay::Id(topology::clean(v)),
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            DockDisplay::Follow => "follow",
+            DockDisplay::Main => "main",
+            DockDisplay::Id(id) => id,
+        }
+    }
+}
+
 /// Which display the widgets are on (`widgets_display`): the main display (macOS, the
 /// default), every display (each widget's `mon` index: 0 = main, then the others), or one
-/// display by its device name (`DISPLAY2`; missing = the main display).
+/// display by its id (`system::topology`; not connected = the main display).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub enum WidgetsDisplay {
     #[default]
@@ -419,13 +450,13 @@ pub enum WidgetsDisplay {
 
 impl WidgetsDisplay {
     pub fn parse(v: &str) -> WidgetsDisplay {
-        let v = v.trim().trim_start_matches(r"\\.\");
+        let v = v.trim();
         if v.is_empty() || v.eq_ignore_ascii_case("main") || v.eq_ignore_ascii_case("primary") {
             WidgetsDisplay::Main
         } else if v.eq_ignore_ascii_case("all") {
             WidgetsDisplay::All
         } else {
-            WidgetsDisplay::Id(v.to_ascii_uppercase())
+            WidgetsDisplay::Id(topology::clean(v))
         }
     }
 
@@ -459,17 +490,32 @@ pub struct Config {
     pub menubar_displays: BarDisplays,
     /// The menu bar's status items, left to right (`ui/barorder.rs`; empty = the default order).
     pub extras_order: Vec<String>,
+    /// Control Center's modules, in order (`ui/panel/modules.rs`; empty = the default ones).
+    pub control_center: Vec<String>,
     pub hide_taskbar: bool,
     pub dock_mode: DockMode,
+    /// The display the Dock is on (`dock_display`, ADR-036).
+    pub dock_display: DockDisplay,
+    /// `follow`: the display the Dock was last called to (a device name; None = the main one).
+    pub dock_last: Option<String>,
     /// Pointer dwell at the bottom edge before a hidden dock slides up (ms).
     pub reveal_delay_ms: u32,
     /// Genie effect when minimizing into / restoring from the dock.
     pub genie: bool,
     /// Live window previews when hovering a running app.
     pub window_previews: bool,
+    /// Dock menus, stacks and window previews pour out of the Dock's glass and flow back into it
+    /// (ADR-048; Liquid Glass only).
+    pub glass_pour: bool,
+    /// Coloured edge: the glass splits the light in its rim like a prism (ADR-050; Liquid Glass
+    /// only). Apple's glass doesn't, so it is off until asked for.
+    pub glass_prism: bool,
     /// Badges and progress bars on Dock icons, from what apps send the Windows taskbar
     /// (ADR-027; needs the tray host).
     pub dock_badges: bool,
+    /// Experiment (ADR-049): Windows' compositor moves the Dock's icons instead of our drawing.
+    /// Needs `liquid_glass` (its Direct3D device); software drawing otherwise.
+    pub dock_compositor: bool,
     /// Liquid edge on the dock: a refracted band baked from the wallpaper (CPU, on events
     /// only), shown while nothing but the wallpaper is under the dock.
     pub dock_lens: bool,
@@ -483,6 +529,9 @@ pub struct Config {
     pub liquid_fps: u32,
     /// Minutes a screen other than the primary may go unused before it turns black (0 = never).
     pub screen_off_min: u32,
+    /// The display games are played on, by its id (`system::topology`, ADR-051). None = where they
+    /// open.
+    pub game_display: Option<String>,
     /// A game filling one display: the menu bar and the Dock move to a free display for as long
     /// as it runs (ADR-026). Off: everything hides (with Spotlight and a visiting Dock on the
     /// free display, ADR-025).
@@ -519,6 +568,10 @@ pub struct Config {
     /// Third-party tray icons in the menu bar as template (single-colour) images in the bar's
     /// text colour, like macOS menu bar extras. Off: only icons that are single-colour already.
     pub tray_monochrome: bool,
+    /// A capsule in the menu bar while a timer runs, music plays or headphones connect (ADR-046).
+    pub live_capsule: bool,
+    /// Music in that capsule.
+    pub live_music: bool,
     /// Reduce Motion (HIG): `auto` follows Windows "Animation effects", `on`/`off` force it.
     pub reduce_motion: Tri,
     /// macOS look (ADR-020), used only when Apply is pressed: Windows' light/dark, the accent,
@@ -588,6 +641,8 @@ pub struct Config {
     pub tray_hidden: Vec<String>,
     /// config.ini exists but could not be read: never overwrite it with these defaults.
     unreadable: bool,
+    /// There was no config.ini: a new user (never written; the welcome window asks).
+    new_user: bool,
 }
 
 /// v4: games added to DEFAULT_GAMES are merged into existing lists.
@@ -649,6 +704,16 @@ pub const DEFAULT_GAMES: &[&str] = &[
 
 pub fn dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    return DIR
+        .get_or_init(|| {
+            // Next to the test program: tests never write into the user's settings or log.
+            let d = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("test-data"))).unwrap_or_else(|| PathBuf::from("test-data"));
+            let _ = std::fs::create_dir_all(&d);
+            d
+        })
+        .clone();
+    #[cfg(not(test))]
     DIR.get_or_init(|| {
         let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         let d = base.join("aroot");
@@ -664,6 +729,7 @@ pub fn dir() -> PathBuf {
 /// One-time copy of settings from the pre-rebrand folder (%APPDATA%\DockBar). The old folder
 /// is only renamed (never deleted), and only once every file was copied.
 /// Must not log: the log lives in the folder `dir()` is still initializing.
+#[cfg_attr(test, allow(dead_code))] // `dir` is another folder in tests
 fn migrate_legacy(old: &Path, new: &Path) {
     if !old.is_dir() || std::fs::create_dir_all(new).is_err() {
         return;
@@ -697,16 +763,23 @@ impl Default for Config {
             menubar_match: true,
             menubar_displays: BarDisplays::Main,
             extras_order: Vec::new(),
+            control_center: Vec::new(),
             hide_taskbar: true,
             dock_mode: DockMode::Smart,
+            dock_display: DockDisplay::Follow,
+            dock_last: None,
             reveal_delay_ms: 120,
             genie: true,
             window_previews: true,
+            glass_pour: true,
+            glass_prism: false,
             dock_badges: false,
+            dock_compositor: false,
             dock_lens: true,
             liquid_glass: true,
             liquid_fps: 90,
             screen_off_min: 5,
+            game_display: None,
             game_other_display: true,
             game_stats: true,
             game_stats_at: None,
@@ -723,6 +796,8 @@ impl Default for Config {
             highlight: Accent::Auto,
             font_inter: true,
             tray_monochrome: true,
+            live_capsule: true,
+            live_music: true,
             reduce_motion: Tri::Auto,
             look_theme: LookTheme::Keep,
             look_accent: true,
@@ -754,6 +829,7 @@ impl Default for Config {
             tray_pins: Vec::new(),
             tray_hidden: Vec::new(),
             unreadable: false,
+            new_user: false,
         }
     }
 }
@@ -832,7 +908,7 @@ impl Config {
         let p = path();
         let bytes = match read_with_retry(&p) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::fresh(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config { new_user: true, ..Config::fresh() },
             Err(e) => {
                 log(&format!("cannot read {}: {e}; using defaults and leaving the file untouched", p.display()));
                 return Config { pins: default_pins(), unreadable: true, ..Config::default() };
@@ -891,8 +967,11 @@ impl Config {
                 "menubar_glass" => c.menubar_glass = parse_bool(v).unwrap_or(c.menubar_glass),
                 "menubar_match" => c.menubar_match = parse_bool(v).unwrap_or(c.menubar_match),
                 "extras_order" => c.extras_order = v.split(',').map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect(),
+                "control_center" => c.control_center = v.split(',').map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect(),
                 "menubar_displays" => c.menubar_displays = BarDisplays::parse(v).unwrap_or(c.menubar_displays),
                 "hide_taskbar" => c.hide_taskbar = parse_bool(v).unwrap_or(c.hide_taskbar),
+                "dock_display" => c.dock_display = DockDisplay::parse(v),
+                "dock_last" => c.dock_last = Some(topology::clean(v)).filter(|v| !v.is_empty() && v != "MAIN"),
                 "dock_mode" => {
                     c.dock_mode = match v.to_ascii_lowercase().as_str() {
                         "always" => DockMode::Always,
@@ -903,11 +982,15 @@ impl Config {
                 "reveal_delay_ms" => c.reveal_delay_ms = v.parse::<u32>().map(|x| x.min(2000)).unwrap_or(c.reveal_delay_ms),
                 "genie" => c.genie = parse_bool(v).unwrap_or(c.genie),
                 "window_previews" => c.window_previews = parse_bool(v).unwrap_or(c.window_previews),
+                "glass_pour" => c.glass_pour = parse_bool(v).unwrap_or(c.glass_pour),
+                "glass_prism" => c.glass_prism = parse_bool(v).unwrap_or(c.glass_prism),
                 "dock_badges" => c.dock_badges = parse_bool(v).unwrap_or(c.dock_badges),
+                "dock_compositor" => c.dock_compositor = parse_bool(v).unwrap_or(c.dock_compositor),
                 "dock_lens" => c.dock_lens = parse_bool(v).unwrap_or(c.dock_lens),
                 "liquid_glass" => c.liquid_glass = parse_bool(v).unwrap_or(c.liquid_glass),
                 "glass_fps" => c.liquid_fps = v.trim().parse::<u32>().map(|x| x.clamp(15, 90)).unwrap_or(c.liquid_fps),
                 "screen_off_min" => c.screen_off_min = v.trim().parse::<u32>().map(|x| x.min(240)).unwrap_or(c.screen_off_min),
+                "game_display" => c.game_display = Some(topology::clean(v)).filter(|v| !v.is_empty() && v != "ANY"),
                 "game_other_display" => c.game_other_display = parse_bool(v).unwrap_or(c.game_other_display),
                 "game_stats" => c.game_stats = parse_bool(v).unwrap_or(c.game_stats),
                 "game_stats_at" => {
@@ -960,6 +1043,8 @@ impl Config {
                 "highlight" => c.highlight = Accent::parse(v),
                 "font" => c.font_inter = !v.trim().eq_ignore_ascii_case("segoe"),
                 "tray_monochrome" => c.tray_monochrome = parse_bool(v).unwrap_or(c.tray_monochrome),
+                "live_capsule" => c.live_capsule = parse_bool(v).unwrap_or(c.live_capsule),
+                "live_music" => c.live_music = parse_bool(v).unwrap_or(c.live_music),
                 "look_theme" => {
                     c.look_theme = match v.to_ascii_lowercase().as_str() {
                         "light" => LookTheme::Light,
@@ -1160,6 +1245,8 @@ impl Config {
             self.extras_order.join(","),
             b(self.battery_percent)
         ));
+        s.push_str("# Control Center's modules in order (Edit Controls changes them); empty = as it comes, none =\r\n# no module. Names: connectivity, focus, darkmode, mirroring, display, sound, nowplaying,\r\n# nightshift, microphone, hdr, screenshot, each with :small, :wide, :large or :full if it has\r\n# that size (display:wide)\r\n");
+        s.push_str(&format!("control_center={}\r\n", self.control_center.join(",")));
         s.push_str("# Top-left logo: path to your own PNG file (empty = built-in logo)\r\n");
         s.push_str(&format!("logo_image={}\r\n\r\n", self.logo_image));
         s.push_str("# Spotlight: global shortcut (default ctrl+space; alt+space, win+shift+s, ...; off = none).\r\n");
@@ -1189,6 +1276,8 @@ impl Config {
         s.push_str(&format!("tray_banners={}\r\n", b(self.tray_banners)));
         s.push_str("# Tray icons as single-colour template images in the menu bar's text colour (macOS look)\r\n");
         s.push_str(&format!("tray_monochrome={}\r\n", b(self.tray_monochrome)));
+        s.push_str("# A capsule in the menu bar while a timer runs, music plays or headphones connect; music in it\r\n");
+        s.push_str(&format!("live_capsule={}\r\nlive_music={}\r\n", b(self.live_capsule), b(self.live_music)));
         s.push_str("# Every app's notifications as Aroot banners, Windows' own banners off (aroot --notify-takeover on|off)\r\n");
         s.push_str(&format!("notify_takeover={}\r\n", b(self.notify_takeover)));
         for p in &self.tray_pins {
@@ -1206,14 +1295,26 @@ impl Config {
         s.push_str("#            always = always visible, maximized windows stop above it\r\n");
         s.push_str("#            autohide = hidden until the pointer touches the bottom edge\r\n");
         s.push_str(&format!("dock_mode={mode}\r\n"));
+        s.push_str("# Where the Dock is: follow = rest on a display's bottom edge and it moves there and stays |\r\n");
+        s.push_str("# main = only on the main display | a display's id = only there (not connected = the main\r\n");
+        s.push_str("# display). Pick it in Settings > Desktop & Dock; DISPLAY1 also works and becomes that display's id\r\n");
+        s.push_str(&format!("dock_display={}\r\n", self.dock_display.text()));
+        s.push_str("# (Written by Aroot: where a Dock that follows was last called to)\r\n");
+        s.push_str(&format!("dock_last={}\r\n", self.dock_last.as_deref().unwrap_or("main")));
         s.push_str("# Pointer dwell at the bottom edge before a hidden dock slides up (ms)\r\n");
         s.push_str(&format!("reveal_delay_ms={}\r\n", self.reveal_delay_ms));
         s.push_str("# Genie effect when minimizing to / restoring from the dock\r\n");
         s.push_str(&format!("genie={}\r\n", b(self.genie)));
         s.push_str("# Live window previews when hovering a running app\r\n");
         s.push_str(&format!("window_previews={}\r\n", b(self.window_previews)));
+        s.push_str("# Dock menus, stacks and window previews pour out of the Dock's glass and flow back (Liquid Glass only)\r\n");
+        s.push_str(&format!("glass_pour={}\r\n", b(self.glass_pour)));
+        s.push_str("# Coloured edge: the glass splits the light in its rim like a prism (Liquid Glass only)\r\n");
+        s.push_str(&format!("glass_prism={}\r\n", b(self.glass_prism)));
         s.push_str("# Badges and progress bars on Dock icons, from what apps send the Windows taskbar (needs tray_host)\r\n");
         s.push_str(&format!("dock_badges={}\r\n", b(self.dock_badges)));
+        s.push_str("# Experiment: Windows' compositor moves the Dock's icons (needs liquid_glass; otherwise drawn as always)\r\n");
+        s.push_str(&format!("dock_compositor={}\r\n", b(self.dock_compositor)));
         s.push_str("# Liquid edge: the dock's rim refracts the wallpaper while no window is under the dock\r\n");
         s.push_str(&format!("dock_lens={}\r\n", b(self.dock_lens)));
         s.push_str("# Liquid Glass: the glass refracts a live copy of what is behind it (off = DWM blur)\r\n");
@@ -1222,6 +1323,9 @@ impl Config {
         s.push_str(&format!("glass_fps={}\r\n\r\n", self.liquid_fps));
         s.push_str("# Minutes a second screen (not the primary) may go unused before it turns black; 0 = never\r\n");
         s.push_str(&format!("screen_off_min={}\r\n\r\n", self.screen_off_min));
+        s.push_str("# Play games on: any = where they open | a display's id, as in dock_display. A game that fills\r\n");
+        s.push_str("# another display moves there, and the other displays stay off until it is closed\r\n");
+        s.push_str(&format!("game_display={}\r\n", self.game_display.as_deref().unwrap_or("any")));
         s.push_str("# A game filling one display: the menu bar and the Dock move to another display while it runs\r\n");
         s.push_str(&format!("game_other_display={}\r\n", b(self.game_other_display)));
         s.push_str("# The game stats panel there: FPS, CPU and GPU load and temperature\r\n");
@@ -1239,7 +1343,7 @@ impl Config {
         s.push_str("# Dimmed: auto (behind apps) | always | never\r\n");
         s.push_str(&format!("widget_dim={}\r\n", self.widget_dim.key()));
         s.push_str("# Where: main (the main display, like macOS) | all (each widget's monitor number) | a display's\r\n");
-        s.push_str("# device name such as DISPLAY2 (missing = the main display)\r\n");
+        s.push_str("# id, as in dock_display (not connected = the main display)\r\n");
         s.push_str(&format!("widgets_display={}\r\n", self.widgets_display.key()));
         for w in &self.widget_items {
             s.push_str(&format!("widget={}\r\n", w.render()));
@@ -1277,6 +1381,12 @@ impl Config {
 
     pub fn is_game(&self, exe_name_lower: &str) -> bool {
         self.games.iter().any(|g| g == exe_name_lower)
+    }
+
+    /// Aroot ran for the first time: there was no config.ini. (An empty one, left by a write
+    /// that was cut off, doesn't count.)
+    pub fn is_new(&self) -> bool {
+        self.new_user
     }
 
     /// config.ini existed but could not be read: these are defaults, not the user's settings.
@@ -1386,6 +1496,48 @@ mod tests {
         assert_eq!(order(&c.extras_order), [Item::Focus, Item::Input, Item::Battery, Item::Search, Item::Wifi]);
         // What isn't known here stays in the file.
         assert_eq!(Config::parse(&c.render()).0.extras_order, c.extras_order);
+    }
+
+    #[test]
+    fn control_center_round_trip() {
+        assert!(Config::parse("menubar=true\r\n").0.control_center.is_empty(), "an older file");
+        assert!(Config::parse(&Config::default().render()).0.control_center.is_empty());
+        let c = Config::parse("control_center= Focus:Small, sound:wide,,later\r\n").0;
+        assert_eq!(c.control_center, ["focus:small", "sound:wide", "later"]);
+        assert_eq!(Config::parse(&c.render()).0.control_center, c.control_center);
+    }
+
+    #[test]
+    fn game_display_round_trip() {
+        for v in ["", "game_display=\r\n", "game_display=any\r\n", "game_display=Any\r\n"] {
+            assert_eq!(Config::parse(v).0.game_display, None, "{v:?}");
+        }
+        for d in [None, Some("AOC2402#5&2D43E12C&0&UID4352 (24B2W1G5)".to_string()), Some("DISPLAY9".into())] {
+            let c = Config { game_display: d.clone(), ..Config::default() };
+            assert_eq!(Config::parse(&c.render()).0.game_display, d);
+        }
+    }
+
+    #[test]
+    fn dock_display_round_trip() {
+        assert_eq!(Config::parse("").0.dock_display, DockDisplay::Follow);
+        assert_eq!(Config::parse("dock_display=\r\n").0.dock_display, DockDisplay::Follow);
+        assert_eq!(Config::parse("dock_display=Main\r\n").0.dock_display, DockDisplay::Main);
+        let (c, _) = Config::parse("dock_display=\\\\.\\display1\r\n");
+        assert_eq!(c.dock_display, DockDisplay::Id("DISPLAY1".into()));
+        let last = Config { dock_last: Some("DISPLAY1".into()), ..Config::default() };
+        assert_eq!(Config::parse(&last.render()).0.dock_last, last.dock_last);
+        assert_eq!(Config::parse(&Config::default().render()).0.dock_last, None);
+        // By identity: the name behind it keeps its capitals.
+        let id = "ACR0A3F#5&22222222&0&UID4353 (Predator XB271HU)";
+        assert_eq!(Config::parse(&format!("dock_display={}\r\n", id.replace("UID", "uid"))).0.dock_display, DockDisplay::Id(id.into()));
+        let last = Config { dock_last: Some(id.into()), widgets_display: WidgetsDisplay::Id(id.into()), ..Config::default() };
+        let back = Config::parse(&last.render()).0;
+        assert_eq!((back.dock_last.as_deref(), back.widgets_display), (Some(id), last.widgets_display));
+        for d in [DockDisplay::Follow, DockDisplay::Main, c.dock_display, DockDisplay::Id(id.into())] {
+            let c = Config { dock_display: d.clone(), ..Config::default() };
+            assert_eq!(Config::parse(&c.render()).0.dock_display, d);
+        }
     }
 
     #[test]
@@ -1554,10 +1706,42 @@ mod tests {
     }
 
     #[test]
+    fn live_capsule_default_on_and_round_trip() {
+        let d = Config::default();
+        assert!(d.live_capsule && d.live_music);
+        for (capsule, music) in [(false, true), (true, false)] {
+            let c = Config { live_capsule: capsule, live_music: music, ..Config::default() };
+            let back = Config::parse(&c.render()).0;
+            assert_eq!((back.live_capsule, back.live_music), (capsule, music));
+        }
+    }
+
+    #[test]
+    fn dock_compositor_default_off_and_round_trip() {
+        assert!(!Config::default().dock_compositor);
+        let c = Config { dock_compositor: true, ..Config::default() };
+        assert!(Config::parse(&c.render()).0.dock_compositor);
+    }
+
+    #[test]
     fn dock_badges_default_off_and_round_trip() {
         assert!(!Config::default().dock_badges);
         let c = Config { dock_badges: true, ..Config::default() };
         assert!(Config::parse(&c.render()).0.dock_badges);
+    }
+
+    #[test]
+    fn glass_pour_default_on_and_round_trip() {
+        assert!(Config::default().glass_pour);
+        let c = Config { glass_pour: false, ..Config::default() };
+        assert!(!Config::parse(&c.render()).0.glass_pour);
+    }
+
+    #[test]
+    fn glass_prism_default_off_and_round_trip() {
+        assert!(!Config::default().glass_prism);
+        let c = Config { glass_prism: true, ..Config::default() };
+        assert!(Config::parse(&c.render()).0.glass_prism);
     }
 
     #[test]

@@ -5,6 +5,8 @@ date: 2026-12-07
 ---
 # ADR-016 Pace to the primary display
 
+> Since 2026-12-21 frames follow the display something moves on: [[ADR-040 One clock per display]].
+
 ## Context
 Arfa extends his laptop (OLED, 165 Hz, 200 %) to a monitor (IPS, 75 Hz, 100 %), and wants the monitor to be the
 main display while it is connected. Measured with both active: the compositor clock that [[ADR-013 Smooth motion]]

@@ -146,7 +146,7 @@ static STARTING: AtomicBool = AtomicBool::new(false);
 static CTRL: AtomicIsize = AtomicIsize::new(0);
 static POSTED: AtomicBool = AtomicBool::new(false);
 static ICON_PX: AtomicI32 = AtomicI32::new(16);
-/// GetTickCount of our own last TaskbarCreated broadcast.
+/// GetTickCount of our own last TaskbarCreated broadcast (one every 10 s at most).
 static OWN_BROADCAST: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
@@ -237,12 +237,19 @@ pub fn running() -> bool {
     !tray_hwnd().is_invalid()
 }
 
-/// Did we broadcast TaskbarCreated in the last few seconds? (The app then skips its own
-/// Explorer-restart handling: nothing restarted.)
-pub fn own_broadcast_recent() -> bool {
-    let t = OWN_BROADCAST.load(Ordering::Relaxed);
-    t != 0 && unsafe { GetTickCount() }.wrapping_sub(t) < 4000
+/// Our own TaskbarCreated carries this in wParam (Explorer's has 0 there, and no app reads it):
+/// only Explorer's own means that Explorer restarted, also one that comes right after ours.
+const OWN_MARK: usize = u32::from_be_bytes(*b"arot") as usize;
+
+/// Is this TaskbarCreated our own broadcast (the apps are asked for their icons, nothing
+/// restarted)?
+pub fn own_broadcast(wp: WPARAM) -> bool {
+    wp.0 == OWN_MARK
 }
+
+/// How long Explorer gets to answer a message passed on to it.
+const ANSWER_MS: u32 = 4000;
+pub const ANSWER: std::time::Duration = std::time::Duration::from_millis(ANSWER_MS as u64);
 
 static EXPLORER: AtomicIsize = AtomicIsize::new(0);
 
@@ -584,7 +591,7 @@ unsafe fn take_first_place(ours: HWND) {
 unsafe fn broadcast_created() {
     OWN_BROADCAST.store(GetTickCount().max(1), Ordering::Relaxed);
     let msg = TASKBAR_CREATED.load(Ordering::Relaxed);
-    let _ = PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(0), LPARAM(0));
+    let _ = PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(OWN_MARK), LPARAM(0));
 }
 
 /// Same rectangle as Explorer's taskbar: apps that measure `Shell_TrayWnd` get its answer. In
@@ -610,7 +617,7 @@ unsafe fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     if (InSendMessageEx(None) & ISMEX_SEND) != 0 || msg == WM_COPYDATA {
         let mut res = 0usize;
-        let ok = SendMessageTimeoutW(ex, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_NORMAL, 4000, Some(&mut res));
+        let ok = SendMessageTimeoutW(ex, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_NORMAL, ANSWER_MS, Some(&mut res));
         if ok.0 == 0 {
             return LRESULT(0);
         }
@@ -672,7 +679,7 @@ unsafe fn forward_own_appbar(wp: WPARAM, cds: &COPYDATASTRUCT) -> Option<LRESULT
     copy[OFF_PID..OFF_PID + 4].copy_from_slice(&ex_pid.to_le_bytes());
     let fwd = COPYDATASTRUCT { dwData: 0, cbData: cds.cbData, lpData: copy.as_mut_ptr() as *mut _ };
     let mut res = 0usize;
-    let ok = SendMessageTimeoutW(ex, WM_COPYDATA, wp, LPARAM(&fwd as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_NORMAL, 4000, Some(&mut res));
+    let ok = SendMessageTimeoutW(ex, WM_COPYDATA, wp, LPARAM(&fwd as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_NORMAL, ANSWER_MS, Some(&mut res));
     let back = SHLockShared(shared, ex_pid);
     if !back.is_null() {
         std::ptr::copy_nonoverlapping(back as *const u8, local as *mut u8, ABD_SIZE);
@@ -767,7 +774,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         m if m == TASKBAR_CREATED.load(Ordering::Relaxed) && m != 0 => {
-            if !own_broadcast_recent() {
+            if !own_broadcast(wp) {
                 // Explorer restarted: its new tray window is above ours and got the icons.
                 // Take the first place back, then ask every app to add its icons again.
                 log("tray host: Explorer restarted, taking the tray back");
@@ -1140,6 +1147,12 @@ pub(crate) fn icon_pixels(hicon: HICON, size: i32) -> Option<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_broadcast_carries_the_mark() {
+        assert!(own_broadcast(WPARAM(OWN_MARK)));
+        assert!(!own_broadcast(WPARAM(0)), "Explorer's");
+    }
 
     #[test]
     fn balloons_reach_explorer_without_nif_info_only_while_aroot_takes_them() {

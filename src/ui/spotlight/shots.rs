@@ -255,7 +255,7 @@ pub fn render_png(dir: &std::path::Path, queries: &[String]) {
             for src in srcs {
                 let key = View::icon_key(&src, px);
                 if !v.bitmaps.contains_key(&key) {
-                    let b = icons::load(&src, px).and_then(|p| v.icon_bitmap(&rt, &src, &p, px));
+                    let b = icons::load_fit(&src, px, View::icon_fit(&src)).and_then(|p| v.icon_bitmap(&rt, &src, &p, px));
                     v.bitmaps.insert(key, b);
                 }
             }

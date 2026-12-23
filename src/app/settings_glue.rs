@@ -20,7 +20,9 @@ impl App {
             self.activate(h);
             return;
         }
-        match crate::ui::settings::Settings::open(&self.gfx, pane, self.scale, self.pal.dark) {
+        // On the display in use, never over a game (as Spotlight).
+        let (mon, s) = self.spotlight_space();
+        match crate::ui::settings::Settings::open_on(&self.gfx, pane, s, mon) {
             Ok(st) => {
                 let h = st.hwnd;
                 self.settings = Some(st);
@@ -35,74 +37,99 @@ impl App {
         }
     }
 
-    /// The Settings window got WM_DPICHANGED (moved to a monitor of another scale, or the scale
-    /// changed): a new window at that scale, on the same pane, takes its place at the suggested
-    /// position. The new window's own WM_DPICHANGED on that move comes in during this call and
-    /// goes to DefWindowProc (re-entrant), so it is not rebuilt twice.
+    /// The Settings window got WM_DPICHANGED (dragged to a display of another scale, or the
+    /// scale changed): the same window takes that scale at the suggested position, so nothing
+    /// the user was doing is lost. The size it gets here may send another WM_DPICHANGED; that
+    /// one comes in during this call and is forgotten at its end (`missed::settings_placed`).
     pub(super) fn settings_dpi_changed(&mut self, dpi: u32, at: RECT) {
-        let Some(pane) = self.settings.as_ref().map(|s| s.pane) else { return };
         if self.game_mode || dpi == 0 {
             return;
         }
-        self.settings_rebuild(pane, dpi as f32 / 96.0, at, true);
+        let mon = crate::ui::textsize::monitor_at(POINT { x: (at.left + at.right) / 2, y: (at.top + at.bottom) / 2 });
+        // Dragged by its title bar: the pointer stays on it.
+        let mut p = POINT::default();
+        let held = unsafe { GetKeyState(VK_LBUTTON.0 as i32) < 0 && GetCursorPos(&mut p).is_ok() };
+        self.settings_rescale(dpi as f32 / 96.0, mon, at, held.then_some(p));
     }
 
-    /// Windows' text size changed while Settings is open: a new window at the new size in the
-    /// same place. It doesn't take the focus (the user is moving the slider in Windows' own
-    /// settings).
+    /// Windows' text size changed while Settings is open: the window takes the new size where
+    /// it is, back inside its display.
     pub(super) fn settings_text_size(&mut self) {
-        let Some((pane, h)) = self.settings.as_ref().map(|s| (s.pane, s.hwnd)) else { return };
-        let mut at = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(h, &mut at);
-        }
+        let Some(h) = self.settings.as_ref().map(|s| s.hwnd) else { return };
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) };
-        if !self.game_mode && dpi != 0 {
-            self.settings_rebuild(pane, dpi as f32 / 96.0, at, false);
-            // Larger now: back inside its display.
-            let Some(h) = self.settings.as_ref().map(|s| s.hwnd) else { return };
-            let mon = crate::ui::textsize::monitor_of(h);
-            let mut r = RECT::default();
-            unsafe {
-                if GetWindowRect(h, &mut r).is_ok() {
-                    let x = r.left.min(mon.right - (r.right - r.left)).max(mon.left);
-                    let y = r.top.min(mon.bottom - (r.bottom - r.top)).max(mon.top);
-                    if (x, y) != (r.left, r.top) {
-                        let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
+        let mut r = RECT::default();
+        if self.game_mode || dpi == 0 || unsafe { GetWindowRect(h, &mut r) }.is_err() {
+            return;
+        }
+        let mon = crate::ui::textsize::monitor_of(h);
+        self.settings_rescale(dpi as f32 / 96.0, mon, r, None);
+        unsafe {
+            if GetWindowRect(h, &mut r).is_ok() {
+                let x = r.left.min(mon.right - (r.right - r.left)).max(mon.left);
+                let y = r.top.min(mon.bottom - (r.bottom - r.top)).max(mon.top);
+                if (x, y) != (r.left, r.top) {
+                    let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
         }
     }
 
-    fn settings_rebuild(&mut self, pane: Pane, s: f32, at: RECT, focus: bool) {
-        // The display it is on: what its text size may grow to.
-        let mon = crate::ui::textsize::monitor_at(POINT { x: (at.left + at.right) / 2, y: at.top });
-        match crate::ui::settings::Settings::open_on(&self.gfx, pane, s, mon) {
-            Ok(mut st) => {
-                let h = st.hwnd;
-                // The live values move over (watchers keep running for the same pane).
-                if let Some(old) = &mut self.settings {
-                    st.live = std::mem::take(&mut old.live);
-                }
-                let old = self.settings.replace(st);
-                self.refresh_settings(false);
-                unsafe {
-                    let _ = SetWindowPos(h, None, at.left, at.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    let _ = ShowWindow(h, if focus { SW_SHOWNORMAL } else { SW_SHOWNOACTIVATE });
-                }
-                if focus {
-                    self.activate(h);
-                }
-                if let Some(mut old) = old {
-                    old.close();
-                }
+    fn settings_rescale(&mut self, s: f32, mon: RECT, at: RECT, pointer: Option<POINT>) {
+        self.preview_end();
+        let Some(st) = &mut self.settings else { return };
+        if let Err(e) = st.rescale(&self.gfx, &self.cfg, s, mon, at, pointer) {
+            log(&format!("settings window: {e}"));
+        }
+        missed::settings_placed();
+    }
+
+    /// The user let go of the window (moved or resized): it fits the display it is on now, whose
+    /// height or text size may differ at the same scale.
+    fn settings_dropped(&mut self) {
+        let Some(st) = &self.settings else { return };
+        let h = st.hwnd;
+        let s = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) } as f32 / 96.0;
+        let mon = crate::ui::textsize::monitor_of(h);
+        let mut r = RECT::default();
+        if s > 0.0 && st.outgrown(s, &mon) && unsafe { GetWindowRect(h, &mut r) }.is_ok() {
+            self.settings_rescale(s, mon, r, None);
+        }
+        self.refresh_settings(false);
+        // The Displays pane reads the display under the window.
+        if self.settings.as_ref().is_some_and(|s| s.pane == Pane::Displays) {
+            display::displays_read(self.settings_origin());
+        }
+    }
+
+    /// The Settings window's frame: which edges resize, how far, and what a resize or a move did.
+    pub(super) fn settings_frame(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let st = self.settings.as_mut()?;
+        match msg {
+            WM_NCHITTEST => {
+                let hit = unsafe { DefWindowProcW(st.hwnd, msg, wp, lp) };
+                Some(LRESULT(crate::ui::settings::Settings::hit_frame(hit.0 as u32) as isize))
             }
-            Err(e) => log(&format!("settings window: {e}")),
+            WM_GETMINMAXINFO => {
+                // SAFETY: WM_GETMINMAXINFO's lParam points to a MINMAXINFO to fill in.
+                let mm = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                st.limits(mm, &crate::ui::textsize::monitor_of(st.hwnd));
+                Some(LRESULT(0))
+            }
+            WM_SIZE => {
+                if wp.0 as u32 == SIZE_RESTORED {
+                    st.user_sized(((lp.0 >> 16) & 0xFFFF) as i32);
+                }
+                Some(LRESULT(0))
+            }
+            _ => {
+                self.settings_dropped();
+                Some(LRESULT(0))
+            }
         }
     }
 
     pub(super) fn close_settings(&mut self) {
+        self.preview_end();
         // A slider still being dragged (Esc, Ctrl+W, Alt+F4 mid-drag): its value is applied and
         // saved like a release.
         let fin = match self.settings.as_mut().map(|st| st.capture_lost()) {
@@ -130,15 +157,22 @@ impl App {
         }
     }
 
+    /// Lay the open Settings window out again for the display it is on (`center`: the display in
+    /// use, in its middle).
     pub(super) fn refresh_settings(&mut self, center: bool) {
-        let dropped = match &mut self.settings {
-            Some(st) => {
-                st.set_frame(&self.pal);
-                st.refresh(&self.gfx, &self.cfg, self.mon, center);
-                st.take_dropped()
-            }
-            None => None,
-        };
+        // (The welcome window shows the same options.)
+        self.welcome_refresh();
+        let Some(h) = self.settings.as_ref().map(|s| s.hwnd) else { return };
+        let mon = if center { self.spotlight_space().0 } else { crate::ui::textsize::monitor_of(h) };
+        // The page shows what is saved, not an option that is only previewed.
+        self.preview_swap();
+        let dropped = self.settings.as_mut().and_then(|st| {
+            (st.live.notify_busy, st.live.notify_error) = super::notify_glue::takeover_news();
+            st.set_frame(&self.pal);
+            st.refresh(&self.gfx, &self.cfg, mon, center);
+            st.take_dropped()
+        });
+        self.preview_swap();
         // A slider drag the layout ended (typing into search mid-drag): saved like a release.
         if let Some(a) = dropped {
             self.pending_setting = None;
@@ -267,6 +301,7 @@ impl App {
             return;
         }
         self.desk_results(results);
+        self.live_media(results);
         // The menu bar's Focus item follows Windows Focus (an event, `focus_watch_bar`).
         let focus = results.iter().rev().find_map(|r| match r {
             controls::Res::Focus(f) | controls::Res::FocusSet(f) => Some(f.unwrap_or(false)),
@@ -359,10 +394,12 @@ impl App {
             }
             // A slider being dragged: only its latest value counts, applied on the next frame.
             Outcome::Set(a, false) => {
+                self.preview_drop(a);
                 self.pending_setting = Some(a);
                 self.start_anim();
             }
             Outcome::Set(a, true) => {
+                self.preview_drop(a);
                 self.pending_setting = None;
                 self.apply_setting(a, true);
                 self.refresh_settings(false);
@@ -396,6 +433,16 @@ impl App {
         if let Some(f) = todo.get(which as usize) {
             f(self);
         }
+    }
+
+    /// "Open Aroot at Login" (Settings, the logo menu): the switch shows what Windows has now,
+    /// also when the registry refused the change.
+    pub(super) fn toggle_autostart(&mut self) {
+        shell::set_autostart(!shell::autostart_enabled());
+        if let Some(st) = &mut self.settings {
+            st.live.autostart = shell::autostart_enabled();
+        }
+        self.refresh_settings(false);
     }
 
     /// One Settings control changed. Everything applies at once (no OK/Apply, HIG).
@@ -499,7 +546,8 @@ impl App {
                 self.save_cfg();
                 self.apply_palette();
             }
-            Act::Autostart => shell::set_autostart(!shell::autostart_enabled()),
+            Act::Autostart => self.toggle_autostart(),
+            Act::Welcome => self.open_welcome(),
             Act::HideTaskbar => {
                 self.cfg.hide_taskbar = !self.cfg.hide_taskbar;
                 self.save_cfg();
@@ -526,6 +574,16 @@ impl App {
                     b.tray_mono = self.cfg.tray_monochrome;
                 }
                 self.render_bar();
+            }
+            Act::LiveCapsule => {
+                self.cfg.live_capsule = !self.cfg.live_capsule;
+                self.save_cfg();
+                self.live_config();
+            }
+            Act::LiveMusic => {
+                self.cfg.live_music = !self.cfg.live_music;
+                self.save_cfg();
+                self.live_config();
             }
             Act::Font(k) => {
                 let inter = k == 0;
@@ -573,6 +631,16 @@ impl App {
             }
             Act::Minimize(k) => self.command(if k == 0 { CMD_TOGGLE_GENIE } else { CMD_SCALE_EFFECT }, 0, &MenuCtx::DockBg),
             Act::Previews => self.command(CMD_TOGGLE_PREVIEWS, 0, &MenuCtx::DockBg),
+            Act::GlassPour => {
+                self.cfg.glass_pour = !self.cfg.glass_pour;
+                self.save_cfg();
+            }
+            Act::GlassPrism => {
+                self.cfg.glass_prism = !self.cfg.glass_prism;
+                self.save_cfg();
+                // Every glass is drawn again.
+                self.apply_palette();
+            }
             Act::DockBadges => {
                 self.cfg.dock_badges = !self.cfg.dock_badges;
                 self.save_cfg();
@@ -655,6 +723,8 @@ impl App {
                 self.perf_sync();
             }
             Act::WidgetsDisplay(k) => self.desk_display(k),
+            Act::DockDisplay(k) => self.pick_dock_display(k),
+            Act::GameDisplay(k) => self.pick_game_display(k as usize),
             Act::RemoveGame(i) => {
                 if i < self.cfg.games.len() {
                     self.cfg.games.remove(i);
@@ -809,8 +879,9 @@ impl App {
                         shell::open_windows_page("ms-availablenetworks:");
                     });
                 } else {
+                    // Its password field opens with the keyboard in it.
                     st.pw_for = Some(net.ssid.clone());
-                    let _ = st.take_password();
+                    st.set_field(String::new());
                 }
             }
             Act::WifiPassword => {
@@ -1012,7 +1083,6 @@ impl App {
             _ => {}
         }
     }
-
 }
 
 /// Start a padlock action unless one is running; the row shows a spinner until it ends.
@@ -1074,6 +1144,7 @@ impl App {
         let old_font = self.cfg.font_inter;
         let old_liquid = (self.cfg.liquid_glass, self.cfg.liquid_fps);
         self.game_listed = None;
+        self.preview_end();
         // Changes of the last moment are on disk before the file is read again.
         self.flush_cfg();
         let new_cfg = Config::load();
@@ -1100,6 +1171,7 @@ impl App {
         if self.cfg.genie != old_genie {
             self.apply_genie_setting();
         }
+        self.sync_dock_comp();
         if (self.cfg.liquid_glass, self.cfg.liquid_fps) != old_liquid {
             // Liquid Glass switched or a new frame cap: a new renderer (or none), fresh glass.
             self.start_liquid();
@@ -1120,6 +1192,7 @@ impl App {
             b.tray_mono = self.cfg.tray_monochrome;
             b.order = crate::ui::barorder::order(&self.cfg.extras_order);
         }
+        self.live_config();
         self.dock.squircle = self.cfg.squircle_icons;
         self.dock.set_pins(&self.cfg.pins);
         // Look at the pinned folders again (one may have been created or removed).

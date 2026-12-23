@@ -83,7 +83,7 @@ impl App {
         };
         // Work area = screen minus menu bar & dock (flyouts never cover the dock).
         let mut area = self.mon;
-        if self.cfg.dock_mode == DockMode::Always || !self.dock.wants_hidden() {
+        if self.dock_own.is_none() && (self.cfg.dock_mode == DockMode::Always || !self.dock.wants_hidden()) {
             area.bottom -= self.dock.geo.reserve();
         }
         self.fly.adjust(h, place, area, top, self.scale, measure);

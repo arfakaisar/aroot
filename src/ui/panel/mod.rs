@@ -39,13 +39,16 @@ mod anim; // fade, bloom, view change, control micro-animations, spinner steps, 
 mod battery; // the Battery panel
 mod bluetooth; // Control Center's Bluetooth view: devices, nearby, pairing, sheets
 mod calendar; // the Calendar panel
-mod cc; // Control Center: module grid + Hotspot / Focus / Display / Mirroring / Sound views
+mod cc; // Control Center: module grid + Hotspot / Focus / Display / Mirroring views
 mod draw; // fonts, frame and element drawing
 mod input; // pointer and keyboard input
+pub mod modules; // Control Center's modules: which, in what order and size, and Edit Controls
 mod network; // the Wi‑Fi network list
 mod refused; // the note under a Wi‑Fi / Bluetooth switch Windows refused
-mod notifications; // Notification Center: today's notifications by app, upcoming dates
-mod scroll; // lists that scroll inside a panel (networks, Bluetooth devices)
+mod notifications; // Notification Center: today's notifications in stacks by app, upcoming dates
+mod playing; // the Now Playing view: artwork, position, the players to choose from
+mod scroll; // lists that scroll inside a panel (networks, Bluetooth devices, sound, notifications)
+mod sound; // the Sound view: outputs, microphone mute, the apps' volumes
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--cc-render)
 // Wi‑Fi sheets (password, enterprise, Join Other Network), the saved-network menu, details.
@@ -55,7 +58,7 @@ use draw::*;
 #[cfg(aroot_dev)]
 pub use shots::render_cc_shots;
 #[cfg(aroot_dev)]
-pub use notifications::render_nc_shot;
+pub use notifications::{render_nc_shot, NcShot};
 #[cfg(aroot_dev)]
 pub use wifi::render_wifi_shots;
 
@@ -228,6 +231,7 @@ const G_EXTEND: char = '\u{EBC6}';
 const G_LAPTOP: char = '\u{E7F8}';
 const G_HDR: char = '\u{E790}';
 const G_CAST: char = '\u{EC15}';
+const G_EQ: char = '\u{E9E9}';
 /// English month names for the off-screen renders' sample dates (the calendar uses `system::locale`).
 #[cfg(aroot_dev)]
 const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -253,6 +257,9 @@ pub enum CcView {
     Sound,
     /// Screen Mirroring: display mode (Win+P) and wireless displays.
     Mirror,
+    Playing,
+    /// Edit Controls: arrange, add and remove modules.
+    Edit,
 }
 
 /// See [`Panel::watching`].
@@ -343,8 +350,7 @@ enum El {
     /// Now Playing artwork (or a placeholder note when there is none).
     Art(D2D_RECT_F),
     /// `lay` = the text laid out once (in `relayout`), drawn as is on every frame.
-    /// `wrap` = more than one line (the Notification Center's bodies); else one line with "…".
-    Text { r: D2D_RECT_F, t: String, f: Font, dim: bool, a: Align, lay: Option<IDWriteTextLayout>, wrap: bool },
+    Text { r: D2D_RECT_F, t: String, f: Font, dim: bool, a: Align, lay: Option<IDWriteTextLayout> },
     Glyph { r: D2D_RECT_F, ch: char, size: f32, dim: bool },
     Circle { r: D2D_RECT_F, ch: char, on: bool, flat: bool, wifi: Option<u8>, id: u32, pending: bool },
     Row { r: D2D_RECT_F, id: u32 },
@@ -352,6 +358,15 @@ enum El {
     /// `row` or on the button itself, at the card's top-left corner like macOS.
     Dismiss { r: D2D_RECT_F, row: u32, id: u32 },
     Switch { r: D2D_RECT_F, on: bool, id: u32, pending: bool },
+    /// The position in the track, with the time gone and left under it (seconds).
+    Scrub { r: D2D_RECT_F, len: f64, pos: f64, id: u32 },
+    /// A soft light over the panel in the artwork's colour.
+    Tint { r: D2D_RECT_F, c: (f32, f32, f32) },
+    /// Edit Controls: a round button on a module's corner.
+    Badge { r: D2D_RECT_F, kind: modules::Badge, id: u32 },
+    /// Edit Controls: the place a dragged module goes to, and what lifts the module off the panel.
+    Slot(D2D_RECT_F),
+    Lift(D2D_RECT_F),
     /// `dim` = muted: the level is shown faded.
     Slider { r: D2D_RECT_F, v: Option<f32>, ch: char, id: u32, dim: bool },
     Seg { r: D2D_RECT_F, labels: [&'static str; 3], sel: Option<usize>, id: u32 },
@@ -367,8 +382,10 @@ enum El {
     Button { r: D2D_RECT_F, t: String, style: Btn, id: u32 },
     /// Wi‑Fi sheet / menu parts (`panel/wifi.rs`).
     Wifi(wifi::WEl),
-    /// A notification's icon (an app icon, or a glyph tile).
+    /// An app's icon in the Sound view (or a glyph tile).
     Icon { r: D2D_RECT_F, icon: crate::ui::notify::Icon },
+    /// Notification Center: a card, a stack's header, small buttons (`panel/notifications/`).
+    Nc(notifications::NcEl),
     /// The elements up to `ListEnd` are the rows of a list that scrolls (`scroll.rs`).
     List(scroll::Area),
     ListEnd,
@@ -385,39 +402,65 @@ enum Btn {
     Field { empty: bool },
 }
 
+/// The icon font size on an icon's glyph tile `r`.
+fn icon_glyph_size(r: &D2D_RECT_F) -> f32 {
+    ((r.bottom - r.top) * 0.55).max(1.0)
+}
+
 impl El {
     /// Rect of an actionable element (for the focus ring and keyboard activation).
     fn rect_id(&self) -> Option<(D2D_RECT_F, u32)> {
         match self {
-            El::Circle { r, id, .. } | El::Row { r, id } | El::Dismiss { r, id, .. } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } if *id != 0 => Some((*r, *id)),
+            El::Circle { r, id, .. } | El::Row { r, id } | El::Dismiss { r, id, .. } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } | El::Scrub { r, id, .. } | El::Badge { r, id, .. } if *id != 0 => Some((*r, *id)),
             El::Wifi(w) => w.rect_id(),
+            El::Nc(n) => n.rect_id(),
             _ => None,
         }
     }
 
     /// Move it down by `d` px (a list that scrolls).
     fn shift(&mut self, d: f32) {
+        self.shift_by(0.0, d);
+    }
+
+    fn shift_by(&mut self, dx: f32, d: f32) {
         let r = match self {
-            El::Card(r) | El::Art(r) | El::Mark(r) => r,
+            El::Card(r) | El::Art(r) | El::Mark(r) | El::Slot(r) | El::Lift(r) => r,
+            El::Scrub { r, .. } | El::Tint { r, .. } | El::Badge { r, .. } => r,
             El::Text { r, .. } | El::Glyph { r, .. } | El::Circle { r, .. } | El::Row { r, .. } | El::Dismiss { r, .. } | El::Switch { r, .. } | El::Slider { r, .. } | El::Seg { r, .. } => r,
             El::Battery { r, .. } | El::Day { r, .. } | El::Spinner { r, .. } | El::Button { r, .. } | El::Icon { r, .. } => r,
             El::Wifi(w) => w.rect_mut(),
-            El::Sep(_, _, y) => {
+            El::Nc(n) => return n.shift(d),
+            El::Sep(l, r, y) => {
+                *l += dx;
+                *r += dx;
                 *y += d;
                 return;
             }
             El::List(_) | El::ListEnd => return,
         };
+        r.left += dx;
+        r.right += dx;
         r.top += d;
         r.bottom += d;
     }
 
+    /// Only a picture of the control (Edit Controls): it takes no clicks.
+    fn still(&mut self) {
+        match self {
+            El::Circle { id, .. } | El::Row { id, .. } | El::Dismiss { id, .. } | El::Switch { id, .. } | El::Slider { id, .. } | El::Seg { id, .. } | El::Button { id, .. } | El::Scrub { id, .. } | El::Badge { id, .. } => *id = 0,
+            _ => {}
+        }
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<u32> {
-        if let El::Wifi(w) = self {
-            return w.hit(x, y);
+        match self {
+            El::Wifi(w) => return w.hit(x, y),
+            El::Nc(n) => return n.hit(x, y),
+            _ => {}
         }
         let (r, id) = match self {
-            El::Circle { r, id, .. } | El::Row { r, id } | El::Dismiss { r, id, .. } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } => (r, *id),
+            El::Circle { r, id, .. } | El::Row { r, id } | El::Dismiss { r, id, .. } | El::Switch { r, id, .. } | El::Slider { r, id, .. } | El::Seg { r, id, .. } | El::Button { r, id, .. } | El::Scrub { r, id, .. } | El::Badge { r, id, .. } => (r, *id),
             _ => return None,
         };
         (id != 0 && wg::inside(r, x, y)).then_some(id)
@@ -502,7 +545,8 @@ pub struct Panel {
     drag: Option<u32>,
     /// Cursor minus knob center when the drag started (grabbing the knob never jumps).
     grab: f32,
-    /// Pressed on the speaker glyph (x at press): a click mutes, moving turns it into a drag.
+    /// Pressed on a volume slider's speaker glyph (x at press): a click mutes, moving turns it into
+    /// a drag of the slider `pressed`.
     mute_press: Option<f32>,
     /// SSID of the network row under the press (the list may re-sort before the release).
     pressed_net: Option<String>,
@@ -639,16 +683,19 @@ pub struct Panel {
     shot_bg: Option<D2D1_COLOR_F>,
     /// Wi‑Fi sheets, the saved-network menu, join spinner, details (`panel/wifi.rs`).
     wfx: wifi::WifiUi,
-    /// Notification Center: the groups it lists, and the note id / group key per row id.
-    nc: Vec<crate::ui::notify::Group>,
-    nc_rows: Vec<u64>,
-    nc_keys: Vec<String>,
+    /// Notification Center: what it lists, which stacks are fanned out, where the cards are.
+    nc: notifications::Nc,
     /// Notification Center: Windows' own center is linked (companion mode: the toasts).
     pub nc_windows_link: bool,
     /// Notification Center: the icons as drawn (baked once, not every frame).
     nc_icons: crate::ui::notify::IconCache,
     /// Where the lists that scroll are.
     lists: scroll::Lists,
+    /// Control Center: its modules (Edit Controls), the apps' volumes and the microphone, the
+    /// Now Playing view.
+    grid: modules::Grid,
+    mix: sound::Mix,
+    np: playing::Np,
 }
 
 impl Panel {
@@ -769,12 +816,13 @@ impl Panel {
             offscreen: false,
             shot_bg: None,
             wfx: wifi::WifiUi::default(),
-            nc: Vec::new(),
-            nc_rows: Vec::new(),
-            nc_keys: Vec::new(),
+            nc: Default::default(),
             nc_windows_link: false,
             nc_icons: Default::default(),
             lists: Default::default(),
+            grid: Default::default(),
+            mix: Default::default(),
+            np: Default::default(),
         })
     }
 
@@ -797,6 +845,7 @@ impl Panel {
             self.hanim = None;
             self.xfade = None;
             self.lists = Default::default();
+            self.nc.reset();
             self.wifi_reset(Some(kind));
         }
         self.anchor = anchor;
@@ -975,6 +1024,7 @@ impl Panel {
         self.art_bmp = None;
         self.bloom_bmp = None;
         self.nc_icons.clear();
+        self.nc.release();
     }
 
     /// The display's scale and, on top, Windows' text size (as far as a usual panel fits `mon`).
@@ -1012,6 +1062,7 @@ impl Panel {
                 devices::outputs_read();
                 // The Screen Mirroring tile shows the display mode.
                 display::displays_read(self.origin());
+                self.mic_sync(true);
             }
             PanelKind::Calendar | PanelKind::Notifications => {}
         }
@@ -1034,6 +1085,9 @@ impl Panel {
             // Leaving the view ends discovery and any pairing (the sheets go with it).
             self.bt_reset();
         }
+        self.mic_sync(true);
+        self.mix_watch(v == CcView::Sound);
+        self.np_watch(v == CcView::Playing);
         if v != CcView::Mirror && self.disp.sinks_watching {
             self.disp.sinks_watching = false;
             display::sinks_watch(false);
@@ -1085,6 +1139,8 @@ impl Panel {
                 }
             }
         }
+        // (A position that was only being looked for is left.)
+        self.np.held = None;
         self.end_drag();
         self.view = v;
         self.kbd_focus = None;
@@ -1095,6 +1151,7 @@ impl Panel {
         self.pressed_out = None;
         self.bt_failed = None;
         self.out_failed = None;
+        self.edit_end();
         self.lists = Default::default();
         self.wifi_view_changed();
         self.watch_view(v);
@@ -1150,6 +1207,10 @@ impl Panel {
                 controls::brightness_watch(false);
                 controls::media_watch(controls::MediaUser::ControlCenter, false);
                 devices::focus_watch(false);
+                self.mic_sync(false);
+                self.mix_watch(false);
+                self.np_watch(false);
+                self.edit_end();
                 if self.bt_watching {
                     self.bt_watching = false;
                     devices::bt_watch(false);
@@ -1185,6 +1246,10 @@ impl Panel {
                 }
                 if self.drag != Some(A_VOL) {
                     self.vol = self.audio.as_ref().and_then(|a| a.read());
+                }
+                if self.grid.has(modules::Module::Night) && !self.offscreen {
+                    self.disp.night = display::night_read();
+                    self.disp.night_loaded = true;
                 }
             }
         }
@@ -1413,6 +1478,8 @@ impl Panel {
                     }
                     if self.view == CcView::Sound {
                         devices::outputs_read();
+                        // The apps' volumes are those on the output in use.
+                        self.mix_reopen();
                     }
                 }
                 Res::AudioList => {
@@ -1485,11 +1552,11 @@ impl Panel {
                 }
                 Res::Media(m) => {
                     if kind == PanelKind::Control {
-                        self.media = m;
-                        self.media_loaded = true;
+                        self.media_news(m);
                         layout = true;
                     }
                 }
+                Res::Mix(n) => layout |= self.mix_news(n),
                 Res::PowerMode(m) => {
                     if kind == PanelKind::Battery {
                         self.mode = m;
@@ -1504,7 +1571,7 @@ impl Panel {
                 }
             }
         }
-        let spin = self.spin_tick(g, pal) | self.list_bar_tick();
+        let spin = self.spin_tick(g, pal) | self.list_bar_tick() | self.np_tick();
         if layout {
             self.relayout(g, pal);
         } else if values {
@@ -1566,10 +1633,13 @@ impl Panel {
         self.bloom_bmp = None;
         let Some(kind) = self.kind else { return };
         let (old_h, old_view) = (self.cur_h(), self.built_view);
+        let was = self.edit_was();
         let prev = std::mem::take(&mut self.els);
         self.lists.untrim();
         let (w, h) = loop {
             self.els.clear();
+            // (Also when it is laid out twice.)
+            let _ = self.edit_was();
             self.lists.clear_laid();
             self.wifi_prepare(g);
             self.net_rows.clear();
@@ -1590,10 +1660,13 @@ impl Panel {
             if h > room && self.trim_lists(h - room) {
                 continue;
             }
-            if self.s <= self.base || h <= room {
+            // (Many modules or apps on a small display: a little smaller than usual, or
+            // the last ones and "Done" would be out of reach.)
+            let least = if kind == PanelKind::Control { self.base * 0.8 } else { self.base };
+            if self.s <= least || h <= room {
                 break (w, h);
             }
-            self.s = (self.s * (room / h).min(0.98)).max(self.base);
+            self.s = (self.s * (room / h).min(0.98)).max(least);
         };
         let s = self.s;
         self.list_follow_sheet();
@@ -1619,9 +1692,11 @@ impl Panel {
             self.xfade = None;
         }
         self.prepare_text(g);
+        self.edit_from(&was);
         self.place();
         self.render(g, pal);
         self.arm_spin();
+        self.np_arm();
     }
 
     /// Lay out the new elements' texts once (frames only draw them) and make the glyph formats
@@ -1630,15 +1705,10 @@ impl Panel {
         self.ensure_fonts(g);
         let mut els = std::mem::take(&mut self.els);
         for e in els.iter_mut() {
-            if let El::Text { r, t, f, a, lay, wrap, .. } = e {
+            if let El::Text { r, t, f, a, lay, .. } = e {
                 if let Some(fmt) = self.font(*f, *a) {
                     let w: Vec<u16> = t.encode_utf16().collect();
                     *lay = unsafe { g.dw.CreateTextLayout(&w, fmt, (r.right - r.left).max(0.0), (r.bottom - r.top).max(0.0)) }.ok();
-                    if let (true, Some(l)) = (*wrap, lay.as_ref()) {
-                        unsafe {
-                            let _ = l.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP);
-                        }
-                    }
                 }
             }
         }
@@ -1648,12 +1718,14 @@ impl Panel {
 
     /// The icon-font sizes the elements (and a view fading out) draw with.
     fn ensure_glyphs(&mut self, g: &Gfx) {
+        let s = self.s;
         let size = |e: &El| match e {
             El::Glyph { size, .. } => Some(*size),
             El::Circle { r, .. } => Some((r.bottom - r.top) * 0.46),
             El::Slider { r, .. } => Some((r.bottom - r.top) * 0.56),
             El::Art(r) => Some((r.bottom - r.top) * 0.42),
-            El::Icon { r, .. } => Some(crate::ui::panel::notifications::icon_glyph_size(r)),
+            El::Nc(n) => n.glyph_size(s),
+            El::Icon { r, .. } => Some(icon_glyph_size(r)),
             El::Wifi(w) => w.glyph_size(),
             _ => None,
         };
@@ -1671,7 +1743,7 @@ impl Panel {
     }
 
     fn text(&mut self, r: D2D_RECT_F, t: impl Into<String>, f: Font, dim: bool, a: Align) {
-        self.els.push(El::Text { r, t: t.into(), f, dim, a, lay: None, wrap: false });
+        self.els.push(El::Text { r, t: t.into(), f, dim, a, lay: None });
     }
 
     fn glyph(&mut self, r: D2D_RECT_F, ch: char, size: f32, dim: bool) {

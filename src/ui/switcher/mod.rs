@@ -208,7 +208,9 @@ pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, apps: Vec<A
     }
     let prev = unsafe { GetForegroundWindow() };
     let Some(fg) = with(|w| {
-        w.squircle = squircle;
+        if std::mem::replace(&mut w.squircle, squircle) != squircle {
+            w.bitmaps.clear();
+        }
         w.prepare(pal, bd, mon, s, apps, reverse, ctrl, prev, mods, vk)
     })
     .flatten() else {
@@ -239,6 +241,12 @@ pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, apps: Vec<A
 pub fn hide_now() {
     hotkey::while_open(false);
     with(|w| w.hide());
+}
+
+/// `hide_now`, and none of its icons stay in memory (a game starts).
+pub fn forget() {
+    hide_now();
+    with(|w| w.bitmaps.clear());
 }
 
 /// What the app must do now.
@@ -381,7 +389,7 @@ impl Sw {
         let _ = self.surf.resize((self.geo.w + 2.0 * m) as i32, (self.geo.h + 2.0 * m) as i32);
         let label = self.label();
         let icons: Vec<String> = self.apps.iter().map(|a| a.icon.clone()).collect();
-        let sc = draw::Scene { geo: self.geo, s: self.s, margin: m, sel: self.m.sel, icons: &icons, label: &label, hidden: &self.hidden, squircle: self.squircle };
+        let sc = draw::Scene { geo: self.geo, s: self.s, margin: m, sel: self.m.sel, icons: &icons, label: &label, hidden: &self.hidden };
         let rt: ID2D1RenderTarget = (*self.surf.rt).clone();
         unsafe {
             rt.BeginDraw();
@@ -459,6 +467,15 @@ impl Sw {
         self.host = None;
         self.m.phase = Phase::Closed;
         self.fade = None;
+        // The icons it just showed stay for the next time; every other one (apps closed long ago,
+        // another display's size) and the loader's threads go.
+        if !self.apps.is_empty() {
+            let px = self.geo.icon as i32;
+            let apps = &self.apps;
+            self.bitmaps.retain(|k, _| k.1 == px && apps.iter().any(|a| a.icon == k.0));
+        }
+        self.loader = None;
+        self.pending.clear();
         self.apps.clear();
         self.hidden.clear();
         self.surf.release();
@@ -471,18 +488,15 @@ impl Sw {
         if self.bitmaps.len() > CACHE_MAX {
             self.bitmaps.clear();
         }
-        if self.loader.is_none() {
-            // Two idle worker threads (blocked on a channel: no CPU) once the switcher was used.
-            self.loader = Some(icons::IconLoader::new(self.fg, WM_SW_ICONS));
-        }
-        let Some(loader) = &self.loader else { return };
+        let (fg, fit) = (self.fg, draw::Icon::fit(self.squircle));
         for a in &self.apps {
             let k = (a.icon.clone(), px);
             if a.icon.is_empty() || self.bitmaps.contains_key(&k) || self.pending.contains(&k) {
                 continue;
             }
             self.pending.push(k);
-            loader.request(&a.icon, vec![px]);
+            // (Two worker threads, blocked on a channel, until it closes.)
+            self.loader.get_or_insert_with(|| icons::IconLoader::new(fg, WM_SW_ICONS)).request_fit(&a.icon, vec![px], fit);
         }
     }
 
@@ -493,7 +507,7 @@ impl Sw {
         for r in loader.drain() {
             for (sz, px) in r.px {
                 self.pending.retain(|p| !(p.0 == r.req && p.1 == sz));
-                let b = px.and_then(|p| draw::Icon::new(&self.gfx, &rt, &self.pal, &p, sz as f32));
+                let b = px.and_then(|p| draw::Icon::new(&self.gfx, &rt, &self.pal, &p, sz as f32, self.squircle));
                 self.bitmaps.insert((r.req.clone(), sz), b);
                 got = true;
             }

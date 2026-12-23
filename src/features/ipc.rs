@@ -42,6 +42,8 @@ pub enum Event {
     Capture,
     /// `--notify`: a notification banner (and a row in the Notification Center).
     Notify { title: String, body: String, app: String },
+    /// `--timer`: start one (milliseconds), or cancel it (None).
+    Timer(Option<u64>),
 }
 
 thread_local! {
@@ -104,6 +106,10 @@ fn parse(text: &str) -> Option<Event> {
         "uihide" if f.len() >= 2 => Some(Event::HideUi(f[1].parse().unwrap_or(20))),
         "capture" => Some(Event::Capture),
         "notify" if f.len() >= 4 && !f[1].trim().is_empty() => Some(Event::Notify { title: clip(f[1].trim(), NOTE_TITLE_MAX), body: clip(f[2].trim(), NOTE_BODY_MAX), app: clip(f[3].trim(), NOTE_APP_MAX) }),
+        "timer" if f.len() >= 2 => match f[1].trim() {
+            "cancel" => Some(Event::Timer(None)),
+            t => super::timer::parse(t).map(|ms| Event::Timer(Some(ms))),
+        },
         "" => None,
         _ => Some(Event::Ext(f.iter().map(|s| s.to_string()).collect())),
     }
@@ -187,7 +193,8 @@ const USAGE: &str = "aroot workflow commands:
   --record on|off                 screen recorders see the dock and menus (glass frozen; demo videos)
   --ui-hide [seconds]             hide dock + menu bar for a while (screenshots, remote clicks)
   --capture [text]                open Quick Capture, or append text directly (\"k idea\" picks a target)
-  --notify <title> [body] [--app name]  show a notification banner (kept in the Notification Center)";
+  --notify <title> [body] [--app name]  show a notification banner (kept in the Notification Center)
+  --timer <time>|cancel           start a timer: 10m, 1h 30m, 90s, 1:30 (a bare number is minutes)";
 
 /// Handle workflow CLI flags. true = handled (the process should exit).
 pub fn run_cli(args: &[String]) -> bool {
@@ -199,7 +206,7 @@ pub fn run_cli(args: &[String]) -> bool {
         }
     }
     let Some(i) = args.iter().position(|a| {
-        matches!(a.as_str(), "--event" | "--status" | "--focus" | "--ui-hide" | "--capture" | "--notify" | "--workflow-help")
+        matches!(a.as_str(), "--event" | "--status" | "--focus" | "--ui-hide" | "--capture" | "--notify" | "--timer" | "--workflow-help")
     }) else {
         return false;
     };
@@ -268,6 +275,16 @@ pub fn run_cli(args: &[String]) -> bool {
                 _ => 2,
             }
         }
+        "--timer" => {
+            // Checked here too: a script hears of a time that is none.
+            let t = rest.join(" ");
+            if t.trim() == "cancel" || super::timer::parse(&t).is_some() {
+                send(&["timer", &t]);
+                0
+            } else {
+                2
+            }
+        }
         "--ui-hide" => {
             send(&["uihide", rest.first().copied().unwrap_or("20")]);
             0
@@ -334,6 +351,14 @@ mod tests {
         assert!(matches!(parse("capture"), Some(Event::Capture)));
         assert!(parse("focus\u{1f}0").is_none());
         assert!(matches!(parse("uihide\u{1f}abc"), Some(Event::HideUi(20))));
+    }
+
+    #[test]
+    fn a_timer_needs_a_time() {
+        let ev = |t: &str| parse(&["timer", t].join("\u{1f}"));
+        assert!(matches!(ev("10m"), Some(Event::Timer(Some(600_000)))));
+        assert!(matches!(ev("cancel"), Some(Event::Timer(None))));
+        assert!(ev("soon").is_none() && ev("").is_none() && ev("-5").is_none());
     }
 
     #[test]

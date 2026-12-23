@@ -51,6 +51,9 @@ pub enum Act {
     TrayBanners,
     /// Tray icons as template images in the menu bar (`tray_monochrome`).
     TrayMono,
+    /// The menu bar's live capsule (`live_capsule`), and music in it (`live_music`).
+    LiveCapsule,
+    LiveMusic,
     /// Aroot's font: 0 = Inter, 1 = Segoe UI Variable (restarts Aroot).
     Font(u8),
     IconSize(f32),
@@ -60,6 +63,10 @@ pub enum Act {
     Reveal(f32),
     Minimize(u8),
     Previews,
+    /// Dock menus and previews pour out of the Dock's glass (`glass_pour`).
+    GlassPour,
+    /// The coloured edge of Liquid Glass (`glass_prism`).
+    GlassPrism,
     /// Badges and progress on Dock icons (`dock_badges`).
     DockBadges,
     /// Games: the menu bar and Dock move to a free display while a game fills one (ADR-026).
@@ -96,6 +103,10 @@ pub enum Act {
     DesktopIcons,
     /// Where the widgets are: 0 = main display, 1 = all displays, 2.. = another display.
     WidgetsDisplay(u8),
+    /// Where the Dock is: 0 = main display, 1.. = another display, and only there.
+    DockDisplay(u8),
+    /// Where games are played: 0 = where they open, 1.. = a display (ADR-051).
+    GameDisplay(u8),
     RemoveGame(usize),
     AddGame,
     EditConfig,
@@ -103,6 +114,8 @@ pub enum Act {
     OpenFolder,
     /// About Aroot, with a check for updates (ADR-031).
     CheckUpdates,
+    /// The welcome window again ("Show Welcome").
+    Welcome,
     // ------------------------------------------------ Windows-backed panes
     WifiPower,
     /// Join the network at this index of the scan list.
@@ -178,6 +191,8 @@ impl Act {
             Act::WidgetDim(_) => Act::WidgetDim(k),
             Act::IconStyle(_) => Act::IconStyle(k),
             Act::WidgetsDisplay(_) => Act::WidgetsDisplay(k),
+            Act::DockDisplay(_) => Act::DockDisplay(k),
+            Act::GameDisplay(_) => Act::GameDisplay(k),
             Act::LookTheme(_) => Act::LookTheme(k),
             Act::WinBorder(_) => Act::WinBorder(k),
             Act::WinBackdrop(_) => Act::WinBackdrop(k),
@@ -207,6 +222,11 @@ impl Act {
             Act::Wheel(_) => Act::Wheel(v),
             other => other,
         }
+    }
+
+    /// The action carries the control's place in a list that can come back in another order.
+    pub fn in_list(self) -> bool {
+        matches!(self, Act::RemoveGame(_) | Act::WifiJoin(_) | Act::BtConnect(_) | Act::VpnConnect(_) | Act::LoginItem(_) | Act::Output(_) | Act::DnsMode(..))
     }
 
     /// Two controls are the same control (switch springs, focus) whatever their value.

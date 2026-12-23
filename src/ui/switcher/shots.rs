@@ -62,7 +62,7 @@ pub fn render_png(dir: &std::path::Path) {
             let px = geo.icon as i32;
             let mut bitmaps: HashMap<(String, i32), Option<draw::Icon>> = HashMap::new();
             for (_, src) in apps {
-                let b = icons::load(src, px).and_then(|p| draw::Icon::new(&g, &rt, &pal, &p, px as f32));
+                let b = icons::load_fit(src, px, draw::Icon::fit(cfg.squircle_icons)).and_then(|p| draw::Icon::new(&g, &rt, &pal, &p, px as f32, cfg.squircle_icons));
                 bitmaps.insert((src.to_string(), px), b);
             }
             let wall: Vec<u32> = crate::system::look::wallpaper::render(w as usize, h as usize, dark).into_iter().map(|p| p | 0xFF00_0000).collect();
@@ -91,7 +91,7 @@ pub fn render_png(dir: &std::path::Path) {
                     }
                     // The DWM face is simulated over the wallpaper's middle colour.
                     set_sim_backdrop(Some(mid_c));
-                    let sc = draw::Scene { geo, s, margin: pad, sel, icons: &icons_src, label: &label, hidden: &hidden, squircle: cfg.squircle_icons };
+                    let sc = draw::Scene { geo, s, margin: pad, sel, icons: &icons_src, label: &label, hidden: &hidden };
                     draw::panel(&g, &rt, &fonts, &pal, &sc, &bitmaps);
                     set_sim_backdrop(None);
                     let _ = rt.EndDraw(None, None);

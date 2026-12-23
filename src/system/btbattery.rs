@@ -103,7 +103,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Start (`on`) or stop telling `to` about battery levels. The device watcher runs while there
-/// is at least one target.
+/// is at least one target. One that joins later reads `latest` itself: it is told of changes only.
 pub fn watch(to: Target, on: bool) {
     let (before, now) = {
         let mut t = lock(&TARGETS);

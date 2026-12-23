@@ -91,6 +91,7 @@ pub fn render_menus(out: &str, exe: &str, dark: bool) {
     let mut field = MenuItem::search_field(pool, Vec::new());
     field.label = "new".into();
     shots.push(("99-help-search".into(), vec![field]));
+    shots.extend(live_glue::LiveState::samples());
     // Rows that only show when something is wrong.
     let mut notice = menus::config_notice();
     notice.push(MenuItem::new("About Aroot", CMD_ABOUT_AROOT));

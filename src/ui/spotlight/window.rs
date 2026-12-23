@@ -16,7 +16,7 @@ pub(super) fn wins() -> Option<(HWND, HWND, HWND)> {
     with(|sp| (sp.bg, sp.fg, sp.edit))
 }
 
-pub(super) unsafe fn set_click_through(h: HWND, on: bool) {
+pub(crate) unsafe fn set_click_through(h: HWND, on: bool) {
     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
     let want = if on { ex | WS_EX_TRANSPARENT.0 } else { ex & !WS_EX_TRANSPARENT.0 };
     if want != ex {
@@ -78,8 +78,8 @@ pub(super) unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Res
         h_from: 0.0,
         h_to: 0.0,
         h_t0: None,
-        gen: 0,
-        rows_gen: 0,
+        gen: Generation::default(),
+        want: Waiting::default(),
         last_mouse: (i32::MIN, i32::MIN),
         pressed: None,
         drag_anchor: None,
@@ -90,6 +90,8 @@ pub(super) unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Res
         shake: None,
         anim_ms: 0,
         pending_edit: None,
+        hold: None,
+        holds: 0,
     })
 }
 
@@ -259,8 +261,7 @@ impl Spot {
             c.h = to.1;
             c.t0 = None;
             if c.closing {
-                self.view.card = None;
-                self.set_hosts_dark();
+                self.drop_card();
                 self.retarget(false, true);
                 self.refresh();
                 return;
@@ -409,8 +410,7 @@ impl Spot {
         }
         if card_gone {
             // Back in the field's shape: the field takes over (and the results under it).
-            self.view.card = None;
-            self.set_hosts_dark();
+            self.drop_card();
             self.retarget(false, true);
         }
         let v = &mut self.view;
@@ -435,7 +435,9 @@ impl Spot {
             match self.fade {
                 Fade::Out(_) | Fade::Launch(_) => {
                     self.fade = Fade::None;
-                    return FrameEnd::Hide;
+                    self.anim_timer = false;
+                    // (With another window in front already there is nothing to keep.)
+                    return if self.hold.is_some() && unsafe { GetForegroundWindow() } == self.fg { FrameEnd::Hold } else { FrameEnd::Hide };
                 }
                 Fade::In(_) => self.fade = Fade::None,
                 Fade::None => {}
@@ -476,7 +478,10 @@ impl Spot {
             return false;
         }
         let _ = self.view.set_palette(*pal);
-        self.view.card = None;
+        // (Opened again during the fade: an answer and its reply field are still there.)
+        self.drop_card();
+        self.want.clear();
+        self.end_hold();
         self.set_hosts_dark();
         if (s - self.view.s).abs() >= 0.001 {
             // Icons still loading come at the old size: ask again at the new one.
@@ -518,8 +523,10 @@ impl Spot {
         self.engine.windows(windows);
         self.engine.refresh();
         if !self.view.text.trim().is_empty() || self.view.filter != Filter::All {
-            self.gen += 1;
-            self.engine.query(self.gen, &self.view.text, self.view.filter);
+            self.engine.query(self.gen.next(), &self.view.text, self.view.filter);
+        } else {
+            self.gen.next();
+            self.gen.settle();
         }
         unsafe {
             set_click_through(self.fg, false);
@@ -541,6 +548,7 @@ impl Spot {
         self.open = false;
         self.pressed = None;
         self.drag_anchor = None;
+        self.want.clear();
         unsafe {
             let _ = KillTimer(Some(self.fg), TIMER_CARET);
             set_click_through(self.fg, true);
@@ -562,9 +570,9 @@ impl Spot {
         self.view.fresh_t0 = None;
         self.view.fresh.clear();
         // An answer still coming has nowhere to go; the field gets its text back from the reply.
-        self.view.card = None;
-        self.leave_reply();
-        self.view.card_hot = 0;
+        self.drop_card();
+        self.want.clear();
+        self.end_hold();
         self.view.plate_t0 = None;
         self.view.plate_wait = false;
         self.view.searching = None;
@@ -599,21 +607,25 @@ impl Spot {
         self.view.bitmaps.retain(|k, _| keep.contains(k));
     }
 
+    /// Search for the field's text. The rows on screen stay until its results come: a key pressed
+    /// meanwhile waits for them (`key_act`).
     pub(super) fn query(&mut self) {
-        self.gen += 1;
+        let gen = self.gen.next();
+        self.want.clear();
         self.view.plate_wait = false;
         let v = &mut self.view;
         if v.text.trim().is_empty() && v.filter == Filter::All {
             let was_grid = v.grid;
-            let snap = self.snap_gen == self.gen;
+            let snap = self.snap_gen == gen;
             v.set_sections(Vec::new());
             v.selected = None;
             v.acts = None;
             v.scroll = 0.0;
-            self.rows_gen = self.gen;
+            v.searching = None;
+            self.gen.settle();
             self.after_rows(was_grid, false, snap);
         } else {
-            self.engine.query(self.gen, &self.view.text, self.view.filter);
+            self.engine.query(gen, &self.view.text, self.view.filter);
         }
     }
 
@@ -625,9 +637,8 @@ impl Spot {
         self.view.glide = None;
         self.view.fresh_t0 = None;
         self.view.fresh.clear();
-        self.view.card = None;
-        self.set_hosts_dark();
-        self.snap_gen = self.gen + 1;
+        self.drop_card();
+        self.snap_gen = self.gen.current() + 1;
         self.place_edit();
         self.query();
         self.refresh();
@@ -636,18 +647,23 @@ impl Spot {
     pub(super) fn apply_results(&mut self) {
         let Some(r) = self.engine.take() else { return };
         // Closed (or closing): nothing to show, no icons to load.
-        if r.gen != self.gen || !self.open {
+        if !self.open {
             return;
         }
-        let same = r.gen == self.rows_gen;
+        let Some(arrival) = self.gen.accept(r.gen) else { return };
+        let same = arrival == Arrival::Again;
         let snap = r.gen == self.snap_gen;
-        let keep = same.then(|| self.view.selected.and_then(|i| self.view.hit(i).map(|h| h.key.clone()))).flatten();
+        let keep = same.then(|| self.view.selected.and_then(|i| self.view.hit(i).map(|h| Keyed::new(i, h.key.clone())))).flatten();
+        // Up from the first result put the selection back into the field: it stays there.
+        let cleared = same && self.view.selected.is_none() && self.view.first_hit().is_some();
         let old_keys: HashSet<String> = self.view.rows.iter().filter_map(|r| if let Line::Hit(h) = &r.line { Some(h.key.clone()) } else { None }).collect();
         let scroll = self.view.scroll;
         let was_grid = self.view.grid;
         self.view.set_sections(r.sections);
-        self.rows_gen = r.gen;
-        self.view.selected = keep.and_then(|k| (0..self.view.rows.len()).find(|&i| self.view.hit(i).is_some_and(|h| h.key == k))).or_else(|| self.view.default_sel());
+        self.view.selected = match cleared {
+            true => None,
+            false => keep.and_then(|k| k.find(self.view.rows.len(), |i, key| self.view.hit(i).is_some_and(|h| h.key == *key))).or_else(|| self.view.default_sel()),
+        };
         self.view.scroll = if same { scroll } else { 0.0 };
         if !same {
             // A new answer replaces the action list.
@@ -690,6 +706,89 @@ impl Spot {
         self.view.reveal_selected();
         self.request_icons();
         self.refresh();
+        // A key pressed before these results came acts on them now.
+        if !self.awaiting() {
+            if let Some(w) = self.want.take(self.gen.current(), Instant::now()) {
+                self.fulfil(w);
+            }
+        }
+    }
+
+    /// The rows don't answer the field's text yet: its results are on their way, or nothing
+    /// matched so far while the slow part (the file index) still runs. An open action list and an
+    /// answer card stand for themselves, and a question for the asker needs no results.
+    pub(super) fn awaiting(&self) -> bool {
+        let v = &self.view;
+        if v.acts.is_some() || v.card.is_some() {
+            return false;
+        }
+        let asks = v.can_ask() && view::is_question(&v.text);
+        !self.gen.settled() || (v.searching.is_some() && v.first_hit().is_none() && !asks)
+    }
+
+    /// A key that acts on the results: at once, or as soon as the ones for the text in the field
+    /// are in. (Never on the rows of the text before; the pointer acts on the row it is on.)
+    pub(super) fn key_act(&mut self, w: Want) {
+        if self.awaiting() {
+            self.want.ask(self.gen.current(), w, Instant::now());
+        } else {
+            self.fulfil(w);
+        }
+    }
+
+    fn fulfil(&mut self, w: Want) {
+        match w {
+            Want::Do(a) => self.activate(Some(a)),
+            Want::Actions => self.toggle_actions(true),
+            Want::Tab => self.tab(),
+        }
+    }
+
+    /// Tab accepts the inline hint (" — Ask <label>" asks, the top hit's name goes into the
+    /// field), otherwise it moves the selection.
+    fn tab(&mut self) {
+        if self.view.return_asks() {
+            let q = self.view.text.clone();
+            self.ask(&q);
+        } else if let Some(c) = self.completion() {
+            self.set_edit(c);
+        } else {
+            self.step(1);
+        }
+    }
+
+    /// Move the selection (the answer card covers the results: nothing to move through then).
+    pub(super) fn step(&mut self, d: i32) {
+        self.want.clear();
+        if self.view.card.is_some() {
+            return;
+        }
+        self.view.move_sel(d);
+        self.ensure_timer();
+        self.refresh();
+    }
+
+    /// The answer card goes, and with it the reply field that held the EDIT: the two never part.
+    pub(super) fn drop_card(&mut self) {
+        self.leave_reply();
+        self.view.card_hot = 0;
+        if self.view.card.take().is_some() {
+            self.set_hosts_dark();
+        }
+    }
+
+    /// Nothing waits for the hidden window to keep the foreground any more (`hold`).
+    fn end_hold(&mut self) {
+        if self.hold.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.fg), TIMER_HOLD);
+            }
+        }
+    }
+
+    /// Faded out, but kept in front, unseen (`hold`): keys go nowhere.
+    pub(super) fn held(&self) -> bool {
+        self.hold.is_some() && self.shown && !self.open && self.fade == Fade::None
     }
 
     pub(super) fn request_icons(&mut self) {
@@ -710,7 +809,7 @@ impl Spot {
         let loader = self.icons.get_or_insert_with(|| icons::IconLoader::new(fg, WM_SPOT_ICONS));
         for (src, key) in want {
             self.pending_icons.insert(key);
-            loader.request(&src, vec![px]);
+            loader.request_fit(&src, vec![px], View::icon_fit(&src));
         }
     }
 
@@ -819,6 +918,10 @@ impl Spot {
         }
         if action == Action::Primary && !matches!(h.kind, Kind::Web | Kind::Calc | Kind::Convert | Kind::Dev | Kind::Window) {
             self.engine.used(&h.key);
+        }
+        if action == Action::Admin {
+            self.holds += 1;
+            self.hold = Some(self.holds);
         }
         self.launch = Some((h, action));
         unsafe {
@@ -941,10 +1044,10 @@ impl Spot {
             self.refresh();
             return true;
         }
-        if self.view.card.take().is_none() {
+        if self.view.card.is_none() {
             return false;
         }
-        self.set_hosts_dark();
+        self.drop_card();
         self.retarget(false, true);
         self.refresh();
         true
@@ -1040,6 +1143,21 @@ impl Spot {
     }
 }
 
+/// The fade is over but the window stays in front, unseen (`Spot::hold`): the glass goes, the
+/// content turns fully transparent (it lets clicks through since the close began).
+unsafe fn hold_unseen(fg: HWND) {
+    let Some((bg, bg2)) = with(|sp| {
+        sp.panel_on = false;
+        (sp.bg, sp.bg2)
+    }) else {
+        return;
+    };
+    Surface::set_alpha(fg, 0);
+    let _ = ShowWindow(bg, SW_HIDE);
+    let _ = ShowWindow(bg2, SW_HIDE);
+    SetTimer(Some(fg), TIMER_HOLD, HOLD_MAX_MS, None);
+}
+
 pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let is_fg = ST.with(|c| c.try_borrow().map(|g| g.as_ref().is_some_and(|s| s.fg == hwnd)).unwrap_or(true));
     if !is_fg {
@@ -1052,7 +1170,14 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         WM_ACTIVATE => {
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 // A click elsewhere closes (also while busy: post it).
-                if with(|sp| sp.begin_close()).is_none() {
+                let held = with(|sp| {
+                    sp.begin_close();
+                    sp.held()
+                });
+                if held == Some(true) {
+                    let _ = PostMessageW(Some(hwnd), WM_SPOT_HELD, WPARAM(0), LPARAM(0));
+                }
+                if held.is_none() {
                     let _ = PostMessageW(Some(hwnd), WM_SPOT_HIDE, WPARAM(1), LPARAM(0));
                 }
             } else if let Some((_, _, edit)) = wins() {
@@ -1121,11 +1246,26 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             with(|sp| sp.show_plate());
             return LRESULT(0);
         }
+        // The prompt was answered, or somebody else is in front (0), or it took too long.
+        WM_SPOT_HELD | WM_TIMER if msg == WM_SPOT_HELD || wp.0 == TIMER_HOLD => {
+            let hide = with(|sp| {
+                if msg == WM_SPOT_HELD && wp.0 != 0 && sp.hold != Some(wp.0) {
+                    return false;
+                }
+                let held = sp.held();
+                sp.end_hold();
+                held
+            });
+            if hide == Some(true) {
+                hide_now();
+            }
+            return LRESULT(0);
+        }
         WM_SPOT_LAUNCH => {
             // Out of the key handler, while our window still has the foreground: the app we
             // start (or the window we switch to) may take it over.
-            if let Some((h, a)) = with(|sp| sp.launch.take()).flatten() {
-                perform(&h, a);
+            if let Some((Some((h, a)), hold)) = with(|sp| (sp.launch.take(), sp.hold.unwrap_or(0))) {
+                perform(&h, a, hwnd, hold);
             }
             return LRESULT(0);
         }
@@ -1134,6 +1274,10 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 Some(FrameEnd::More) | None => {}
                 Some(FrameEnd::Done) => {
                     let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                }
+                Some(FrameEnd::Hold) => {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                    hold_unseen(hwnd);
                 }
                 Some(FrameEnd::Hide) => hide_now(),
             }
@@ -1243,12 +1387,14 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                     return if msg == WM_LBUTTONDBLCLK { Hitp::Word(i) } else { Hitp::Caret(i, key_down(VK_SHIFT)) };
                 }
                 if let Some(r) = v.row_at(fx, fy) {
+                    let key = v.row_key(r);
+                    sp.want.clear();
                     sp.view.begin_glide();
                     match &mut sp.view.acts {
                         Some((_, _, i)) => *i = r,
                         None => sp.view.selected = Some(r),
                     }
-                    sp.pressed = Some(r);
+                    sp.pressed = key.map(|k| (Keyed::new(r, k), (x, y)));
                     sp.refresh();
                 }
                 Hitp::None
@@ -1342,8 +1488,16 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 return LRESULT(0);
             }
             with(|sp| {
-                let p = sp.pressed.take();
-                if p.is_some() && sp.view.row_at(x as f32, y as f32) == p {
+                // The row that was pressed, wherever fuller results have put it meanwhile: let go on
+                // it, or with the pointer where it was.
+                let Some((k, at)) = sp.pressed.take() else { return };
+                let Some(i) = k.find(sp.view.shown_rows(), |i, key| sp.view.row_key(i).as_ref() == Some(key)) else { return };
+                let still = (x - at.0).abs().max((y - at.1).abs()) as f32 <= 3.0 * sp.view.s;
+                if still || sp.view.row_at(x as f32, y as f32) == Some(i) {
+                    match &mut sp.view.acts {
+                        Some((_, _, sel)) => *sel = i,
+                        None => sp.view.selected = Some(i),
+                    }
                     let a = if sp.view.acts.is_some() { None } else if key_down(VK_CONTROL) { Some(Action::Reveal) } else { Some(Action::Primary) };
                     sp.activate(a);
                 }

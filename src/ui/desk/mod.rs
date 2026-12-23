@@ -1373,9 +1373,16 @@ fn sources() {
     }
     if want.1 != was.1 {
         btbattery::watch(target(DESK_BT), want.1);
-        if !want.1 {
-            with(|d| d.data.bt.clear());
-        }
+        // (The menu bar's capsule may have the list already: then no message follows.)
+        let bt = if want.1 { btbattery::latest() } else { Vec::new() };
+        with(|d| {
+            if d.data.bt != bt {
+                d.data.bt = bt;
+                if d.visible {
+                    d.refresh();
+                }
+            }
+        });
     }
     // The notes of the Reminders widgets on screen.
     let notes = with(|d| if d.visible { d.notes() } else { Vec::new() }).unwrap_or_default();
@@ -1460,6 +1467,9 @@ fn body_of(id: u32) -> Option<RECT> {
 
 /// News from the media session (`None` = nothing is playing).
 pub fn media(m: Option<MediaInfo>) {
+    // Position and players come along while the Control Center shows them: the widget doesn't, so
+    // it isn't drawn again for them.
+    let m = m.map(|m| MediaInfo { timeline: None, sources: Vec::new(), ..m });
     with(|d| {
         if d.visible && d.data.media != m {
             d.data.media = m;

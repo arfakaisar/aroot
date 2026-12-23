@@ -42,9 +42,7 @@ pub(super) fn sync_from_edit() {
             v.text = text;
             v.acts = None;
             // Typing again leaves the answer card for the results.
-            if v.card.take().is_some() {
-                sp.set_hosts_dark();
-            }
+            sp.drop_card();
             sp.query();
         }
         sp.restart_caret();
@@ -76,13 +74,11 @@ pub(super) fn key_down(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }
 
-/// Put `text` into the field with the caret at the end (Tab completion).
-pub(super) fn set_field(edit: HWND, text: &str) {
-    tf::set_text_end(edit, text);
-    sync_from_edit();
-}
-
 pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    // Kept in front behind an administrator prompt, unseen: keys do nothing here.
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_PASTE) && with(|sp| sp.held()).unwrap_or(false) {
+        return LRESULT(0);
+    }
     match msg {
         // The mouse belongs to the window (it maps clicks with DirectWrite, which drew the text).
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
@@ -90,15 +86,20 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         WM_SYSKEYDOWN if wp.0 == VK_RETURN.0 as usize => {
             with(|sp| {
                 if sp.view.reply.is_none() {
-                    sp.activate(Some(Action::Properties));
+                    sp.key_act(Want::Do(Action::Properties));
                 }
             });
             return LRESULT(0);
         }
         WM_SYSCHAR if wp.0 == 0x0D => return LRESULT(0),
         WM_KEYDOWN => {
+            // A key acts on the text as it is, also if the last character's sync is still queued.
+            if with(|sp| sp.sync_queued) == Some(true) {
+                sync_from_edit();
+            }
             let vk = VIRTUAL_KEY(wp.0 as u16);
-            let ctrl = key_down(VK_CONTROL);
+            // (AltGr comes as Ctrl+Alt: it types a character, never a shortcut.)
+            let ctrl = key_down(VK_CONTROL) && !key_down(VK_MENU);
             let shift = key_down(VK_SHIFT);
             // The answer card's reply field: Return asks, Esc goes back to the field, the
             // arrows and Page keys scroll the answer; Spotlight's own shortcuts rest.
@@ -166,23 +167,11 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 VK_RIGHT if grid && !ctrl && !shift => grid_move = Some((1, 0)),
                 VK_DOWN => moved = Some(1),
                 VK_UP => moved = Some(-1),
-                VK_TAB => {
-                    // Tab accepts the inline hint: " — Ask <label>" asks.
-                    if !shift && !in_acts && with(|sp| sp.view.return_asks()).unwrap_or(false) {
-                        with(|sp| {
-                            let q = sp.view.text.clone();
-                            sp.ask(&q);
-                        });
-                        return LRESULT(0);
-                    }
-                    if !shift {
-                        if let Some(c) = with(|sp| sp.completion()).flatten() {
-                            set_field(hwnd, &c);
-                            return LRESULT(0);
-                        }
-                    }
-                    moved = Some(if shift { -1 } else { 1 });
+                VK_TAB if !shift && !in_acts => {
+                    with(|sp| sp.key_act(Want::Tab));
+                    return LRESULT(0);
                 }
+                VK_TAB => moved = Some(if shift { -1 } else { 1 }),
                 VK_NEXT => moved = Some(8),
                 VK_PRIOR => moved = Some(-8),
                 // Shift+Return: ask the extension's asker (when there is one).
@@ -203,7 +192,11 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                     } else {
                         Some(Action::Primary)
                     };
-                    with(|sp| sp.activate(a));
+                    with(|sp| match a {
+                        Some(a) => sp.key_act(Want::Do(a)),
+                        // The action list: its rows are what the user sees.
+                        None => sp.activate(None),
+                    });
                     return LRESULT(0);
                 }
                 VK_ESCAPE => {
@@ -230,7 +223,7 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 VK_RIGHT if !ctrl && !shift => {
                     let (_, a, b) = edit_text(hwnd);
                     if a == b && a as i32 == GetWindowTextLengthW(hwnd) && with(|sp| sp.view.selected.is_some()).unwrap_or(false) {
-                        with(|sp| sp.toggle_actions(true));
+                        with(|sp| sp.key_act(Want::Actions));
                         return LRESULT(0);
                     }
                 }
@@ -240,19 +233,19 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                     return LRESULT(0);
                 }
                 _ if ctrl && vk == VK_K => {
-                    with(|sp| sp.toggle_actions(sp.view.acts.is_none()));
+                    with(|sp| if in_acts { sp.toggle_actions(false) } else { sp.key_act(Want::Actions) });
                     return LRESULT(0);
                 }
                 _ if ctrl && vk == VK_O => {
-                    with(|sp| sp.activate(Some(Action::OpenWith)));
+                    with(|sp| sp.key_act(Want::Do(Action::OpenWith)));
                     return LRESULT(0);
                 }
                 _ if ctrl && vk == VK_T => {
-                    with(|sp| sp.activate(Some(Action::Terminal)));
+                    with(|sp| sp.key_act(Want::Do(Action::Terminal)));
                     return LRESULT(0);
                 }
                 _ if ctrl && vk == VK_W => {
-                    with(|sp| sp.activate(Some(Action::CloseWindow)));
+                    with(|sp| sp.key_act(Want::Do(Action::CloseWindow)));
                     return LRESULT(0);
                 }
                 _ if ctrl && vk == VK_A => {
@@ -270,7 +263,7 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                             Some(b) if !b.is_empty() => search::copy_text(&b),
                             Some(_) => {}
                             None => {
-                                with(|sp| sp.activate(Some(Action::Copy)));
+                                with(|sp| sp.key_act(Want::Do(Action::Copy)));
                             }
                         }
                         return LRESULT(0);
@@ -303,6 +296,7 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
             }
             if let Some((dx, dy)) = grid_move {
                 with(|sp| {
+                    sp.want.clear();
                     sp.view.move_grid(dx, dy);
                     sp.ensure_timer();
                     sp.refresh();
@@ -310,15 +304,7 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 return LRESULT(0);
             }
             if let Some(d) = moved {
-                with(|sp| {
-                    // The answer card covers the results: nothing to move through.
-                    if sp.view.card.is_some() {
-                        return;
-                    }
-                    sp.view.move_sel(d);
-                    sp.ensure_timer();
-                    sp.refresh();
-                });
+                with(|sp| sp.step(d));
                 return LRESULT(0);
             }
             let r = DefSubclassProc(hwnd, msg, wp, lp);

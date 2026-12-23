@@ -34,6 +34,18 @@ pub fn create_edit(parent: HWND, visible: bool, proc_: SUBCLASSPROC) -> Result<H
     }
 }
 
+/// An EDIT child for text of several lines, subclassed with `proc_`. It never wraps: lines wrap in
+/// the layout that draws them.
+pub fn create_text_edit(parent: HWND, proc_: SUBCLASSPROC) -> Result<HWND> {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let style = WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN) as u32);
+        let e = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, Some(parent), None, Some(hinst.into()), None)?;
+        let _ = SetWindowSubclass(e, proc_, 1, 0);
+        Ok(e)
+    }
+}
+
 /// A Segoe font of `px` px for an EDIT (only its IME windows use it: the text is drawn by us),
 /// replacing `old` (deleted).
 pub fn set_font(edits: &[HWND], old: &mut HFONT, px: f32, face: PCWSTR) {
@@ -65,6 +77,14 @@ pub fn edit_text(edit: HWND) -> (String, u32, u32) {
 pub fn set_sel(edit: HWND, a: usize, b: isize) {
     unsafe {
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(a)), Some(LPARAM(b)));
+    }
+}
+
+/// Put `text` where the selection is (Ctrl+Z takes it back).
+pub fn replace_sel(edit: HWND, text: &str) {
+    let t = HSTRING::from(text);
+    unsafe {
+        SendMessageW(edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(t.as_ptr() as isize)));
     }
 }
 

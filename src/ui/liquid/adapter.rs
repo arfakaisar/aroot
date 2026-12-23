@@ -62,6 +62,29 @@ unsafe fn find(mon: HMONITOR) -> Result<Vec<Found>> {
     Ok(v)
 }
 
+/// `AROOT_DEBUG=1`: which GPU drives which display, with the renderer's start. (How to measure what
+/// a display on the other GPU costs is in ADR-040.)
+pub(super) fn log_displays() {
+    if !crate::util::debug() {
+        return;
+    }
+    let wide = |s: &[u16]| crate::util::from_wide(s);
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return };
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            i += 1;
+            let Ok(d) = a.GetDesc1() else { continue };
+            let mut on = Vec::new();
+            while let Ok(o) = a.EnumOutputs(on.len() as u32) {
+                on.push(o.GetDesc().map(|d| wide(&d.DeviceName).trim_start_matches(r"\\.\").to_string()).unwrap_or_default());
+            }
+            let what = if on.is_empty() { "no display".to_string() } else { on.join(", ") };
+            crate::util::log(&format!("gpu {}: {} drives {what}", i - 1, wide(&d.Description)));
+        }
+    }
+}
+
 /// The hardware device for glass on the primary monitor (where the Dock and the bar live).
 pub(crate) unsafe fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);

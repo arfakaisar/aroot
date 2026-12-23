@@ -76,7 +76,7 @@ pub(super) unsafe fn draw_spinner(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColo
 }
 
 /// The field's palette: dark in light mode too (macOS 27); a contrast theme keeps its colours.
-pub(super) fn field_palette(pal: &Palette) -> Palette {
+pub(crate) fn field_palette(pal: &Palette) -> Palette {
     if pal.hc || pal.dark {
         return *pal;
     }
@@ -86,6 +86,25 @@ pub(super) fn field_palette(pal: &Palette) -> Palette {
         f.opaque = Some(col(0.15, 0.15, 0.16, 1.0));
     }
     f
+}
+
+/// The dark smoky glass of a field to type in (Spotlight, Quick Capture): the dark face, then a
+/// gradient from nearly black at the top to a light smoke at the bottom edge (macOS 27 measures
+/// luma ~10 -> ~66 over a mid-grey wallpaper). `fp` = `field_palette`.
+///
+/// # Safety
+/// `rt` must be between `BeginDraw` and `EndDraw`.
+pub(crate) unsafe fn dark_glass(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, fp: &Palette) {
+    draw_glass(g, rt, rect, radius, s, fp, fp.text_glass(true), true);
+    if fp.hc {
+        return;
+    }
+    let radius = radius.min((rect.right - rect.left) / 2.0).min((rect.bottom - rect.top) / 2.0);
+    let Some(geo) = g.glass_shape(rect, radius) else { return };
+    let stops = [(0.0, col(0.0, 0.0, 0.0, 0.86)), (0.55, col(0.0, 0.0, 0.0, 0.45)), (1.0, col(0.0, 0.0, 0.0, 0.08))];
+    if let Some(b) = linear(rt, pt(0.0, rect.top), pt(0.0, rect.bottom), &stops) {
+        rt.FillGeometry(&geo, &b, None);
+    }
 }
 
 /// Text drawn soft (the status swap): copies on a small circle whose stacked alpha equals `a`
@@ -528,6 +547,24 @@ impl View {
             Some(Line::Hit(h)) => Some(h),
             _ => None,
         }
+    }
+
+    /// What a row is, wherever it stands (results come in sorted anew): the action list's rows
+    /// while it is open, else the results or categories.
+    pub(super) fn row_key(&self, i: usize) -> Option<String> {
+        if let Some((_, rows, _)) = &self.acts {
+            return rows.get(i).map(|r| format!("action:{}", r.label));
+        }
+        match self.rows.get(i).map(|r| &r.line)? {
+            Line::Hit(h) => Some(format!("hit:{}", h.key)),
+            Line::Category(f) => Some(format!("category:{}", f.label())),
+            Line::Header(_) => None,
+        }
+    }
+
+    /// How many rows are listed now (`row_key`).
+    pub(super) fn shown_rows(&self) -> usize {
+        self.acts.as_ref().map_or(self.rows.len(), |(_, rows, _)| rows.len())
     }
 
     /// A row the selection can land on (a result or a category).
@@ -1052,22 +1089,9 @@ impl View {
         }
     }
 
-    /// The field's (and the answer card's) dark smoky glass: the dark face, then a gradient
-    /// from nearly black at the top to a light smoke at the bottom edge (macOS 27 measures luma
-    /// ~10 -> ~66 over a mid-grey wallpaper).
+    /// The field's (and the answer card's) glass (`dark_glass`).
     pub(super) unsafe fn dark_material(&self, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32) {
-        let fp = &self.fpal;
-        let tint = with_a(fp.menu_glass, (fp.menu_glass.a + 0.06).min(1.0));
-        draw_glass(&self.gfx, rt, rect, radius, self.s, fp, tint, true);
-        if fp.hc {
-            return;
-        }
-        let radius = radius.min((rect.right - rect.left) / 2.0).min((rect.bottom - rect.top) / 2.0);
-        let Some(geo) = self.gfx.glass_shape(rect, radius) else { return };
-        let stops = [(0.0, col(0.0, 0.0, 0.0, 0.86)), (0.55, col(0.0, 0.0, 0.0, 0.45)), (1.0, col(0.0, 0.0, 0.0, 0.08))];
-        if let Some(b) = linear(rt, pt(0.0, rect.top), pt(0.0, rect.bottom), &stops) {
-            rt.FillGeometry(&geo, &b, None);
-        }
+        dark_glass(&self.gfx, rt, rect, radius, self.s, &self.fpal);
     }
 
     pub(super) unsafe fn draw_field(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush) {
@@ -1148,10 +1172,19 @@ impl View {
         }
     }
 
+    /// What to ask the icon loader for: apps go on the uniform tile.
+    pub(super) fn icon_fit(src: &str) -> crate::ui::icons::Fit {
+        if crate::ui::apptile::uniform() && crate::ui::apptile::is_app(src) {
+            crate::ui::icons::Fit::Tile
+        } else {
+            crate::ui::icons::Fit::Canvas
+        }
+    }
+
     /// The bitmap for a loaded icon: an app's on its uniform tile (the Dock's look), anything
     /// else as Windows draws it.
     pub(super) fn icon_bitmap(&self, rt: &ID2D1RenderTarget, src: &str, px: &crate::ui::icons::Pixels, size: i32) -> Option<ID2D1Bitmap> {
-        if crate::ui::apptile::uniform() && crate::ui::apptile::is_app(src) {
+        if Self::icon_fit(src) == crate::ui::icons::Fit::Tile {
             crate::ui::apptile::bake(&self.gfx, rt, &crate::ui::apptile::Look::new(&self.pal), px, size as f32)
         } else {
             crate::ui::icons::to_bitmap(rt, px)

@@ -4,7 +4,7 @@
 use super::catalog::{tint, Pane};
 use super::live::Live;
 use super::model::*;
-use crate::config::{Accent, Config, DockMode, LookTheme, Theme, Tri, WinBackdrop, WinBorder};
+use crate::config::{Accent, Config, DockDisplay, DockMode, LookTheme, Theme, Tri, WinBackdrop, WinBorder};
 
 thread_local! {
     /// The frame-rate permission as last read: asking costs a SAM call (a local group's
@@ -413,12 +413,13 @@ fn general(pg: &mut Page, c: &Ctx) {
             Row::link("Your Info", "ms-settings:yourinfo").tile('\u{E77B}', GRAY).keys("account picture microsoft"),
         ],
     );
-    pg.group_foot(Some("Windows Integration"), windows_integration_rows(cfg), "Aroot draws what you see; Windows keeps running underneath.");
+    pg.group_foot(Some("Windows Integration"), windows_integration_rows(cfg, l), "Aroot draws what you see; Windows keeps running underneath.");
     pg.group(
         Some("Aroot"),
         vec![
             Row::new("Version", Ctl::Button("Check for Updates…".into(), true), Act::CheckUpdates).note(format!("Aroot {}", crate::system::update::VERSION)).keys("about aroot update upgrade release"),
             Row::new("Open Aroot at login", Ctl::Switch(l.autostart, true), Act::Autostart).keys("autostart startup"),
+            Row::new("Welcome to Aroot", Ctl::Button("Show…".into(), true), Act::Welcome).note("The first steps again: look, Dock, menu bar, permissions").keys("welcome setup tour getting started first run"),
             Row::new("Workflow settings", Ctl::Button("Edit…".into(), true), Act::EditWorkflow).note("Projects, dates, Quick Capture"),
             Row::new("All Aroot settings", Ctl::Button("Edit…".into(), true), Act::EditConfig).note("config.ini, for keys not shown here").keys("config ini advanced"),
             Row::new("Settings folder", Ctl::Button("Show…".into(), true), Act::OpenFolder).note("Logs and config files").keys("logs folder"),
@@ -427,16 +428,22 @@ fn general(pg: &mut Page, c: &Ctx) {
 }
 
 // ---- Windows integration (ADR-023) -------------------------------------------------------
-// The two switches below are placeholders: their actions go to `App::windows_integration`,
-// which does nothing yet. Connect them there (and read their state here) when the takeover
-// lands; nothing else needs to change.
-fn windows_integration_rows(cfg: &Config) -> Vec<Row> {
+fn windows_integration_rows(cfg: &Config, l: &Live) -> Vec<Row> {
+    // The notification takeover waits for Windows' own prompts: a spinner meanwhile, and the
+    // reason when it didn't come on.
+    let ctl = if l.notify_busy { Ctl::Busy("Turning on…".into()) } else { Ctl::Switch(cfg.notify_takeover, true) };
+    let note = match &l.notify_error {
+        _ if l.notify_busy => "Answer Windows’ prompts to finish",
+        Some(e) if !cfg.notify_takeover && e.contains("not granted") => "Not on: Windows needs your permission (Privacy & security › Notifications)",
+        Some(_) if !cfg.notify_takeover => "Couldn’t turn it on. The log in the settings folder says why.",
+        _ => "Every app’s notifications as Aroot banners. Windows asks once for permission.",
+    };
     vec![
         Row::new("Hide the Windows taskbar", Ctl::Switch(cfg.hide_taskbar, true), Act::HideTaskbar).note("Restored when Aroot quits").keys("taskbar"),
         // The switch follows config.ini `takeover` (ADR-023); a sign-out finishes a change.
         Row::new("Take over Windows shortcuts", Ctl::Switch(cfg.takeover, true), Act::Integration(0)).note("Win+S, Win+D, Win+A and Win+N open Aroot’s Spotlight, desktop and panels. Takes effect after you sign out.").keys("win key hotkeys shortcuts takeover"),
         // config.ini `notify_takeover` (ADR-023); the first switch-on asks for an administrator once.
-        Row::new("Show all notifications in Aroot", Ctl::Switch(cfg.notify_takeover, true), Act::Integration(1)).note("Every app’s notifications as Aroot banners. Windows asks once for permission.").keys("toasts banners notification center"),
+        Row::new("Show all notifications in Aroot", ctl, Act::Integration(1)).note(note).keys("toasts banners notification center"),
     ]
 }
 
@@ -632,6 +639,12 @@ fn appearance(pg: &mut Page, c: &Ctx) {
         ],
     );
     pg.push(Block::Glass(cfg.glass_tint));
+    pg.group(
+        None,
+        vec![Row::new("Coloured glass edge", Ctl::Switch(cfg.glass_prism, cfg.liquid_glass), Act::GlassPrism)
+            .note("The rim splits light like a prism. Needs Liquid Glass")
+            .keys("color rim rainbow prism chromatic liquid glass")],
+    );
     let lt = match cfg.look_theme {
         LookTheme::Keep => 0,
         LookTheme::Light => 1,
@@ -711,6 +724,14 @@ fn control_center(pg: &mut Page, c: &Ctx) {
                 .keys("tray monochrome template icons colour color")],
         "Choose which icons show from the « chevron next to them in the menu bar.",
     );
+    pg.group_foot(
+        Some("Live Activities"),
+        vec![
+            Row::new("Show in the menu bar", Ctl::Switch(cfg.live_capsule, cfg.menubar), Act::LiveCapsule).note("A running timer, music, headphones that connect").keys("live activity capsule timer countdown airpods battery"),
+            Row::new("Music", Ctl::Switch(cfg.live_music, cfg.menubar && cfg.live_capsule), Act::LiveMusic).note("Artwork and title of what plays").keys("now playing song spotify"),
+        ],
+        "Start a timer from the clock’s menu (right click), or type “timer 10 min” in Spotlight.",
+    );
     pg.group(None, vec![Row::link("Windows Quick Settings", "ms-settings:taskbar").keys("taskbar corner icons")]);
 }
 
@@ -733,9 +754,11 @@ fn desktop(pg: &mut Page, c: &Ctx) {
             Row::new("Magnified size", Ctl::Slider(mag, mag_on, 220.0, None), Act::Mag(0.0)),
             Row::new("Minimize windows using", Ctl::Popup(vec!["Genie Effect".into(), "Scale Effect".into()], if cfg.genie { 0 } else { 1 }, true), Act::Minimize(0)).keys("genie scale"),
             Row::new("Automatically hide and show the Dock", Ctl::Popup(vec!["When Windows Overlap".into(), "Never".into(), "Always".into()], mode, true), Act::DockMode(0)).keys("autohide smart"),
+            dock_display_row(cfg),
             Row::new("Reveal delay", Ctl::Slider(rv, cfg.dock_mode != DockMode::Always, 180.0, None), Act::Reveal(0.0)).note(format!("{} ms", cfg.reveal_delay_ms)),
             Row::new("Show window previews", Ctl::Switch(cfg.window_previews, true), Act::Previews).keys("thumbnails"),
-            Row::new("Show badges and progress", Ctl::Switch(cfg.dock_badges, cfg.tray_host && cfg.hide_taskbar), Act::DockBadges).note("What apps show on the Windows taskbar").keys("unread count download"),
+            Row::new("Pour menus out of the Dock", Ctl::Switch(cfg.glass_pour, cfg.liquid_glass), Act::GlassPour).note("Menus, folders and previews rise from its glass like a drop. Needs Liquid Glass").keys("liquid glass animation drop stack"),
+            Row::new("Show badges and progress", Ctl::Switch(cfg.dock_badges, cfg.tray_host && cfg.hide_taskbar), Act::DockBadges).note("What apps show on the Windows taskbar, and their buttons in window previews").keys("unread count download play pause mute thumbnail buttons"),
             Row::new("Icon shape", Ctl::Popup(vec!["Original".into(), "Uniform".into()], cfg.squircle_icons as usize, true), Act::Squircle(0)).note("Uniform fits square icons into one shape").keys("squircle"),
         ],
         "Keep or remove apps from the Dock itself: drag them, or use Options in an icon’s menu.",
@@ -1064,6 +1087,7 @@ fn privacy(pg: &mut Page, c: &Ctx) {
 
 fn games(pg: &mut Page, c: &Ctx) {
     pg.hero(Pane::Games, "While a listed game is in front, Aroot hides completely and never opens its process. Other full-screen games are detected on their own.");
+    pg.group(None, vec![game_display_row(c.cfg)]);
     pg.push(Block::Chips(c.cfg.games.clone()));
     pg.group(None, vec![Row::link("Game Mode", "ms-settings:gaming-gamemode").keys("performance"), Row::link("Game Bar and captures", "ms-settings:gaming-gamebar").keys("xbox")]);
     // A game filling one display (ADR-026): the bar and Dock on another, with the stats panel.
@@ -1197,31 +1221,80 @@ fn printers(pg: &mut Page) {
 }
 
 /// Desktop & Dock: "Show widgets on" (macOS: the main display): Main Display, All Displays, then
-/// each other display by its device name.
+/// each other display by its name.
 fn widgets_display_row(cfg: &Config, any: bool) -> Row {
     use crate::config::WidgetsDisplay;
-    let others: Vec<String> = crate::system::shell::monitor_names().into_iter().filter(|m| !m.2).map(|m| m.1).collect();
-    let mut labels = vec!["Main Display".to_string(), "All Displays".to_string()];
-    labels.extend(others.iter().map(|id| display_label(id)));
-    let sel = match &cfg.widgets_display {
-        WidgetsDisplay::Main => 0,
-        WidgetsDisplay::All => 1,
-        WidgetsDisplay::Id(id) => match others.iter().position(|o| o.eq_ignore_ascii_case(id)) {
-            Some(i) => i + 2,
+    let (labels, sel) = match &cfg.widgets_display {
+        WidgetsDisplay::Main => display_choices(["Main Display", "All Displays"], Ok(0)),
+        WidgetsDisplay::All => display_choices(["Main Display", "All Displays"], Ok(1)),
+        WidgetsDisplay::Id(id) => display_choices(["Main Display", "All Displays"], Err(id)),
+    };
+    let row = Row::new("Show widgets on", Ctl::Popup(labels, sel, any), Act::WidgetsDisplay(0)).keys("widgets display monitor");
+    match &cfg.widgets_display {
+        WidgetsDisplay::Id(id) if crate::system::topology::find(id).is_none() => row.note(DISPLAY_AWAY),
+        _ => row,
+    }
+}
+
+/// Under a pop-up whose chosen display is unplugged: why things are elsewhere now.
+const DISPLAY_AWAY: &str = "Not connected. On the main display until it is back";
+
+/// Desktop & Dock: "Show the Dock on": the display it is called to (macOS), Main Display, then each
+/// other display by its name.
+fn dock_display_row(cfg: &Config) -> Row {
+    let (labels, sel) = match &cfg.dock_display {
+        DockDisplay::Follow => display_choices(["Display in Use", "Main Display"], Ok(0)),
+        DockDisplay::Main => display_choices(["Display in Use", "Main Display"], Ok(1)),
+        DockDisplay::Id(id) => display_choices(["Display in Use", "Main Display"], Err(id)),
+    };
+    let row = Row::new("Show the Dock on", Ctl::Popup(labels, sel, true), Act::DockDisplay(0)).keys("dock display monitor screen laptop follow move");
+    match &cfg.dock_display {
+        DockDisplay::Follow => row.note("Rest the pointer on a display’s bottom edge to move the Dock there"),
+        DockDisplay::Id(id) if crate::system::topology::find(id).is_none() => row.note(DISPLAY_AWAY),
+        _ => row,
+    }
+}
+
+/// Games: "Play games on": where they open, then each display by its name (ADR-051).
+fn game_display_row(cfg: &Config) -> Row {
+    use crate::system::topology;
+    let all = topology::displays();
+    let mut labels = vec!["Where They Open".to_string()];
+    labels.extend(topology::labels(&all));
+    let (sel, note) = match &cfg.game_display {
+        None => (0, "Pick a display if a game keeps opening on the wrong one"),
+        Some(id) => match topology::position(id, &all) {
+            Some(i) => (i + 1, "If a game opens on another display, it moves here and the other displays turn off until you quit it"),
             None => {
-                // Not connected now: shown as it is (the widgets are on the main display meanwhile).
-                labels.push(display_label(id));
-                labels.len() - 1
+                labels.push(topology::label(id));
+                (labels.len() - 1, "Not connected. Games stay where they open until it is back")
             }
         },
     };
-    Row::new("Show widgets on", Ctl::Popup(labels, sel, any), Act::WidgetsDisplay(0)).keys("widgets display monitor")
+    Row::new("Play games on", Ctl::Popup(labels, sel, true), Act::GameDisplay(0)).note(note).keys("game display monitor screen open launch wrong second fullscreen")
 }
 
-/// "DISPLAY2" as "Display 2".
-fn display_label(id: &str) -> String {
-    match id.strip_prefix("DISPLAY") {
-        Some(n) if !n.is_empty() => format!("Display {n}"),
-        _ => id.to_string(),
-    }
+/// A display pop-up: `fixed` choices, then every display but the main one. `now` = the choice it
+/// has: one of the fixed ones, or a saved display.
+fn display_choices(fixed: [&str; 2], now: Result<usize, &String>) -> (Vec<String>, usize) {
+    use crate::system::topology;
+    let others = topology::others();
+    let mut labels: Vec<String> = fixed.map(String::from).into();
+    labels.extend(topology::labels(&others));
+    let sel = match now {
+        Ok(i) => i,
+        Err(id) => {
+            let here = topology::find(id);
+            match others.iter().position(|o| here.as_ref() == Some(o)) {
+                Some(i) => i + fixed.len(),
+                None => {
+                    // Not connected now, or the main display itself: shown as it is (Aroot uses the
+                    // main display meanwhile).
+                    labels.push(topology::label(id));
+                    labels.len() - 1
+                }
+            }
+        }
+    };
+    (labels, sel)
 }

@@ -10,7 +10,9 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Matrix3x2;
 
 use super::model::Geo;
+use crate::ui::apptile;
 use crate::ui::gfx::*;
+use crate::ui::icons::{Fit, Pixels};
 
 pub(super) struct Fonts {
     pub name: IDWriteTextFormat,
@@ -27,28 +29,38 @@ impl Fonts {
     }
 }
 
-/// An app icon on the panel's render target: the bitmap, its content box (transparent
-/// padding left out) and whether it is a filled square (it then gets the squircle).
-pub(super) struct Icon {
-    pub bmp: ID2D1Bitmap,
-    pub src: D2D_RECT_F,
-    pub full: bool,
-    /// The icon baked on its uniform tile (`apptile`) for a cell of `cell` pixels.
-    pub tile: Option<(ID2D1Bitmap, f32)>,
+/// An app icon on the panel's render target, for a cell of `cell` pixels. One bitmap: at 200 %
+/// it is a quarter of a megabyte.
+pub(super) enum Icon {
+    /// Baked on its uniform tile (`apptile`).
+    Tile(ID2D1Bitmap, f32),
+    /// As the app drew it: the bitmap, its content box (transparent padding left out) and whether
+    /// it is a filled square.
+    Plain(ID2D1Bitmap, D2D_RECT_F, bool),
 }
 
 impl Icon {
-    /// `cell`: the icon cell in pixels (the tile is baked for it once).
-    pub fn new(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, px: &crate::ui::icons::Pixels, cell: f32) -> Option<Icon> {
-        let bmp = crate::ui::icons::to_bitmap(rt, px)?;
+    /// What to ask the icon loader for.
+    pub fn fit(squircle: bool) -> Fit {
+        if squircle {
+            Fit::Tile
+        } else {
+            Fit::Grid
+        }
+    }
+
+    /// `cell`: the icon cell in pixels; `squircle`: on the uniform tile.
+    pub fn new(g: &Gfx, rt: &ID2D1RenderTarget, pal: &Palette, px: &Pixels, cell: f32, squircle: bool) -> Option<Icon> {
+        if squircle {
+            return apptile::bake(g, rt, &apptile::Look::new(pal), px, cell).map(|b| Icon::Tile(b, cell));
+        }
         let (x0, y0, x1, y1) = px.bbox;
-        let tile = crate::ui::apptile::bake(g, rt, &crate::ui::apptile::Look::new(pal), px, cell).map(|b| (b, cell));
-        Some(Icon { bmp, src: rf(x0 as f32, y0 as f32, x1 as f32, y1 as f32), full: px.full, tile })
+        Some(Icon::Plain(crate::ui::icons::to_bitmap(rt, px)?, rf(x0 as f32, y0 as f32, x1 as f32, y1 as f32), px.full))
     }
 }
 
 /// The share of the icon square the Dock leaves free on each side (its icon grid, like macOS).
-const ICON_INSET: f32 = 0.075;
+const ICON_INSET: f32 = apptile::INSET;
 
 /// One frame of the panel.
 pub(super) struct Scene<'a> {
@@ -63,8 +75,6 @@ pub(super) struct Scene<'a> {
     pub label: &'a str,
     /// Hidden apps (minimized by H): drawn a little faded, like macOS.
     pub hidden: &'a [bool],
-    /// Filled square icons in the macOS squircle (the Dock's "Uniform" icon shape).
-    pub squircle: bool,
 }
 
 /// The highlight behind the selected icon.
@@ -107,7 +117,7 @@ pub(super) unsafe fn panel(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: 
         let faded = sc.hidden.get(i).copied().unwrap_or(false);
         let src = sc.icons.get(i).cloned().unwrap_or_default();
         match bitmaps.get(&(src, px)) {
-            Some(Some(icon)) => draw_icon(g, rt, &brush, pal, icon, ir, if faded { 0.5 } else { 1.0 }, sc.squircle),
+            Some(Some(icon)) => draw_icon(g, rt, &brush, pal, icon, ir, if faded { 0.5 } else { 1.0 }),
             _ => placeholder(rt, &brush, pal, ir, s),
         }
     }
@@ -132,42 +142,42 @@ pub(super) unsafe fn panel(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: 
 /// box fitted (so a padded icon is as big as a full-bleed one), a filled square in the
 /// squircle with a soft shadow, a free-form icon with a faint shadow under its silhouette.
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_icon(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, icon: &Icon, r: D2D_RECT_F, opacity: f32, squircle: bool) {
-    if squircle {
-        if let Some((tile, cell)) = &icon.tile {
-            // Uniform icons: the baked tile (the Dock's look), one blit.
-            rt.DrawBitmap(tile, Some(&crate::ui::apptile::dest(r, *cell)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+unsafe fn draw_icon(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, icon: &Icon, r: D2D_RECT_F, opacity: f32) {
+    let (bmp, src, full) = match icon {
+        // Uniform icons: the baked tile (the Dock's look), one blit.
+        Icon::Tile(tile, cell) => {
+            rt.DrawBitmap(tile, Some(&apptile::dest(r, *cell)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             return;
         }
-    }
+        Icon::Plain(bmp, src, full) => (bmp, src, *full),
+    };
     let tile = r.right - r.left;
     let vis = tile * (1.0 - 2.0 * ICON_INSET);
     let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-    let (bw, bh) = (icon.src.right - icon.src.left, icon.src.bottom - icon.src.top);
+    // (On whole pixels: the loader fitted the picture for it.)
+    let at = apptile::place(0.0, tile, (src.right - src.left, src.bottom - src.top), full, false);
+    let dest = rf(r.left + at.left, r.top + at.top, r.left + at.right, r.top + at.bottom);
     let shadow = 0.55 * pal.shadow * opacity;
-    if icon.full {
+    if full {
         let (l, t, rr_, b) = (cx - vis / 2.0, cy - vis / 2.0, cx + vis / 2.0, cy + vis / 2.0);
         let radius = crate::ui::radii::icon(vis);
         let px1 = (tile / 64.0).max(0.75);
         soft_shadow(rt, brush, rf(l + vis * 0.03, t + vis * 0.05, rr_ - vis * 0.03, b), radius, px1 * 0.8, shadow, vis * 0.02);
-        if let Some(geom) = g.squircle(l, t, rr_, b, if squircle { radius } else { vis * 0.04 }) {
+        if let Some(geom) = g.squircle(l, t, rr_, b, vis * 0.04) {
             with_clip(rt, &geom, || {
-                rt.DrawBitmap(&icon.bmp, Some(&rf(l - 0.5, t - 0.5, rr_ + 0.5, b + 0.5)), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&icon.src));
+                rt.DrawBitmap(bmp, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(src));
             });
         }
     } else {
-        let k = vis / bw.max(bh).max(1.0);
-        let (dw, dh) = (bw * k, bh * k);
-        let dest = rf(cx - dw / 2.0, cy - dh / 2.0, cx + dw / 2.0, cy + dh / 2.0);
         // A faint shadow under the silhouette (two soft offsets; the Dock bakes thirteen).
         brush.SetColor(&col(0.0, 0.0, 0.0, 0.10 * shadow));
         let dy = tile * 0.022;
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         for (ox, oy) in [(0.0, dy), (0.0, dy * 1.8)] {
-            rt.FillOpacityMask(&icon.bmp, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&rf(dest.left + ox, dest.top + oy, dest.right + ox, dest.bottom + oy)), Some(&icon.src));
+            rt.FillOpacityMask(bmp, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&rf(dest.left + ox, dest.top + oy, dest.right + ox, dest.bottom + oy)), Some(src));
         }
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        rt.DrawBitmap(&icon.bmp, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&icon.src));
+        rt.DrawBitmap(bmp, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(src));
     }
 }
 

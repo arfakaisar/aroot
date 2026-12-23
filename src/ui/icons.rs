@@ -67,19 +67,61 @@ impl Pixels {
                 }
             }
         }
-        self.full = total > 0 && solid as f32 / total as f32 > 0.97 && (0.92..1.09).contains(&aspect);
+        // A disc fills almost as much of it: its corners tell (at any size of the picture).
+        let solid_at = |x: usize, y: usize| self.data.get((y * w + x) * 4 + 3).is_some_and(|&a| a > 230);
+        let (l, t, r, b) = (x0 + inset, y0 + inset, x1.saturating_sub(inset + 1), y1.saturating_sub(inset + 1));
+        let corners = solid_at(l, t) && solid_at(r, t) && solid_at(l, b) && solid_at(r, b);
+        self.full = total > 0 && solid as f32 / total as f32 > 0.97 && corners && (0.92..1.09).contains(&aspect);
         self
     }
 }
 
 /// `parsing` = a file path, "shell:AppsFolder\<AUMID>", or "::{CLSID}".
 pub fn load(parsing: &str, size: i32) -> Option<Pixels> {
-    load_for(parsing, &[size], false).pop().and_then(|(_, p)| p)
+    load_fit(parsing, size, Fit::Canvas)
+}
+
+/// `load`, fitted the way it will be drawn in a cell of `size` px.
+pub fn load_fit(parsing: &str, size: i32, fit: Fit) -> Option<Pixels> {
+    load_for(parsing, &[size], false, fit).pop().and_then(|(_, p)| p)
+}
+
+/// What the pixels asked for at `size` are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Fit {
+    /// The whole picture with its transparent border, `size` square.
+    #[default]
+    Canvas,
+    /// Only what is drawn, at exactly the pixels it has in an icon cell of `size` px: scaled once,
+    /// from the largest picture there is, and never again. On a uniform tile (`apptile`) ...
+    Tile,
+    /// ... or as it is inside the icon grid.
+    Grid,
+}
+
+/// `px` as `fit` draws it in a cell of `size` px.
+fn fitted(px: &Pixels, size: i32, fit: Fit) -> Option<Pixels> {
+    let (x0, y0, x1, y1) = px.bbox;
+    let (bw, bh) = ((x1 - x0).max(1), (y1 - y0).max(1));
+    let (w, h) = crate::ui::apptile::content(size as f32, (bw as f32, bh as f32), px.full, fit == Fit::Tile);
+    let (w, h) = (w as u32, h as u32);
+    Some(Pixels { w, h, data: scaled(px, px.bbox, w, h)?, bbox: (0, 0, w, h), full: px.full })
 }
 
 /// Requested sizes from this up come from the app's largest image (`best_source`); smaller ones
 /// keep Windows' own pick, a hand-tuned 16-64 px image close to the size (sharper there).
 const HIRES_MIN: i32 = 72;
+/// The same for fitted pixels: nearly every program has 16-48 px images and then a 256 px one, so
+/// for anything in between Windows' pick is a scaled picture already.
+const HIRES_FIT: i32 = 49;
+
+fn hires_from(fit: Fit) -> i32 {
+    if fit == Fit::Canvas {
+        HIRES_MIN
+    } else {
+        HIRES_FIT
+    }
+}
 
 /// Apps: their icon resources have a 256 px image (or the package a targetsize-256 logo).
 fn hires(parsing: &str) -> bool {
@@ -90,18 +132,131 @@ fn hires(parsing: &str) -> bool {
 /// `parsing` at each of `sizes`. For apps the largest source is read once and resampled to every
 /// size (high-quality cubic), so a magnified Dock icon is as sharp as the app's art allows; the
 /// source is dropped on return. `light` = for a light tile (`light_logo`).
-fn load_for(parsing: &str, sizes: &[i32], light: bool) -> Vec<(i32, Option<Pixels>)> {
+fn load_for(parsing: &str, sizes: &[i32], light: bool, fit: Fit) -> Vec<(i32, Option<Pixels>)> {
     if parsing.is_empty() {
         return sizes.iter().map(|&s| (s, None)).collect();
     }
-    let src = (hires(parsing) && sizes.iter().any(|&s| s >= HIRES_MIN)).then(|| best_source(parsing, light)).flatten();
+    let min = hires_from(fit);
+    // (Fitted: folders and the Recycle Bin have a 256 px picture too.)
+    let large = sizes.iter().any(|&s| s >= min) && (hires(parsing) || fit != Fit::Canvas);
+    let src = large
+        .then(|| match parsing {
+            TRASH_EMPTY | TRASH_FULL => load_direct(parsing, 256).map(native),
+            _ => best_source(parsing, light),
+        })
+        .flatten();
     sizes
         .iter()
         .map(|&sz| {
-            let px = src.as_ref().filter(|_| sz >= HIRES_MIN).and_then(|s| resample(s, sz.clamp(1, 512) as u32)).map(Pixels::analyze);
-            (sz, px.or_else(|| load_direct(parsing, sz)))
+            let from = src.as_ref().filter(|_| sz >= min);
+            if fit == Fit::Canvas {
+                let px = from.and_then(|s| resample(s, sz.clamp(1, 512) as u32)).map(Pixels::analyze);
+                return (sz, px.or_else(|| load_direct(parsing, sz)));
+            }
+            (sz, from.and_then(|s| fitted(s, sz, fit)).or_else(|| fitted(&load_direct(parsing, sz)?, sz, fit)))
         })
         .collect()
+}
+
+/// `load_for` for an app whose files changed: the image comes out of the file itself, since the
+/// shell's icon cache may still hold the old one (it goes by the path).
+fn load_fresh(parsing: &str, sizes: &[i32], light: bool, fit: Fit) -> Vec<(i32, Option<Pixels>)> {
+    let at = |sz: i32| {
+        let (file, index) = icon_file(parsing)?;
+        let large = sz >= hires_from(fit);
+        let px = extract(&file, index, if large { 256 } else { sz })?.analyze();
+        let px = if large { native(px) } else { px };
+        match fit {
+            Fit::Canvas if large => resample(&px, sz.clamp(1, 512) as u32).map(Pixels::analyze),
+            Fit::Canvas => Some(px),
+            _ => fitted(&px, sz, fit),
+        }
+    };
+    let px: Vec<_> = sizes.iter().map(|&sz| (sz, at(sz))).collect();
+    if px.iter().all(|(_, p)| p.is_some()) {
+        px
+    } else {
+        load_for(parsing, sizes, light, fit)
+    }
+}
+
+/// The file an exe's or a shortcut's icon is in, and its index there (None: a packaged app, whose
+/// logo has a new path with each version, or a picture file).
+fn icon_file(parsing: &str) -> Option<(String, i32)> {
+    let l = parsing.to_ascii_lowercase();
+    if l.ends_with(".exe") {
+        return Some((parsing.to_string(), 0));
+    }
+    let link = l.ends_with(".lnk").then(|| link_files(parsing)).flatten()?;
+    let own = link.icon.0.to_ascii_lowercase();
+    if [".exe", ".dll", ".ico", ".icl"].iter().any(|e| own.ends_with(e)) {
+        return Some(link.icon);
+    }
+    (own.is_empty() && link.target.to_ascii_lowercase().ends_with(".exe")).then_some((link.target, 0))
+}
+
+/// What a shortcut points at, and where it says its icon is (empty: the target's own).
+struct LinkFiles {
+    target: String,
+    icon: (String, i32),
+}
+
+fn link_files(lnk: &str) -> Option<LinkFiles> {
+    use crate::shell::startup::expand_env;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(lnk), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        let target = link.GetPath(&mut buf, std::ptr::null_mut(), 0).map(|_| crate::util::from_wide(&buf)).unwrap_or_default();
+        let (mut at, mut index) = ([0u16; 1024], 0);
+        let icon = link.GetIconLocation(&mut at, &mut index).map(|_| crate::util::from_wide(&at)).unwrap_or_default();
+        Some(LinkFiles { target: expand_env(&target), icon: (expand_env(&icon), index) })
+    }
+}
+
+/// Changes when the app behind `parsing` was updated or its shortcut got another icon: the size
+/// and time of the files the icon comes from, or a package's folder (its version is in the name).
+/// 0 = can't tell (a folder, a document, a web app, a file that isn't there or on the network).
+/// A few metadata reads: for the loader thread.
+fn stamp(parsing: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if by_tile(parsing) {
+        return match package_folder(parsing) {
+            Some(dir) => {
+                dir.hash(&mut h);
+                h.finish() | 1
+            }
+            None => 0,
+        };
+    }
+    let l = parsing.to_ascii_lowercase();
+    if l.starts_with("shell:") || !hires(parsing) || is_network_path(parsing) {
+        return 0;
+    }
+    let file = |p: &str| {
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.len(), m.modified().ok()))
+    };
+    let Some(own) = file(parsing) else { return 0 };
+    own.hash(&mut h);
+    if l.ends_with(".lnk") {
+        if let Some(link) = link_files(parsing) {
+            link.icon.hash(&mut h);
+            for p in [&link.target, &link.icon.0] {
+                // (An icon may be named without a folder: one of Windows' own files.)
+                if !p.contains(':') || is_network_path(p) {
+                    continue;
+                }
+                // (Mid-update the program may be gone for a moment: nothing to compare then.)
+                match file(p) {
+                    Some(f) => f.hash(&mut h),
+                    None => return 0,
+                }
+            }
+        }
+    }
+    h.finish() | 1
 }
 
 fn load_direct(parsing: &str, size: i32) -> Option<Pixels> {
@@ -152,21 +307,32 @@ pub fn by_tile(parsing: &str) -> bool {
 /// The shell already gives the unplated logo, but the one for Windows' own theme: a white glyph
 /// would go on our white tile.
 fn light_logo(parsing: &str) -> Option<Pixels> {
-    // System.AppUserModel.PackageInstallPath, System.Tile.SmallLogoPath
-    const FOLDER: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 15 };
+    // System.Tile.SmallLogoPath
     const LOGO: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x86D40B4D_9069_443C_819A_2A54090DCCEC), pid: 2 };
     if !by_tile(parsing) {
         return None;
     }
     let item: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(parsing), None) }.ok()?;
-    let text = |key: &PROPERTYKEY| unsafe {
+    let file = light_logo_file(&item_text(&item, &PACKAGE_FOLDER)?, &item_text(&item, &LOGO)?)?;
+    std::path::Path::new(&file).is_file().then(|| load_image(&file, 256, 256)).flatten()
+}
+
+/// System.AppUserModel.PackageInstallPath
+const PACKAGE_FOLDER: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 15 };
+
+fn item_text(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
+    unsafe {
         let p = item.GetString(key).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s.filter(|s| !s.is_empty())
-    };
-    let file = light_logo_file(&text(&FOLDER)?, &text(&LOGO)?)?;
-    std::path::Path::new(&file).is_file().then(|| load_image(&file, 256, 256)).flatten()
+    }
+}
+
+/// Where a packaged app is installed (`...\WindowsApps\Name_1.2.3.0_x64__publisher`).
+fn package_folder(parsing: &str) -> Option<String> {
+    let item: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(parsing), None) }.ok()?;
+    item_text(&item, &PACKAGE_FOLDER)
 }
 
 /// `Assets\Logo.png` in `folder` -> its 256 px picture for light backgrounds, no plate.
@@ -180,7 +346,7 @@ fn light_logo_file(folder: &str, logo: &str) -> Option<String> {
 /// square of the icon size it came from (16..128 px), so it is scaled up as itself rather than
 /// shrunk with its padding. Anything else is returned as is.
 fn native(px: Pixels) -> Pixels {
-    let (x0, y0, x1, y1) = px.bbox;
+    let (x0, y0, x1, y1) = inside_frame(&px).unwrap_or(px.bbox);
     let side = (x1 - x0).max(y1 - y0);
     let canvas = px.w.min(px.h);
     if canvas < 128 || side * 2 > canvas {
@@ -204,35 +370,71 @@ fn native(px: Pixels) -> Pixels {
     Pixels { w: n, h: n, data, bbox: (0, 0, n, n), full: false }.analyze()
 }
 
+/// The content box without a thin frame along the canvas: for some small icons Windows draws one
+/// around the canvas it pads them with. None: there is no such frame, or nothing small in it.
+fn inside_frame(px: &Pixels) -> Option<(u32, u32, u32, u32)> {
+    let ink = |x: u32, y: u32| px.data[((y * px.w + x) * 4 + 3) as usize] > 20;
+    let (x0, y0, x1, y1) = px.bbox;
+    // Only what is `d` px or more inside the box counts.
+    let d = px.w.min(px.h) / 32;
+    if d == 0 || (x1 - x0).min(y1 - y0) <= px.w.max(px.h) / 2 {
+        return None;
+    }
+    let (mut l, mut t, mut r, mut b) = (u32::MAX, u32::MAX, 0, 0);
+    for y in y0 + d..y1 - d {
+        for x in x0 + d..x1 - d {
+            if ink(x, y) {
+                (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
+            }
+        }
+    }
+    (r > l && (r - l).max(b - t) * 2 <= px.w.min(px.h)).then_some((l, t, r, b))
+}
+
 /// `px` fitted into a `size` square (centred), high-quality cubic (WIC, on the loading thread).
 fn resample(px: &Pixels, size: u32) -> Option<Pixels> {
     if px.w == size && px.h == size {
         return Some(px.clone());
     }
+    let k = size as f32 / px.w.max(px.h) as f32;
+    let (nw, nh) = (((px.w as f32 * k).round() as u32).clamp(1, size), ((px.h as f32 * k).round() as u32).clamp(1, size));
+    let tmp = scaled(px, (0, 0, px.w, px.h), nw, nh)?;
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    let (ox, oy) = ((size - nw) / 2, (size - nh) / 2);
+    for y in 0..nh {
+        let d = (((oy + y) * size + ox) * 4) as usize;
+        let s = (y * nw * 4) as usize;
+        data[d..d + (nw * 4) as usize].copy_from_slice(&tmp[s..s + (nw * 4) as usize]);
+    }
+    Some(Pixels { w: size, h: size, data, bbox: (0, 0, size, size), full: false })
+}
+
+/// The box (x0, y0, x1, y1) of `px` as `w` x `h` pixels, high-quality cubic.
+fn scaled(px: &Pixels, (x0, y0, x1, y1): (u32, u32, u32, u32), w: u32, h: u32) -> Option<Vec<u8>> {
+    let (bw, bh) = (x1 - x0, y1 - y0);
+    let mut cut = Vec::with_capacity((bw * bh * 4) as usize);
+    for y in y0..y1 {
+        let i = ((y * px.w + x0) * 4) as usize;
+        cut.extend_from_slice(&px.data[i..i + (bw * 4) as usize]);
+    }
+    if (bw, bh) == (w, h) {
+        return Some(cut);
+    }
+    let mut data = vec![0u8; (w * h * 4) as usize];
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let bmp = wic.CreateBitmapFromMemory(px.w, px.h, &GUID_WICPixelFormat32bppPBGRA, px.w * 4, &px.data).ok()?;
-        let k = size as f32 / px.w.max(px.h) as f32;
-        let (nw, nh) = (((px.w as f32 * k).round() as u32).clamp(1, size), ((px.h as f32 * k).round() as u32).clamp(1, size));
+        let bmp = wic.CreateBitmapFromMemory(bw, bh, &GUID_WICPixelFormat32bppPBGRA, bw * 4, &cut).ok()?;
         let scaler = wic.CreateBitmapScaler().ok()?;
-        scaler.Initialize(&bmp, nw, nh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
-        let mut tmp = vec![0u8; (nw * nh * 4) as usize];
-        scaler.CopyPixels(std::ptr::null(), nw * 4, &mut tmp).ok()?;
-        let mut data = vec![0u8; (size * size * 4) as usize];
-        let (ox, oy) = ((size - nw) / 2, (size - nh) / 2);
-        for y in 0..nh {
-            let d = (((oy + y) * size + ox) * 4) as usize;
-            let s = (y * nw * 4) as usize;
-            data[d..d + (nw * 4) as usize].copy_from_slice(&tmp[s..s + (nw * 4) as usize]);
-        }
-        // Cubic overshoot: keep it valid premultiplied colour.
-        for p in data.as_chunks_mut::<4>().0 {
-            p[0] = p[0].min(p[3]);
-            p[1] = p[1].min(p[3]);
-            p[2] = p[2].min(p[3]);
-        }
-        Some(Pixels { w: size, h: size, data, bbox: (0, 0, size, size), full: false })
+        scaler.Initialize(&bmp, w, h, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        scaler.CopyPixels(std::ptr::null(), w * 4, &mut data).ok()?;
     }
+    // Cubic overshoot: keep it valid premultiplied colour.
+    for p in data.as_chunks_mut::<4>().0 {
+        p[0] = p[0].min(p[3]);
+        p[1] = p[1].min(p[3]);
+        p[2] = p[2].min(p[3]);
+    }
+    Some(data)
 }
 
 /// The item's icon from a system image list (`SHIL_JUMBO` 256, `SHIL_EXTRALARGE` 48).
@@ -452,10 +654,17 @@ fn load_stock(siid: SHSTOCKICONID, size: i32) -> Option<Pixels> {
     unsafe {
         let mut info = SHSTOCKICONINFO { cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
         SHGetStockIconInfo(siid, SHGSI_ICONLOCATION, &mut info).ok()?;
+        extract(&crate::util::from_wide(&info.szPath), info.iIcon, size).map(Pixels::analyze)
+    }
+}
+
+/// Icon `index` out of `file` itself (no icon cache), 16..256 px.
+fn extract(file: &str, index: i32, size: i32) -> Option<Pixels> {
+    unsafe {
         let mut hicon = HICON::default();
         let sz = size.clamp(16, 256) as u32;
-        SHDefExtractIconW(PCWSTR(info.szPath.as_ptr()), info.iIcon, 0, Some(&mut hicon), None, sz | (16 << 16)).ok().ok()?;
-        icon_pixels(hicon).map(Pixels::analyze)
+        SHDefExtractIconW(&HSTRING::from(file), index, 0, Some(&mut hicon), None, sz | (16 << 16)).ok().ok()?;
+        icon_pixels(hicon)
     }
 }
 
@@ -474,6 +683,18 @@ pub struct IconJob {
     pub src: String,
     pub sizes: Vec<i32>,
     light: bool,
+    fit: Fit,
+    /// Past the shell's icon cache (`load_fresh`).
+    fresh: bool,
+    /// TRASH_QUERY: the state shown now. Still that one: no picture is loaded.
+    have: Option<String>,
+}
+
+/// What a worker does next.
+enum Job {
+    Load(IconJob),
+    /// `stamp` of each of these.
+    Stamps(Vec<String>),
 }
 
 /// The loaded icons; `src` is the resolved source (TRASH_QUERY answers with the state's source).
@@ -483,25 +704,44 @@ pub struct IconResult {
     pub px: Vec<(i32, Option<Pixels>)>,
     /// Asked for while tiles were light.
     pub light: bool,
+    /// What the pixels are cut and scaled for.
+    pub fit: Fit,
+    /// TRASH_QUERY: the state is the one the asker shows (`px` is empty), asked for at these sizes.
+    pub same: Option<Vec<i32>>,
+}
+
+fn answer(job: IconJob) -> IconResult {
+    let src = if job.src == TRASH_QUERY {
+        (if recycle_bin_full() { TRASH_FULL } else { TRASH_EMPTY }).to_string()
+    } else {
+        job.src.clone()
+    };
+    if job.have.as_deref() == Some(src.as_str()) {
+        return IconResult { req: job.src, src, px: Vec::new(), light: job.light, fit: job.fit, same: Some(job.sizes) };
+    }
+    let px = if job.fresh { load_fresh(&src, &job.sizes, job.light, job.fit) } else { load_for(&src, &job.sizes, job.light, job.fit) };
+    IconResult { req: job.src, src, px, light: job.light, fit: job.fit, same: None }
 }
 
 /// Two worker threads (one stuck on a dead network path doesn't hold up the rest), each with
 /// its own COM apartment. Idle workers block on a channel: no CPU while nothing loads.
 pub struct IconLoader {
-    tx: Sender<IconJob>,
+    tx: Sender<Job>,
     rx: Receiver<IconResult>,
+    stamps: Receiver<Vec<(String, u64)>>,
 }
 
 impl IconLoader {
     /// Results are announced by posting `msg` to `notify`.
     pub fn new(notify: HWND, msg: u32) -> IconLoader {
-        let (jtx, jrx) = channel::<IconJob>();
+        let (jtx, jrx) = channel::<Job>();
         let (rtx, rrx) = channel::<IconResult>();
+        let (stx, srx) = channel::<Vec<(String, u64)>>();
         let jrx = Arc::new(Mutex::new(jrx));
         let target = notify.0 as isize;
         for n in 0..2 {
             let jrx = Arc::clone(&jrx);
-            let rtx = rtx.clone();
+            let (rtx, stx) = (rtx.clone(), stx.clone());
             let _ = std::thread::Builder::new().name(format!("aroot-icons-{n}")).spawn(move || {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -512,13 +752,20 @@ impl IconLoader {
                         Err(p) => p.into_inner().recv(),
                     };
                     let Ok(job) = job else { break };
-                    let src = if job.src == TRASH_QUERY {
-                        (if recycle_bin_full() { TRASH_FULL } else { TRASH_EMPTY }).to_string()
-                    } else {
-                        job.src.clone()
+                    let sent = match job {
+                        Job::Load(job) => rtx.send(answer(job)).is_ok(),
+                        Job::Stamps(srcs) => stx
+                            .send(
+                                srcs.into_iter()
+                                    .map(|s| {
+                                        let v = stamp(&s);
+                                        (s, v)
+                                    })
+                                    .collect(),
+                            )
+                            .is_ok(),
                     };
-                    let px = load_for(&src, &job.sizes, job.light);
-                    if rtx.send(IconResult { req: job.src, src, px, light: job.light }).is_err() {
+                    if !sent {
                         break;
                     }
                     unsafe {
@@ -527,11 +774,40 @@ impl IconLoader {
                 }
             });
         }
-        IconLoader { tx: jtx, rx: rrx }
+        IconLoader { tx: jtx, rx: rrx, stamps: srx }
     }
 
     pub fn request(&self, src: &str, sizes: Vec<i32>) {
-        let _ = self.tx.send(IconJob { src: src.to_string(), sizes, light: LIGHT_TILES.load(Ordering::Relaxed) });
+        self.ask(src, sizes, Fit::Canvas, false, None);
+    }
+
+    /// `request` for icon cells of `sizes` px, fitted to how they are drawn there.
+    pub fn request_fit(&self, src: &str, sizes: Vec<i32>, fit: Fit) {
+        self.ask(src, sizes, fit, false, None);
+    }
+
+    /// `request_fit` for an app whose files changed: past the shell's icon cache.
+    pub fn request_fresh(&self, src: &str, sizes: Vec<i32>, fit: Fit) {
+        self.ask(src, sizes, fit, true, None);
+    }
+
+    /// Is the Recycle Bin still as shown (`have`)? The picture is only loaded when it isn't.
+    pub fn request_trash(&self, sizes: Vec<i32>, have: Option<String>) {
+        self.ask(TRASH_QUERY, sizes, Fit::Grid, false, have);
+    }
+
+    fn ask(&self, src: &str, sizes: Vec<i32>, fit: Fit, fresh: bool, have: Option<String>) {
+        let _ = self.tx.send(Job::Load(IconJob { src: src.to_string(), sizes, light: LIGHT_TILES.load(Ordering::Relaxed), fit, fresh, have }));
+    }
+
+    /// Have the files behind these icons changed? Answered through `drain_stamps`.
+    pub fn request_stamps(&self, srcs: Vec<String>) {
+        let _ = self.tx.send(Job::Stamps(srcs));
+    }
+
+    /// (source, `stamp`) lists that finished since the last call.
+    pub fn drain_stamps(&self) -> Vec<Vec<(String, u64)>> {
+        self.stamps.try_iter().collect()
     }
 
     /// Everything that finished since the last call.
@@ -703,6 +979,62 @@ mod tests {
     }
 
     #[test]
+    fn a_stamp_follows_the_file() {
+        let dir = std::env::temp_dir().join(format!("aroot-stamp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe").to_string_lossy().into_owned();
+        // Not there: can't tell.
+        assert_eq!(stamp(&exe), 0);
+        std::fs::write(&exe, "one").unwrap();
+        let first = stamp(&exe);
+        assert!(first != 0 && stamp(&exe) == first);
+        std::fs::write(&exe, "three").unwrap();
+        assert!(stamp(&exe) != first && stamp(&exe) != 0);
+        // Folders, documents, names of the shell and servers aren't looked at.
+        for p in [dir.to_string_lossy().as_ref(), "C:\\a.txt", "shell:RecycleBinFolder", "\\\\server\\share\\a.exe", ""] {
+            assert_eq!(stamp(p), 0, "{p}");
+        }
+        assert_eq!(icon_file(&exe), Some((exe.clone(), 0)));
+
+        // A shortcut: another program behind it, or another icon, is a change.
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let lnk = dir.join("app.lnk").to_string_lossy().into_owned();
+            let save = |icon: Option<(&str, i32)>| {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(&HSTRING::from(exe.as_str())).unwrap();
+                if let Some((p, i)) = icon {
+                    link.SetIconLocation(&HSTRING::from(p), i).unwrap();
+                }
+                link.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(lnk.as_str()), true).unwrap();
+            };
+            save(None);
+            let same_file = |a: Option<(String, i32)>, b: &str| a.is_some_and(|a| a.0.eq_ignore_ascii_case(b) || a.0.to_lowercase().ends_with("app.exe"));
+            assert!(same_file(icon_file(&lnk), &exe));
+            let a = stamp(&lnk);
+            assert!(a != 0 && stamp(&lnk) == a);
+            std::fs::write(&exe, "a new version").unwrap();
+            let b = stamp(&lnk);
+            assert!(b != 0 && b != a);
+            save(Some(("%SystemRoot%\\System32\\shell32.dll", 4)));
+            let (file, index) = icon_file(&lnk).unwrap();
+            assert!(file.to_lowercase().ends_with("\\system32\\shell32.dll") && !file.contains('%') && index == 4);
+            assert!(stamp(&lnk) != b);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Past the shell's icon cache, an app's icon still comes at every size asked for.
+    #[test]
+    fn a_fresh_icon_comes_from_the_file() {
+        let exe = format!("{}\\explorer.exe", std::env::var("WINDIR").unwrap());
+        let px = load_fresh(&exe, &[32, 96], false, Fit::Canvas);
+        assert_eq!(px.iter().map(|p| p.0).collect::<Vec<_>>(), [32, 96]);
+        assert!(px.iter().all(|(sz, p)| p.as_ref().is_some_and(|p| p.w as i32 >= sz / 2 && p.data.iter().any(|&b| b != 0))));
+    }
+
+    #[test]
     fn padded_small_icon_is_cut_back() {
         // A 48 px icon (content 44 px) centred on a 256 canvas: back to the 48 px square.
         let mut data = vec![0u8; 256 * 256 * 4];
@@ -714,9 +1046,89 @@ mod tests {
         let px = native(Pixels { w: 256, h: 256, data, bbox: (0, 0, 256, 256), full: false }.analyze());
         assert_eq!((px.w, px.h), (48, 48));
         assert_eq!(px.bbox, (2, 2, 46, 46));
+        // The same with the thin frame Windows draws around some.
+        let mut framed = vec![0u8; 256 * 256 * 4];
+        for y in 0..256 {
+            for x in 0..256 {
+                if x < 2 || y < 2 || x > 253 || y > 253 || ((112..144).contains(&x) && (112..144).contains(&y)) {
+                    framed[(y * 256 + x) * 4..][..4].copy_from_slice(&[200, 200, 200, 255]);
+                }
+            }
+        }
+        let px = native(Pixels { w: 256, h: 256, data: framed, bbox: (0, 0, 256, 256), full: false }.analyze());
+        assert_eq!((px.w, px.h, px.bbox), (32, 32, (0, 0, 32, 32)));
+        // A ring is a picture, not a frame.
+        let ring = (0..256 * 256)
+            .flat_map(|i| {
+                let r = ((i % 256) as f32 - 127.5).hypot((i / 256) as f32 - 127.5);
+                if (118.0..127.0).contains(&r) || r < 20.0 { [255u8; 4] } else { [0; 4] }
+            })
+            .collect();
+        assert_eq!(native(Pixels { w: 256, h: 256, data: ring, bbox: (0, 0, 256, 256), full: false }.analyze()).w, 256);
         // A real 256 px icon stays as is.
         let big = native(Pixels { w: 256, h: 256, data: vec![255; 256 * 256 * 4], bbox: (0, 0, 256, 256), full: false }.analyze());
         assert_eq!((big.w, big.h), (256, 256));
+    }
+
+    /// Every size asked for comes as large as it is drawn, whatever the picture is like.
+    #[test]
+    fn fitted_pixels_have_the_size_they_are_drawn_at() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        // A wide mark in a 256 canvas, and a filled square.
+        let mut data = vec![0u8; 256 * 256 * 4];
+        for y in 90..166 {
+            for x in 20..236 {
+                data[(y * 256 + x) * 4..][..4].copy_from_slice(&[40, 90, 200, 255]);
+            }
+        }
+        let wide = Pixels { w: 256, h: 256, data, bbox: (0, 0, 256, 256), full: false }.analyze();
+        let full = Pixels { w: 256, h: 256, data: vec![255; 256 * 256 * 4], bbox: (0, 0, 256, 256), full: false }.analyze();
+        assert!(full.full && !wide.full);
+        for size in [49, 60, 96, 168, 192, 301] {
+            for fit in [Fit::Tile, Fit::Grid] {
+                let p = fitted(&wide, size, fit).unwrap();
+                let at = crate::ui::apptile::content(size as f32, (216.0, 76.0), false, fit == Fit::Tile);
+                assert_eq!((p.w as f32, p.h as f32), at);
+                assert_eq!(p.data.len(), (p.w * p.h * 4) as usize);
+                assert_eq!(p.bbox, (0, 0, p.w, p.h));
+                // Asked again with its own size: nothing to scale.
+                assert_eq!(crate::ui::apptile::content(size as f32, at, false, fit == Fit::Tile), at);
+                let q = fitted(&full, size, fit).unwrap();
+                assert!(q.full && q.w == q.h && q.w as f32 >= size as f32 * 0.85);
+            }
+        }
+    }
+
+    /// A disc stands on the neutral tile, an app's own rounded square fills it: at every size.
+    #[test]
+    fn a_disc_is_no_filled_square() {
+        let shape = |n: usize, inside: &dyn Fn(f32, f32) -> bool| {
+            let at = |i: usize| (i as f32 + 0.5) / n as f32 - 0.5;
+            let data = (0..n * n).flat_map(|i| if inside(at(i % n), at(i / n)) { [255u8; 4] } else { [0; 4] }).collect();
+            Pixels { w: n as u32, h: n as u32, data, bbox: (0, 0, n as u32, n as u32), full: false }.analyze().full
+        };
+        for n in [32, 48, 56, 64, 96, 168, 256] {
+            assert!(!shape(n, &|x, y| x.hypot(y) < 0.5), "disc, {n}");
+            // Corners as round as Apple's.
+            assert!(shape(n, &|x, y| (x.abs() - 0.275).max(0.0).hypot((y.abs() - 0.275).max(0.0)) < 0.225), "rounded, {n}");
+        }
+    }
+
+    /// Windows' own programs, a folder and the Recycle Bin at the sizes of a Dock at 200 %.
+    #[test]
+    fn a_large_icon_is_fitted() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let win = std::env::var("WINDIR").unwrap();
+        for src in [format!("{win}\\explorer.exe"), win.clone(), TRASH_EMPTY.to_string()] {
+            for (sz, p) in load_for(&src, &[96, 168], false, Fit::Grid) {
+                let p = p.unwrap_or_else(|| panic!("{src} at {sz}"));
+                assert!((p.w.max(p.h) as f32 - sz as f32 * 0.85).abs() <= 2.0, "{src} at {sz}: {}x{}", p.w, p.h);
+            }
+        }
     }
 
     #[test]

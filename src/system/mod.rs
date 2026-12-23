@@ -10,6 +10,8 @@ pub mod controls; // audio, brightness, Wi-Fi, radios, battery, power mode, dark
 pub mod btbattery; // battery levels of connected Bluetooth devices (device properties, event-driven)
 pub mod btpair; // Control Center Bluetooth: nearby devices, pairing, forgetting
 pub mod devices; // Control Center: Bluetooth devices, audio outputs, hotspot, Focus, artwork
+pub mod media; // Now Playing: which media session is shown, its position, commands, the players to choose from
+pub mod mixer; // Control Center Sound: apps' volumes on the default output, the microphone's mute
 pub mod display; // Control Center: Night Shift, display mode (Win+P), HDR, wireless displays
 pub mod properties; // Get Info: Windows' Properties sheet in a short-lived helper process (ADR-030)
 pub mod radio; // why Windows refused to switch Wi-Fi or Bluetooth, in words
@@ -32,6 +34,8 @@ pub mod identity; // package identity for aroot.exe (sparse package, ADR-023): r
 pub mod fullscreen; // own fullscreen detection (both shell modes): does a window fill its monitor
 pub mod flyout;// moves Windows flyouts (Quick Settings, Notifications, Search) to the top
 pub mod shell; // taskbar, autostart, power, EcoQoS
+pub mod shellwatch; // the shell's own notices: Recycle Bin, icons, installed apps (the Dock's icons follow)
+pub mod solo; // one display alone while a game runs (ADR-051): the others off, and back as they were
 pub mod spaces; // virtual desktops for Mission Control (ADR-035): the list, its changes, Windows' shortcuts
 pub mod sysinfo; // window & process enumeration
 pub mod toast_wire; // what Aroot and its notification helper (aroot-notify.exe) send each other
@@ -40,6 +44,9 @@ pub mod update; // "Check for Updates" (ADR-031): asks GitHub for the latest rel
 pub mod users; // System Settings › Users & Groups: local accounts, administrators (read only)
 pub mod vpn; // System Settings › VPN: RAS phonebook entries, status, Connect / Disconnect
 pub mod taskband; // badges and progress apps send the taskbar, for the Dock (ADR-027)
+pub mod appbar; // reserved screen space, asked for on a thread of its own (ADR-038)
+pub mod health; // our own threads, handles, GDI and USER objects: a log line when they grew
+pub mod topology; // the displays as they are now, each with an id that outlives a restart (ADR-038)
 pub mod tray; // tray host: notification area icons in the menu bar (ADR-009)
 pub mod tune; // "Optimize Windows" (ADR-023): reversible registry tweaks with exact backup, `--tune`
 pub mod wifisignal; // how strong the joined Wi-Fi is (menu bar icon arcs)

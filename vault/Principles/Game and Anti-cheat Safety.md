@@ -12,6 +12,8 @@ Hard rules. Any change that breaks one of these needs an ADR.
    (`PROCESS_QUERY_LIMITED_INFORMATION` only) is opened just for non-game processes that own a dock window, once per process.
    A running game's pid (any window filling a display as a game) is never opened either, listed or not (ADR-026).
    One exception: Force Quit opens `PROCESS_TERMINATE` on a non-game dock app after the user confirms ([[ADR-010 Force Quit]]).
+   Not touching it either: with `game_display` set, a game on another display than the chosen one makes the *other displays* go off
+   until it is closed, and Windows moves it ([[ADR-051 Play games on a chosen display]]).
 4. **Disappear during games.** Game list match, a window covering the monitor (a maximized one only on the dock's
    monitor, without a caption), `ABN_FULLSCREENAPP`, or
    `QUNS_RUNNING_D3D_FULL_SCREEN` / presentation mode → every window hidden, rendering + flyout timers stopped.
@@ -40,7 +42,7 @@ Hard rules. Any change that breaks one of these needs an ADR.
      works only when something there changes. Our windows are excluded from capture. In game mode the device and every
      capture session are closed and the exclusion is cleared.
    - Not GPU work, listed for completeness: with monitors at mixed refresh rates, animation frames wait for the
-     primary's vblank through a DXGI output (no device), only while frames run ([[ADR-016 Pace to the primary display]]).
+     primary's vblank through a DXGI output (no device), only while frames run ([[ADR-016 Pace to the primary display]], [[ADR-040 One clock per display]]).
 6. **No idle work.** Event-driven; 0 FPS when nothing moves ([[Event Model]]). Exception: the game stats panel reads its numbers once a
    second on a worker, only while it shows; the FPS comes from a passive ETW session of our own (no driver, opt-in
    permission), also only while it shows ([[ADR-026 Menu bar and Dock beside a game]]).

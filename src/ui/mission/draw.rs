@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 
+use super::expose;
 use super::layout::Rect;
 use super::strip::{Tile, View, LABEL_H};
 use crate::ui::gfx::*;
@@ -26,6 +27,8 @@ pub(super) struct Fonts {
     label: IDWriteTextFormat,
     title: IDWriteTextFormat,
     empty: IDWriteTextFormat,
+    /// App Exposé: the app's name.
+    app: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -34,12 +37,13 @@ impl Fonts {
         let label = g.text_format_scaled(13.0 * s * z, s, DWRITE_FONT_WEIGHT_MEDIUM)?;
         let title = g.text_format_scaled(13.0 * s * z, s, DWRITE_FONT_WEIGHT_MEDIUM)?;
         let empty = g.text_format_scaled(22.0 * s * z, s, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let app = g.text_format_scaled(17.0 * s * z, s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         unsafe {
             for f in [&label, &title, &empty] {
                 f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
         }
-        Ok(Fonts { label, title, empty })
+        Ok(Fonts { label, title, empty, app })
     }
 }
 
@@ -110,13 +114,26 @@ pub(super) struct Hot<'a> {
     pub title: &'a str,
 }
 
+/// The top of the layer.
+pub(super) enum Head<'a> {
+    None,
+    /// Mission Control: the desktops.
+    Strip(View<'a>),
+    /// App Exposé: the app, and a message.
+    App { name: &'a str, icon: Option<&'a expose::Icon>, note: Option<&'a str> },
+}
+
 /// What the layer shows (pixels; `s` = DPI scale x text size).
 pub(super) struct Scene<'a> {
     pub w: f32,
     pub h: f32,
     pub s: f32,
     pub look: Look,
-    pub strip: View<'a>,
+    pub head: Head<'a>,
+    /// While Mission Control and App Exposé change places.
+    pub head_opacity: f32,
+    /// The hairline above the minimized windows (left, right, y) and its opacity.
+    pub line: Option<((f32, f32, f32), f32)>,
     /// No window to show.
     pub empty: bool,
     pub hot: Option<Hot<'a>>,
@@ -233,8 +250,53 @@ unsafe fn tile(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, sc: &Scene, b: &ID2D1
     }
 }
 
-unsafe fn strip(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, sc: &Scene, b: &ID2D1SolidColorBrush) {
-    let (s, look, v) = (sc.s, &sc.look, &sc.strip);
+/// The app's icon and name, centred together.
+unsafe fn app_head(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, sc: &Scene, b: &ID2D1SolidColorBrush, name: &str, icon: Option<&expose::Icon>) {
+    let (s, look) = (sc.s, &sc.look);
+    let (cell, gap) = ((expose::ICON * s).round(), 10.0 * s);
+    let line = fit_text(g, &f.app, name, (sc.w - 160.0 * s - cell - gap).max(40.0 * s));
+    let tw = g.measure(&f.app, &line).ceil();
+    // The name keeps its place while the icon is on its way.
+    let x = ((sc.w - cell - gap - tw) / 2.0).round();
+    let cy = (expose::HEAD_H * s * 0.54).round();
+    if let Some(i) = icon {
+        let r = rf(x, (cy - cell / 2.0).round(), x + cell, (cy - cell / 2.0).round() + cell);
+        match &i.src {
+            None => rt.DrawBitmap(&i.bmp, Some(&crate::ui::apptile::dest(r, i.cell)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+            // (As drawn by the app: fitted into the cell with its own shape.)
+            Some(p) => {
+                let k = (cell * 0.92 / (p.right - p.left).max(p.bottom - p.top).max(1.0)).min(4.0);
+                let (w, h) = ((p.right - p.left) * k / 2.0, (p.bottom - p.top) * k / 2.0);
+                let c = r.left + cell / 2.0;
+                rt.DrawBitmap(&i.bmp, Some(&rf(c - w, cy - h, c + w, cy + h)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(p));
+            }
+        }
+    }
+    let l = x + cell + gap;
+    text_on_backdrop(rt, look, &f.app, &line, rf(l, cy - 20.0 * s, l + tw + 4.0 * s, cy + 20.0 * s), b, (0.96, s.max(1.0)));
+}
+
+/// What `f` draws in `r` at one common opacity.
+unsafe fn faded(rt: &ID2D1RenderTarget, r: D2D_RECT_F, opacity: f32, f: impl FnOnce()) {
+    if opacity >= 0.999 {
+        return f();
+    }
+    let params = D2D1_LAYER_PARAMETERS {
+        contentBounds: r,
+        geometricMask: std::mem::ManuallyDrop::new(None),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: windows_numerics::Matrix3x2::identity(),
+        opacity: opacity.max(0.0),
+        opacityBrush: std::mem::ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+    };
+    rt.PushLayer(&params, None);
+    f();
+    rt.PopLayer();
+}
+
+unsafe fn strip(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, sc: &Scene, b: &ID2D1SolidColorBrush, v: &View) {
+    let (s, look) = (sc.s, &sc.look);
     for t in &v.tiles {
         tile(g, rt, f, sc, b, t);
     }
@@ -259,6 +321,20 @@ unsafe fn strip(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, sc: &Scene, b: &ID2D
     }
 }
 
+/// The part of a layer (`w` x `h` pixels) where the rim and the title of a window at `slot` go.
+pub(super) fn hot_area(slot: &Rect, s: f32, (w, h): (i32, i32)) -> windows::Win32::Foundation::RECT {
+    let ring = slot.inflate((RIM_GAP + RIM_W) * s + 2.0);
+    // The capsule, wherever `capsule` puts it: as wide as it may get, kept off the edges.
+    let half = (slot.w() + 160.0 * s) / 2.0;
+    let edge = 16.0 * s;
+    let l = (slot.cx() - half).min(w as f32 - edge - 2.0 * half);
+    let r = (slot.cx() + half).max(edge + 2.0 * half);
+    let b = slot.b + (CAPSULE_GAP + CAPSULE_H) * s;
+    let t = h as f32 - (CAPSULE_H + 4.0) * s;
+    let c = |v: f32, max: i32| (v as i32).clamp(0, max);
+    windows::Win32::Foundation::RECT { left: c(ring.l.min(l) - 2.0, w), top: c(ring.t.min(t.min(slot.b)) - 2.0, h), right: c(ring.r.max(r) + 3.0, w), bottom: c(ring.b.max(b) + 3.0, h) }
+}
+
 /// Draw the layer (the target is cleared first).
 pub(super) unsafe fn overlay(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, sc: &Scene) {
     let s = sc.s;
@@ -272,7 +348,27 @@ pub(super) unsafe fn overlay(g: &Gfx, rt: &ID2D1RenderTarget, f: &Fonts, sc: &Sc
     } else {
         rt.FillRectangle(&rf(0.0, 0.0, sc.w, sc.h), &b);
     }
-    strip(g, rt, f, sc, &b);
+    let top = rf(0.0, 0.0, sc.w, sc.h * 0.5);
+    match &sc.head {
+        Head::Strip(v) => faded(rt, top, sc.head_opacity, || strip(g, rt, f, sc, &b, v)),
+        Head::App { name, icon, note } => faded(rt, top, sc.head_opacity, || {
+            // A message takes the name's place: below it the windows would cover it.
+            match note {
+                Some(n) => capsule(g, rt, f, sc, &b, n, (sc.w / 2.0, (expose::HEAD_H * 0.54 - CAPSULE_H / 2.0) * s, sc.w)),
+                None => app_head(g, rt, f, sc, &b, name, *icon),
+            }
+        }),
+        Head::None => {}
+    }
+    if let Some(((l, r, y), a)) = sc.line {
+        // Fading out at both ends.
+        let c = with_a(look.text, if look.hc { a } else { 0.26 * a * k });
+        let w = if look.hc { 1.0 } else { s.max(1.0).round() };
+        let ends = if look.hc { 1.0 } else { 0.0 };
+        if let Some(br) = linear(rt, pt(l, y), pt(r, y), &[(0.0, with_a(c, c.a * ends)), (0.12, c), (0.88, c), (1.0, with_a(c, c.a * ends))]) {
+            rt.FillRectangle(&rf(l, y, r, y + w), &br);
+        }
+    }
     if sc.empty {
         let cy = sc.h * 0.45;
         text_on_backdrop(rt, look, &f.empty, "No Available Windows", rf(0.0, cy - 20.0 * s, sc.w, cy + 20.0 * s), &b, (0.72 * k, s.max(1.0)));
@@ -320,5 +416,64 @@ pub(super) unsafe fn stand_in(g: &Gfx, rt: &ID2D1RenderTarget, r: Rect, radius: 
         let t = fit_text(g, &fmt, app, r.w() - 16.0 * s);
         b.SetColor(&with_a(fg, fg.a * 0.6));
         text(rt, &fmt, &t, rf(r.l, r.cy() - big, r.r, r.cy() + big), &b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::spaces::{Desktop, Snapshot};
+    use crate::ui::mission::strip::{Hit, State, Strip};
+
+    const W: i32 = 1200;
+    const H: i32 = 700;
+
+    /// The layer with the window at `hot` chosen, as pixels; `part` = drawn over what is there.
+    fn draw(g: &Gfx, surf: &mut Surface, hot: Option<Rect>, hover: Option<Hit>, part: Option<windows::Win32::Foundation::RECT>) -> Vec<u32> {
+        let us = 1.25;
+        let f = Fonts::new(g, us, 1.0).unwrap();
+        let pal = Palette::new(true, 0.25, crate::config::Accent::Auto);
+        let snap = Snapshot { list: (0..3).map(|i| Desktop { id: [i + 1; 16], name: String::new(), wallpaper: None }).collect(), current: Some(1) };
+        let st = Strip::new(3, W as f32, W as f32 / H as f32, us);
+        let view = State { strip: &st, snap: &snap, can: true, hover, aim: None, zone: false, note: None }.view(|_| None, |_| Vec::new());
+        let sc = Scene {
+            w: W as f32,
+            h: H as f32,
+            s: us,
+            look: Look::new(&pal, 0.3),
+            head: Head::Strip(view),
+            head_opacity: 1.0,
+            line: None,
+            empty: false,
+            hot: hot.map(|slot| Hot { slot, radius: 6.0, title: "A window with a title that is a good deal longer than the window is wide" }),
+            opacity: 1.0,
+            clear: true,
+        };
+        surf.bind(part);
+        unsafe {
+            surf.rt.BeginDraw();
+            overlay(g, &surf.rt, &f, &sc);
+            surf.rt.EndDraw(None, None).unwrap();
+        }
+        read_dib(W, H, |dc| { surf.blit(dc); true }, |px| px.to_vec()).unwrap()
+    }
+
+    /// Only the parts around the old and the new choice are drawn when it changes: what comes out
+    /// must be the same as drawing everything.
+    #[test]
+    fn drawing_a_part_is_enough() {
+        let g = Gfx::new().unwrap();
+        let mut a = Surface::new(&g, W, H).unwrap();
+        let mut b = Surface::new(&g, W, H).unwrap();
+        let slots = [Rect::new(110.0, 240.0, 330.0, 380.0), Rect::new(480.0, 250.0, 980.0, 560.0), Rect::new(1010.0, 520.0, 1190.0, 640.0), Rect::new(4.0, 600.0, 90.0, 690.0)];
+        let plain = draw(&g, &mut b, None, None, None);
+        for s in slots {
+            let area = hot_area(&s, 1.25, (W, H));
+            draw(&g, &mut a, None, None, None);
+            let part = draw(&g, &mut a, Some(s), None, Some(area));
+            assert!(part == draw(&g, &mut b, Some(s), None, None), "{s:?} appears");
+            assert!(part != plain);
+            assert!(draw(&g, &mut a, None, None, Some(area)) == plain, "{s:?} goes");
+        }
     }
 }

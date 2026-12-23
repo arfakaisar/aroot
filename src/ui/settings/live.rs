@@ -110,6 +110,10 @@ pub fn take_slow() -> Option<Slow> {
 #[derive(Default)]
 pub struct Live {
     pub autostart: bool,
+    /// The notification takeover is being turned on (Windows asks meanwhile), and why the last
+    /// try failed.
+    pub notify_busy: bool,
+    pub notify_error: Option<String>,
     pub input: prefs::Input,
     pub touchpad: bool,
     pub battery: Option<BatteryInfo>,
@@ -283,7 +287,7 @@ impl Live {
                     self.focus = Some(*f);
                     true
                 }
-                Res::BtOp { .. } | Res::Bt(_) | Res::Media(_) => false,
+                Res::BtOp { .. } | Res::Bt(_) | Res::Media(_) | Res::Mix(_) => false,
             };
         }
         changed
@@ -298,6 +302,8 @@ impl Live {
         let bt = |name: &str, kind: devices::BtKind, connected: bool, audio: bool| devices::BtDev { id: name.into(), name: name.into(), connected, kind, audio };
         let out = |name: &str, kind: devices::OutKind, default: bool| devices::AudioOut { id: name.into(), name: name.into(), default, kind };
         Live {
+            notify_busy: false,
+            notify_error: None,
             autostart: true,
             input: prefs::Input::default(),
             touchpad: true,

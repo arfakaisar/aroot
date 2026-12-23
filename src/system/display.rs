@@ -434,6 +434,37 @@ unsafe fn target_name(adapter: LUID, id: u32, internal: bool) -> String {
     }
 }
 
+/// The layout of the displays that are on (`system::solo`).
+pub(super) fn active_layout() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    unsafe { query(QDC_ONLY_ACTIVE_PATHS) }.map(|(p, m, _)| (p, m))
+}
+
+/// A panel that is on: the display it shows (`\\.\DISPLAY1`), its device path and its name.
+pub struct Panel {
+    pub gdi: String,
+    pub path: String,
+    pub name: String,
+}
+
+/// Every panel that is on now (`system::topology`); mirrored ones share a display.
+pub fn active_panels() -> Vec<Panel> {
+    unsafe {
+        let Some((paths, _, _)) = query(QDC_ONLY_ACTIVE_PATHS) else { return Vec::new() };
+        let panel = |p: &DISPLAYCONFIG_PATH_INFO| {
+            let (src, t) = (&p.sourceInfo, &p.targetInfo);
+            let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME { header: header::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, src.adapterId, src.id), ..Default::default() };
+            let mut n = DISPLAYCONFIG_TARGET_DEVICE_NAME { header: header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, t.adapterId, t.id), ..Default::default() };
+            if DisplayConfigGetDeviceInfo(&mut s.header) != 0 || DisplayConfigGetDeviceInfo(&mut n.header) != 0 {
+                return None;
+            }
+            // (A laptop's own panel has a part number for a name, or none.)
+            let name = if is_internal(t.outputTechnology) { "Built-in Display".into() } else { from_wide(&n.monitorFriendlyDeviceName) };
+            Some(Panel { gdi: from_wide(&s.viewGdiDeviceName), path: from_wide(&n.monitorDevicePath), name })
+        };
+        paths.iter().filter_map(panel).collect()
+    }
+}
+
 /// HDR state of one target: (supported, on, v2 API).
 unsafe fn hdr_info(adapter: LUID, id: u32) -> Option<(bool, bool, bool)> {
     let mut i2 = AdvancedColorInfo2 { header: header::<AdvancedColorInfo2>(GET_ADVANCED_COLOR_INFO_2, adapter, id), value: 0, color_encoding: 0, bits_per_channel: 0, active_mode: 0 };

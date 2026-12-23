@@ -1,8 +1,9 @@
 //! Window previews: hover a running app in the dock and its windows appear live above it.
 //!
 //! The live images are DWM thumbnails (composited by DWM on the GPU, always current,
-//! no capture inside aroot). This module only draws the glass card, titles and the close
-//! buttons around them in the usual layered window.
+//! no capture inside aroot). This module only draws the glass card, titles, the close buttons
+//! and the app's own thumbnail buttons (play, mute: `taskband::thumbbar`, ADR-047) around them in
+//! the usual layered window.
 
 use std::time::Instant;
 
@@ -15,11 +16,16 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::system::sysinfo;
+use crate::system::taskband::thumbbar::Button;
 use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
+use crate::ui::pour::{Run, Source};
 
 const RADIUS: f32 = crate::ui::radii::POPOVER;
 const MAX_WINDOWS: usize = 5;
+/// An app's thumbnail button (DIP): what takes the click, and its symbol.
+const BUTTON: f32 = 30.0;
+const SYMBOL: f32 = 16.0;
 
 /// A window about to get its place in the card.
 struct Shot {
@@ -30,6 +36,7 @@ struct Shot {
     /// Thumbnail size (px).
     w: f32,
     h: f32,
+    buttons: Vec<Button>,
 }
 
 struct Entry {
@@ -43,12 +50,18 @@ struct Entry {
     /// Whole cell incl. title row (surface coordinates).
     cell: D2D_RECT_F,
     close: D2D_RECT_F,
+    /// The app's thumbnail buttons that have room, in a row under the image.
+    buttons: Vec<(Button, D2D_RECT_F)>,
+    /// How many the app has, those without room too.
+    all_buttons: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
     Window(HWND),
     Close(HWND),
+    /// One of the app's own buttons, by its id.
+    Button(HWND, u16),
     /// "+N more": the windows the card has no room for.
     More,
 }
@@ -59,6 +72,8 @@ pub struct Preview {
     pub host: GlassHost,
     surf: Surface,
     pub open: bool,
+    /// On the screen (also while it flows back after `open` went false).
+    host_shown: bool,
     /// Dock item key the card belongs to.
     pub key: String,
     entries: Vec<Entry>,
@@ -73,12 +88,18 @@ pub struct Preview {
     hover: Option<usize>,
     hover_close: bool,
     hover_more: bool,
+    /// The app's button under the pointer (of entry `hover`).
+    hover_button: Option<u16>,
     /// What the button went down on (it shows darker, and the release has to be there too).
     pressed: Option<Hit>,
     pub tracking: bool,
     fmt: IDWriteTextFormat,
     close_fmt: IDWriteTextFormat,
     fade: Option<Instant>,
+    /// Pouring out of the Dock or flowing back (then instead of `fade`), and from where the next `show`
+    /// does it (`pour_from`).
+    pour: Option<Run>,
+    source: Option<Source>,
     /// "+N more" note when the app has more windows than the card shows: (text, rect).
     more: Option<(String, D2D_RECT_F)>,
 }
@@ -91,6 +112,7 @@ impl Preview {
             host,
             surf: Surface::new(g, 1, 1)?,
             open: false,
+            host_shown: false,
             key: String::new(),
             entries: Vec::new(),
             wins: Vec::new(),
@@ -103,11 +125,14 @@ impl Preview {
             hover: None,
             hover_close: false,
             hover_more: false,
+            hover_button: None,
             pressed: None,
             tracking: false,
             fmt: g.text_format(12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             close_fmt: g.icon_format(10.0)?,
             fade: None,
+            pour: None,
+            source: None,
             more: None,
         })
     }
@@ -133,9 +158,9 @@ impl Preview {
     /// Show the card for `windows` of the app `name` above the dock: centered on `cx`, bottom edge at `bottom`.
     /// Called again while it is open for the same app (a window opened or closed), the windows
     /// already there keep their order and the card stays under the pointer.
-    /// Returns false when nothing could be previewed.
+    /// `buttons` = the thumbnail buttons of a window. Returns false when nothing could be previewed.
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, g: &Gfx, pal: &Palette, key: &str, name: &str, windows: &[HWND], cx: i32, bottom: i32, mon: RECT, s: f32) -> bool {
+    pub fn show(&mut self, g: &Gfx, pal: &Palette, key: &str, name: &str, windows: &[HWND], buttons: &dyn Fn(HWND) -> Vec<Button>, cx: i32, bottom: i32, mon: RECT, s: f32) -> bool {
         let same = self.open && self.key == key;
         let before: Vec<HWND> = if same { self.entries.iter().map(|e| e.hwnd).collect() } else { Vec::new() };
         let mut p = POINT::default();
@@ -157,7 +182,7 @@ impl Preview {
                         let src = visible_source(h, sz);
                         let (cw, ch) = ((src.right - src.left) as f32, (src.bottom - src.top) as f32);
                         let k = (max_w / cw).min(max_h / ch);
-                        shots.push(Shot { hwnd: h, title: without_app(&sysinfo::window_title(h), name).to_string(), thumb: t, src, w: (cw * k).round(), h: (ch * k).round() });
+                        shots.push(Shot { hwnd: h, title: without_app(&sysinfo::window_title(h), name).to_string(), thumb: t, src, w: (cw * k).round(), h: (ch * k).round(), buttons: buttons(h) });
                     }
                     _ => unsafe {
                         let _ = DwmUnregisterThumbnail(t);
@@ -179,9 +204,27 @@ impl Preview {
         unsafe {
             let _ = SetWindowPos(self.fg, Some(HWND_TOPMOST), self.sx, self.sy, self.surf.w, self.surf.h, SWP_NOACTIVATE);
         }
+        let source = self.source.take();
         if !self.open {
             self.fade = Some(Instant::now());
-            self.host.set_opacity(0.0);
+            unsafe { crate::ui::menu::set_click_through(self.fg, false) };
+            let (last, to) = (self.pour.take(), self.card());
+            self.pour = source.filter(|_| self.host.is_liquid()).and_then(|f| Run::open(f, to, RADIUS * s, last));
+            match &self.pour {
+                // Out of the Dock: the glass is solid from the start and grows (`ui::pour`).
+                Some(p) => {
+                    let st = p.step();
+                    self.host.pour(Some(p.shape(st.at, 1.0 - st.solid)), true);
+                    self.host.set_opacity(1.0);
+                }
+                None => {
+                    self.host.pour(None, false);
+                    self.host.set_opacity(0.0);
+                }
+            }
+        } else if self.pour.is_some() {
+            // On to the next icon before the drop parted: the card is there, whole.
+            self.pour_end();
         }
         self.render(g, pal);
         unsafe {
@@ -189,6 +232,7 @@ impl Preview {
             let _ = ShowWindow(self.fg, SW_SHOWNOACTIVATE);
         }
         self.open = true;
+        self.host_shown = true;
         true
     }
 
@@ -200,6 +244,7 @@ impl Preview {
         self.hover = None;
         self.hover_close = false;
         self.hover_more = false;
+        self.hover_button = None;
         if let Ok(f) = g.text_format(12.0 * s, DWRITE_FONT_WEIGHT_NORMAL) {
             self.fmt = f;
         }
@@ -214,7 +259,8 @@ impl Preview {
         self.more = None;
         let more_text = if extra > 0 { format!("+{extra} more") } else { String::new() };
         let more_w = if extra > 0 { (g.measure(&self.fmt, &more_text) + 16.0 * s).ceil() } else { 0.0 };
-        let mut cells: Vec<f32> = shots.iter().map(|e| e.w.max(min_cell)).collect();
+        let bw = (BUTTON * s).round();
+        let mut cells: Vec<f32> = shots.iter().map(|e| e.w.max(min_cell).max(e.buttons.len() as f32 * bw)).collect();
         let fixed = pad * 2.0 + gap * (cells.len() - 1) as f32 + if extra > 0 { gap + more_w } else { 0.0 };
         // Never wider than the monitor: shrink the thumbnails (and cells) to fit.
         let avail = (mon.right - mon.left) as f32 - 16.0 * s;
@@ -231,7 +277,9 @@ impl Preview {
         }
         let row_h = shots.iter().map(|e| e.h).fold(0.0f32, f32::max);
         self.cw = (fixed + cells.iter().sum::<f32>()).ceil();
-        self.ch = (pad + row_h + 6.0 * s + title_h + pad * 0.5).ceil();
+        // One row of buttons for all of them, only when a window has some.
+        let bar_h = if shots.iter().any(|e| !e.buttons.is_empty()) { bw + (4.0 * s).round() } else { 0.0 };
+        self.ch = (pad + row_h + bar_h + 6.0 * s + title_h + pad * 0.5).ceil();
 
         let x = card_x(cx as f32, self.cw, (mon.left as f32 + 8.0 * s, mon.right as f32 - 8.0 * s), hold.map(|x| x as f32), pad).round();
         let top = (bottom as f32 - self.ch).max(mon.top as f32).round();
@@ -244,7 +292,12 @@ impl Preview {
         for (e, cell_w) in shots.into_iter().zip(cells) {
             let il = (cx0 + (cell_w - e.w) / 2.0).round();
             let it = (m + pad + (row_h - e.h) / 2.0).round();
-            let title_top = m + pad + row_h + 6.0 * s;
+            let title_top = m + pad + row_h + bar_h + 6.0 * s;
+            // (A row too narrow for all of them drops the last ones.)
+            let all_buttons = e.buttons.len();
+            let n = all_buttons.min((cell_w / bw) as usize);
+            let (bx, by) = ((cx0 + (cell_w - n as f32 * bw) / 2.0).round(), title_top - bw - (2.0 * s).round());
+            let buttons = e.buttons.into_iter().take(n).enumerate().map(|(k, b)| (b, rf(bx + k as f32 * bw, by, bx + (k + 1) as f32 * bw, by + bw))).collect();
             let cs = 18.0 * s;
             let title = if e.title.trim().is_empty() { "Untitled" } else { &e.title };
             let mut title = fit_text(g, &self.fmt, title, cell_w - cs - 10.0 * s);
@@ -259,6 +312,8 @@ impl Preview {
                 src: e.src,
                 cell: rf(cx0 - 6.0 * s, m + pad - 6.0 * s, cx0 + cell_w + 6.0 * s, title_top + title_h),
                 close: rf(cx0 + cell_w - cs, title_top + (title_h - cs) / 2.0, cx0 + cell_w, title_top + (title_h + cs) / 2.0),
+                buttons,
+                all_buttons,
             });
             cx0 += cell_w + gap;
         }
@@ -268,17 +323,98 @@ impl Preview {
         (x as i32, top as i32)
     }
 
+    /// An app changed its thumbnail buttons: draw them as they are now. false = it has more or
+    /// fewer than before (the card has to be laid out again: `show`).
+    pub fn update_buttons(&mut self, g: &Gfx, pal: &Palette, buttons: &dyn Fn(HWND) -> Vec<Button>) -> bool {
+        let mut changed = false;
+        for e in &mut self.entries {
+            let now = buttons(e.hwnd);
+            if now.len() != e.all_buttons || now.iter().zip(&e.buttons).any(|(a, (b, _))| a.id != b.id) {
+                return false;
+            }
+            for (old, new) in e.buttons.iter_mut().zip(now) {
+                if !old.0.same(&new) {
+                    old.0 = new;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.render(g, pal);
+        }
+        true
+    }
+
+    /// Button `id` of window `h`, if the card shows it.
+    pub fn button(&self, h: HWND, id: u16) -> Option<&Button> {
+        self.entries.iter().find(|e| e.hwnd == h)?.buttons.iter().map(|(b, _)| b).find(|b| b.id == id)
+    }
+
+    /// The next `show` pours out of the Dock, the next `close` flows back into it (`ui::pour`). None =
+    /// a plain fade, and gone at once.
+    pub fn pour_from(&mut self, s: Option<Source>) {
+        self.source = s;
+    }
+
+    pub fn pouring(&self) -> Option<&Run> {
+        self.pour.as_ref()
+    }
+
+    /// The pour ends here: in its place, or gone.
+    pub fn pour_end(&mut self) {
+        let Some(p) = self.pour.take() else { return };
+        self.fade = None;
+        if p.closing() {
+            self.vanish();
+        } else {
+            self.host.pour(None, true);
+            crate::ui::widgets::fade::apply(&self.host, self.fg, 1.0);
+            self.place_thumbs(1.0);
+        }
+    }
+
+    /// The card closes: it flows back into the Dock where it can, and takes no more clicks from now on.
+    pub fn close(&mut self) {
+        let (to, r) = (self.card(), RADIUS * self.s);
+        let run = self.source.take().filter(|_| self.open && self.host.is_liquid()).and_then(|s| match self.pour {
+            Some(p) => Some(p.back(s)),
+            // (Still fading in: gone at once, as without any of this.)
+            None => Run::close(s, to, r).filter(|_| self.fade.is_none()),
+        });
+        if run.is_none() {
+            self.hide();
+            return;
+        }
+        self.wins.clear();
+        self.key.clear();
+        self.tracking = false;
+        self.pressed = None;
+        self.open = false;
+        self.fade = None;
+        self.pour = run;
+        unsafe { crate::ui::menu::set_click_through(self.fg, true) };
+    }
+
     pub fn hide(&mut self) {
+        self.pour = None;
         self.release();
         self.wins.clear();
         self.key.clear();
         self.tracking = false;
         self.pressed = None;
-        if !self.open {
+        if !self.open && !self.host_shown {
             return;
         }
         self.open = false;
         self.fade = None;
+        self.vanish();
+    }
+
+    /// Off the screen, with everything it held.
+    fn vanish(&mut self) {
+        self.release();
+        self.host_shown = false;
+        self.host.pour(None, false);
         unsafe {
             let _ = ShowWindow(self.fg, SW_HIDE);
             let _ = ShowWindow(self.bg, SW_HIDE);
@@ -288,6 +424,17 @@ impl Preview {
     }
 
     pub fn fade_step(&mut self) -> bool {
+        if let Some(p) = &self.pour {
+            let st = p.step();
+            if !st.running || !self.host.is_liquid() {
+                self.pour_end();
+                return false;
+            }
+            self.host.pour(Some(p.shape(st.at, 1.0 - st.solid)), true);
+            Surface::set_alpha(self.fg, (st.solid * 255.0) as u8);
+            self.place_thumbs(st.solid);
+            return true;
+        }
         if !self.open || self.fade.is_none() {
             return false;
         }
@@ -303,7 +450,7 @@ impl Preview {
     fn place_thumbs(&self, alpha: f32) {
         for (i, e) in self.entries.iter().enumerate() {
             // Hovered window pops slightly, like a lens.
-            let grow = if self.hover == Some(i) && !self.hover_close { 3.0 * self.s } else { 0.0 };
+            let grow = if self.hover == Some(i) && !self.hover_close && self.hover_button.is_none() { 3.0 * self.s } else { 0.0 };
             let r = e.img;
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
@@ -329,6 +476,12 @@ impl Preview {
         x >= m && x <= m + self.cw && y >= m && y <= m + self.ch
     }
 
+    /// The card's place on the screen.
+    pub fn card(&self) -> RECT {
+        let (x, y) = (self.sx + self.margin as i32, self.sy + self.margin as i32);
+        RECT { left: x, top: y, right: x + self.cw as i32, bottom: y + self.ch as i32 }
+    }
+
     /// Is a screen point over the card?
     pub fn contains_screen(&self, p: POINT) -> bool {
         self.open && self.inside((p.x - self.sx) as f32, (p.y - self.sy) as f32)
@@ -338,6 +491,9 @@ impl Preview {
         for e in &self.entries {
             if in_close(&e.close, x, y, self.s) {
                 return Some(Hit::Close(e.hwnd));
+            }
+            if let Some((b, _)) = e.buttons.iter().find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
+                return Some(Hit::Button(e.hwnd, b.id));
             }
             let r = e.cell;
             if x >= r.left && x <= r.right && y >= r.top && y <= r.bottom {
@@ -375,10 +531,12 @@ impl Preview {
 
     /// Held, with the pointer still on it.
     fn held(&self, h: Hit) -> bool {
+        let on = |w: HWND| self.hover.and_then(|i| self.entries.get(i)).is_some_and(|e| e.hwnd == w);
         self.pressed == Some(h)
             && match h {
-                Hit::Window(w) => !self.hover_close && self.hover.and_then(|i| self.entries.get(i)).is_some_and(|e| e.hwnd == w),
-                Hit::Close(w) => self.hover_close && self.hover.and_then(|i| self.entries.get(i)).is_some_and(|e| e.hwnd == w),
+                Hit::Window(w) => !self.hover_close && self.hover_button.is_none() && on(w),
+                Hit::Close(w) => self.hover_close && on(w),
+                Hit::Button(w, id) => self.hover_button == Some(id) && on(w),
                 Hit::More => self.hover_more,
             }
     }
@@ -387,13 +545,14 @@ impl Preview {
     fn hover_at(&mut self, x: f32, y: f32) -> bool {
         let at = |h: HWND| self.entries.iter().position(|e| e.hwnd == h);
         let new = match self.hit(x, y) {
-            Some(Hit::Window(h)) => (at(h), false, false),
-            Some(Hit::Close(h)) => (at(h), true, false),
-            Some(Hit::More) => (None, false, true),
-            None => (None, false, false),
+            Some(Hit::Window(h)) => (at(h), false, false, None),
+            Some(Hit::Close(h)) => (at(h), true, false, None),
+            Some(Hit::Button(h, id)) => (at(h), false, false, Some(id)),
+            Some(Hit::More) => (None, false, true, None),
+            None => (None, false, false, None),
         };
-        let old = (self.hover, self.hover_close, self.hover_more);
-        (self.hover, self.hover_close, self.hover_more) = new;
+        let old = (self.hover, self.hover_close, self.hover_more, self.hover_button);
+        (self.hover, self.hover_close, self.hover_more, self.hover_button) = new;
         new != old
     }
 
@@ -404,6 +563,7 @@ impl Preview {
             self.hover = None;
             self.hover_close = false;
             self.hover_more = false;
+            self.hover_button = None;
             self.render(g, pal);
         }
     }
@@ -436,8 +596,15 @@ impl Preview {
 
                 let tr = rf(e.cell.left + 6.0 * s, e.close.top - 6.0 * s, e.close.left - 4.0 * s, e.close.bottom + 6.0 * s);
                 brush.SetColor(&if hot { pal.text } else { with_a(pal.text, pal.text.a * 0.82) });
-                let v: Vec<u16> = e.title.encode_utf16().collect();
+                // (Over one of the app's buttons: what that one does.)
+                let tip = e.buttons.iter().find(|(b, _)| hot && self.hover_button == Some(b.id) && !b.tip.trim().is_empty()).map(|(b, _)| fit_text(g, &self.fmt, b.tip.trim(), tr.right - tr.left));
+                let v: Vec<u16> = tip.as_ref().unwrap_or(&e.title).encode_utf16().collect();
                 rt.DrawText(&v, &self.fmt, &tr, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+
+                for (b, r) in &e.buttons {
+                    let over = hot && self.hover_button == Some(b.id);
+                    self.draw_button(rt, &brush, pal, b, r, over);
+                }
 
                 if hot {
                     let c = e.close;
@@ -472,10 +639,52 @@ impl Preview {
             }
             let _ = rt.EndDraw(None, None);
         }
-        let (a, _) = fade_alpha(self.fade);
+        let a = self.pour.as_ref().map_or_else(|| fade_alpha(self.fade).0, |p| p.step().solid);
         self.surf.present(self.fg, self.sx, self.sy, (a * 255.0) as u8);
         self.place_thumbs(a);
     }
+}
+
+impl Preview {
+    /// One of the app's buttons: a symbol of one colour in the card's text colour (many are drawn
+    /// white for the dark taskbar), anything else as it is.
+    unsafe fn draw_button(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, b: &Button, r: &D2D_RECT_F, over: bool) {
+        let s = self.s;
+        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        if over && b.enabled() {
+            let held = self.hover.and_then(|i| self.entries.get(i)).is_some_and(|e| self.held(Hit::Button(e.hwnd, b.id)));
+            brush.SetColor(&with_a(pal.hover, (pal.hover.a * if held { 2.6 } else { 1.6 }).min(1.0)));
+            let rad = (r.bottom - r.top) / 2.0 - s;
+            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad }, brush);
+        }
+        let Some(px) = &b.image else { return };
+        let a = if b.enabled() || b.indicator() { 1.0 } else { 0.32 };
+        let k = (SYMBOL * s).round();
+        let to = rf((cx - k / 2.0).round(), (cy - k / 2.0).round(), (cx - k / 2.0).round() + k, (cy - k / 2.0).round() + k);
+        if crate::ui::icons::is_single_colour(px) && neutral(px) {
+            let Some(bmp) = crate::ui::icons::to_bitmap(rt, &crate::ui::icons::template(px)) else { return };
+            // A mask needs aliased drawing (D2D); the symbol's own edges stay smooth.
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            brush.SetColor(&with_a(pal.text, pal.text.a * a));
+            rt.FillOpacityMask(&bmp, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&to), None);
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        } else if let Some(bmp) = crate::ui::icons::to_bitmap(rt, px) {
+            rt.DrawBitmap(&bmp, Some(&to), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        }
+    }
+}
+
+/// White, grey or black: a symbol without a meaning in its colour (a call's red "leave" keeps its
+/// own).
+fn neutral(px: &crate::ui::icons::Pixels) -> bool {
+    let (mut most, mut least) = (0u32, 0u32);
+    for p in px.data.as_chunks::<4>().0 {
+        let c = &p[..3];
+        most += c.iter().copied().max().unwrap_or(0) as u32;
+        least += c.iter().copied().min().unwrap_or(0) as u32;
+    }
+    // (Premultiplied: see-through pixels hardly count.)
+    (most - least) * 4 <= most
 }
 
 /// The close button takes clicks this far around it (DIP): 28 x 28 and a little, for an 18 DIP
@@ -534,7 +743,7 @@ pub fn render_png(g: &Gfx, dir: &std::path::Path, s: f32) {
         let pal = Palette::new(dark, 0.25, crate::config::Accent::Blue);
         let Ok(mut p) = Preview::new(g, GlassHost::new(None, HWND::default(), true), HWND::default()) else { return };
         let shots = [(without_app("Report.docx - Word", "Word"), 232.0, 146.0), ("A long window title that has to be cut", 200.0, 146.0), ("", 110.0, 146.0)]
-            .map(|(t, w, h)| Shot { hwnd: HWND::default(), title: t.into(), thumb: 0, src: RECT::default(), w: w * s, h: h * s });
+            .map(|(t, w, h)| Shot { hwnd: HWND::default(), title: t.into(), thumb: 0, src: RECT::default(), w: w * s, h: h * s, buttons: Vec::new() });
         p.lay_out(g, shots.into(), 4, 800, 600, RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, s, None);
         // (The samples need windows of their own to be told apart.)
         for (i, e) in p.entries.iter_mut().enumerate() {
@@ -552,7 +761,68 @@ pub fn render_png(g: &Gfx, dir: &std::path::Path, s: f32) {
             p.render(g, &pal);
             let _ = p.surf.save_png(&dir.join(format!("preview-{}{name}.png", if dark { "dark" } else { "light" })));
         }
+        buttons_png(g, &pal, dir, s);
     }
+}
+
+/// `--pour-render`: a card of one window over nothing, as its window shows it (grey where DWM puts the
+/// live image), above `bottom` around `cx`: its pixels, their place and the card's.
+#[cfg(aroot_dev)]
+pub fn pour_sample(g: &Gfx, pal: &Palette, cx: i32, bottom: i32, mon: RECT, s: f32) -> Option<(Vec<u32>, RECT, RECT)> {
+    let mut p = Preview::new(g, GlassHost::new(None, HWND::default(), true), HWND::default()).ok()?;
+    let shot = Shot { hwnd: HWND::default(), title: "Trip notes".into(), thumb: 0, src: RECT::default(), w: 232.0 * s, h: 146.0 * s, buttons: Vec::new() };
+    p.lay_out(g, vec![shot], 0, cx, bottom, mon, s, None);
+    p.render(g, pal);
+    let at = RECT { left: p.sx, top: p.sy, right: p.sx + p.surf.w, bottom: p.sy + p.surf.h };
+    Some((p.surf.pixels(), at, p.card()))
+}
+
+/// `--dock-render`: a player's and a call's thumbnail buttons: at rest, under the pointer, held.
+#[cfg(aroot_dev)]
+fn buttons_png(g: &Gfx, pal: &Palette, dir: &std::path::Path, s: f32) {
+    let Ok(mut p) = Preview::new(g, GlassHost::new(None, HWND::default(), true), HWND::default()) else { return };
+    #[allow(clippy::type_complexity)]
+    let set = |v: &[(char, &str, bool, Option<(u8, u8, u8)>)]| -> Vec<Button> {
+        v.iter().enumerate().filter_map(|(k, (ch, tip, on, c))| Some(Button::sample(k as u16 + 1, tip, sample_symbol(g, *ch, c.unwrap_or((255, 255, 255)))?, *on))).collect()
+    };
+    let player = set(&[('\u{E892}', "Previous", false, None), ('\u{E769}', "Pause", true, None), ('\u{E893}', "Next", true, None)]);
+    let call = set(&[('\u{E720}', "Mute microphone", true, None), ('\u{E714}', "Turn camera off", true, None), ('\u{E778}', "Leave", true, Some((226, 62, 52)))]);
+    let shots = [("Blinding Lights \u{2013} The Weeknd", 232.0, player), ("Weekly meeting", 220.0, call), ("Settings", 150.0, Vec::new())]
+        .map(|(t, w, buttons)| Shot { hwnd: HWND::default(), title: t.into(), thumb: 0, src: RECT::default(), w: w * s, h: 138.0 * s, buttons });
+    p.lay_out(g, shots.into(), 0, 800, 600, RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, s, None);
+    for (i, e) in p.entries.iter_mut().enumerate() {
+        e.hwnd = HWND((i + 1) as *mut _);
+    }
+    let mid = |r: &D2D_RECT_F| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let (pause, mute) = (mid(&p.entries[0].buttons[1].1), mid(&p.entries[1].buttons[0].1));
+    for (name, at, down) in [("", None, false), ("-hover", Some(pause), false), ("-press", Some(mute), true)] {
+        p.pressed = None;
+        match at {
+            Some((x, y)) if down => p.on_down(g, pal, x, y),
+            Some((x, y)) => p.on_move(g, pal, x, y, false),
+            None => {}
+        }
+        p.render(g, pal);
+        let _ = p.surf.save_png(&dir.join(format!("preview-buttons-{}{name}.png", if pal.dark { "dark" } else { "light" })));
+    }
+}
+
+/// An app's button picture for the renders: a symbol of the icon font on transparent.
+#[cfg(aroot_dev)]
+fn sample_symbol(g: &Gfx, ch: char, c: (u8, u8, u8)) -> Option<crate::ui::icons::Pixels> {
+    let n = 32u32;
+    let surf = Surface::new(g, n as i32, n as i32).ok()?;
+    let f = g.icon_format(28.0).ok()?;
+    unsafe {
+        let rt: &ID2D1RenderTarget = &surf.rt;
+        rt.BeginDraw();
+        rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+        let b = rt.CreateSolidColorBrush(&col(c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, 1.0), None).ok()?;
+        let mut buf = [0u16; 2];
+        rt.DrawText(ch.encode_utf16(&mut buf), &f, &rf(0.0, 0.0, n as f32, n as f32), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.EndDraw(None, None).ok()?;
+    }
+    Some(crate::ui::icons::Pixels { w: n, h: n, data: surf.pixels().into_iter().flat_map(u32::to_le_bytes).collect(), bbox: (0, 0, n, n), full: false })
 }
 
 /// The part of a window's DWM thumbnail that is actually visible on screen: its extended frame
@@ -653,6 +923,53 @@ mod tests {
                 assert!(in_close(&c, m + dx * s, m + dy * s, s));
             }
             assert!(!in_close(&c, m + 16.0 * s, m, s));
+        }
+    }
+
+    fn button(id: u16) -> Button {
+        Button::sample(id, "", crate::ui::icons::Pixels { w: 1, h: 1, data: vec![255; 4], bbox: (0, 0, 1, 1), full: false }, true)
+    }
+
+    #[test]
+    fn a_coloured_button_keeps_its_colour() {
+        let px = |p: [u8; 4]| crate::ui::icons::Pixels { w: 1, h: 2, data: [p, [0; 4]].concat(), bbox: (0, 0, 1, 2), full: false };
+        assert!(neutral(&px([255; 4])) && neutral(&px([0, 0, 0, 255])) && neutral(&px([90, 100, 95, 255])));
+        assert!(!neutral(&px([52, 62, 226, 255])) && !neutral(&px([10, 12, 45, 50])));
+    }
+
+    #[test]
+    fn an_apps_buttons_sit_under_its_image() {
+        let g = Gfx::new().unwrap();
+        for s in [1.0, 1.5] {
+            let mut p = Preview::new(&g, GlassHost::new(None, HWND::default(), true), HWND::default()).unwrap();
+            let shot = |h: isize, w: f32, n: u16| Shot { hwnd: HWND(h as *mut _), title: "x".into(), thumb: 0, src: RECT::default(), w: w * s, h: 100.0 * s, buttons: (1..=n).map(button).collect() };
+            let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+            p.lay_out(&g, vec![shot(1, 200.0, 0)], 0, 800, 600, mon, s, None);
+            let plain = p.ch;
+            p.entries.clear();
+            p.lay_out(&g, vec![shot(1, 200.0, 3), shot(2, 100.0, 7), shot(3, 200.0, 0)], 0, 800, 600, mon, s, None);
+            // The card is taller by their row; seven small ones widen a narrow window's cell.
+            assert!(p.ch > plain + BUTTON * s);
+            assert_eq!(p.entries.iter().map(|e| e.buttons.len()).collect::<Vec<_>>(), [3, 7, 0]);
+            for e in &p.entries {
+                for (b, r) in &e.buttons {
+                    assert!(r.top >= e.img.bottom && r.bottom <= e.close.top + 4.0 * s && r.left >= e.cell.left && r.right <= e.cell.right);
+                    let (x, y) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                    assert!(p.hit(x, y) == Some(Hit::Button(e.hwnd, b.id)));
+                }
+                assert!(p.hit((e.img.left + e.img.right) / 2.0, e.img.top + 5.0) == Some(Hit::Window(e.hwnd)));
+            }
+            // New states in place; one more or another set lays the card out again.
+            let pal = Palette::new(true, 0.5, crate::config::Accent::Blue);
+            let n = |a: u16| move |h: HWND| -> Vec<Button> { (1..=[a, 7, 0][h.0 as usize - 1]).map(button).collect() };
+            assert!(p.update_buttons(&g, &pal, &n(3)));
+            assert!(!p.update_buttons(&g, &pal, &n(4)));
+            assert!(!p.update_buttons(&g, &pal, &n(2)));
+            // A display too narrow for all of them: the last ones go, and that is no news.
+            p.entries.clear();
+            p.lay_out(&g, vec![shot(1, 200.0, 3), shot(2, 200.0, 7)], 0, 150, 600, RECT { left: 0, top: 0, right: (300.0 * s) as i32, bottom: 1440 }, s, None);
+            assert!(p.entries[1].buttons.len() < 7);
+            assert!(p.update_buttons(&g, &pal, &n(3)));
         }
     }
 

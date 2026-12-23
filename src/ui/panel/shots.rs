@@ -130,11 +130,11 @@ pub fn render_cc_shots(dir: &std::path::Path) -> String {
         if let Ok(mut p) = Panel::offscreen(&g, dark) {
             p.sample(dark);
             if let Some(m) = &mut p.media {
-                m.can = controls::MediaCan { prev: false, play: true, next: false };
+                m.can = crate::system::media::MediaCan { prev: false, play: true, next: false };
             }
-            p.hover = Some(A_PLAYER);
+            p.hover = Some(playing::A_NP);
             p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-radio-hover-{theme}.png")), &mut log);
-            p.pressed = Some(A_PLAYER);
+            p.pressed = Some(playing::A_NP);
             p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-radio-press-{theme}.png")), &mut log);
             (p.hover, p.pressed) = (None, None);
             p.bt_ops.clear();
@@ -143,6 +143,59 @@ pub fn render_cc_shots(dir: &std::path::Path) -> String {
             }
             p.bt_sheet = Some(("more4".into(), BtSheet::Forget));
             p.shot(&g, &pal, CcView::Bluetooth, 1.5, &dir.join(format!("cc-bluetooth-many-{theme}.png")), &mut log);
+        }
+        // Now Playing: with its position, held by the pointer, with players to choose from, a live
+        // stream without artwork, nothing at all.
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            use crate::system::media::{MediaSource, Timeline};
+            p.sample(dark);
+            let src = |id: usize, app: &str, title: &str, playing: bool, shown: bool| MediaSource { id, app: app.into(), title: title.into(), playing, shown };
+            if let Some(m) = &mut p.media {
+                m.timeline = Some(Timeline::new(202.0, 73.4, true));
+            }
+            p.shot(&g, &pal, CcView::Playing, 1.5, &dir.join(format!("cc-playing-{theme}.png")), &mut log);
+            (p.drag, p.np.held) = (Some(playing::A_SCRUB), Some(150.0));
+            p.shot(&g, &pal, CcView::Playing, 1.5, &dir.join(format!("cc-playing-held-{theme}.png")), &mut log);
+            (p.drag, p.np.held) = (None, None);
+            if let Some(m) = &mut p.media {
+                m.sources = vec![src(1, "Spotify", "Blinding Lights", true, true), src(2, "Edge", "How glass is made", true, false), src(3, "VLC", "Holiday 2025", false, false)];
+            }
+            p.shot(&g, &pal, CcView::Playing, 1.5, &dir.join(format!("cc-playing-sources-{theme}.png")), &mut log);
+            if let Some(m) = &mut p.media {
+                (m.art, m.timeline) = (None, None);
+                (m.title, m.artist) = ("BBC Radio 6 Music".into(), String::new());
+                m.can = crate::system::media::MediaCan { prev: false, play: true, next: false };
+                m.sources.clear();
+            }
+            p.shot(&g, &pal, CcView::Playing, 1.5, &dir.join(format!("cc-playing-live-{theme}.png")), &mut log);
+            p.media = None;
+            p.shot(&g, &pal, CcView::Playing, 1.5, &dir.join(format!("cc-playing-none-{theme}.png")), &mut log);
+        }
+        // Sound: apps, a game that is left alone, both microphone states, more apps than fit.
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            p.sample(dark);
+            let apps = [("Spotify", 0.8, false), ("Discord", 0.55, false), ("Microsoft Edge", 1.0, true), ("System Sounds", 0.4, false)];
+            p.mix_sample(&apps, &["Silver Palace"], &[("Microphone Array (Realtek(R) Audio)", false)]);
+            p.shot(&g, &pal, CcView::Sound, 1.5, &dir.join(format!("cc-sound-apps-{theme}.png")), &mut log);
+            let many = [("Spotify", 0.8, false), ("Discord", 0.55, false), ("Microsoft Edge", 1.0, true), ("System Sounds", 0.4, false), ("VLC", 1.0, false), ("Zoom", 0.9, false), ("OBS Studio", 0.7, false)];
+            p.mix_sample(&many, &[], &[("Microphone Array", true), ("Headset (WH-1000XM4)", true)]);
+            p.shot(&g, &pal, CcView::Sound, 1.5, &dir.join(format!("cc-sound-muted-{theme}.png")), &mut log);
+        }
+        // Edit Controls and other arrangements: every module small, every module at its other size.
+        if let Ok(mut p) = Panel::offscreen(&g, dark) {
+            use modules::Module;
+            p.sample(dark);
+            p.mix_sample(&[], &[], &[("Microphone Array", true)]);
+            p.shot(&g, &pal, CcView::Edit, 1.5, &dir.join(format!("cc-edit-{theme}.png")), &mut log);
+            p.grid_sample(&[], Some((Module::Dark, (232.0, 215.0))));
+            p.shot(&g, &pal, CcView::Edit, 1.5, &dir.join(format!("cc-edit-drag-{theme}.png")), &mut log);
+            p.grid_sample(&["nowplaying:large", "focus:small", "darkmode", "microphone", "nightshift", "sound", "display:wide", "sound:wide", "hdr:wide", "screenshot:wide", "mirroring:wide"], None);
+            p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-custom-{theme}.png")), &mut log);
+            p.grid_sample(&["nowplaying:large", "connectivity", "display:wide", "sound:wide", "microphone:wide", "nightshift:wide", "focus:small", "darkmode", "hdr", "screenshot"], None);
+            (p.vol, p.bright) = (None, Bright::Unsupported);
+            p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-custom2-{theme}.png")), &mut log);
+            p.grid_sample(&["none"], None);
+            p.shot(&g, &pal, CcView::Main, 1.5, &dir.join(format!("cc-main-empty-{theme}.png")), &mut log);
         }
         // A switch Windows refused: the note in the grid, the Bluetooth view and the Wi‑Fi panel.
         if let Ok(mut p) = Panel::offscreen(&g, dark) {
@@ -488,11 +541,12 @@ mod tests {
     fn large_text_fits_the_display() {
         let g = Gfx::new().unwrap();
         let pal = Palette::new(true, 0.5, crate::config::Accent::Blue);
-        let views = [CcView::Main, CcView::Bluetooth, CcView::Display, CcView::Wifi];
+        let views = [CcView::Main, CcView::Bluetooth, CcView::Display, CcView::Wifi, CcView::Sound, CcView::Playing, CcView::Edit];
         for (kind, view) in views.map(|v| (PanelKind::Control, v)).into_iter().chain([(PanelKind::Wifi, CcView::Main), (PanelKind::Calendar, CcView::Main)]) {
             let mut p = Panel::offscreen(&g, true).unwrap();
             p.sample(true);
             p.bt_sample(4);
+            p.mix_sample(&[("Spotify", 0.8, false), ("Discord", 0.5, false), ("Edge", 1.0, true), ("VLC", 0.4, false), ("Zoom", 0.4, false), ("Teams", 0.4, false)], &["Game"], &[("Array", true)]);
             (p.kind, p.view) = (Some(kind), view);
             p.mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
             (p.anchor, p.top) = ((1860, 1900), 42);

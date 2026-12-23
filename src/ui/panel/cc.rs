@@ -1,4 +1,5 @@
-//! Control Center: the module grid and the Hotspot, Focus, Display, Screen Mirroring and Sound detail views.
+//! Control Center: what its modules are made of (`modules` puts them on the grid), and the Hotspot,
+//! Focus, Display and Screen Mirroring detail views (`sound`, `playing`: the other two).
 
 use super::*;
 
@@ -23,6 +24,8 @@ impl Panel {
             CcView::Display => self.cc_display(),
             CcView::Sound => self.cc_sound(),
             CcView::Mirror => self.cc_mirror(),
+            CcView::Playing => self.cc_playing(),
+            CcView::Edit => self.cc_edit(),
         }
     }
 
@@ -82,149 +85,32 @@ impl Panel {
         }
     }
 
-    /// The module grid (macOS Control Center): connectivity + Focus + two small tiles, then
-    /// Display, Sound and Now Playing at full width.
-    pub(super) fn cc_main(&mut self) -> (f32, f32) {
-        let s = self.s;
-        let w = CC_W;
-        let p = 12.0 * s;
-        let gap = 10.0 * s;
-        let cw = (w * s - p * 2.0 - gap) / 2.0;
-        let u = (cw - gap) / 2.0;
-        let mut y = p;
-
-        // ---- connectivity (left, 2 units tall): Wi‑Fi, Bluetooth, Mobile Hotspot
-        let hc = 2.0 * u + gap;
-        self.els.push(El::Card(rf(p, y, p + cw, y + hc)));
-        let (wifi_sub, bt_sub, hot_sub) = (self.wifi_sub(), self.bt_sub(), self.hot_sub());
-        let hot_on = self.hotspot.as_ref().map(|h| h.on).unwrap_or(false);
-        let items: [(char, &str, String, bool, bool, u32, u32); 3] = [
-            (G_WIFI, "Wi‑Fi", wifi_sub, self.wifi.present && self.wifi.radio_on, self.wifi_pending.is_some(), A_WIFI, A_WIFI_MORE),
-            (G_BT, "Bluetooth", bt_sub, self.bt == Some(true), self.bt_pending.is_some(), A_BT, A_BT_MORE),
-            (G_HOTSPOT, "Mobile Hotspot", hot_sub, hot_on, self.hotspot_pending.is_some(), A_HOT, A_HOT_MORE),
-        ];
-        let rh = (hc - 12.0 * s) / 3.0;
-        for (i, (ch, title, sub, on, pending, toggle, more)) in items.into_iter().enumerate() {
-            let ry = y + 6.0 * s + i as f32 * rh;
-            self.cc_item(rf(p + 4.0 * s, ry, p + cw - 4.0 * s, ry + rh), ch, title, sub, on, pending, toggle, more);
-        }
-
-        // ---- right: Focus (wide), Dark Mode + Screen Mirroring (small)
-        let x0 = p + cw + gap;
-        self.els.push(El::Card(rf(x0, y, x0 + cw, y + u)));
-        let focus_sub = match (self.focus, self.focus_loaded) {
-            (Some(true), _) => "On",
-            (Some(false), _) => "Off",
-            (None, true) => "Notifications…",
-            (None, false) => "",
-        };
-        let fr = rf(x0 + 4.0 * s, y + 4.0 * s, x0 + cw - 4.0 * s, y + u - 4.0 * s);
-        self.cc_item(fr, G_MOON, "Focus", focus_sub.into(), self.focus == Some(true), self.focus_pending.is_some(), A_FOCUS, A_FOCUS_MORE);
-        let ys = y + u + gap;
-        let (mirror_on, _) = self.mirror_sub();
-        let tiles: [(char, [&str; 2], bool, u32); 2] = [(G_DARK, ["Dark", "Mode"], self.dark, A_DARK), (G_MIRROR, ["Screen", "Mirroring"], mirror_on, A_MIRROR)];
-        for (k, (ch, label, on, id)) in tiles.into_iter().enumerate() {
-            let bx = x0 + k as f32 * (u + gap);
-            self.els.push(El::Card(rf(bx, ys, bx + u, ys + u)));
-            self.els.push(El::Row { r: rf(bx + 3.0 * s, ys + 3.0 * s, bx + u - 3.0 * s, ys + u - 3.0 * s), id });
-            // macOS 1×1 control: a round toggle (glass off, accent on) over a two-line label.
-            // The state lives in the toggle; Screen Mirroring's display mode is in its view.
-            let d = 32.0 * s;
-            let cx = bx + (u - d) / 2.0;
-            let cy = ys + 6.0 * s;
-            self.els.push(El::Circle { r: rf(cx, cy, cx + d, cy + d), ch, on, flat: false, wifi: None, id: 0, pending: false });
-            // (The boxes overlap so descenders are never clipped.)
-            for (k, t) in label.into_iter().enumerate() {
-                let ty = cy + d + 2.0 * s + k as f32 * 12.5 * s;
-                self.text(rf(bx + 2.0 * s, ty, bx + u - 2.0 * s, ty + 15.0 * s), t, Font::Tiny, false, Align::Center);
-            }
-        }
-        y += hc + gap;
-        y = self.refused_cards(y);
-
-        // ---- Display, Sound
-        let bright = match self.bright {
-            Bright::Value(v) => Some(v),
-            _ => None,
-        };
-        let bnote = (self.bright == Bright::Unsupported).then_some("Not Supported");
-        y = self.cc_slider_card(y, "Display", A_DISPLAY_MORE, A_BRIGHT, bright, G_SUN, false, bnote, None);
-        let muted = self.vol.map(|v| v.1).unwrap_or(false);
-        let vnote = self.vol.is_none().then_some("No Output Device");
-        let out = self.outputs.iter().find(|o| o.default).map(|o| out_glyph(o.kind)).unwrap_or(G_SPEAKERS);
-        y = self.cc_slider_card(y, "Sound", A_SOUND_MORE, A_VOL, self.vol.map(|v| v.0), if muted { G_MUTE } else { G_VOL }, muted, vnote, Some(out));
-
-        // ---- Now Playing
-        y = self.cc_media(y);
-        (w, y - gap + p)
-    }
-
     /// Display / Sound module: title (opens the detail, with a chevron) and a slider; Sound gets
     /// an output button at the slider's end (macOS: the AirPlay audio button).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn cc_slider_card(&mut self, y: f32, title: &str, more: u32, id: u32, v: Option<f32>, ch: char, dim: bool, note: Option<&str>, output: Option<char>) -> f32 {
+    pub(super) fn cc_slider_card(&mut self, r: D2D_RECT_F, title: &str, more: u32, id: u32, v: Option<f32>, ch: char, dim: bool, note: Option<&str>, output: Option<char>) {
         let s = self.s;
-        let p = 12.0 * s;
-        let full = CC_W * s - p;
-        let hs = 64.0 * s;
-        self.els.push(El::Card(rf(p, y, full, y + hs)));
-        self.els.push(El::Row { r: rf(p + 4.0 * s, y + 4.0 * s, full - 4.0 * s, y + 26.0 * s), id: more });
-        self.text(rf(p + 12.0 * s, y + 5.0 * s, full - 30.0 * s, y + 25.0 * s), title, Font::SmallBold, false, Align::Left);
-        if let Some(n) = note {
-            self.text(rf(p + 12.0 * s, y + 5.0 * s, full - 28.0 * s, y + 25.0 * s), n, Font::Tiny, true, Align::Right);
-        }
+        let (l, y, full) = (r.left, r.top, r.right);
+        let narrow = full - l < CC_W * s / 2.0;
+        self.els.push(El::Card(r));
+        self.els.push(El::Row { r: rf(l + 4.0 * s, y + 4.0 * s, full - 4.0 * s, y + 26.0 * s), id: more });
+        self.text(rf(l + 12.0 * s, y + 5.0 * s, full - 30.0 * s, y + 25.0 * s), title, Font::SmallBold, false, Align::Left);
         self.glyph(rf(full - 26.0 * s, y + 5.0 * s, full - 10.0 * s, y + 25.0 * s), G_RIGHT, 10.0 * s, true);
+        if let Some(n) = note {
+            if narrow {
+                // No room next to the title: where the slider would be.
+                self.text(rf(l + 12.0 * s, y + 31.0 * s, full - 8.0 * s, y + 55.0 * s), n, Font::Tiny, true, Align::Left);
+                return;
+            }
+            self.text(rf(l + 12.0 * s, y + 5.0 * s, full - 28.0 * s, y + 25.0 * s), n, Font::Tiny, true, Align::Right);
+        }
         let sr = if output.is_some() { full - 42.0 * s } else { full - 10.0 * s };
-        self.els.push(El::Slider { r: rf(p + 10.0 * s, y + 31.0 * s, sr, y + 55.0 * s), v, ch, id, dim });
+        self.els.push(El::Slider { r: rf(l + 10.0 * s, y + 31.0 * s, sr, y + 55.0 * s), v, ch, id, dim });
         if let Some(g) = output {
             let d = 26.0 * s;
             let cx = full - 8.0 * s - d;
             self.els.push(El::Circle { r: rf(cx, y + 43.0 * s - d / 2.0, cx + d, y + 43.0 * s + d / 2.0), ch: g, on: false, flat: true, wifi: None, id: A_OUTPUT, pending: false });
         }
-        y + hs + 10.0 * s
-    }
-
-    pub(super) fn cc_media(&mut self, y: f32) -> f32 {
-        let s = self.s;
-        let p = 12.0 * s;
-        let full = CC_W * s - p;
-        let hm = 64.0 * s;
-        let d = 30.0 * s;
-        self.els.push(El::Card(rf(p, y, full, y + hm)));
-        let tx = p + 64.0 * s;
-        let tr = full - 10.0 * s - 3.0 * (d + 2.0 * s) - 6.0 * s;
-        // The artwork and the title are one button: the player comes to the front.
-        if self.media.as_ref().is_some_and(|m| !m.app_id.is_empty()) {
-            self.els.push(El::Row { r: rf(p + 5.0 * s, y + 5.0 * s, tr + 2.0 * s, y + hm - 5.0 * s), id: A_PLAYER });
-        }
-        self.els.push(El::Art(rf(p + 10.0 * s, y + 10.0 * s, p + 54.0 * s, y + 54.0 * s)));
-        match self.media.clone() {
-            Some(m) => {
-                let title = if m.title.is_empty() { m.app.clone() } else { m.title.clone() };
-                let sub = match (m.artist.is_empty(), m.app.is_empty()) {
-                    (false, false) => format!("{} · {}", m.artist, m.app),
-                    (false, true) => m.artist.clone(),
-                    (true, _) => m.app.clone(),
-                };
-                self.text(rf(tx, y + 13.0 * s, tr, y + 31.0 * s), title, Font::BodyBold, false, Align::Left);
-                self.text(rf(tx, y + 31.0 * s, tr, y + 48.0 * s), sub, Font::Small, true, Align::Left);
-            }
-            None if self.media_loaded => self.text(rf(tx, y, tr, y + hm), "Not Playing", Font::BodyBold, true, Align::Left),
-            None => {}
-        }
-        let playing = self.media.as_ref().map(|m| m.playing).unwrap_or(false);
-        let play = if playing { G_PAUSE } else { G_PLAY };
-        // Nothing playing, or the player has no such command now (a radio stream: no next): the
-        // button is dimmed and does nothing (HIG: disabled controls look disabled instead of
-        // silently failing).
-        let can = self.media.as_ref().map(|m| m.can);
-        let buttons = [(G_PREV, A_PREV, can.is_some_and(|c| c.prev)), (play, A_PLAY, can.is_some_and(|c| c.play)), (G_NEXT, A_NEXT, can.is_some_and(|c| c.next))];
-        for (k, (ch, id, live)) in buttons.into_iter().enumerate() {
-            let cx = full - 8.0 * s - (3 - k) as f32 * (d + 2.0 * s);
-            let cy = y + (hm - d) / 2.0;
-            self.els.push(El::Circle { r: rf(cx, cy, cx + d, cy + d), ch, on: false, flat: true, wifi: None, id: if live { id } else { 0 }, pending: !live });
-        }
-        y + hm + 10.0 * s
     }
 
     /// Detail header: back button, title and (optionally) the module's switch.
@@ -476,32 +362,5 @@ impl Panel {
         self.els.push(El::Sep(p, wr, y));
         y = self.row(y + 6.0 * s, CC_W, G_CAST, "Connect to Wireless Display…", A_CAST);
         (CC_W, self.row(y, CC_W, G_GEAR, "Displays Settings…", A_DISPLAY_SETTINGS) + 8.0 * s)
-    }
-
-    pub(super) fn cc_sound(&mut self) -> (f32, f32) {
-        let s = self.s;
-        let (p, wr) = (14.0 * s, CC_W * s - 14.0 * s);
-        let mut y = self.cc_header("Sound", None);
-        let muted = self.vol.map(|v| v.1).unwrap_or(false);
-        self.els.push(El::Slider { r: rf(p, y + 4.0 * s, wr, y + 28.0 * s), v: self.vol.map(|v| v.0), ch: if muted { G_MUTE } else { G_VOL }, id: A_VOL, dim: muted });
-        y += 38.0 * s;
-        if self.outputs_loaded {
-            y = self.cc_label(y, "Output");
-            if self.outputs.is_empty() {
-                y = self.cc_note(y, "No output devices");
-            }
-            let outs: Vec<AudioOut> = self.outputs.iter().take(8).cloned().collect();
-            for o in outs {
-                let id = A_OUT + self.out_rows.len() as u32;
-                self.out_rows.push(o.id.clone());
-                let pending = self.out_pending.as_deref() == Some(o.id.as_str());
-                let failed = self.out_failed.as_deref() == Some(o.id.as_str());
-                // macOS marks the output in use by its accent circle alone (no tick).
-                let on = (o.default && self.out_pending.is_none()) || pending;
-                y = self.cc_row(y, id, out_glyph(o.kind), on, pending, &o.name, failed.then_some("Couldn’t switch"), None);
-            }
-            y += 4.0 * s;
-        }
-        self.cc_footer(y, G_GEAR, "Sound Settings…", A_SOUND_SETTINGS)
     }
 }

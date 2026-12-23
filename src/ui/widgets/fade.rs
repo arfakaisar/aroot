@@ -22,11 +22,11 @@ impl Fade {
         match *self {
             Fade::None => (1.0, false),
             Fade::In(t0) => {
-                let t = t0.elapsed().as_secs_f32() / fade_in;
+                let t = crate::ui::motion::since(t0) / fade_in;
                 (ease_out(t), t < 1.0)
             }
             Fade::Out(t0) => {
-                let t = t0.elapsed().as_secs_f32() / fade_out;
+                let t = crate::ui::motion::since(t0) / fade_out;
                 (1.0 - ease_out(t), t < 1.0)
             }
         }

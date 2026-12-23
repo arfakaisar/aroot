@@ -3,8 +3,10 @@
 //! covered in black instead: on an OLED panel black pixels are off (no light, no wear). The
 //! pointer entering it, or a window there coming to the front, brings it back at once.
 //!
-//! No work of its own: "used" is sampled on the clock's minute tick (pointer and front window)
-//! and on foreground changes; the cover is a plain black window that waits for the mouse.
+//! No work of its own: "used" is sampled on the clock's minute tick (pointer and front window),
+//! on foreground changes and when the pointer is on the Dock there; the cover is a plain black
+//! window that waits for the mouse. Time nobody counted is no time unused: after a game, sleep,
+//! the lock screen or a change of the setting every display starts over (`tick`).
 //! While an app asks for the display to stay on (a video playing) and has a window on that
 //! monitor, it stays on.
 
@@ -25,6 +27,40 @@ impl Screen {
     pub fn is_off(&self) -> bool {
         self.cover.is_some()
     }
+}
+
+/// More than this between two ticks of the clock: some were missed (sleep, a game).
+const MISSED: Duration = Duration::from_secs(150);
+
+#[derive(Debug, PartialEq)]
+enum Tick {
+    /// Nothing is counted: the setting is off, a game runs, the session is locked.
+    Rest,
+    /// Counting starts over: every display counts as used now.
+    Restart,
+    Count,
+}
+
+/// What this minute's tick does. `last` = the previous one that counted, and the setting (`min`,
+/// minutes) then. Pure: unit tested.
+fn tick(rest: bool, min: u32, last: Option<(Instant, u32)>, now: Instant) -> Tick {
+    if rest || min == 0 {
+        return Tick::Rest;
+    }
+    match last {
+        Some((t, m)) if m == min && now.saturating_duration_since(t) <= MISSED => Tick::Count,
+        _ => Tick::Restart,
+    }
+}
+
+/// A display unused for `idle` goes dark. (The ticks are not exactly a minute apart.)
+fn goes_dark(idle: Duration, min: u32) -> bool {
+    min > 0 && idle + Duration::from_secs(2) >= Duration::from_secs(min as u64 * 60)
+}
+
+thread_local! {
+    /// The last tick that counted, and `screen_off_min` then.
+    static COUNTED: Cell<Option<(Instant, u32)>> = const { Cell::new(None) };
 }
 
 fn monitor_of_point(p: POINT, mons: &[Screen]) -> Option<usize> {
@@ -50,10 +86,10 @@ impl App {
     /// Monitors changed: every cover goes, the other monitors count as just used. (Also runs on
     /// a relayout for a setting: the same monitors keep their state.)
     pub(super) fn rebuild_screens(&mut self) {
-        let mons: Vec<RECT> = super::dock_visit::other_monitors(self.mon).into_iter().map(|m| m.0).collect();
-        if mons.len() == self.screens.len() && mons.iter().zip(&self.screens).all(|(m, s)| *m == s.mon) {
+        if !self.screens_outdated() {
             return;
         }
+        let mons = super::dock_visit::other_monitors(self.mon);
         for s in std::mem::take(&mut self.screens) {
             if let Some(c) = s.cover {
                 for h in c {
@@ -64,22 +100,55 @@ impl App {
             }
         }
         let now = Instant::now();
-        self.screens = mons.into_iter().map(|mon| Screen { mon, used: now, cover: None }).collect();
+        self.screens = mons.into_iter().map(|(mon, _)| Screen { mon, used: now, cover: None }).collect();
+    }
+
+    /// The other monitors are not the ones known here any more.
+    pub(super) fn screens_outdated(&self) -> bool {
+        !super::dock_visit::other_monitors(self.mon).iter().map(|m| m.0).eq(self.screens.iter().map(|s| s.mon))
+    }
+
+    /// Nobody counted for a while (a game, sleep): the displays that are on count as used now.
+    pub(super) fn screens_reset_use(&mut self) {
+        let now = Instant::now();
+        for s in self.screens.iter_mut().filter(|s| s.cover.is_none()) {
+            s.used = now;
+        }
+    }
+
+    /// Somebody woke or unlocked the PC: every display is on, and used as of now.
+    pub(super) fn screens_wake(&mut self) {
+        for i in 0..self.screens.len() {
+            self.screen_on(i);
+        }
+    }
+
+    /// The Dock came to its own display, or the pointer is on it there: that display is in use.
+    pub(super) fn screens_dock_used(&mut self) {
+        let mon = self.dock_space().0;
+        if let Some(s) = self.screens.iter_mut().find(|s| s.mon == mon && s.cover.is_none()) {
+            s.used = Instant::now();
+        }
     }
 
     /// Clock minute tick: note what is in use, turn off what wasn't for `screen_off_min`.
     pub(super) fn screens_tick(&mut self) {
         let min = self.cfg.screen_off_min;
         // Never a black cover over a game's display (ADR-026).
-        if min == 0 || self.screens.is_empty() || self.ui_hidden || self.staged() {
-            return;
+        let rest = self.screens.is_empty() || self.ui_hidden || self.staged() || super::session::away();
+        let now = Instant::now();
+        let what = tick(rest, min, COUNTED.with(|c| c.get()), now);
+        COUNTED.with(|c| c.set((what != Tick::Rest).then_some((now, min))));
+        match what {
+            Tick::Rest => return,
+            Tick::Restart => return self.screens_reset_use(),
+            Tick::Count => {}
         }
         self.screens_note_use();
-        let limit = Duration::from_secs(min as u64 * 60);
         let video = display_required();
         for i in 0..self.screens.len() {
             let s = &self.screens[i];
-            if s.cover.is_some() || s.used.elapsed() + Duration::from_secs(2) < limit {
+            if s.cover.is_some() || !goes_dark(s.used.elapsed(), min) {
                 continue;
             }
             if video && self.app_window_on(s.mon) {
@@ -167,6 +236,7 @@ impl App {
         self.screens[i].cover = Some(hw);
         // A menu bar there would lie beside the cover, lit: away with the rest.
         self.bars_visible();
+        self.dock_screen_changed();
         if crate::util::debug() {
             log(&format!("screen off: {:?}", m));
         }
@@ -182,6 +252,14 @@ impl App {
                 }
             }
             self.bars_visible();
+            self.dock_screen_changed();
+        }
+    }
+
+    /// The Dock goes and comes back with its own display.
+    fn dock_screen_changed(&mut self) {
+        if self.dock_own.is_some() && !self.game_mode {
+            self.update_dock_visibility();
         }
     }
 
@@ -201,5 +279,91 @@ impl App {
 
     pub(super) fn is_cover(&self, h: HWND) -> bool {
         self.screens.iter().any(|s| s.cover.is_some_and(|c| c.contains(&h)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One display beside the main one, and the clock.
+    struct Sim {
+        now: Instant,
+        used: Instant,
+        last: Option<(Instant, u32)>,
+        dark: bool,
+    }
+
+    impl Sim {
+        fn new() -> Sim {
+            let now = Instant::now();
+            Sim { now, used: now, last: None, dark: false }
+        }
+
+        fn wait(&mut self, secs: u64) -> &mut Self {
+            self.now += Duration::from_secs(secs);
+            self
+        }
+
+        /// `n` minutes with the clock running, as `screens_tick` does it.
+        fn minutes(&mut self, n: u32, min: u32, rest: bool) -> bool {
+            for _ in 0..n {
+                self.wait(60);
+                let what = tick(rest, min, self.last, self.now);
+                self.last = (what != Tick::Rest).then_some((self.now, min));
+                match what {
+                    Tick::Rest => {}
+                    Tick::Restart => self.used = self.now,
+                    Tick::Count => self.dark |= goes_dark(self.now - self.used, min),
+                }
+            }
+            self.dark
+        }
+    }
+
+    #[test]
+    fn an_unused_display_goes_dark_after_its_minutes() {
+        let mut s = Sim::new();
+        // (The first tick starts the count.)
+        assert!(!s.minutes(5, 5, false));
+        assert!(s.minutes(1, 5, false));
+        // Used in between: from then on.
+        let mut s = Sim::new();
+        s.minutes(4, 5, false);
+        s.used = s.now;
+        assert!(!s.minutes(4, 5, false));
+        assert!(s.minutes(1, 5, false));
+        assert!(!Sim::new().minutes(600, 0, false), "off");
+    }
+
+    #[test]
+    fn no_display_goes_dark_at_once() {
+        // After a game beside the desktop, or the lock screen (the clock runs, nothing counts).
+        let mut s = Sim::new();
+        s.minutes(3, 5, false);
+        assert!(!s.minutes(60, 5, true) && !s.minutes(5, 5, false));
+        assert!(s.minutes(1, 5, false));
+        // After full game mode or sleep (the clock stands).
+        let mut s = Sim::new();
+        s.minutes(4, 5, false);
+        assert!(!s.wait(3600).minutes(5, 5, false));
+        assert!(s.minutes(1, 5, false));
+        // The setting turned on, or made shorter, after hours.
+        let mut s = Sim::new();
+        s.minutes(300, 0, false);
+        assert!(!s.minutes(5, 5, false));
+        let mut s = Sim::new();
+        s.minutes(20, 30, false);
+        assert!(!s.minutes(10, 10, false));
+        assert!(s.minutes(1, 10, false));
+    }
+
+    #[test]
+    fn a_late_tick_is_no_gap() {
+        let mut s = Sim::new();
+        s.minutes(3, 5, false);
+        assert!(!s.wait(20).minutes(1, 5, false));
+        assert!(s.minutes(2, 5, false));
+        assert!(!goes_dark(Duration::from_secs(297), 5) && goes_dark(Duration::from_secs(299), 5));
     }
 }

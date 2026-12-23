@@ -1,5 +1,10 @@
 //! One notification banner: a glass window and the layered window that draws it, its slide in
-//! and out, the pointer resting on it, the swipe and the close button.
+//! and out, the pointer resting on it, the swipe, the close button and the row of actions.
+//!
+//! Actions: what Aroot can do itself. A toast's own buttons and reply field can't be pressed from
+//! here (Windows' listener only gives the texts), so nothing on a banner pretends to be one. The
+//! same actions are on the cards of the Notification Center, for the keyboard: a banner never has
+//! the focus.
 //!
 //! Both windows are tool windows that never take the focus (`WS_EX_NOACTIVATE`, and
 //! `MA_NOACTIVATE` on a click): a banner never pulls the front app's focus. The content window
@@ -13,7 +18,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 use super::*;
 use crate::system::shell;
 use crate::ui::backdrop::{self, GlassHost};
-use crate::ui::motion::{Curve, Spring};
+use crate::ui::motion::{snappy, Curve, Spring};
+use crate::ui::widgets::button;
 
 const CLASS: PCWSTR = w!("arootBanner");
 /// A macOS banner: 344 pt wide, at least 64 pt high, continuous corners.
@@ -33,6 +39,13 @@ const CLOSE_AT: f32 = 6.0;
 /// Body lines shown (the rest ends in "…").
 const BODY_LINES: u32 = 2;
 const TIMER_DISMISS: usize = 1;
+/// The pointer rests on the banner: its actions open (a pointer only passing opens nothing).
+const TIMER_ACTIONS: usize = 420;
+const REST_MS: u32 = 140;
+/// The row of actions: how much taller it makes the banner, a button's height, between buttons.
+pub(super) const ACTS_H: f32 = 34.0;
+const ACT_H: f32 = 24.0;
+const ACT_GAP: f32 = 6.0;
 /// Reduce Motion: in and out by a fade this long (s).
 const FADE_S: f32 = 0.15;
 /// The entry spring (`Curve`): period and bounce. 0.30 s / 0.45 = damping ratio 0.55, ≈ 12 %
@@ -49,6 +62,8 @@ pub(super) struct Fonts {
     pub title: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
     pub time: IDWriteTextFormat,
+    /// The actions' labels.
+    pub act: IDWriteTextFormat,
     pub glyph: Option<IDWriteTextFormat>,
 }
 
@@ -75,7 +90,11 @@ impl Fonts {
         unsafe {
             let _ = time.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         }
-        Ok(Fonts { title: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?, body: make(13.0, DWRITE_FONT_WEIGHT_NORMAL, true)?, time, glyph })
+        let act = make(12.0, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+        unsafe {
+            let _ = act.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        Ok(Fonts { act, title: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?, body: make(13.0, DWRITE_FONT_WEIGHT_NORMAL, true)?, time, glyph })
     }
 }
 
@@ -124,10 +143,41 @@ pub(super) fn body_height(g: &Gfx, fonts: &Fonts, n: &Note, s: f32) -> f32 {
     (2.0 * PAD * s + th + bh).max(MIN_H * s).round()
 }
 
-/// Draw one banner at `body` (glass, icon, title, time, body; the close button when hovered).
+/// What a banner offers while the pointer rests on it: (label, `NOTIFY_*`).
+fn actions(n: &Note) -> Vec<(&'static str, usize)> {
+    let mut v = vec![("Mute 1 Hour", NOTIFY_MUTE), ("Dismiss", NOTIFY_CLOSE)];
+    if n.opens() {
+        v.insert(0, ("Open", NOTIFY_OPEN));
+    }
+    v
+}
+
+/// Action `i` of `n` in a banner whose text ends at `body` (its size without the row).
+fn action_rect(body: &D2D_RECT_F, i: usize, n: usize, s: f32) -> D2D_RECT_F {
+    let (l, r, gap) = (body.left + PAD * s, body.right - PAD * s, ACT_GAP * s);
+    let w = (r - l - (n - 1) as f32 * gap) / n as f32;
+    let (x, y) = (l + i as f32 * (w + gap), body.bottom - 3.0 * s);
+    rf(x, y, x + w, y + ACT_H * s)
+}
+
+/// How the pointer finds a banner: on it, on its close button, its actions open (0..1), the one
+/// under the pointer and whether it is held.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Touch {
+    pub hover: bool,
+    pub close_hot: bool,
+    pub open: f32,
+    pub act: Option<usize>,
+    pub held: bool,
+}
+
+/// Draw one banner at `body` (glass, icon, title, time, body; the close button when hovered, the
+/// row of actions below as far as it is open).
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn draw(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palette, n: &Note, body: D2D_RECT_F, s: f32, hover: bool, close_hot: bool) {
-    draw_glass_as(Glass::Regular, g, rt, body, RADIUS * s, s, pal, pal.menu_glass, true);
+pub(super) unsafe fn draw(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &Palette, n: &Note, body: D2D_RECT_F, s: f32, t: Touch) {
+    let open = t.open.max(0.0);
+    let glass = rf(body.left, body.top, body.right, body.bottom + (ACTS_H * s * open).round());
+    draw_glass_as(Glass::Regular, g, rt, glass, RADIUS * s, s, pal, pal.menu_glass, true);
     let Ok(brush) = rt.CreateSolidColorBrush(&pal.text, None) else { return };
     let h = body.bottom - body.top;
     let w = body.right - body.left;
@@ -160,8 +210,28 @@ pub(super) unsafe fn draw(g: &Gfx, rt: &ID2D1RenderTarget, fonts: &Fonts, pal: &
             rt.DrawTextLayout(pt(l, top + th + 1.0 * s), &lay, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }
-    if hover {
-        draw_close(rt, &brush, pal, close_center(body, s), CLOSE_R * s, s, close_hot, 1.0);
+    // The actions fade in once there is room for them.
+    let k = ((open - 0.35) / 0.65).clamp(0.0, 1.0);
+    if k > 0.003 {
+        rt.PushAxisAlignedClip(&glass, D2D1_ANTIALIAS_MODE_ALIASED);
+        brush.SetOpacity(k);
+        let acts = actions(n);
+        for (i, (label, _)) in acts.iter().enumerate() {
+            let r = action_rect(&body, i, acts.len(), s);
+            let hot = t.act == Some(i);
+            let c = button::draw_glass(rt, &brush, &r, button::Role::Plain, if hot && t.held { 2.0 } else { hot as u8 as f32 }, pal);
+            button::contrast_edge(rt, &brush, &r, pal, s);
+            if let Some(lay) = layout(g, &fonts.act, label, r.right - r.left, r.bottom - r.top) {
+                // (A contrast theme's highlight takes its own text colour.)
+                brush.SetColor(if pal.hc && hot { &pal.on_accent } else { &c });
+                rt.DrawTextLayout(pt(r.left, r.top), &lay, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+        brush.SetOpacity(1.0);
+        rt.PopAxisAlignedClip();
+    }
+    if t.hover {
+        draw_close(rt, &brush, pal, close_center(body, s), CLOSE_R * s, s, t.close_hot, 1.0);
     }
 }
 
@@ -174,7 +244,9 @@ fn close_center(body: D2D_RECT_F, s: f32) -> (f32, f32) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn draw_close(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, (cx, cy): (f32, f32), r: f32, s: f32, hot: bool, a: f32) {
     let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r };
-    let face = if pal.dark { col(0.24, 0.24, 0.26, a) } else { col(0.97, 0.97, 0.98, a) };
+    let face = if pal.hc {
+        with_a(pal.card, a)
+    } else if pal.dark { col(0.24, 0.24, 0.26, a) } else { col(0.97, 0.97, 0.98, a) };
     brush.SetColor(&face);
     rt.FillEllipse(&e, brush);
     if hot {
@@ -190,6 +262,8 @@ pub(crate) unsafe fn draw_close(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorB
 }
 
 struct Press {
+    /// The action it landed on.
+    act: Option<usize>,
     /// Pointer x and the banner's offset at the press; when it last moved (for a flick).
     px: i32,
     x0: f32,
@@ -223,6 +297,9 @@ pub(super) struct Banner {
     gone_x: f32,
     hover: bool,
     close_hot: bool,
+    /// The row of actions: 0 closed, 1 open; and the one under the pointer.
+    open: Spring,
+    act: Option<usize>,
     tracking: bool,
     press: Option<Press>,
     /// The dismiss timer runs (only while it is on screen).
@@ -268,6 +345,8 @@ impl Banner {
             gone_x,
             hover: false,
             close_hot: false,
+            open: Spring::at(0.0),
+            act: None,
             tracking: false,
             press: None,
             timer: false,
@@ -292,9 +371,34 @@ impl Banner {
         self.leaving
     }
 
+    /// Its height in the stack: with the row of actions as soon as that opens.
+    pub fn slot_h(&self) -> i32 {
+        self.h + (ACTS_H * self.s * self.open.target).round() as i32
+    }
+
+    /// The row of actions is opening or closing.
+    pub fn growing(&self) -> bool {
+        self.open.x != self.open.target || self.open.v != 0.0
+    }
+
+    /// Its height on screen right now.
+    fn shown_h(&self) -> i32 {
+        self.h + (ACTS_H * self.s * self.open.x.max(0.0)).round() as i32
+    }
+
+    /// Open the row of actions, or close it. true = frames needed.
+    fn set_open(&mut self, on: bool) -> bool {
+        unsafe {
+            let _ = KillTimer(Some(self.fg), TIMER_ACTIONS);
+        }
+        self.open.set(on as u8 as f32);
+        self.growing()
+    }
+
     pub fn destroy(self) {
         unsafe {
             let _ = KillTimer(Some(self.fg), TIMER_DISMISS);
+            let _ = KillTimer(Some(self.fg), TIMER_ACTIONS);
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == self.fg {
                 let _ = ReleaseCapture();
             }
@@ -355,8 +459,20 @@ impl Banner {
     }
 
     /// One frame: (still moving, off screen for good).
-    pub fn step(&mut self, dt: f32, place: &Place) -> (bool, bool) {
+    pub fn step(&mut self, g: Option<&Gfx>, pal: &Palette, dt: f32, place: &Place) -> (bool, bool) {
         let mut moving = false;
+        if self.growing() {
+            // (The banners below make room on nearly the same curve, `y`.)
+            if crate::ui::appearance::reduce_motion() {
+                self.open = Spring::at(self.open.target);
+            } else {
+                self.open.step(snappy(0.35), dt, 0.004);
+            }
+            if let Some(g) = g {
+                self.paint(g, pal);
+            }
+            moving = true;
+        }
         if self.press.as_ref().is_none_or(|p| !p.moved) {
             // In: an underdamped spring from the right edge (damping ≈ 0.55: ≈ 12 % overshoot past
             // its place, one small rebound, settled in ≈ 400 ms, as measured); out: smooth.
@@ -387,7 +503,7 @@ impl Banner {
     fn place_now(&mut self, place: &Place) {
         let (x, y) = self.origin(place);
         let m = (MARGIN * self.s).ceil() as i32;
-        self.host.place(x, y, self.w, self.h, RADIUS * self.s, true);
+        self.host.place(x, y, self.w, self.shown_h(), RADIUS * self.s, true);
         self.host.set_opacity(self.alpha);
         self.surf.present(self.fg, x - m, y - m, (self.alpha * 255.0).round() as u8);
     }
@@ -399,22 +515,37 @@ impl Banner {
 
     fn paint(&mut self, g: &Gfx, pal: &Palette) {
         let m = (MARGIN * self.s).ceil();
-        if self.surf.resize(self.w + 2 * m as i32, self.h + 2 * m as i32).is_err() {
+        // (Its full height from the first frame of the row opening to the last: made once.)
+        let row = if self.open.x > 0.0 || self.open.target > 0.0 { (ACTS_H * self.s * 1.1).ceil() as i32 } else { 0 };
+        if self.surf.resize(self.w + 2 * m as i32, self.h + row + 2 * m as i32).is_err() {
             return;
         }
         let rt: ID2D1RenderTarget = (*self.surf.rt).clone();
+        let held = self.press.as_ref().is_some_and(|p| p.act.is_some() && p.act == self.act && !p.moved);
+        let t = Touch { hover: self.hover, close_hot: self.close_hot, open: self.open.x, act: self.act, held };
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
-            draw(g, &rt, &self.fonts, pal, &self.data, rf(m, m, m + self.w as f32, m + self.h as f32), self.s, self.hover, self.close_hot);
+            draw(g, &rt, &self.fonts, pal, &self.data, rf(m, m, m + self.w as f32, m + self.h as f32), self.s, t);
             let _ = rt.EndDraw(None, None);
         }
+    }
+
+    /// The action at this screen point (once the row is open far enough to be seen).
+    fn act_at(&self, place: &Place, p: POINT) -> Option<usize> {
+        if self.open.x < 0.6 {
+            return None;
+        }
+        let (x, y) = self.origin(place);
+        let body = rf(x as f32, y as f32, (x + self.w) as f32, (y + self.h) as f32);
+        let n = actions(&self.data).len();
+        (0..n).find(|i| crate::ui::widgets::inside(&action_rect(&body, *i, n, self.s), p.x as f32, p.y as f32))
     }
 
     /// The body and the close button on screen.
     fn hit(&self, place: &Place, p: POINT) -> (bool, bool) {
         let (x, y) = self.origin(place);
-        let body = p.x >= x && p.x < x + self.w && p.y >= y && p.y < y + self.h;
+        let body = p.x >= x && p.x < x + self.w && p.y >= y && p.y < y + self.shown_h();
         let (cx, cy) = close_center(rf(x as f32, y as f32, (x + self.w) as f32, (y + self.h) as f32), self.s);
         let r = (CLOSE_R + 2.0) * self.s;
         let close = self.hover && ((p.x as f32 - cx).powi(2) + (p.y as f32 - cy).powi(2)) <= r * r;
@@ -502,9 +633,16 @@ impl Banner {
         }
         let (body, close) = self.hit(place, p);
         let hover = body || close;
-        if hover != self.hover || close != self.close_hot {
+        let act = self.act_at(place, p).filter(|_| !close);
+        if hover && !self.hover && self.open.target == 0.0 {
+            unsafe {
+                SetTimer(Some(self.fg), TIMER_ACTIONS, REST_MS, None);
+            }
+        }
+        if hover != self.hover || close != self.close_hot || act != self.act {
             self.hover = hover;
             self.close_hot = close;
+            self.act = act;
             self.paint(g, pal);
             self.place_now(place);
         }
@@ -515,29 +653,43 @@ impl Banner {
         false
     }
 
-    fn on_leave(&mut self, g: &Gfx, pal: &Palette, place: &Place) {
+    /// true = frames needed (the actions close).
+    fn on_leave(&mut self, g: &Gfx, pal: &Palette, place: &Place) -> bool {
         self.tracking = false;
         if self.press.is_some() {
-            return;
+            return false;
         }
         if self.hover || self.close_hot {
             self.hover = false;
             self.close_hot = false;
+            self.act = None;
             self.paint(g, pal);
             self.place_now(place);
         }
         if !self.leaving && !self.timer {
             self.arm(LINGER_MS);
         }
+        self.set_open(false)
     }
 
-    fn on_down(&mut self, place: &Place, p: POINT) -> bool {
+    /// The pointer still rests on it: its actions open. true = frames needed.
+    fn on_rest(&mut self) -> bool {
+        self.set_open(self.hover && !self.leaving)
+    }
+
+    fn on_down(&mut self, g: &Gfx, pal: &Palette, place: &Place, p: POINT) -> bool {
         let (body, close) = self.hit(place, p);
         if self.leaving || !(body || close) {
             return false;
         }
         self.disarm();
-        self.press = Some(Press { px: p.x, x0: self.x.x, moved: false, last: (Instant::now(), self.x.x), v: 0.0 });
+        let act = self.act_at(place, p).filter(|_| !close);
+        self.press = Some(Press { act, px: p.x, x0: self.x.x, moved: false, last: (Instant::now(), self.x.x), v: 0.0 });
+        if act.is_some() {
+            self.act = act;
+            self.paint(g, pal);
+            self.place_now(place);
+        }
         true
     }
 
@@ -559,7 +711,16 @@ impl Banner {
             return (0, true);
         }
         let (body, close) = self.hit(place, p);
-        if close {
+        let act = self.act_at(place, p);
+        if pr.act.is_some() || (act.is_some() && !close) {
+            // An action only where the press landed on it too.
+            if let Some(i) = act.filter(|_| act == pr.act) {
+                return (actions(&self.data)[i].1, false);
+            }
+            self.act = None;
+            self.arm(LINGER_MS);
+            (0, false)
+        } else if close {
             (NOTIFY_CLOSE, false)
         } else if body {
             (NOTIFY_OPEN, false)
@@ -567,6 +728,19 @@ impl Banner {
             self.arm(LINGER_MS);
             (0, false)
         }
+    }
+
+    /// After a press that did nothing: a pointer that went off the banner meanwhile no longer
+    /// rests on it (no leave comes for that). true = frames needed.
+    fn on_released(&mut self, g: &Gfx, pal: &Palette, place: &Place, p: POINT) -> bool {
+        let (body, close) = self.hit(place, p);
+        if body || close || self.leaving {
+            self.act = self.act_at(place, p).filter(|_| !close);
+            self.paint(g, pal);
+            self.place_now(place);
+            return false;
+        }
+        self.on_leave(g, pal, place)
     }
 
     /// The mouse was taken away mid-swipe: back into place.
@@ -591,6 +765,12 @@ impl Banner {
     }
 }
 
+/// A row of actions opens or closes: the banners below make room.
+fn opened() {
+    with(|st| st.restack(false));
+    super::post(NOTIFY_ANIM, 0);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // Never the active window: a click leaves the front app where it is.
@@ -608,6 +788,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == TIMER_ACTIONS => {
+            let _ = KillTimer(Some(hwnd), TIMER_ACTIONS);
+            if on_banner(hwnd, |b, _, _, _| b.on_rest()) == Some(true) {
+                opened();
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let p = cursor();
             on_banner(hwnd, |b, g, pal, place| b.on_move(g, pal, place, p));
@@ -615,12 +802,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         0x02A3 => {
             // WM_MOUSELEAVE
-            on_banner(hwnd, |b, g, pal, place| b.on_leave(g, pal, place));
+            if on_banner(hwnd, |b, g, pal, place| b.on_leave(g, pal, place)) == Some(true) {
+                opened();
+            }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let p = cursor();
-            if on_banner(hwnd, |b, _, _, place| b.on_down(place, p)) == Some(true) {
+            if on_banner(hwnd, |b, g, pal, place| b.on_down(g, pal, place, p)) == Some(true) {
                 SetCapture(hwnd);
             }
             return LRESULT(0);
@@ -629,6 +818,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let p = cursor();
             let out = on_banner(hwnd, |b, _, _, place| (b.note, b.on_up(place, p)));
             let _ = ReleaseCapture();
+            if out.is_some_and(|(_, (what, _))| what == 0) && on_banner(hwnd, |b, g, pal, place| b.on_released(g, pal, place, p)) == Some(true) {
+                opened();
+            }
             if let Some((id, (what, anim))) = out {
                 if anim {
                     super::post(NOTIFY_ANIM, 0);
@@ -642,10 +834,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CAPTURECHANGED => {
             if lp.0 != hwnd.0 as isize && on_banner(hwnd, |b, _, _, _| b.on_capture_lost()) == Some(true) {
                 super::post(NOTIFY_ANIM, 0);
+                let p = cursor();
+                if on_banner(hwnd, |b, g, pal, place| b.on_released(g, pal, place, p)) == Some(true) {
+                    opened();
+                }
             }
             return LRESULT(0);
         }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(origin: Origin) -> Note {
+        Note { id: 1, group: "a".into(), app: "A".into(), title: "T".into(), body: String::new(), icon: Icon::Glyph(super::super::G_BELL, super::super::BLUE), origin, at: Instant::now(), clock: (9, 41), day: 0 }
+    }
+
+    #[test]
+    fn a_banner_only_offers_what_works() {
+        let what = |o| actions(&note(o)).iter().map(|a| a.1).collect::<Vec<_>>();
+        assert_eq!(what(Origin::Toast(3)), [NOTIFY_OPEN, NOTIFY_MUTE, NOTIFY_CLOSE]);
+        // A script's note opens nothing.
+        assert_eq!(what(Origin::Aroot(Act::None)), [NOTIFY_MUTE, NOTIFY_CLOSE]);
+    }
+
+    #[test]
+    fn the_actions_fit_the_row_they_open() {
+        for s in [1.0, 1.25, 1.5, 3.0] {
+            for n in [2, 3] {
+                let body = rf(0.0, 0.0, 344.0 * s, 60.0 * s);
+                let row: Vec<_> = (0..n).map(|i| action_rect(&body, i, n, s)).collect();
+                assert!(row[0].left >= PAD * s - 0.01 && row[n - 1].right <= body.right - PAD * s + 0.01);
+                assert!(row.windows(2).all(|r| r[1].left - r[0].right > ACT_GAP * s - 0.01));
+                // Inside the grown glass, with room below.
+                assert!(row[0].bottom < body.bottom + (ACTS_H - 6.0) * s);
+            }
+        }
+    }
 }

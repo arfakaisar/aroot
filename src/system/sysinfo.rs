@@ -250,8 +250,12 @@ pub fn is_desktop_class(class: &str) -> bool {
 }
 
 pub fn is_shell_window(hwnd: HWND) -> bool {
-    let c = class_name(hwnd);
-    is_desktop_class(&c) || matches!(c.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "VirtualDesktopGestureSwitcher" | "VirtualDesktopHotkeySwitcher")
+    is_shell_class(&class_name(hwnd))
+}
+
+/// The desktop, a taskbar or the desktop switcher, by class.
+pub fn is_shell_class(c: &str) -> bool {
+    is_desktop_class(c) || matches!(c, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "VirtualDesktopGestureSwitcher" | "VirtualDesktopHotkeySwitcher")
 }
 
 /// Windows' virtual-desktop switcher (4-finger swipe, Win+Ctrl+arrow): a full-screen window

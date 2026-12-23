@@ -18,6 +18,7 @@ pub(super) fn primary_label(h: &Hit) -> (String, char) {
         Act::System(_) => (h.name.clone(), '\u{E768}'),
         Act::Clip(_) => ("Copy Again".into(), '\u{E8C8}'),
         Act::Shell(_) => ("Run in Terminal".into(), '\u{E756}'),
+        Act::Timer(_) => ("Start Timer".into(), '\u{E768}'),
     }
 }
 
@@ -68,20 +69,72 @@ pub(super) fn actions(h: &Hit) -> Vec<ActRow> {
     v
 }
 
-pub(super) fn exec(verb: Option<&str>, file: &str, params: Option<&str>, dir: Option<&str>) -> bool {
+/// `f` on a worker: what it starts may be on a sleeping network drive, or wait for SmartScreen or
+/// an administrator prompt, and the Dock and the menu bar run on this thread. Called while
+/// Spotlight is still in front, so what is started may come to the front.
+fn on_worker(f: impl FnOnce() + Send + 'static) -> bool {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let v = verb.map(HSTRING::from);
-        let f = HSTRING::from(file);
-        let p = params.map(HSTRING::from);
-        let d = dir.map(HSTRING::from);
-        let pc = |h: &Option<HSTRING>| h.as_ref().map(|h| PCWSTR(h.as_ptr())).unwrap_or(PCWSTR::null());
-        let r = ShellExecuteW(None, pc(&v), &f, pc(&p), pc(&d), SW_SHOWNORMAL);
-        let ok = r.0 as isize > 32;
-        if !ok {
-            log(&format!("spotlight: could not run {file}"));
+    }
+    match crate::system::spawn_com("aroot-open", true, f) {
+        Ok(_) => true,
+        Err(e) => {
+            log(&format!("spotlight: cannot start a thread to open something ({e})"));
+            false
         }
-        ok
+    }
+}
+
+/// "open" with parameters and a folder (on a worker). Without Windows' "cannot find" box: a
+/// terminal that is not installed only means that the next one is tried.
+fn start(file: &str, params: &str, dir: &str) -> bool {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    let (f, p, d) = (HSTRING::from(file), HSTRING::from(params), HSTRING::from(dir));
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(f.as_ptr()),
+        lpParameters: PCWSTR(p.as_ptr()),
+        lpDirectory: PCWSTR(d.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let r = unsafe { ShellExecuteExW(&mut sei) };
+    if let Err(e) = &r {
+        log(&format!("spotlight: could not run {file}: {e}"));
+    }
+    r.is_ok()
+}
+
+/// Run `file` as administrator (on a worker): returns when Windows' prompt is answered. `owner` =
+/// our window in front, so the prompt comes to the front too.
+fn elevate(file: &str, owner: HWND) {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    // Programs start in their own folder, like Explorer does it.
+    let dir = std::path::Path::new(file).parent().filter(|d| d.is_absolute()).map(HSTRING::from);
+    let f = HSTRING::from(file);
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: owner,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(f.as_ptr()),
+        lpDirectory: dir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    if let Err(e) = unsafe { ShellExecuteExW(&mut sei) } {
+        if e.code() == ERROR_CANCELLED.to_hresult() {
+            return;
+        }
+        log(&format!("spotlight: could not run {file} as administrator: {e}"));
+        // Once more with Windows' own message, which says why.
+        sei.fMask = SEE_MASK_NOASYNC;
+        sei.hwnd = HWND::default();
+        unsafe {
+            let _ = ShellExecuteExW(&mut sei);
+        }
     }
 }
 
@@ -90,8 +143,8 @@ pub(super) fn wt_available() -> bool {
 }
 
 /// A terminal in `dir` (Windows Terminal when installed, else PowerShell), optionally running
-/// `cmd` and staying open.
-pub(super) fn terminal(dir: &str, cmd: Option<&str>) {
+/// `cmd` and staying open. On a worker: each try needs the result of the one before.
+fn terminal(dir: &str, cmd: Option<&str>) {
     let ps = |c: &str| format!("-NoExit -Command \"{}\"", c.replace('"', "\\\""));
     if wt_available() {
         let d = quote_dir(dir);
@@ -100,13 +153,13 @@ pub(super) fn terminal(dir: &str, cmd: Option<&str>) {
             Some(c) => format!("-w new -d {d} pwsh {}", ps(c).replace(';', "\\;")),
             None => format!("-w new -d {d}"),
         };
-        if exec(None, "wt.exe", Some(&args), Some(dir)) {
+        if start("wt.exe", &args, dir) {
             return;
         }
     }
     let args = cmd.map(ps).unwrap_or_else(|| "-NoExit".into());
-    if !exec(None, "pwsh.exe", Some(&args), Some(dir)) {
-        exec(None, "powershell.exe", Some(&args), Some(dir));
+    if !start("pwsh.exe", &args, dir) {
+        start("powershell.exe", &args, dir);
     }
 }
 
@@ -121,17 +174,36 @@ pub(super) fn home() -> String {
     std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into())
 }
 
+/// `shell::open_async`, with leave for what opens to come to the front.
+fn open(file: &str, params: Option<&str>) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    shell::open_async(file, params);
+}
+
+/// Bring an open window to the front: the app does it, the Dock's way (the genie for a minimized
+/// one, only the plain request for a game).
+fn bring(h: HWND) {
+    let ctrl = HWND(CTRL.with(|c| c.get()) as *mut _);
+    unsafe {
+        if ctrl.is_invalid() || PostMessageW(Some(ctrl), WM_APP_SPOT_PICK, WPARAM(0), LPARAM(h.0 as isize)).is_err() {
+            shell::restore_window(h);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
 /// Run an action (UI thread, posted out of the key handler while Spotlight still has the
-/// foreground, so a started app may take it over).
-pub(super) fn perform(h: &Hit, action: Action) {
+/// foreground, so a started app may take it over). Whatever the shell resolves runs on a worker.
+/// `fg` = Spotlight's window; `hold` = its number for an administrator prompt (`Spot::hold`).
+pub(super) fn perform(h: &Hit, action: Action, fg: HWND, hold: usize) {
     let path = h.path.clone();
     match action {
         Action::Primary => match &h.act {
-            Act::Open(t) => {
-                shell::shell_open(t, None);
-            }
+            Act::Open(t) => open(t, None),
             Act::Copy(v) => search::copy_text(v),
-            Act::Window(w) => shell::activate_window(HWND(*w as *mut _)),
+            Act::Window(w) => bring(HWND(*w as *mut _)),
             Act::Project { path, name, git, vault } => {
                 let p = crate::features::projects::Project {
                     name: name.clone(),
@@ -155,30 +227,45 @@ pub(super) fn perform(h: &Hit, action: Action) {
                     Sys::EmptyTrash => shell::empty_recycle_bin(HWND(CTRL.with(|c| c.get()) as *mut _)),
                 }
             }
+            Act::Timer(ms) => {
+                // (As `aroot --timer`: whole seconds.)
+                crate::features::ipc::send(&["timer", &format!("{}s", ms / 1000)]);
+            }
             // Handled on the search worker (it holds the history items).
             Act::Clip(_) => {}
             Act::Shell(cmd) => {
                 let c = cmd.trim();
                 if c.to_lowercase().starts_with("shell:") {
-                    shell::shell_open(c, None);
+                    open(c, None);
                 } else {
-                    terminal(&home(), Some(c));
+                    let c = c.to_string();
+                    on_worker(move || terminal(&home(), Some(&c)));
                 }
             }
         },
         Action::Admin => {
-            if let Some(p) = path {
-                exec(Some("runas"), &p, None, None);
+            let (w, owner) = (fg.0 as isize, fg.0 as isize);
+            let done = move || unsafe {
+                let _ = PostMessageW(Some(HWND(w as *mut _)), WM_SPOT_HELD, WPARAM(hold), LPARAM(0));
+            };
+            let started = path.is_some_and(|p| {
+                on_worker(move || {
+                    elevate(&p, HWND(owner as *mut _));
+                    done();
+                })
+            });
+            if !started {
+                done();
             }
         }
         Action::Reveal => {
             if let Some(p) = path {
-                shell::shell_open("explorer.exe", Some(&format!("/select,\"{p}\"")));
+                open("explorer.exe", Some(&format!("/select,\"{p}\"")));
             }
         }
         Action::OpenWith => {
             if let Some(p) = path {
-                exec(None, "rundll32.exe", Some(&format!("shell32.dll,OpenAs_RunDLL {p}")), None);
+                open("rundll32.exe", Some(&format!("shell32.dll,OpenAs_RunDLL {p}")));
             }
         }
         Action::Properties => {
@@ -188,8 +275,10 @@ pub(super) fn perform(h: &Hit, action: Action) {
         }
         Action::Terminal => {
             if let Some(p) = path {
-                let dir = if std::path::Path::new(&p).is_dir() { p } else { std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or(p) };
-                terminal(&dir, None);
+                on_worker(move || {
+                    let dir = if std::path::Path::new(&p).is_dir() { p } else { std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or(p) };
+                    terminal(&dir, None);
+                });
             }
         }
         Action::CloseWindow => {

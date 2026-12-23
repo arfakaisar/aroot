@@ -210,6 +210,11 @@ impl Genie {
         self.anim.is_some() || self.hold > 0
     }
 
+    /// The part of the screen the running animation is in.
+    pub fn area(&self) -> Option<RECT> {
+        self.anim.is_some().then_some(self.area)
+    }
+
     /// The front window can't use the genie: drop the view prepared behind an earlier one (it
     /// would flash at that window's old place). Nothing while an animation uses it.
     pub fn unprepare(&mut self) {

@@ -216,13 +216,13 @@ fn inset(mut r: RECT, top: i32, bottom: i32) -> RECT {
 }
 
 /// Set the work area of every monitor (only those that differ: each change is a broadcast).
-/// `others`: the height of the menu bar on other monitors that have one (ADR-028).
+/// `others`: what the menu bar (ADR-028) and the Dock (ADR-036) take on other monitors: top, bottom.
 /// Returns (monitor, new work area) of the monitors changed.
-pub fn apply_work_area(top: i32, bottom: i32, others: &[(RECT, i32)]) -> Vec<(RECT, RECT)> {
+pub fn apply_work_area(top: i32, bottom: i32, others: &[(RECT, i32, i32)]) -> Vec<(RECT, RECT)> {
     let mut changed = Vec::new();
     for m in monitors() {
         let want = match others.iter().find(|o| !m.primary && o.0 == m.rect) {
-            Some(o) => inset(m.rect, o.1, 0),
+            Some(o) => inset(m.rect, o.1, o.2),
             None => wanted_work_area(&m, top, bottom),
         };
         if want != m.work {

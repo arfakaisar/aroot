@@ -92,6 +92,7 @@ impl App {
                 Some(if l.keyboard.is_empty() { format!("Input: {}", l.language) } else { format!("Input: {}, {}", l.language, l.keyboard) })
             }
             Seg::Privacy => privacy_text(b.in_use),
+            Seg::Live => self.live_tip(),
             Seg::Clock => Some(today_text()),
             // Only what didn't fit in the bar.
             Seg::Extra(i) => b.extras.get(i as usize)?.full.clone(),

@@ -324,6 +324,12 @@ pub fn set_tint(t: f32) {
 /// true = glass faces are drawn by DWM (`draw_glass` then leaves its tint out).
 static FACE: AtomicBool = AtomicBool::new(false);
 
+/// Off-screen renders that draw the glass with its shader: `draw_glass` leaves its tint out as live.
+#[cfg(aroot_dev)]
+pub fn pretend_face(on: bool) {
+    FACE.store(on, Ordering::Relaxed);
+}
+
 pub fn dwm_face() -> bool {
     FACE.load(Ordering::Relaxed) || crate::ui::liquid::active()
 }
@@ -564,7 +570,10 @@ fn read_solid() -> bool {
         r != ERROR_SUCCESS || v != 0
     };
     let mut ps = SYSTEM_POWER_STATUS::default();
-    let saver = unsafe { GetSystemPowerStatus(&mut ps).is_ok() } && ps.SystemStatusFlag == 1;
+    let known = unsafe { GetSystemPowerStatus(&mut ps).is_ok() };
+    let saver = known && ps.SystemStatusFlag == 1;
+    // (0 = on battery, 255 = unknown.) Live glass follows moving backdrops more slowly then.
+    crate::ui::liquid::set_battery(known && ps.ACLineStatus == 0);
     // A contrast theme makes every surface opaque too (HIG Increase Contrast).
     !transparency || saver || crate::ui::appearance::high_contrast()
 }
@@ -1030,6 +1039,19 @@ impl GlassHost {
             crate::ui::liquid::merge(self.hwnd, Some(m), changed && !moved && !first);
         }
         self.place_cut(x0, y0, x1 - x0, y1 - y0, a.4, topmost, y1 - y0);
+    }
+
+    /// Only Liquid Glass can pour out of the Dock (`ui::pour`).
+    pub fn is_liquid(&self) -> bool {
+        self.liquid && crate::ui::liquid::active()
+    }
+
+    /// This window shows the part of `p` that lies over it, wherever the glass itself was placed (None
+    /// = its own shape again). `render` = draw it now.
+    pub fn pour(&self, p: Option<crate::ui::liquid::Pour>, render: bool) {
+        if self.liquid {
+            crate::ui::liquid::pour(self.hwnd, p, render);
+        }
     }
 
     /// The pointer over this glass (screen pixels; None = it left) and whether it presses:

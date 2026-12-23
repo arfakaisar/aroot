@@ -8,7 +8,8 @@
 //! [`IDLE_EXIT`] and starts again with the next job. Results come back as [`Res`] values: they
 //! are queued here and announced to the panel window with a single `WM_APP_PANEL_ASYNC`.
 //! Change notifications (WLAN, Bluetooth radio, audio endpoint, media session, power mode) are
-//! only registered while a panel that shows them is open.
+//! only registered while a panel that shows them is open; the media session also while a widget or
+//! the menu bar's live capsule shows it (`media_watch`, ADR-046).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -19,11 +20,6 @@ use std::time::Duration;
 use windows::core::*;
 use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
-use windows::Media::Control::{
-    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession as MediaSession,
-    GlobalSystemMediaTransportControlsSessionManager as MediaManager, GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
-    MediaPropertiesChangedEventArgs, PlaybackInfoChangedEventArgs,
-};
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
@@ -36,6 +32,7 @@ use windows::Win32::System::Variant::*;
 use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub use super::media::{media_cmd, media_watch, MediaCmd, MediaInfo, MediaUser};
 use crate::util::{from_wide, log, wide};
 
 // ---------------------------------------------------------------- async results
@@ -90,6 +87,8 @@ pub enum Res {
     AudioDevice,
     /// Now Playing (`None` = nothing is playing / no media session).
     Media(Option<MediaInfo>),
+    /// Apps' volumes and the microphone's mute (`mixer.rs`).
+    Mix(super::mixer::News),
     /// Power mode (see [`power_mode`]).
     PowerMode(Option<Option<usize>>),
     /// Paired Bluetooth devices (`None` = Windows couldn't list them).
@@ -325,7 +324,7 @@ pub(crate) static NET: Worker = Worker::keeping("aroot-net", net_busy, nothing);
 /// goes with the thread when it exits idle.
 static WMI: Worker = Worker::keeping("aroot-wmi", brightness_watched, release_brightness);
 /// Media sessions + power mode writes.
-static MISC: Worker = Worker::keeping("aroot-misc", media_busy, release_media);
+pub(crate) static MISC: Worker = Worker::keeping("aroot-misc", super::media::busy, super::media::release);
 
 /// NET holds the Wi-Fi watch, the Bluetooth radio subscription or a join being watched.
 fn net_busy() -> bool {
@@ -402,6 +401,9 @@ impl IMMNotificationClient_Impl for DeviceCb_Impl {
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> Result<()> {
         if flow == eRender && role == eConsole {
             post(Res::AudioDevice);
+        }
+        if flow == eCapture {
+            super::mixer::mic_changed();
         }
         Ok(())
     }
@@ -1307,292 +1309,6 @@ pub fn bluetooth_watch(on: bool) {
     });
 }
 
-// ---------------------------------------------------------------- Now Playing (MISC worker)
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MediaInfo {
-    pub title: String,
-    pub artist: String,
-    /// Friendly name of the playing app.
-    pub app: String,
-    pub playing: bool,
-    /// Artwork (decoded on the worker; `None` = the app gives none).
-    pub art: Option<super::devices::Art>,
-    /// Which app plays: its AppUserModelID, or the name of its exe (desktop apps without one).
-    pub app_id: String,
-    pub can: MediaCan,
-}
-
-/// What the player takes right now (a radio stream has no next track). Everything, unless it
-/// says otherwise.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MediaCan {
-    pub prev: bool,
-    pub play: bool,
-    pub next: bool,
-}
-
-impl Default for MediaCan {
-    fn default() -> Self {
-        MediaCan { prev: true, play: true, next: true }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MediaCmd {
-    Prev,
-    PlayPause,
-    Next,
-}
-
-#[derive(Default)]
-struct MediaWatch {
-    mgr: Option<MediaManager>,
-    mgr_token: Option<i64>,
-    /// Subscribed session: (session, app id, properties token, playback token).
-    session: Option<(MediaSession, String, i64, i64)>,
-    watching: bool,
-    /// Artwork of the last track ("app|title|artist"), decoded once per track.
-    art: Option<(String, Option<super::devices::Art>)>,
-}
-
-thread_local! {
-    static MEDIA: RefCell<MediaWatch> = RefCell::new(MediaWatch::default());
-}
-
-/// MISC holds media subscriptions while Now Playing is watched.
-fn media_busy() -> bool {
-    MEDIA.with(|m| {
-        let m = m.borrow();
-        m.watching || m.mgr_token.is_some() || m.session.is_some()
-    })
-}
-
-fn release_media() {
-    MEDIA.with(|m| drop(m.take()));
-}
-static MEDIA_QUERY: AtomicBool = AtomicBool::new(false);
-
-fn media_refresh() {
-    coalesced(&MEDIA_QUERY, &MISC, || {
-        // Queued before the panel closed: nothing to show any more.
-        if MEDIA.with(|m| m.borrow().watching) {
-            post(Res::Media(media_query()));
-        }
-    });
-}
-
-fn unsubscribe_session(m: &mut MediaWatch) {
-    if let Some((s, _, a, b)) = m.session.take() {
-        let _ = s.RemoveMediaPropertiesChanged(a);
-        let _ = s.RemovePlaybackInfoChanged(b);
-    }
-}
-
-fn manager(m: &mut MediaWatch) -> Option<MediaManager> {
-    if m.mgr.is_none() {
-        m.mgr = wait!(MediaManager::RequestAsync(), 5000);
-    }
-    m.mgr.clone()
-}
-
-fn media_query() -> Option<MediaInfo> {
-    MEDIA.with(|m| {
-        let mut m = m.borrow_mut();
-        let session = manager(&mut m)?.GetCurrentSession().ok();
-        let Some(session) = session else {
-            unsubscribe_session(&mut m);
-            return None;
-        };
-        let aumid = session.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
-        // Compare the session objects, not the app id: Chrome / Edge give every media tab its own
-        // session with the same AUMID. COM identity = the IUnknown pointer.
-        let same = |s: &MediaSession| match (s.cast::<IUnknown>(), session.cast::<IUnknown>()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        };
-        if m.watching && !m.session.as_ref().map(|s| same(&s.0)).unwrap_or(false) {
-            unsubscribe_session(&mut m);
-            let a = session.MediaPropertiesChanged(&TypedEventHandler::<MediaSession, MediaPropertiesChangedEventArgs>::new(|_, _| {
-                media_refresh();
-                Ok(())
-            }));
-            let b = session.PlaybackInfoChanged(&TypedEventHandler::<MediaSession, PlaybackInfoChangedEventArgs>::new(|_, _| {
-                media_refresh();
-                Ok(())
-            }));
-            match (a, b) {
-                (Ok(a), Ok(b)) => m.session = Some((session.clone(), aumid.clone(), a, b)),
-                // Half a subscription would never be removed (and every query would add
-                // another): take it back.
-                (a, b) => {
-                    if let Ok(a) = a {
-                        let _ = session.RemoveMediaPropertiesChanged(a);
-                    }
-                    if let Ok(b) = b {
-                        let _ = session.RemovePlaybackInfoChanged(b);
-                    }
-                }
-            }
-        }
-        let info = session.GetPlaybackInfo().ok();
-        let playing = info.as_ref().and_then(|p| p.PlaybackStatus().ok()) == Some(PlaybackStatus::Playing);
-        let can = info.and_then(|p| p.Controls().ok()).map_or(MediaCan::default(), |c| {
-            let on = |r: Result<bool>| r.unwrap_or(true);
-            // Our button toggles: a player that only takes Play or Pause by itself gets the one
-            // that fits (`media_cmd` falls back to the media key).
-            let now = if playing { c.IsPauseEnabled() } else { c.IsPlayEnabled() };
-            MediaCan { prev: on(c.IsPreviousEnabled()), play: on(c.IsPlayPauseToggleEnabled()) || on(now), next: on(c.IsNextEnabled()) }
-        });
-        let props = wait!(session.TryGetMediaPropertiesAsync(), 2500);
-        let title = props.as_ref().and_then(|p| p.Title().ok()).map(|s| s.to_string()).unwrap_or_default();
-        let artist = props.as_ref().and_then(|p| p.Artist().ok()).map(|s| s.to_string()).unwrap_or_default();
-        if title.is_empty() && !playing {
-            return None;
-        }
-        let key = format!("{aumid}|{title}|{artist}");
-        let art = match &m.art {
-            Some((k, a)) if *k == key => a.clone(),
-            _ => {
-                // 96 px covers the 44 DIP tile up to 200 % scaling.
-                let a = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| super::devices::decode_art(&t, 288));
-                // Apps often send the artwork a moment after the title: only cache a hit.
-                if a.is_some() {
-                    m.art = Some((key, a.clone()));
-                }
-                a
-            }
-        };
-        Some(MediaInfo { title, artist, app: app_name(&aumid), playing, art, can, app_id: aumid })
-    })
-}
-
-/// Friendly app name from a media session's AppUserModelID.
-fn app_name(aumid: &str) -> String {
-    let l = aumid.to_ascii_lowercase();
-    let known = [
-        ("spotify", "Spotify"),
-        ("msedge", "Edge"),
-        ("chrome", "Chrome"),
-        ("308046b0af4a39cb", "Firefox"),
-        ("firefox", "Firefox"),
-        ("zunemusic", "Media Player"),
-        ("zunevideo", "Films & TV"),
-        ("applemusic", "Apple Music"),
-        ("itunes", "iTunes"),
-        ("vlc", "VLC"),
-        ("brave", "Brave"),
-        ("opera", "Opera"),
-        ("discord", "Discord"),
-        ("youtube", "YouTube"),
-    ];
-    if let Some((_, n)) = known.iter().find(|(k, _)| l.contains(k)) {
-        return n.to_string();
-    }
-    let s = aumid.rsplit('!').next().unwrap_or(aumid);
-    let s = s.trim_end_matches(".exe").trim_end_matches(".EXE");
-    let s = s.rsplit(['.', '\\', '/']).next().unwrap_or(s);
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().chain(c).collect(),
-        None => String::new(),
-    }
-}
-
-/// Who shows Now Playing (bits: they share one subscription).
-#[derive(Clone, Copy)]
-pub enum MediaUser {
-    ControlCenter = 1,
-    Widget = 2,
-}
-
-/// `users` after `who` starts or stops showing Now Playing, and what that asks for:
-/// Some(true) = subscribe (and tell the state now), Some(false) = the last one left, None = nothing.
-fn media_users(users: u8, who: MediaUser, on: bool) -> (u8, Option<bool>) {
-    let bit = who as u8;
-    if on {
-        return (users | bit, Some(true));
-    }
-    let left = users & !bit;
-    (left, (users != 0 && left == 0).then_some(false))
-}
-
-/// Watch Now Playing while the Control Center or a widget shows it -> `Res::Media`. One of them
-/// closing leaves the other its updates. UI thread only.
-pub fn media_watch(who: MediaUser, on: bool) {
-    static USERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    let (users, todo) = media_users(USERS.load(Ordering::Relaxed), who, on);
-    USERS.store(users, Ordering::Relaxed);
-    let Some(on) = todo else { return };
-    MISC.run(move || {
-        MEDIA.with(|m| {
-            let mut m = m.borrow_mut();
-            m.watching = on;
-            if on {
-                if m.mgr_token.is_none() {
-                    if let Some(mgr) = manager(&mut m) {
-                        m.mgr_token = mgr
-                            .CurrentSessionChanged(&TypedEventHandler::<MediaManager, CurrentSessionChangedEventArgs>::new(|_, _| {
-                                media_refresh();
-                                Ok(())
-                            }))
-                            .ok();
-                    }
-                }
-            } else {
-                unsubscribe_session(&mut m);
-                if let (Some(mgr), Some(t)) = (m.mgr.take(), m.mgr_token.take()) {
-                    let _ = mgr.RemoveCurrentSessionChanged(t);
-                }
-                m.mgr = None;
-                m.art = None;
-            }
-        });
-        if on {
-            post(Res::Media(media_query()));
-        }
-    });
-}
-
-/// Previous / play-pause / next for the current session (media keys if there is none).
-pub fn media_cmd(cmd: MediaCmd) {
-    MISC.run(move || {
-        // None = no session / the command couldn't be sent; Some(None) = sent but no answer in
-        // time (it may still run: a media key now would skip / toggle twice).
-        let done: Option<Option<bool>> = MEDIA.with(|m| {
-            let mut m = m.borrow_mut();
-            let s = manager(&mut m)?.GetCurrentSession().ok()?;
-            let op = match cmd {
-                MediaCmd::Prev => s.TrySkipPreviousAsync(),
-                MediaCmd::PlayPause => s.TryTogglePlayPauseAsync(),
-                MediaCmd::Next => s.TrySkipNextAsync(),
-            }
-            .ok()?;
-            let (tx, rx) = channel::<bool>();
-            // A failed operation counts as "not done" (false), only silence counts as a timeout.
-            if op
-                .when(move |r| {
-                    let _ = tx.send(r.unwrap_or(false));
-                })
-                .is_err()
-            {
-                // The command is already running; we just can't tell how it ended.
-                return Some(None);
-            }
-            Some(rx.recv_timeout(Duration::from_millis(2500)).ok())
-        });
-        if matches!(done, None | Some(Some(false))) {
-            let vk = match cmd {
-                MediaCmd::Prev => 0xB1,
-                MediaCmd::PlayPause => 0xB3,
-                MediaCmd::Next => 0xB0,
-            };
-            crate::system::shell::send_combo(&[vk]);
-        }
-        media_refresh();
-    });
-}
-
 // ---------------------------------------------------------------- battery & power mode
 
 pub struct BatteryInfo {
@@ -1752,22 +1468,6 @@ pub fn set_dark_mode(dark: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn now_playing_lasts_until_its_last_user() {
-        use MediaUser::{ControlCenter as Cc, Widget as W};
-        let (u, t) = media_users(0, W, true);
-        assert_eq!(t, Some(true));
-        let (u, t) = media_users(u, Cc, true);
-        assert_eq!(t, Some(true));
-        // Sliding from the Control Center to another panel: the widget keeps its updates.
-        let (u, t) = media_users(u, Cc, false);
-        assert_eq!((u, t), (W as u8, None));
-        // Told twice: nothing more. The last one ends it, once.
-        assert_eq!(media_users(u, Cc, false), (u, None));
-        assert_eq!(media_users(u, W, false), (0, Some(false)));
-        assert_eq!(media_users(0, W, false), (0, None));
-    }
 
     #[test]
     fn events_wait_for_our_own_sets() {

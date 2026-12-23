@@ -47,7 +47,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DefSubclassProc, ShellExecuteW};
+use windows::Win32::UI::Shell::DefSubclassProc;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -57,6 +57,7 @@ use crate::system::shell;
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::gfx::*;
 use crate::ui::icons;
+use crate::ui::latest::{Arrival, Generation, Keyed, Waiting};
 use crate::util::log;
 
 mod actions; // a result's actions and running them
@@ -71,6 +72,9 @@ use field::*;
 #[cfg(aroot_dev)]
 pub use shots::render_png;
 use window::*;
+
+pub(crate) use view::{dark_glass, field_palette};
+pub(crate) use window::set_click_through;
 
 /// `RegisterHotKey` id (the window that registered it gets WM_HOTKEY; app.rs routes it here).
 pub const HOTKEY_ID: i32 = 0xA203;
@@ -187,6 +191,13 @@ const WM_SPOT_EDIT: u32 = WM_APP + 68;
 const TIMER_ANIM: usize = 1;
 const TIMER_CARET: usize = 2;
 const TIMER_PLATE: usize = 3;
+/// The end of `Spot::hold`: the prompt was answered (WPARAM = which hold; 0 = any).
+const WM_SPOT_HELD: u32 = WM_APP + 480;
+/// To the app's control window: bring this window (LPARAM) to the front, the Dock's way.
+pub const WM_APP_SPOT_PICK: u32 = WM_APP + 481;
+const TIMER_HOLD: usize = 380;
+/// An administrator prompt that takes longer keeps its place without us.
+const HOLD_MAX_MS: u32 = 3000;
 
 use crate::ui::widgets::text_field::{self as tf, EM_LIMITTEXT, EM_REPLACESEL, EM_SETSEL, EN_CHANGE};
 
@@ -214,6 +225,16 @@ enum Action {
     CloseWindow,
     Vault,
     Copy,
+}
+
+/// What a key asks of the results (`Spot::key_act`): it waits for the ones of the text in the
+/// field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Want {
+    Do(Action),
+    /// Show the action list.
+    Actions,
+    Tab,
 }
 
 struct ActRow {
@@ -419,11 +440,14 @@ struct Spot {
     h_from: f32,
     h_to: f32,
     h_t0: Option<Instant>,
-    gen: u64,
-    /// Generation of the rows on screen (a newer answer for it keeps the selection).
-    rows_gen: u64,
+    /// The searches asked for, and the one the rows on screen answer (a fuller answer to it keeps
+    /// the selection).
+    gen: Generation,
+    /// A key pressed before the results for the text in the field were in.
+    want: Waiting<Want>,
     last_mouse: (i32, i32),
-    pressed: Option<usize>,
+    /// The row under a pressed button, and where it was pressed.
+    pressed: Option<(Keyed<String>, (i32, i32))>,
     drag_anchor: Option<u32>,
     launch: Option<(Hit, Action)>,
     sync_queued: bool,
@@ -439,6 +463,11 @@ struct Spot {
     /// Text for the EDIT, set by `WM_SPOT_EDIT` outside the state borrow (entering or leaving
     /// the reply field); syncs wait until it is in.
     pending_edit: Option<String>,
+    /// "Run as Administrator": the window stays in front, unseen, until Windows' prompt is
+    /// answered. A prompt asked for by a program in the background only blinks in the taskbar,
+    /// which Aroot hides. The number tells an old prompt's end from this one's.
+    hold: Option<usize>,
+    holds: usize,
 }
 
 thread_local! {
@@ -525,13 +554,16 @@ enum FrameEnd {
     More,
     Done,
     Hide,
+    /// Faded out, but kept in front (`Spot::hold`).
+    Hold,
 }
 
 // ---------------------------------------------------------------- public entry points
 
 /// Open Spotlight on the display in use (`mon`, scale `s`) with the open `windows` (from the
-/// dock). Must run on the UI thread.
-pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, windows: Vec<WinEntry>) {
+/// dock). `gentle`: a game is in front, so only the plain request for the foreground is made (no
+/// injected input, no shared input state). Must run on the UI thread.
+pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, windows: Vec<WinEntry>, gentle: bool) {
     // Windows' text size: Spotlight grows as a whole, as far as the display has room.
     let s = s * crate::ui::textsize::zoom(s, crate::ui::textsize::size(&mon), (821.0, 560.0));
     let exists = ST.with(|c| c.try_borrow().map(|g| g.is_some()).unwrap_or(true));
@@ -552,10 +584,15 @@ pub fn open(pal: &Palette, bd: Option<&Backdrop>, mon: RECT, s: f32, windows: Ve
     unsafe {
         let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(fg, SW_SHOW);
-        if !(SetForegroundWindow(fg).as_bool() && GetForegroundWindow() == fg) {
+        if !(SetForegroundWindow(fg).as_bool() && GetForegroundWindow() == fg) && !gentle {
             shell::activate_window(fg);
         }
         let _ = SetFocus(Some(edit));
+        // Closed with an answer up: the field gets its text back from the reply now, not after
+        // the selection below.
+        if let Some(t) = with(|sp| sp.pending_edit.take()).flatten() {
+            let _ = SetWindowTextW(edit, &HSTRING::from(t));
+        }
         // A remembered query is selected, so typing replaces it (macOS).
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
     }

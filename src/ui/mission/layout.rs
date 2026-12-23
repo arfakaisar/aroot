@@ -42,6 +42,9 @@ impl Rect {
     pub fn inflate(&self, d: f32) -> Rect {
         Rect { l: self.l - d, t: self.t - d, r: self.r + d, b: self.b + d }
     }
+    pub fn moved(&self, dx: f32, dy: f32) -> Rect {
+        Rect { l: self.l + dx, t: self.t + dy, r: self.r + dx, b: self.b + dy }
+    }
 }
 
 /// The room to lay out in and the spacing (pixels).
@@ -145,9 +148,98 @@ fn fit_scale(rows: &[Vec<usize>], sizes: &[(f32, f32)], p: &Params) -> f32 {
     scale.min(room.max(1.0) / h.max(1.0)).max(0.01)
 }
 
+/// The next window from `from` in a direction (the arrow keys): the nearest one that way, one
+/// straight ahead before one off to the side. The rects share one coordinate space.
+pub fn next<K>(from: &Rect, all: impl IntoIterator<Item = (K, Rect)>, (dx, dy): (f32, f32)) -> Option<K> {
+    let mut best: Option<(f32, K)> = None;
+    for (k, r) in all {
+        let (ex, ey) = (r.cx() - from.cx(), r.cy() - from.cy());
+        let along = ex * dx + ey * dy;
+        if along <= 1.0 {
+            continue;
+        }
+        let score = along + (ex * dy - ey * dx).abs() * 2.0;
+        if best.as_ref().is_none_or(|(b, _)| score < *b) {
+            best = Some((score, k));
+        }
+    }
+    best.map(|(_, k)| k)
+}
+
+/// One centred row (App Exposé's minimized windows): each at most as large as it is and as high
+/// as `area`, all smaller by the same factor when they are too wide together.
+pub fn row(sizes: &[(f32, f32)], area: &Rect, gap: f32) -> Vec<Rect> {
+    let n = sizes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let fit: Vec<(f32, f32)> = sizes
+        .iter()
+        .map(|&(w, h)| {
+            let (w, h) = (w.max(1.0), h.max(1.0));
+            let k = (area.h() / h).min(1.0);
+            (w * k, h * k)
+        })
+        .collect();
+    let total: f32 = fit.iter().map(|s| s.0).sum();
+    // (Very many: the gaps give way first, down to half of the room.)
+    let gap = if n > 1 { gap.min(area.w() * 0.5 / (n - 1) as f32) } else { 0.0 };
+    let room = (area.w() - gap * (n - 1) as f32).max(1.0);
+    let k = (room / total.max(1.0)).min(1.0);
+    let mut x = area.l + (area.w() - total * k - gap * (n - 1) as f32) / 2.0;
+    fit.iter()
+        .map(|&(w, h)| {
+            let (w, h) = (w * k, h * k);
+            let t = area.cy() - h / 2.0;
+            let r = Rect::new(x.round(), t.round(), (x + w).round(), (t + h).round());
+            x += w + gap;
+            r
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_keys_find_the_window_ahead() {
+        let r = |x: f32, y: f32| Rect::new(x, y, x + 100.0, y + 100.0);
+        // Two rows of three; the last column belongs to a display further right.
+        let all = [(0, r(0.0, 0.0)), (1, r(200.0, 0.0)), (2, r(2000.0, 30.0)), (3, r(0.0, 200.0)), (4, r(200.0, 200.0)), (5, r(2000.0, 260.0))];
+        let go = |i: usize, d| next(&all[i].1, all.iter().filter(|a| a.0 != i).copied(), d);
+        assert_eq!(go(0, (1.0, 0.0)), Some(1));
+        assert_eq!(go(1, (1.0, 0.0)), Some(2));
+        assert_eq!(go(4, (1.0, 0.0)), Some(5));
+        assert_eq!(go(2, (-1.0, 0.0)), Some(1));
+        assert_eq!(go(4, (0.0, -1.0)), Some(1));
+        assert_eq!(go(0, (0.0, -1.0)), None);
+        assert_eq!(go(0, (-1.0, 0.0)), None);
+    }
+
+    #[test]
+    fn a_row_fits_and_keeps_its_shapes() {
+        let area = Rect::new(100.0, 1000.0, 1900.0, 1180.0);
+        for n in [1usize, 2, 5, 17, 48] {
+            let sizes: Vec<(f32, f32)> = (0..n).map(|i| (400.0 + (i * 131 % 1500) as f32, 300.0 + (i * 77 % 900) as f32)).collect();
+            let out = row(&sizes, &area, 28.0);
+            assert_eq!(out.len(), n);
+            for (i, (a, s)) in out.iter().zip(&sizes).enumerate() {
+                assert!(a.l >= area.l - 1.0 && a.r <= area.r + 1.0 && a.t >= area.t - 1.0 && a.b <= area.b + 1.0, "{n}/{i}: {a:?}");
+                assert!(a.w() <= s.0 + 1.0 && a.w() >= 1.0);
+                // (Rounded to whole pixels.)
+                let k = s.0 / s.1;
+                assert!((a.w() - a.h() * k).abs() <= 1.0 + k, "{n}/{i}: {a:?} of {s:?}");
+                assert!(i == 0 || a.l > out[i - 1].r, "{n}/{i}: they touch");
+            }
+            // Centred.
+            assert!((out[0].l + out[n - 1].r - area.l - area.r).abs() <= 3.0, "{n}");
+        }
+        // A small window is not enlarged.
+        let out = row(&[(120.0, 80.0)], &area, 28.0);
+        assert_eq!((out[0].w(), out[0].h()), (120.0, 80.0));
+        assert!(row(&[], &area, 28.0).is_empty());
+    }
 
     fn params() -> Params {
         Params { area: Rect::new(84.0, 72.0, 2476.0, 1300.0), gap_x: 48.0, gap_y: 72.0 }

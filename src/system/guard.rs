@@ -232,6 +232,10 @@ pub fn cli(args: &[String]) {
     let one = wide(&format!("Local\\aroot.GuardOne.{pid}"));
     let Some(_one) = turn(PCWSTR(one.as_ptr()), 0) else { return };
     let end = watch(pid);
+    if end == End::Died && !Live.other_aroot() && crate::system::solo::left_dark() {
+        // Displays it had turned off for a game (ADR-051).
+        crate::system::solo::light_up();
+    }
     if end != End::Died || Live.other_aroot() || !Live.pending() {
         return;
     }

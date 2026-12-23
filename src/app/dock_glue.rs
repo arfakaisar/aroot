@@ -63,7 +63,7 @@ impl App {
     }
 
     /// Open the card for item `i`, or bring an open one up to date with its windows.
-    fn show_preview(&mut self, i: usize) {
+    pub(super) fn show_preview(&mut self, i: usize) {
         let it = &self.dock.items[i];
         let (key, name) = (it.key.clone(), it.name.clone());
         let wins = it.windows.clone();
@@ -72,7 +72,9 @@ impl App {
         let lift = (self.dock.geo.base * (self.dock.geo.mag - 1.0) * 0.6).max(0.0);
         let (mon, s) = self.dock_space();
         let bottom = self.dock.top_screen() - (lift + 8.0 * s) as i32;
-        if self.preview.show(&self.gfx, &self.pal, &key, &name, &wins, cx, bottom, mon, s) {
+        let buttons = self.thumb_buttons();
+        self.pour_card(i);
+        if self.preview.show(&self.gfx, &self.pal, &key, &name, &wins, &buttons, cx, bottom, mon, s) {
             self.dock.preview_open = true;
             self.render_dock();
             self.start_anim();
@@ -98,8 +100,7 @@ impl App {
     /// × on a window in the card: it leaves the card once it is really gone (it may ask to save
     /// first), the others stay.
     fn close_from_preview(&mut self, h: HWND) {
-        shell::close_window(h);
-        if self.preview.count() <= 1 {
+        if shell::ask_to_close(h) && self.preview.count() <= 1 {
             self.close_preview();
         }
     }
@@ -118,8 +119,9 @@ impl App {
 
     pub(super) fn close_preview(&mut self) {
         self.kill(TIMER_PREVIEW_HIDE);
+        self.end_aim();
         if self.preview.open || self.dock.preview_open {
-            self.preview.hide();
+            self.pour_card_back();
             self.dock.preview_open = false;
             self.render_dock();
             self.update_dock_visibility();
@@ -128,9 +130,14 @@ impl App {
     }
 
     pub(super) fn preview_mouse(&mut self, msg: u32, x: f32, y: f32) {
+        // Flowing back into the Dock: what was still under way to it counts no more.
+        if !self.preview.open {
+            return;
+        }
         match msg {
             WM_MOUSEMOVE => {
                 self.kill(TIMER_PREVIEW_HIDE);
+                self.end_aim();
                 if !self.preview.tracking {
                     self.preview.tracking = true;
                     Self::track_leave(self.preview.fg);
@@ -149,6 +156,7 @@ impl App {
                     self.bring_forward(h);
                 }
                 Some(preview::Hit::Close(h)) => self.close_from_preview(h),
+                Some(preview::Hit::Button(h, id)) => self.press_thumb_button(h, id),
                 Some(preview::Hit::More) => self.preview_more(),
                 None => {}
             },
@@ -166,33 +174,6 @@ impl App {
         self.cfg.pins = self.dock.pin_specs();
         self.save_cfg();
         self.sync_folders();
-    }
-
-    /// Note which dock paths are folders (stacks). Only paths not seen before touch the disk:
-    /// runs when pins are set and after rescans, never per click or drag step.
-    pub(super) fn sync_folders(&mut self) {
-        let paths: Vec<&String> = self
-            .dock
-            .items
-            .iter()
-            .filter_map(|it| match &it.launch {
-                Launch::Path(p) => Some(p),
-                _ => None,
-            })
-            .collect();
-        self.folders.retain(|k, _| paths.contains(&k));
-        for p in paths {
-            if !self.folders.contains_key(p) {
-                let l = p.to_lowercase();
-                let dir = !l.ends_with(".exe") && !l.ends_with(".lnk") && !l.starts_with("shell:") && std::path::Path::new(p).is_dir();
-                self.folders.insert(p.clone(), dir);
-            }
-        }
-    }
-
-    /// Dock item `i` opens a folder (from `sync_folders`).
-    pub(super) fn is_folder(&self, i: usize) -> bool {
-        matches!(&self.dock.items[i].launch, Launch::Path(p) if self.folders.get(p).copied().unwrap_or(false))
     }
 
     pub(super) fn rescan(&mut self) {
@@ -296,7 +277,11 @@ impl App {
             }
         } else {
             self.dock.kbd = None;
-            self.arm_conceal(300);
+            if self.revealed {
+                self.arm_conceal(300);
+            } else {
+                self.update_dock_visibility();
+            }
         }
         self.render_dock();
         self.start_anim();
@@ -345,50 +330,6 @@ impl App {
         self.start_anim();
     }
 
-    /// Dock item `i` is a pinned folder (its click shows a stack list).
-    pub(super) fn is_stack(&self, i: usize) -> bool {
-        self.dock.items[i].kind == Kind::Pinned && self.is_folder(i)
-    }
-
-    pub(super) fn stack_menu(&mut self, i: usize, dir: &str) {
-        use crate::ui::menu::MenuIcon;
-        let entries = shell::stack_entries(dir, 14);
-        let px = (16.0 * self.dock_space().1).round() as i32;
-        // Icons of files listed before come from the cache (no shell call); it is bounded.
-        if self.stack.icons.len() > 256 {
-            self.stack.icons.clear();
-        }
-        let mut items: Vec<MenuItem> = Vec::with_capacity(entries.len() + 2);
-        for (k, (name, path)) in entries.iter().enumerate() {
-            let mut it = MenuItem::new(name.clone(), CMD_STACK_OPEN).data(k as isize);
-            let key = (path.clone(), px);
-            let icon = match self.stack.icons.get(&key) {
-                Some(p) => Some(p.clone()),
-                None => icons::load(path, px).map(|p| {
-                    let p = std::sync::Arc::new(p);
-                    self.stack.icons.insert(key, p.clone());
-                    p
-                }),
-            };
-            if let Some(p) = icon {
-                it = it.icon(MenuIcon::Image(p));
-            }
-            items.push(it);
-        }
-        if items.is_empty() {
-            items.push(MenuItem::new("No Items", 0).enabled(false));
-        }
-        items.push(MenuItem::sep());
-        let name = self.dock.items[i].name.clone();
-        items.push(MenuItem::new(format!("Open “{name}” in File Explorer"), CMD_STACK_FOLDER));
-        self.stack.dir = dir.to_string();
-        self.stack.paths = entries.into_iter().map(|(_, p)| p).collect();
-        let gap = (10.0 * self.dock_space().1) as i32;
-        let (ax, ay) = self.dock.item_anchor(i);
-        self.menu_ctx = Some(MenuCtx::Item(self.dock.items[i].key.clone()));
-        self.show_menu(items, (ax, ay - gap), true, true);
-    }
-
     pub(super) fn track_leave(hwnd: HWND) {
         let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
         unsafe {
@@ -417,6 +358,7 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.dock.tracking = false;
+                self.dock.on_leave();
                 self.kill(TIMER_REVEAL);
                 if self.dock.hot {
                     self.dock.hot = false;
@@ -435,6 +377,8 @@ impl App {
     }
 
     pub(super) fn dock_mouse(&mut self, msg: u32, x: f32, y: f32) {
+        // (The window is only the last rows of the overlay while the Dock is away.)
+        let y = y + self.dock.window_top() as f32;
         if msg == WM_LBUTTONUP {
             // A drag holds the mouse capture: always give it back on release.
             unsafe {
@@ -471,6 +415,10 @@ impl App {
                     self.close_preview();
                 }
                 if !self.dock.dragging() {
+                    if self.preview.open {
+                        let g = &self.dock.geo;
+                        self.aim.note(Instant::now(), (x + g.ov_x as f32, y + g.ov_y as f32));
+                    }
                     self.update_preview_hover();
                 }
                 self.start_anim();
@@ -502,6 +450,9 @@ impl App {
                 self.close_preview();
                 self.dock.on_down(x, y);
                 self.render_dock();
+                if let Some(i) = self.dock.item_at(x, y).filter(|_| self.stack.skip_click.is_none()) {
+                    self.stack_prepare(i);
+                }
             }
             WM_LBUTTONUP => {
                 let mut dropped = true;
@@ -556,7 +507,8 @@ impl App {
     }
 
     /// Hover on a running app: previews appear after a short rest; while a card is open,
-    /// sliding to another running app switches the card at once (like macOS).
+    /// sliding to another running app switches the card at once (like macOS), unless the pointer
+    /// only crosses that icon on its way to the card (`aim.rs`).
     pub(super) fn update_preview_hover(&mut self) {
         if !self.cfg.window_previews {
             return;
@@ -564,12 +516,25 @@ impl App {
         let hovered = self.dock.hovered().filter(|&i| !self.dock.items[i].windows.is_empty());
         let key = hovered.map(|i| self.dock.items[i].key.clone());
         if self.preview.open {
-            match (hovered, key) {
-                (Some(i), Some(k)) if k != self.preview.key => self.open_preview(i),
-                (Some(_), _) => self.kill(TIMER_PREVIEW_HIDE),
+            let other = match &key {
+                Some(k) => *k != self.preview.key,
+                None => self.dock.hovered().is_some(),
+            };
+            if other && self.aim.toward(Instant::now(), &self.preview.card()) {
+                // (Between two icons it was off the Dock for a moment: the card stays.)
+                self.kill(TIMER_PREVIEW_HIDE);
+                if !std::mem::replace(&mut self.aim.waiting, true) {
+                    self.one_shot(TIMER_AIM, aim::WAIT_MS);
+                }
+                return;
+            }
+            self.end_aim();
+            match hovered {
+                Some(i) if other => self.open_preview(i),
+                Some(_) => self.kill(TIMER_PREVIEW_HIDE),
                 // Slid onto an app without windows.
-                _ if self.dock.hovered().is_some() => self.close_preview(),
-                _ => {}
+                None if other => self.close_preview(),
+                None => {}
             }
             return;
         }
@@ -580,6 +545,21 @@ impl App {
             } else {
                 self.kill(TIMER_PREVIEW);
             }
+        }
+    }
+
+    /// The pointer headed for the card and crossed another icon: is it still on the way there?
+    pub(super) fn on_aim_timer(&mut self) {
+        self.end_aim();
+        if self.preview.open && !self.game_mode {
+            self.update_preview_hover();
+            self.start_anim();
+        }
+    }
+
+    fn end_aim(&mut self) {
+        if std::mem::take(&mut self.aim.waiting) {
+            self.kill(TIMER_AIM);
         }
     }
 
@@ -607,12 +587,10 @@ impl App {
             self.start_anim();
         }
         // A pinned folder is a stack: its newest files fan out as a list (macOS Downloads).
-        if let (Kind::Pinned, Launch::Path(p)) = (self.dock.items[i].kind, self.dock.items[i].launch.clone()) {
-            // (During a game no menu: the folder just opens.)
-            if !new_instance && !self.game_mode && self.is_folder(i) {
-                self.stack_menu(i, &p);
-                return;
-            }
+        // (During a game no menu: the folder just opens.)
+        if !new_instance && !self.game_mode && self.is_stack(i) {
+            self.stack_menu(i);
+            return;
         }
         // Live z-order (most recent first): the list from the last rescan may be stale.
         let wins = crate::ui::dock::z_sorted(&self.dock.items[i].windows);

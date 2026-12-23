@@ -82,11 +82,23 @@ impl App {
 
     /// Dock target of a genie: the app's icon, or the pill while the dock is away.
     pub(super) fn genie_target(&self, h: HWND) -> RECT {
+        // The Dock is away under an app in full screen or a black cover on another display:
+        // nothing flies over there, the window goes to the bottom of its own display.
+        if self.dock.wants_hidden() && (self.dock_over_app() || self.dock_screen_off()) {
+            if let Some((win, ..)) = self.window_rects(h) {
+                let (mon, s) = self.space_at(((win.left + win.right) / 2, (win.top + win.bottom) / 2));
+                if mon != self.dock_space().0 {
+                    let (c, w) = ((mon.left + mon.right) / 2, (45.0 * s) as i32);
+                    return RECT { left: c - w, top: mon.bottom - (8.0 * s) as i32, right: c + w, bottom: mon.bottom - (3.0 * s) as i32 };
+                }
+            }
+        }
         if self.dock.wants_hidden() {
             return self.dock.pill_screen_rect();
         }
         match self.dock.find_by_hwnd(h) {
-            Some(i) => self.dock.item_rest_rect(i),
+            // (The icon under the pointer that just clicked it is magnified, off its resting place.)
+            Some(i) => self.dock.item_landing_rect(i),
             None => {
                 let b = self.dock.rest_bounds();
                 let c = (b.left + b.right) / 2;
@@ -130,7 +142,8 @@ impl App {
         // Win+M / "Hide Others": one genie for the burst, the rest just go (no 30-55 ms capture
         // each on this thread, no cancelled animation). They pour back out normally on restore.
         let burst = self.genie.note_minimize();
-        let mut genie = self.genie_enabled() && !self.genie.animating(h);
+        // (Behind the lock screen no frame would play it: its overlay stayed until the unlock.)
+        let mut genie = self.genie_enabled() && !super::session::away() && !self.genie.animating(h);
         self.genie.set_cpu_only(self.staged());
         if genie && burst {
             if crate::util::debug() {

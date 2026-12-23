@@ -96,6 +96,8 @@ and battery saver keep the solid surfaces.
   - The frame pool needs **3 buffers**. We keep the newest frame, and with 2 buffers Windows delivered only
     ~4 frames/s.
   - `MinUpdateInterval` can't be changed on a running session, so the throttle starts a new session.
+  - The old frame pool must be **closed**, after the first frame of the new one (`Cap::retire`). Dropped without
+    `Close()` it keeps a thread and about 15 handles for good (2026-12-21: 485 threads after 88 min).
 
 > [!todo] Measure while Wallpaper Engine animates behind the visible dock, and while a video plays under it. See
 > [[Testing Checklist]].
@@ -105,7 +107,7 @@ and battery saver keep the solid surfaces.
 - **The Magnification API as a sharp backdrop.** It needs a timer to refresh, so it would do idle work.
 - **Capturing each window behind the glass separately.** One copy per window, and the z-order has to be composed by
   hand.
-- **Chromatic dispersion.** Apple does not use it.
+- **Chromatic dispersion.** Apple does not use it. (Since 2026-12-21 a choice, off by default: [[ADR-050 Coloured glass edge]].)
 
 ## Amendment (2026-12-13): a dragged desktop widget
 *Superseded the same day by the amendment below.* Desktop widgets kept DWM's glass and went live only while dragged.

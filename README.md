@@ -47,6 +47,8 @@ injected into Explorer. Aroot is a native desktop shell layer written from scrat
 - **Liquid Glass**: a clear centre, content bending into the rim, a specular edge and a soft shadow.
 - **Magnification**, a launch bounce, smooth add and remove, and dots under running apps.
 - **Live window previews** on hover: click one to switch to it, × or middle-click to close it.
+- **Pours like a drop**: menus, folder stacks and previews rise out of the Dock's glass and flow back into it.
+- **On the display you use**: rest the pointer on another display's bottom edge and the Dock moves there.
 - **Smart hide**: the dock slides away when a window covers it and comes back when you touch the bottom edge.
   You can also set it to Always Show or Auto-Hide.
 - **Recent documents** of an app in its right-click menu. Optional badges and progress bars on the icons.
@@ -74,6 +76,7 @@ plays, and the window is shown again only after it has redrawn, so it never flas
   keyboard layout when you have more than one.
 - **Matches the wallpaper**: the bar is clear over the desktop and takes the colour of a window that touches it.
 - **Over fullscreen apps**: rest the pointer on the top edge and the bar comes down, never over a game.
+- **Live capsule**: a running timer, the music that plays, or headphones that just connected.
 - **Your order**: Alt-drag a status icon to move it. Rest on an icon to see what it is.
 
 ### Control Center and status panels
@@ -82,7 +85,7 @@ plays, and the window is shown again only after it has redrawn, so it never flas
 
 | Panel | What it does |
 |---|---|
-| **Control Center** | Wi-Fi, Bluetooth with pairing, Hotspot, Focus, Dark Mode, Screen Mirroring, brightness, volume and Now Playing |
+| **Control Center** | Wi-Fi, Bluetooth with pairing, Hotspot, Focus, Dark Mode, Screen Mirroring, brightness, volume for each app and Now Playing. Arrange it your way |
 | **Wi-Fi** | Turn Wi-Fi on or off, see networks and join one with the password sheet |
 | **Battery** | Level, power source, time remaining and the Windows power mode |
 | **Calendar** | A month grid and upcoming dates, with a dot by the clock when one is near |
@@ -98,7 +101,8 @@ UI never waits for them.
   as maths and unit conversions.
 - **About This PC** and **Force Quit**, drawn as macOS-style dialogs.
 - **System Settings**: Aroot's own settings and the common Windows ones in one macOS-style window with search.
-- **Mission Control** (Ctrl+Up) with your virtual desktops on top: switch, add or close them. And an **app switcher** (Alt+`).
+- **Mission Control** (Ctrl+Up) on every display, with your virtual desktops on top: switch, add or close them. **App
+  Exposé** shows all windows of one app. And an **app switcher** (Alt+`).
 
 ### Desktop and notifications
 
@@ -106,7 +110,8 @@ UI never waits for them.
   Markdown note) and Weather, in up to four sizes, added from a gallery. Each has its own options.
 - **Weather** is optional. Nothing is sent until you add a Weather widget and search for a city. After that only the
   city's rounded position goes to Open-Meteo, at most every 30 minutes while the widget can be seen.
-- **Notifications**: every app's notifications as macOS-style banners, with a Notification Center (optional).
+- **Notifications**: every app's notifications as macOS-style banners, in stacks, with a
+  Notification Center (optional).
 - **Traffic lights** on other apps' windows, drawn by Aroot without touching the app (optional).
 
 ### Motion

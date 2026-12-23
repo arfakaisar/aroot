@@ -5,6 +5,8 @@ use super::*;
 
 impl App {
     pub(super) fn register_hotkeys(&self, on: bool) {
+        // Never while a game beside the Dock is in front, whoever asks (ADR-026).
+        let on = on && !super::game_mode::stage_front();
         unsafe {
             if on {
                 let _ = RegisterHotKey(Some(self.dock.fg), HOTKEY_MENUBAR, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x71);
@@ -16,6 +18,8 @@ impl App {
         }
         crate::ui::spotlight::register_hotkey(self.dock.fg, on, &self.cfg.spotlight_hotkey);
         crate::ui::mission::register_hotkey(self.dock.fg, on, &self.cfg.mission_hotkey);
+        // (Registered on the workflow window: given back while a game is in front too.)
+        crate::features::capture::hold_hotkey(!on);
         // Shell mode: the Win+ keys (Explorer's in companion mode).
         self.shell_hotkeys(on);
         self.switcher_register(on);
@@ -48,9 +52,12 @@ impl App {
     }
 
     pub(super) fn on_foreground(&mut self) {
-        self.screens_foreground();
         let fg = unsafe { GetForegroundWindow() };
-        self.glass_foreground(fg);
+        // The lock screen: everything stays as it is until the session is back.
+        if self.session_foreground(fg) {
+            return;
+        }
+        self.screens_foreground();
         // A drag whose window lost the front without a MOVESIZEEND (it died, a hung app).
         let m = MOVING.load(Ordering::Relaxed);
         if m != 0 && m != fg.0 as isize && unsafe { GetAncestor(fg, GA_ROOT) }.0 as isize != m {
@@ -106,13 +113,17 @@ impl App {
     }
 
     pub(super) fn on_shellhook(&mut self, code: u32, hwnd: HWND) {
+        // The game closed behind another window (its last event may have been missed): one look.
+        if code == 2 && crate::system::fullscreen::is_watched(hwnd) {
+            self.on_game_gone();
+        }
         match code {
             // Game mode: no timers, one rescan once it ends.
             1 | 2 | 13 if self.game_mode => self.pend.rescan = true,
             1 | 2 | 13 => {
                 // The fullscreen app closed while a window on another display was in front
                 // (nothing else looks then): the menu bar comes back.
-                if code == 2 && (self.full_app == Some(hwnd.0 as isize) || self.bars.iter().any(|e| e.full == Some(hwnd.0 as isize))) {
+                if code == 2 && (self.full_app == Some(hwnd.0 as isize) || self.dock_full == Some(hwnd.0 as isize) || self.bars.iter().any(|e| e.full == Some(hwnd.0 as isize))) {
                     self.evaluate_game_mode();
                 }
                 self.one_shot(TIMER_RESCAN, 100);
@@ -252,6 +263,7 @@ impl App {
             TIMER_CLOCK if self.game_mode => self.kill(id),
             TIMER_CLOCK => {
                 self.arm_clock();
+                self.session_minute();
                 self.wf.minute_tick();
                 // A new day: today's dates as notifications (one integer compare otherwise).
                 self.notify_day();
@@ -261,17 +273,13 @@ impl App {
                 self.desk_minute();
                 self.render_bar();
             }
-            TIMER_GAME1 | TIMER_GAME2 => {
+            TIMER_GAME1 | TIMER_GAME2 | TIMER_PLAY_ON => {
                 self.kill(id);
                 self.evaluate_game_mode();
             }
             TIMER_RELAYOUT => {
                 self.kill(id);
-                if self.game_mode {
-                    self.pend.display = true;
-                } else {
-                    self.on_display_change();
-                }
+                self.displays_settled();
             }
             TIMER_KEYS => {
                 self.kill(id);
@@ -319,9 +327,21 @@ impl App {
                 }
             }
             TIMER_VISIT => self.on_visit_timer(),
+            session::TIMER_SESSION => self.on_session_timer(),
+            TIMER_AIM => self.on_aim_timer(),
+            icon_watch::TIMER_ICON_WATCH => self.on_icon_watch(),
+            TIMER_DOCK_ROOM => {
+                self.kill(id);
+                if !self.game_mode {
+                    self.set_appbar_positions();
+                }
+            }
             bar_reveal::TIMER_BAR_DWELL => self.on_dwell_timer(),
             bar_reveal::TIMER_BAR_CONCEAL => self.on_bar_conceal(),
+            settings_preview::TIMER_SETTINGS_HOVER => self.on_settings_hover(),
+            welcome_glue::TIMER_WELCOME => self.on_welcome_timer(),
             bar_tips::TIMER_BAR_TIP => self.on_tip_timer(),
+            live_glue::TIMER_LIVE_TICK..=live_glue::TIMER_LIVE_DEVICE => self.on_live_timer(id),
             status_glue::TIMER_INPUT => {
                 self.kill(id);
                 if self.update_input() {
@@ -350,7 +370,7 @@ impl App {
                     return;
                 }
                 let menu_on_dock = self.menu.is_open() && matches!(self.menu_ctx, Some(MenuCtx::Item(_)) | Some(MenuCtx::DockBg));
-                if self.cursor_over_dock() || menu_on_dock || self.preview.open {
+                if self.cursor_over_dock() || menu_on_dock || self.preview.open || self.dock.kbd.is_some() || self.settings_holds_dock() {
                     self.arm_conceal(450);
                 } else {
                     self.revealed = false;
@@ -397,13 +417,17 @@ impl App {
         }
     }
 
-    pub(super) fn on_appbar(&mut self, code: u32, lp: isize) {
+    /// Explorer reports to one of our AppBars: the menu bar (`dock` false) or the Dock.
+    pub(super) fn on_appbar(&mut self, dock: bool, code: u32, lp: isize) {
+        if code == ABN_FULLSCREENAPP {
+            self.abn_by[dock as usize] = lp != 0;
+            self.abn_fullscreen = self.abn_by.contains(&true);
+        }
         match code {
             // While a genie runs the report might be its own overlay (it never covers a whole
             // monitor, but be safe): a foreground window really covering its monitor is a game now;
             // otherwise keep the report and decide shortly after the animation (see frame()).
             ABN_FULLSCREENAPP if lp != 0 && self.genie.active() => {
-                self.abn_fullscreen = true;
                 let fg = unsafe { GetForegroundWindow() };
                 if !fg.is_invalid() && !self.is_own(fg) && covers_monitor(fg, &self.mon) {
                     self.evaluate_game_mode();
@@ -411,13 +435,19 @@ impl App {
                     self.genie.defer_fullscreen();
                 }
             }
-            ABN_FULLSCREENAPP => {
-                self.abn_fullscreen = lp != 0;
-                self.evaluate_game_mode();
-            }
+            ABN_FULLSCREENAPP => self.evaluate_game_mode(),
             // Games changing the resolution move AppBars: placed again once the game is gone.
-            ABN_POSCHANGED if self.game_mode => self.pend.appbars = true,
-            ABN_POSCHANGED => self.set_appbar_positions(),
+            ABN_POSCHANGED => {
+                // Another AppBar came, went or moved: ours may have been pushed.
+                crate::system::appbar::forget();
+                if self.game_mode {
+                    self.pend.appbars = true;
+                } else {
+                    // (Room is made for the saved Dock, not for one shown on trial.)
+                    self.preview_end();
+                    self.set_appbar_positions();
+                }
+            }
             _ => {}
         }
     }
@@ -435,6 +465,7 @@ impl App {
             self.with_bar(k, |a| a.open_panel(s));
         }
         crate::ui::dialog::text_size_changed();
+        crate::ui::welcome::text_size_changed();
         self.settings_text_size();
     }
 
@@ -453,22 +484,16 @@ impl App {
         // that went or moved makes those wrong (and a new scale, their pixels).
         self.genie.clear_cache();
         // Menus and previews are anchored to the old geometry: close them.
+        self.preview_end();
         self.close_menu(false);
         self.menu.hide_now();
         self.fold_tray(true);
         self.close_preview();
+        self.pour_end();
         self.layout_all();
         // Tray icons are copied at the bar's pixel size: a new scale asks the apps again.
         crate::system::tray::set_icon_px(self.tray_px());
-        // Composition visuals can come back empty after a display or DWM reset.
-        if let Some(b) = self._backdrop.as_ref() {
-            b.rebuild_effects();
-        }
-        // New monitors / a reset device: the liquid renderer starts over.
-        self.restart_liquid();
-        if self.recover_glass() {
-            self.retarget_location_hook();
-        }
+        self.renew_glass();
         if let Some(s) = self.panel_seg.filter(|_| self.panel.open) {
             // Re-anchor the open panel under its menu-bar icon at the new size.
             let k = self.open_bar();
@@ -480,13 +505,12 @@ impl App {
         self.update_dock_visibility();
         self.render_all();
         self.start_anim();
+        // An open Settings or welcome window lists the displays there are now.
+        self.refresh_settings(false);
     }
 
+    /// TaskbarCreated from Explorer: it restarted (or its scale changed).
     pub(super) fn on_taskbar_created(&mut self) {
-        // Our own tray host asked the apps to re-add their icons: nothing restarted.
-        if crate::system::tray::own_broadcast_recent() {
-            return;
-        }
         if self.cfg.hide_taskbar {
             shell::hide_taskbar();
         } else if shell::taskbar_state_saved() {
@@ -496,8 +520,11 @@ impl App {
         unsafe {
             let _ = RegisterShellHookWindow(self.dock.fg);
         }
+        self.rewatch_icons();
         // "Take over Windows": the new Explorer read DisabledHotkeys as it started.
         self.takeover_explorer_restarted();
+        // It knows none of our AppBars.
+        crate::system::appbar::forget();
         if self.game_mode {
             // AppBars and the window list once the game is gone.
             self.pend.taskbar = true;
@@ -519,7 +546,8 @@ impl App {
             return Some(LRESULT(0));
         }
         if msg == self.sys.msg_taskbar_created {
-            if role == ROLE_DOCK_FG {
+            // (Our own tray host asked the apps for their icons: nothing restarted.)
+            if role == ROLE_DOCK_FG && !crate::system::tray::own_broadcast(wp) {
                 self.on_taskbar_created();
             }
             return Some(LRESULT(0));
@@ -544,6 +572,10 @@ impl App {
             } else {
                 self.evaluate_game_mode();
             }
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APP_APPBAR {
+            self.on_appbar(hwnd == self.dock.bg, wp.0 as u32, lp.0);
             return Some(LRESULT(0));
         }
         match msg {
@@ -612,6 +644,8 @@ impl App {
                 self.render_all();
                 self.start_anim();
             }
+            // The compositor's picture of the Dock is gone: drawn in software from here on.
+            crate::ui::dock::comp::WM_APP_DOCK_COMP => self.render_dock(),
             WM_APP_GLASS_TONE => self.glass_tone(HWND(lp.0 as *mut _)),
             WM_APP_LIQUID_LOST => {
                 log("liquid glass: device lost, restarting");
@@ -648,14 +682,19 @@ impl App {
             #[cfg(aroot_dev)]
             WM_APP_TEST => self.on_test(wp.0, lp.0),
             crate::ui::dialog::WM_APP_DIALOG => self.open_dialog(wp.0),
+            crate::ui::welcome::WM_APP_WELCOME => self.on_welcome(),
             // Mission Control: frames for its animation (0), or `aroot --mission` (open / close).
             crate::ui::mission::WM_APP_MISSION if wp.0 == 0 => self.start_anim(),
-            crate::ui::mission::WM_APP_MISSION => self.toggle_mission(),
+            crate::ui::mission::WM_APP_MISSION => self.mission_asks(wp.0, HWND(lp.0 as *mut _)),
             // Its desktop strip: about to press a shortcut, on another desktop, or gone there.
             crate::ui::mission::WM_APP_SPACES => self.mission_spaces(wp.0),
             // The app switcher asks: activate / quit / hide an app (switcher_glue).
             crate::ui::switcher::WM_APP_SWITCHER => self.switcher_commands(),
+            // Spotlight: this window to the front (also beside a game, ADR-025).
+            crate::ui::spotlight::WM_APP_SPOT_PICK => self.spotlight_pick(HWND(lp.0 as *mut _)),
             shell::WM_APP_TRASH => self.dock.refresh_trash(true),
+            crate::system::shellwatch::WM_APP_SHELLWATCH => self.shell_changed(wp, lp),
+            stack_glue::WM_APP_STACK => self.stack_message(),
             WM_APP_RESCAN => self.one_shot(TIMER_RESCAN, 150),
             WM_APP_LOCATION => {
                 LOC_PENDING.store(false, Ordering::Relaxed);
@@ -675,6 +714,7 @@ impl App {
             }
             WM_APP_MINIMIZE => {
                 // Traffic light plates leave with their window on their own (owned windows).
+                self.desktop_window_minimized(wp.0 != 0, lp.0);
                 self.on_minimize_event(wp.0 != 0, HWND(lp.0 as *mut _))
             }
             WM_APP_MOVESIZE => {
@@ -721,7 +761,8 @@ impl App {
             }
             WM_APP_PANEL_ASYNC => {
                 // System Settings sees the results first (it only copies what it shows).
-                let results = crate::system::controls::take_results();
+                let mut results = crate::system::controls::take_results();
+                self.center_names(&mut results);
                 self.settings_results(&results);
                 if let Some(e) = self.panel.on_async(&self.gfx, &self.pal, results) {
                     self.panel_ext(e);
@@ -734,11 +775,11 @@ impl App {
                     self.start_anim();
                 }
             }
-            WM_APP_APPBAR => self.on_appbar(wp.0 as u32, lp.0),
             crate::shell::WM_APP_SHELL => self.shell_message(wp.0, lp.0),
             crate::ui::settings::live::WM_APP_SETTINGS_DATA => self.settings_slow(),
-            // The watched game window was hidden or cloaked (also in game mode).
-            WM_APP_FULLSCREEN => self.evaluate_game_mode(),
+            // The watched game window was hidden, minimized or cloaked (also in game mode).
+            WM_APP_FULLSCREEN => self.on_game_gone(),
+            session::WM_APP_SESSION => self.on_session(wp.0 as u32),
             // Notifications (`notify_glue`): tray balloons in, banners clicked or moving. Both
             // also in game mode, where nothing shows (they only go into the list).
             crate::system::tray::WM_APP_BALLOON => self.on_balloons(),
@@ -753,6 +794,7 @@ impl App {
             // The Wi-Fi strength crossed a step; a camera, microphone or location use began or ended.
             crate::system::wifisignal::WM_APP_SIGNAL => self.update_link(),
             crate::system::inuse::WM_APP_INUSE => self.on_inuse(),
+            live_glue::WM_APP_LIVE_BT => self.on_live_bluetooth(),
             WM_APP_NETIF => self.one_shot(TIMER_NETIF, 400),
             _ => return None,
         }
@@ -787,6 +829,8 @@ impl App {
             // dropped or chosen just before counts when the game is gone (`desk_catch_up`).
             crate::ui::desk::WM_APP_DESK => {}
             crate::ui::desktop::WM_APP_DESKTOP => {}
+            // The welcome window closed with the rest; it comes back after the game.
+            crate::ui::welcome::WM_APP_WELCOME => {}
             // Mission Control closed with the rest: no switch goes on.
             crate::ui::mission::WM_APP_SPACES => {}
             WM_APP_MOVESIZE => {}
@@ -799,7 +843,7 @@ impl App {
     }
 
     /// System messages: hotkeys, timers, power, settings and display changes, end of session.
-    fn on_system_message(&mut self, hwnd: HWND, role: isize, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    pub(super) fn on_system_message(&mut self, hwnd: HWND, role: isize, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_HOTKEY if role == ROLE_DOCK_FG => self.on_hotkey(wp.0 as i32),
             WM_TIMER if role != ROLE_MENU_FG => self.on_timer(wp.0),
@@ -810,6 +854,8 @@ impl App {
                 let resume = matches!(wp.0 as u32, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND);
                 let bar_msg = self.bar.as_ref().map(|b| b.fg == hwnd).unwrap_or(false);
                 if resume && role == ROLE_DOCK_FG {
+                    // Woken by someone: every display is lit, none goes dark for the time asleep.
+                    self.screens_wake();
                     // Monitors, refresh rate and windows may all have changed while asleep.
                     if self.game_mode {
                         // Done once the game is gone (which also sets the clock again).
@@ -822,6 +868,9 @@ impl App {
                         self.one_shot(TIMER_RESCAN, 800);
                     }
                     self.one_shot(TIMER_GAME1, 1000);
+                    // Drives and servers that weren't there before may be back.
+                    self.retry_icons(3000);
+                    self.live_resumed();
                     if let Some(b) = &mut self.bar {
                         b.update_battery();
                     }
@@ -857,105 +906,94 @@ impl App {
             }
             WM_SETTINGCHANGE => {
                 if role == ROLE_DOCK_FG {
-                    // The taskbar's auto-hide may have been changed in Settings: asked again
-                    // the next time it is hidden.
-                    shell::forget_taskbar_state();
-                    // Regional format or display language: the clock's and calendar's names
-                    // and the time format are read again (the bar draws when it can).
-                    if lp.0 != 0 && unsafe { PCWSTR(lp.0 as *const u16).to_string() }.is_ok_and(|s| s == "intl") {
-                        crate::system::locale::refresh();
-                        if !self.game_mode {
-                            self.render_bar();
-                        }
-                    }
-                }
-                if role == ROLE_DOCK_FG && self.game_mode {
-                    // Looked at once the game is gone (no decode, no palette mid-game).
-                    if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 {
-                        self.pend.wallpaper = true;
-                    } else {
-                        self.pend.look = true;
-                    }
-                } else if role == ROLE_DOCK_FG {
-                    // Contrast theme, "Animation effects" or the accent colour changed (HIG:
-                    // follow the system appearance). Cheap: two SPI reads and one registry value.
-                    let look_changed = crate::ui::appearance::refresh();
-                    if look_changed {
-                        backdrop::refresh_solid();
-                        self.apply_palette();
-                    }
-                    if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 {
-                        self.dock.lens.wallpaper_changed();
-                        self.update_wallpaper_tone();
-                        self.render_bar();
-                    } else if lp.0 != 0 {
-                        let s = unsafe { PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() };
-                        // Theme switch, or transparency effects toggled (glass <-> solid fallback).
-                        let solid_changed = s == "ImmersiveColorSet" && backdrop::refresh_solid();
-                        if s == "ImmersiveColorSet" && (want_dark(&self.cfg) != self.pal.dark || solid_changed) {
-                            self.apply_palette();
-                        }
-                        if s == "ImmersiveColorSet" {
-                            // macOS look (ADR-020): Aroot's wallpaper follows Windows light/dark.
-                            crate::system::look::follow_theme();
-                            // Window style (ADR-021): title bars and borders follow light/dark.
-                            self.style_windows();
-                        }
-                    }
+                    // SAFETY: this message's own lParam, read during it.
+                    self.on_setting_change(unsafe { missed::Setting::read(wp, lp) });
                 }
                 return None;
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
-                // The Settings window moved to a monitor of another scale: rebuilt at that scale.
+                // The Settings window moved to a monitor of another scale: it takes that scale.
                 if msg == WM_DPICHANGED && role == ROLE_SETTINGS {
                     // SAFETY: WM_DPICHANGED's lParam points to the suggested window rect.
                     let at = unsafe { *(lp.0 as *const RECT) };
                     self.settings_dpi_changed((wp.0 & 0xFFFF) as u32, at);
                 }
-                // A window of ours that moved to a monitor of another scale (Settings, a genie
-                // overlay over another monitor's window, the Dock visiting the laptop) changes
-                // nothing else: lay out again only when the primary's scale changed.
-                // (Or that of another display with a menu bar.)
-                if msg == WM_DPICHANGED && (home_monitor().1 - self.scale).abs() < 0.01 && !self.bars_outdated() {
-                    return Some(LRESULT(0));
-                }
-                // Exclusive-fullscreen games switch the resolution: lay out once they are gone.
-                if self.game_mode {
-                    self.pend.display = true;
+                if msg == WM_DPICHANGED {
+                    self.scale_changed();
                 } else {
-                    self.one_shot(TIMER_RELAYOUT, 400);
+                    self.display_changed();
                 }
-                // Monitor rects changed: whether a window fills its monitor may have too (own
-                // fullscreen detection; also how a game that switched the resolution is seen).
-                self.one_shot(TIMER_GAME1, 500);
                 return Some(LRESULT(0));
             }
             // DWM restarted: every composition object is gone, as after a display reset.
             WM_DWMCOMPOSITIONCHANGED => {
-                if role == ROLE_DOCK_FG && self.game_mode {
-                    self.pend.display = true;
-                } else if role == ROLE_DOCK_FG {
-                    self.one_shot(TIMER_RELAYOUT, 400);
+                if role == ROLE_DOCK_FG {
+                    self.composition_lost();
                 }
                 return None;
             }
             WM_DEVICECHANGE => {
-                // SAFETY: an arrival's lParam points to a DEV_BROADCAST_HDR.
-                let drive = || wp.0 as u32 == DBT_DEVICEARRIVAL && lp.0 != 0 && unsafe { (*(lp.0 as *const DEV_BROADCAST_HDR)).dbch_devicetype } == DBT_DEVTYP_VOLUME;
-                if role == ROLE_DOCK_FG && drive() {
+                // SAFETY: this message's own lParam, read during it.
+                if role == ROLE_DOCK_FG && unsafe { missed::drive_arrived(wp, lp) } {
                     crate::ui::desk::drives();
+                    // A pinned app or folder on it has its icon now.
+                    self.retry_icons(1000);
                 }
                 return None;
             }
             WM_ENDSESSION => {
                 if wp.0 != 0 {
-                    self.cleanup();
+                    self.end_session(lp.0 as u32 & ENDSESSION_CLOSEAPP != 0);
                 }
                 return Some(LRESULT(0));
             }
             _ => return None,
         }
         Some(LRESULT(0))
+    }
+
+    /// WM_SETTINGCHANGE: theme, accent, contrast, wallpaper, language and what else Windows'
+    /// Settings may have changed.
+    pub(super) fn on_setting_change(&mut self, s: missed::Setting) {
+        // The taskbar's auto-hide may have been changed in Settings: asked again the next time it
+        // is hidden.
+        shell::forget_taskbar_state();
+        // Regional format or display language: the clock's and calendar's names and the time
+        // format are read again (the bar draws when it can).
+        if s.locale {
+            crate::system::locale::refresh();
+            if !self.game_mode {
+                self.render_bar();
+            }
+        }
+        if self.game_mode {
+            // Looked at once the game is gone (no decode, no palette mid-game).
+            self.pend.wallpaper |= s.wallpaper;
+            self.pend.look |= !s.wallpaper || s.theme;
+            return;
+        }
+        // Contrast theme, "Animation effects" or the accent colour changed (HIG: follow the
+        // system appearance). Cheap: two SPI reads and one registry value.
+        if crate::ui::appearance::refresh() {
+            backdrop::refresh_solid();
+            self.apply_palette();
+        }
+        if s.wallpaper {
+            self.dock.lens.wallpaper_changed();
+            self.update_wallpaper_tone();
+            self.render_bar();
+        }
+        if s.theme {
+            // Theme switch, or transparency effects toggled (glass <-> solid fallback).
+            let solid_changed = backdrop::refresh_solid();
+            if want_dark(&self.cfg) != self.pal.dark || solid_changed {
+                self.apply_palette();
+            }
+            // macOS look (ADR-020): Aroot's wallpaper follows Windows light/dark.
+            crate::system::look::follow_theme();
+            // Window style (ADR-021): title bars and borders follow light/dark.
+            self.style_windows();
+        }
     }
 
     /// Input and window messages, by the role of the window that got them.
@@ -1048,7 +1086,14 @@ impl App {
                 }
             }
             // Lost the mouse capture mid-drag (another window took it): end the drag.
-            WM_CAPTURECHANGED if role == ROLE_PANEL_FG => self.panel.cancel_drag(&self.gfx, &self.pal),
+            WM_CAPTURECHANGED if role == ROLE_PANEL_FG => {
+                self.panel.cancel_drag(&self.gfx, &self.pal);
+                // (A module that was held glides into its place.)
+                if self.panel.take_anim() {
+                    self.start_anim();
+                }
+            }
+            WM_NCHITTEST | WM_GETMINMAXINFO | WM_SIZE | WM_EXITSIZEMOVE if role == ROLE_SETTINGS => return self.settings_frame(msg, wp, lp),
             WM_CLOSE if role == ROLE_SETTINGS => self.close_settings(),
             WM_ERASEBKGND if role == ROLE_SETTINGS => return Some(LRESULT(1)),
             WM_PAINT if role == ROLE_SETTINGS => {
@@ -1066,23 +1111,27 @@ impl App {
                 if let Some(st) = &mut self.settings {
                     let out = st.on_key(wp.0 as u16, ctrl, shift, repeat);
                     self.settings_outcome(out);
+                    self.preview_check();
                 }
             }
             WM_CHAR if role == ROLE_SETTINGS => {
                 if let Some(st) = &mut self.settings {
                     let out = st.on_char(wp.0 as u16);
                     self.settings_outcome(out);
+                    self.preview_check();
                 }
             }
             WM_MOUSEWHEEL if role == ROLE_SETTINGS => {
                 if let Some(st) = &mut self.settings {
                     st.on_wheel(((wp.0 >> 16) & 0xFFFF) as i16);
                 }
+                self.settings_hover();
             }
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP if role == ROLE_SETTINGS => {
                 if let Some(st) = &mut self.settings {
                     let out = st.on_mouse(msg, x, y);
                     self.settings_outcome(out);
+                    self.settings_hover();
                 }
             }
             // The mouse was taken away mid-drag (Alt+Tab, a system dialog): the slider ends there.
@@ -1094,7 +1143,10 @@ impl App {
             }
             WM_CLOSE => return Some(LRESULT(0)),
             WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONUP => match role {
-                ROLE_DOCK_FG => self.dock_mouse(msg, x, y),
+                ROLE_DOCK_FG => {
+                    self.screens_dock_used();
+                    self.dock_mouse(msg, x, y)
+                }
                 ROLE_BAR_FG => self.with_bar(self.bar_of(hwnd), |a| a.bar_mouse(msg, x)),
                 ROLE_MENU_FG => self.popup_mouse(Which::Root, msg, x, y),
                 ROLE_SUBMENU_FG => self.popup_mouse(Which::Sub, msg, x, y),

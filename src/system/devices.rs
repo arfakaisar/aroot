@@ -644,6 +644,15 @@ mod policy {
     }
 }
 
+/// An audio endpoint's id and the name Windows shows for it.
+pub(super) unsafe fn dev_name(dev: &IMMDevice) -> Option<(String, String)> {
+    let name = match dev_prop(dev, &PKEY_FRIENDLY_NAME, 0) {
+        Some(PropOut::Str(s)) => s,
+        _ => String::new(),
+    };
+    Some((dev_id(dev)?, name))
+}
+
 fn outputs() -> Vec<AudioOut> {
     let Some(en) = enumerator() else { return Vec::new() };
     let mut v = Vec::new();

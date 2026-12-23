@@ -72,6 +72,9 @@ fn main() {
     }
     if args.iter().any(|a| a == "--restore-taskbar") {
         system::shell::restore_taskbar();
+        if system::solo::left_dark() && running_instance().is_none() {
+            system::solo::light_up();
+        }
         return;
     }
     if args.iter().any(|a| a == "--restore-shell") {
@@ -246,6 +249,7 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         // The taskbars before anything that takes memory (the log line).
         let done = system::shell::emergency_restore();
+        system::solo::emergency();
         system::perf::etw::stop_stale();
         util::log(&format!("PANIC: {info}"));
         crash_restore(done);
@@ -368,6 +372,7 @@ unsafe extern "system" fn on_crash(info: *const core::ffi::c_void) -> i32 {
 unsafe extern "system" fn crash_cleanup(info: *mut core::ffi::c_void) -> u32 {
     // First, with nothing from the heap: the taskbar and what else Windows needs back.
     let done = system::shell::emergency_restore();
+    system::solo::emergency();
     system::perf::etw::stop_stale();
     // EXCEPTION_POINTERS -> EXCEPTION_RECORD { ExceptionCode: u32, flags: u32, record: ptr, address: ptr }
     let rec = if info.is_null() { std::ptr::null() } else { *(info as *const *const u32) };
@@ -479,6 +484,18 @@ fn dev_command(args: &[String]) -> bool {
         let _ = std::fs::write(dir.join("settings-render.txt"), report.join("\n"));
         return true;
     }
+    if args.iter().any(|a| a == "--welcome-render") {
+        // The welcome window's steps as PNGs, never shown: `--welcome-render [--dark] [--out <dir>]`.
+        let dark = args.iter().any(|a| a == "--dark");
+        let dir = args.iter().position(|a| a == "--out").and_then(|k| args.get(k + 1)).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = ui::welcome::render_png(dark, &dir);
+        let _ = std::fs::write(dir.join("welcome-render.txt"), report.join("\n"));
+        return true;
+    }
     if let Some(i) = args.iter().position(|a| a == "--menus-render") {
         // Off-screen check of an app's menus: PNGs only, no window, no running instance touched.
         // --menus-render <dir> <exe|desktop|mirror-sample> [dark]
@@ -580,6 +597,17 @@ fn dev_command(args: &[String]) -> bool {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         }
         ui::spotlight::render_png(std::path::Path::new(&dir), &queries);
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--capture-render") {
+        // Check Quick Capture by eye without showing anything: `--capture-render <dir>` writes PNGs
+        // of its states (light + dark).
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        ui::capture::render_png(&dir);
         return true;
     }
     if let Some(i) = args.iter().position(|a| a == "--mission-render") {
@@ -716,14 +744,32 @@ fn dev_command(args: &[String]) -> bool {
         std::process::exit(0);
     }
     if args.iter().any(|a| a == "--dock-bench") {
-        // Off-screen: the cost of one dock magnification frame (no window shown).
+        // Off-screen: the cost of one dock magnification frame, drawn in software and moved by the
+        // compositor (`dock_compositor`), at 100 % and 200 %. No window is shown.
         unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         }
-        let report = ui::dock::bench();
+        let report = ui::dock::bench::run();
         let _ = std::fs::create_dir_all(config::dir().join("shots"));
         let _ = std::fs::write(config::dir().join("shots").join("dock-bench.txt"), report);
-        return true;
+        // (Composition threads must not keep the process alive.)
+        std::process::exit(0);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--dock-comp-render") {
+        // The Dock as our software draws it and as the compositor shows it (ADR-049), side by side:
+        // `--dock-comp-render <dir>` writes PNGs, how far apart they are and the costs of both
+        // (dock-comp.txt). The visuals belong to no window, nothing is shown.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let _ = std::fs::create_dir_all(&dir);
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let report = ui::dock::comp::render_png(&dir);
+        print!("{report}");
+        let _ = std::fs::write(dir.join("dock-comp.txt"), report);
+        std::process::exit(0);
     }
     if let Some(i) = args.iter().position(|a| a == "--dock-render") {
         // Check the Dock by eye without showing anything: `--dock-render <dir> [--size N]
@@ -744,6 +790,7 @@ fn dev_command(args: &[String]) -> bool {
         // The real Liquid Glass shader off-screen: `--liquid-render <dir> <image…> [--tint T]
         // [--scale S]` writes the Dock, a menu, a panel, Spotlight and a glass bar over each image,
         // light and dark (liquid-<image>-light|dark.png + liquid-render.txt). Nothing shown.
+        // `--prism K --sheen K`: with the coloured edge (ADR-050), at these strengths.
         let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
         let num = |k: &str| args.iter().position(|a| a == k).and_then(|j| args.get(j + 1)).and_then(|v| v.parse::<f32>().ok());
         let mut images = Vec::new();
@@ -758,8 +805,36 @@ fn dev_command(args: &[String]) -> bool {
         }
         let tint = num("--tint").unwrap_or(config::Config::default().glass_tint);
         ui::backdrop::set_tint(tint);
+        ui::liquid::try_prism(num("--prism").unwrap_or(0.0), num("--sheen").unwrap_or(0.0));
         print!("{}", ui::liquid::render_png(&dir, &images, tint, num("--scale").unwrap_or(1.5).clamp(1.0, 3.0)));
         return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--pour-render") {
+        // Glass pouring out of the Dock (ADR-048), moment by moment, off-screen: `--pour-render <dir>`
+        // (`--prism`: with the coloured edge) writes sheets of a menu, a preview card and one at the screen's edge, opening and closing,
+        // light and dark, over a page of text and a picture, at 1x and 2x. No window, no capture.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        ui::backdrop::set_tint(config::Config::default().glass_tint);
+        if args.iter().any(|a| a == "--prism") {
+            ui::liquid::set_prism(true);
+        }
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        print!("{}", ui::liquid::render_pour_png(&dir));
+        return true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--liquid-cost-render") {
+        // What one glass render costs the UI thread, by section: `--liquid-cost-render <dir>`
+        // writes liquid-cost.txt and the scene (liquid-cost.png). No window, no capture.
+        let dir = args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(|| config::dir().join("shots"));
+        let _ = std::fs::create_dir_all(&dir);
+        let report = ui::liquid::cost_report(&dir);
+        print!("{report}");
+        let _ = std::fs::write(dir.join("liquid-cost.txt"), report);
+        // (Composition threads must not keep the process alive.)
+        std::process::exit(0);
     }
     if let Some(i) = args.iter().position(|a| a == "--lens-render") {
         // Check the dock's liquid edge by eye: `--lens-render <dir>` bakes it from this PC's

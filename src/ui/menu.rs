@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::ui::backdrop::GlassHost;
 use crate::ui::gfx::*;
 use crate::ui::icons::Pixels;
+use crate::ui::pour::{Run, Source};
 use crate::ui::textsize;
 use crate::ui::widgets::fade::{self, Fade as Anim};
 use crate::ui::widgets::outside::OutsideWatch;
@@ -266,6 +267,10 @@ pub struct Popup {
     fmt_small: IDWriteTextFormat,
     fmt_header: IDWriteTextFormat,
     anim: Anim,
+    /// Pouring out of the Dock or flowing back (then instead of `anim`'s fade), and from where the
+    /// next `show` does it (`Menu::pour_from`).
+    pour: Option<Run>,
+    source: Option<Source>,
     tracking: bool,
     bitmaps: Vec<Option<ID2D1Bitmap>>,
 }
@@ -299,6 +304,8 @@ impl Popup {
             fmt_small: g.text_format(11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_header: g.text_format(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             anim: Anim::None,
+            pour: None,
+            source: None,
             tracking: false,
             bitmaps: Vec::new(),
         })
@@ -442,9 +449,28 @@ impl Popup {
         }
         // Fade in when the menu appears, and when it replaces another menu of the bar (sliding
         // along the titles): every menu comes in the same way.
+        let to = RECT { left: bx, top: by, right: bx + self.mw as i32, bottom: by + self.mh as i32 };
+        let source = self.source.take();
         if !self.open || fade {
             self.anim = Anim::In(Instant::now());
-            self.host.set_opacity(0.0);
+            let last = self.pour.take();
+            self.pour = source.filter(|_| self.host.is_liquid()).and_then(|s| Run::open(s, to, MENU_RADIUS * self.s, last));
+            match &self.pour {
+                // Out of the Dock: the glass is solid from the start and grows (`ui::pour`).
+                Some(p) => {
+                    let st = p.step();
+                    self.host.pour(Some(p.shape(st.at, 1.0 - st.solid)), true);
+                    self.host.set_opacity(1.0);
+                }
+                None => {
+                    self.host.pour(None, false);
+                    self.host.set_opacity(0.0);
+                }
+            }
+        } else if let Some(p) = &mut self.pour {
+            if !p.aim(to) {
+                self.pour_end();
+            }
         } else if matches!(self.anim, Anim::Out(_)) {
             self.anim = Anim::None;
             self.host.set_opacity(1.0);
@@ -502,6 +528,8 @@ impl Popup {
         self.open = false;
         self.shown = false;
         self.anim = Anim::None;
+        self.pour = None;
+        self.host.pour(None, false);
         self.hover = None;
         self.tracking = false;
         unsafe {
@@ -528,11 +556,49 @@ impl Popup {
             let _ = KillTimer(Some(self.fg), TIMER_SCROLL);
             set_click_through(self.fg, true);
         }
+        // (Still fading in, for want of a Dock to pour out of: it fades out as well.)
+        let whole = self.alpha() >= 1.0;
         self.anim = Anim::Out(Instant::now());
+        // Back into the Dock it came from, from wherever it is.
+        let source = self.source.take().filter(|_| self.host.is_liquid());
+        let (to, r) = (self.glass_screen(), MENU_RADIUS * self.s);
+        let was = self.pour.take();
+        self.pour = source.and_then(|s| was.map(|p| p.back(s)).or_else(|| Run::close(s, to, r).filter(|_| whole)));
+        if was.is_some() && self.pour.is_none() {
+            self.host.pour(None, true);
+        }
+    }
+
+    /// Pouring right now: where everything is (the glass between it and the Dock follows).
+    pub fn pouring(&self) -> Option<&Run> {
+        self.pour.as_ref()
+    }
+
+    /// The pour ends here: in its place, or gone. (The Dock slides away, or its glass is not liquid
+    /// any more.)
+    pub fn pour_end(&mut self) {
+        let Some(p) = self.pour.take() else { return };
+        self.anim = Anim::None;
+        if p.closing() {
+            self.hide();
+        } else {
+            self.host.pour(None, true);
+            fade::apply(&self.host, self.fg, 1.0);
+        }
     }
 
     /// One fade step. true = still running.
     fn fade_step(&mut self) -> bool {
+        if let Some(p) = &self.pour {
+            let st = p.step();
+            if !st.running || !self.host.is_liquid() {
+                self.pour_end();
+                return false;
+            }
+            self.host.pour(Some(p.shape(st.at, 1.0 - st.solid)), true);
+            Surface::set_alpha(self.fg, (st.solid * 255.0) as u8);
+            return true;
+        }
         if self.anim == Anim::None {
             return false;
         }
@@ -551,6 +617,9 @@ impl Popup {
     }
 
     fn alpha(&self) -> f32 {
+        if let Some(p) = &self.pour {
+            return p.step().solid;
+        }
         self.anim.alpha(FADE_IN, FADE_OUT).0
     }
 
@@ -825,6 +894,20 @@ impl Popup {
     }
 }
 
+/// `--pour-render`: a menu over nothing as its window shows it, where `Menu::show` would put it above
+/// `anchor`: its pixels, their place and the glass's.
+#[cfg(aroot_dev)]
+pub fn pour_sample(g: &Gfx, pal: &Palette, items: Vec<MenuItem>, anchor: (i32, i32), mon: RECT, s: f32) -> Option<(Vec<u32>, RECT, RECT)> {
+    let mut p = Popup::new(g, GlassHost::new(None, HWND::default(), true), HWND::default()).ok()?;
+    let (mw, mh) = p.layout(g, items, mon, s);
+    let x = clampf(anchor.0 as f32 - mw / 2.0, mon.left as f32 + 6.0 * s, mon.right as f32 - mw - 6.0 * s).round();
+    let _ = p.surf.resize((mw + p.margin * 2.0) as i32, (mh + p.margin * 2.0) as i32);
+    (p.sx, p.sy) = (x as i32 - p.margin as i32, anchor.1 - mh as i32 - p.margin as i32);
+    p.render(g, pal);
+    let at = RECT { left: p.sx, top: p.sy, right: p.sx + p.surf.w, bottom: p.sy + p.surf.h };
+    Some((p.surf.pixels(), at, p.glass_screen()))
+}
+
 impl Popup {
     /// The search field row: a rounded field with a magnifier, the typed text (or a dimmed
     /// "Search") and a caret. The caret doesn't blink: no timer while the menu sits open.
@@ -866,7 +949,7 @@ fn split_shortcut(s: &str) -> (&str, &str) {
     }
 }
 
-unsafe fn set_click_through(h: HWND, on: bool) {
+pub(crate) unsafe fn set_click_through(h: HWND, on: bool) {
     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
     let want = if on { ex | WS_EX_TRANSPARENT.0 } else { ex & !WS_EX_TRANSPARENT.0 };
     if want != ex {
@@ -935,6 +1018,12 @@ impl Menu {
 
     pub fn is_open(&self) -> bool {
         self.root.open
+    }
+
+    /// The next `show` pours out of the Dock, the next `close` flows back into it (`ui::pour`). None =
+    /// they fade.
+    pub fn pour_from(&mut self, s: Option<Source>) {
+        self.root.source = s;
     }
 
     #[cfg(aroot_dev)]
@@ -1061,6 +1150,16 @@ impl Menu {
     pub fn label_inset(&self, s: f32) -> f32 {
         let z = menu_zoom(s, &textsize::monitor_at(POINT { x: 0, y: 0 }));
         22.0 * s + 27.0 * s * (z - 1.0)
+    }
+
+    /// The icon of root row `row` came after the menu opened (render the root afterwards).
+    pub fn set_icon(&mut self, row: usize, px: Arc<crate::ui::icons::Pixels>) -> bool {
+        let Some(it) = self.root.items.get_mut(row) else { return false };
+        if let Some(b) = self.root.bitmaps.get_mut(row) {
+            *b = crate::ui::icons::to_bitmap(&self.root.surf.rt, &px);
+        }
+        it.icon = Some(MenuIcon::Image(px));
+        true
     }
 
     /// Hide everything at once (game mode, display change).

@@ -20,6 +20,7 @@ pub mod ipc;
 pub mod projects;
 pub mod settings;
 pub mod tasks;
+pub mod timer;
 pub mod today;
 pub mod winfind;
 
@@ -95,8 +96,12 @@ pub enum Action {
     FocusTab(HWND, String),
     /// Hide dock + menu bar (and release their reserved space) for this many seconds.
     HideUi(u32),
+    /// Open Quick Capture (or close it).
+    Capture,
     /// Show a notification (`--notify`): title, body, the app or script it came from.
     Notify { title: String, body: String, app: String },
+    /// Start a timer of this many milliseconds, or cancel it (`--timer`, Spotlight).
+    Timer(Option<u64>),
 }
 
 pub struct Workflow {
@@ -225,9 +230,10 @@ impl Workflow {
                 ipc::Event::Focus(h) => acts.push(Action::Focus(h)),
                 ipc::Event::HideUi(secs) => acts.push(Action::HideUi(secs.clamp(1, 600))),
                 ipc::Event::Notify { title, body, app } => acts.push(Action::Notify { title, body, app }),
+                ipc::Event::Timer(ms) => acts.push(Action::Timer(ms)),
                 ipc::Event::Capture => {
                     if !self.game_mode {
-                        capture::show();
+                        acts.push(Action::Capture);
                     }
                 }
             }
@@ -367,7 +373,7 @@ impl Workflow {
             }
             CMD_CAPTURE => {
                 if !self.game_mode {
-                    capture::show();
+                    return vec![Action::Capture];
                 }
             }
             CMD_SETTINGS => {
@@ -392,6 +398,7 @@ impl Workflow {
     pub fn cleanup(&mut self) {
         capture::unregister_hotkey(self.win);
         capture::hide();
+        capture::flush();
         ipc::destroy_window(self.win);
     }
 }

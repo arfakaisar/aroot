@@ -1,6 +1,6 @@
-//! Lists that scroll inside a panel (Wi‑Fi networks, Bluetooth devices): a clipped area that ends
-//! in a partly visible row, moved by the wheel and by the focus ring, with a thin overlay scroll
-//! bar that shows while it moves (macOS).
+//! Lists that scroll inside a panel (Wi‑Fi networks, Bluetooth devices, notifications): a clipped
+//! area that ends in a partly visible row, moved by the wheel and by the focus ring, with a thin
+//! overlay scroll bar that shows while it moves (macOS).
 //!
 //! A list puts its rows between `list_begin` and `list_end`; the rest follows from that. The rows
 //! stay ordinary elements at the place they are drawn, between two markers (`El::List` ..
@@ -14,10 +14,15 @@ pub(super) enum List {
     Nets,
     Devices,
     Nearby,
+    Apps,
+    Outs,
+    /// The Notification Center: cards of any height, as many as the display has room for
+    /// (`list_end_px`), fading out at the ends it goes on past.
+    Notes,
 }
 
 /// Most rows each list shows whole; with more than that it scrolls.
-const ROWS: [usize; 3] = [8, 8, 6];
+const ROWS: [usize; 6] = [8, 8, 6, 5, 8, usize::MAX];
 /// On a display too short for that, lists give way down to this many rows.
 const MIN_ROWS: usize = 4;
 /// Wheel distance per notch (DIP), as in the menus.
@@ -31,6 +36,8 @@ const INTO_VIEW: f32 = 8.0;
 const SHEET_INTO_VIEW: f32 = 20.0;
 /// Between the cut row and what follows the list (DIP).
 const AFTER: f32 = 4.0;
+/// How far in the notifications fade at an end that goes on (DIP).
+const EDGE: f32 = 16.0;
 
 /// One scrolling list as laid out (px, panel coordinates).
 #[derive(Clone, Copy)]
@@ -51,9 +58,9 @@ impl Area {
 /// Scroll state of the panel's lists.
 pub(super) struct Lists {
     /// Where each list is (DIP from its first row).
-    off: [f32; 3],
+    off: [f32; ROWS.len()],
     /// Whole rows each may show on this display (`trim_lists`).
-    rows: [usize; 3],
+    rows: [usize; ROWS.len()],
     /// What this layout has: (list, rows, row height).
     laid: Vec<(List, usize, f32)>,
     /// The list that moved last, and when: its scroll bar shows.
@@ -64,7 +71,7 @@ pub(super) struct Lists {
 
 impl Default for Lists {
     fn default() -> Self {
-        Lists { off: [0.0; 3], rows: ROWS, laid: Vec::new(), moved: None, sheet: None }
+        Lists { off: [0.0; ROWS.len()], rows: ROWS, laid: Vec::new(), moved: None, sheet: None }
     }
 }
 
@@ -76,6 +83,15 @@ impl Lists {
 
     pub fn clear_laid(&mut self) {
         self.laid.clear();
+    }
+
+    /// Where list `k` is (DIP).
+    pub fn offset(&self, k: usize) -> f32 {
+        self.off[k]
+    }
+
+    pub fn set_offset(&mut self, k: usize, off: f32) {
+        self.off[k] = off;
     }
 }
 
@@ -180,6 +196,65 @@ impl Panel {
         end + AFTER * s
     }
 
+    /// The same for a list measured in pixels: `content` px of anything from `top` on, in at most
+    /// `room` px.
+    pub(super) fn list_end_px(&mut self, slot: usize, w: f32, top: f32, content: f32, room: f32) -> f32 {
+        let Some(El::List(a)) = self.els.get(slot) else { return top + content };
+        let list = a.list;
+        if content <= room + 0.5 {
+            self.els.remove(slot);
+            return top + content;
+        }
+        let mut a = Area { list, view: rf(0.0, top, w * self.s, top + room), content, off: 0.0 };
+        a.off = (self.lists.off[list as usize] * self.s).clamp(0.0, a.max());
+        for e in &mut self.els[slot + 1..] {
+            e.shift(-a.off);
+        }
+        self.els[slot] = El::List(a);
+        self.els.push(El::ListEnd);
+        top + room
+    }
+
+    /// Scroll the panel's list by `views` of what it shows (Page keys; ±MAX = to its ends).
+    pub(super) fn list_page(&mut self, g: &Gfx, pal: &Palette, views: f32) {
+        let at = self.els.iter().enumerate().find_map(|(i, e)| if let El::List(a) = e { Some((i, *a)) } else { None });
+        let Some((slot, a)) = at else { return };
+        self.nc.stop_glide();
+        self.list_to(slot, (a.off + views * (a.view.bottom - a.view.top)).clamp(0.0, a.max()));
+        self.list_moved(slot);
+        self.render(g, pal);
+    }
+
+    /// Clip to the list `a`. true = with a layer (its rows fade at the ends it goes on past;
+    /// `PopLayer` ends it), false = an axis-aligned clip.
+    pub(super) unsafe fn list_clip(&self, rt: &ID2D1RenderTarget, a: &Area) -> bool {
+        let h = a.view.bottom - a.view.top;
+        let e = EDGE * self.s;
+        if a.list == List::Notes && h > 3.0 * e {
+            // As much as there is to see past that end, so nothing is faint at rest there.
+            let clear = |past: f32| 1.0 - (past / e).clamp(0.0, 1.0);
+            let ink = |k: f32| col(0.0, 0.0, 0.0, k);
+            let stops = [(0.0, ink(clear(a.off))), (e / h, ink(1.0)), (1.0 - e / h, ink(1.0)), (1.0, ink(clear(a.max() - a.off)))];
+            if let Some(b) = linear(rt, pt(0.0, a.view.top), pt(0.0, a.view.bottom), &stops).and_then(|b| b.cast::<ID2D1Brush>().ok()) {
+                let p = D2D1_LAYER_PARAMETERS {
+                    contentBounds: a.view,
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(Some(b)),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                rt.PushLayer(&p, None);
+                // The parameters hold a reference to the brush: release it.
+                let _ = std::mem::ManuallyDrop::into_inner(p.opacityBrush);
+                return true;
+            }
+        }
+        rt.PushAxisAlignedClip(&a.view, D2D1_ANTIALIAS_MODE_ALIASED);
+        false
+    }
+
     /// The panel is `over` px too tall for its display: its longest list shows fewer rows.
     /// false = none can (the caller lays out again otherwise).
     pub(super) fn trim_lists(&mut self, over: f32) -> bool {
@@ -229,6 +304,7 @@ impl Panel {
             }
         }
         let (slot, a, r) = found?;
+        self.nc.stop_glide();
         let start = a.view.top - a.off;
         let off = into_view(a.off, a.view.bottom - a.view.top, a.content, (r.top - start, r.bottom - start), pad * self.s);
         Some((slot, self.list_to(slot, off)))
@@ -260,6 +336,7 @@ impl Panel {
             _ => None,
         });
         let Some((slot, a)) = over else { return false };
+        self.nc.stop_glide();
         self.list_to(slot, (a.off - notches * NOTCH * self.s).clamp(0.0, a.max()));
         self.list_moved(slot);
         // The rows moved under a pointer that didn't.

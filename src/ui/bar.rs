@@ -45,11 +45,13 @@ pub enum Seg {
     TrayMore,
     /// Hidden tray icon `i` of the expanded overflow (`Bar::tray_inline`).
     TrayHidden(u8),
+    /// The live capsule (`ui::live`): a timer, music, headphones that just connected.
+    Live,
 }
 
 impl Seg {
     pub fn is_menu(self) -> bool {
-        matches!(self, Seg::Logo | Seg::App | Seg::Menu(_) | Seg::Extra(_) | Seg::Input | Seg::Privacy)
+        matches!(self, Seg::Logo | Seg::App | Seg::Menu(_) | Seg::Extra(_) | Seg::Input | Seg::Privacy | Seg::Live)
     }
 }
 
@@ -124,6 +126,9 @@ pub struct Bar {
     tray_bmps: std::collections::HashMap<u64, (u64, bool, ID2D1Bitmap)>,
     /// `tray_monochrome`: every tray icon as a template image (else only single-colour ones).
     pub tray_mono: bool,
+    /// What runs right now, and the capsule that shows it.
+    pub live: crate::ui::live::Live,
+    capsule: crate::ui::live::Capsule,
     /// Dot before the clock: Some(true) = a vault date within 2 days (orange), Some(false) =
     /// one coming up soon (quiet, text colour). See `features::Workflow::clock_dot`.
     pub clock_dot: Option<bool>,
@@ -264,6 +269,8 @@ impl Bar {
             tray_inline: Vec::new(),
             tray_bmps: std::collections::HashMap::new(),
             tray_mono: true,
+            live: Default::default(),
+            capsule: Default::default(),
             clock_dot: None,
             light_text: true,
             tone_key: String::new(),
@@ -301,7 +308,7 @@ impl Bar {
     /// Something in the bar is still moving (the next frame must render it).
     pub fn animating(&self) -> bool {
         let busy = |sp: &Spring| sp.x != sp.target || sp.v != 0.0;
-        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t) || busy(&self.tray_t) || busy(&self.dim_a) || busy(&self.over_t) || self.slide.busy()
+        busy(&self.hl_x0) || busy(&self.hl_x1) || busy(&self.hl_a) || busy(&self.left_a) || busy(&self.fill_t) || busy(&self.tray_t) || busy(&self.dim_a) || busy(&self.over_t) || self.slide.busy() || self.capsule.animating()
     }
 
     /// One of this bar's windows.
@@ -318,6 +325,7 @@ impl Bar {
             && (self.battery, self.net_level, self.glyph, self.show_percent, self.focus, self.in_use, self.tray_more, self.tray_mono, self.clock_dot)
                 == (o.battery, o.net_level, o.glyph, o.show_percent, o.focus, o.in_use, o.tray_more, o.tray_mono, o.clock_dot)
             && self.input == o.input
+            && self.live == o.live
             && tray(&self.tray, &o.tray)
             && tray(&self.tray_hidden, &o.tray_hidden)
             && extras(&self.extras, &o.extras);
@@ -328,6 +336,7 @@ impl Bar {
         (self.battery, self.net_level, self.glyph, self.show_percent, self.focus) = (o.battery, o.net_level, o.glyph, o.show_percent, o.focus);
         (self.in_use, self.tray_more, self.tray_mono, self.clock_dot) = (o.in_use, o.tray_more, o.tray_mono, o.clock_dot);
         self.input.clone_from(&o.input);
+        self.live.clone_from(&o.live);
         self.tray.clone_from(&o.tray);
         self.tray_hidden.clone_from(&o.tray_hidden);
         self.extras.clone_from(&o.extras);
@@ -549,6 +558,7 @@ impl Bar {
         moving |= self.tray_t.step(crate::ui::motion::smooth(0.28), dt, 0.002);
         moving |= self.over_t.step(crate::ui::motion::smooth(0.25), dt, 0.004);
         moving |= self.slide.step(dt, s);
+        moving |= self.capsule.step(dt, s);
         // Unibody fill: the same 200 ms MyDockFinder uses, without its clear-frame flash.
         let filling = self.fill_t.step(crate::ui::motion::smooth(0.2), dt, 0.002);
         if !filling && self.fill_clear_after {
@@ -800,6 +810,16 @@ impl Bar {
             }
         }
 
+        // ---- the live capsule, left of all that: only in the room the app's name and menus (at
+        // their middle spacing) leave.
+        let raw: Vec<f32> = self.titles.iter().map(|t| g.measure(&self.fmt, t)).collect();
+        let left_w = 10.0 * s + logo + hpad * 2.0 + full_app + raw.iter().sum::<f32>() + (raw.len() + 1) as f32 * 14.0 * s + 12.0 * s;
+        let live_x = extras_x;
+        extras_x -= self.capsule.place(&self.live, g, &self.fmt, s, live_x - left_w);
+        if let Some((a, b)) = self.capsule.span(live_x, s) {
+            segs.push((Seg::Live, a, b));
+        }
+
         // ---- left: never runs into the right group. When space is short the app name is
         // shortened first (with an ellipsis), then menu titles are dropped from the end.
         let limit = extras_x - 12.0 * s;
@@ -809,7 +829,6 @@ impl Bar {
         x += logo + hpad * 2.0;
         // When space is short the spacing between titles narrows first (HIG), then the app name
         // is shortened, then titles are dropped.
-        let raw: Vec<f32> = self.titles.iter().map(|t| g.measure(&self.fmt, t)).collect();
         // (`mpad`: the right group keeps its own spacing, `hpad`.)
         let mpad = [hpad, 7.0 * s, 5.0 * s]
             .into_iter()
@@ -1210,6 +1229,14 @@ impl Bar {
                 }
             }
 
+            let (a, b) = self.capsule.edges(live_x, s);
+            if b > a {
+                let tn = tone_for(a, b);
+                let st = status(&tn);
+                let ink = crate::ui::live::Ink { g, brush: &brush, fmt: &self.fmt, text: tn.fg, light: tn.light, orange: st.orange, green: st.green, red: st.red, hc: pal.hc, s, h };
+                self.capsule.draw(rt, live_x, &ink);
+            }
+
             for (i, x0, dot_w) in &extra_pos {
                 let e = &self.extras[*i];
                 let tn = tone_for(*x0, x0 + hpad * 2.0 + dot_w + g.measure(&self.fmt, &e.text));
@@ -1299,7 +1326,7 @@ fn sample_icon(n: u32, kind: u32, c: (f32, f32, f32)) -> icons::Pixels {
 /// `--bar-render <dir>`: the menu bar with sample tray icons as PNGs (light, warm and dark
 /// backgrounds, at 2x), no window: the overflow folded, laid out, folding (60 / 30 %) and
 /// unfolding (50 %), an open menu's highlight, the Wi-Fi strengths, the input menu and the
-/// privacy indicator, a crowded bar with the overflow open, Battery Saver, another order of the
+/// privacy indicator, the live capsule's states, a crowded bar with the overflow open, Battery Saver, another order of the
 /// status items and one of them in the hand, the bar over an app in full screen (in place and half
 /// way), the battery states, the Dock's name labels, and tooltips.
 #[cfg(aroot_dev)]
@@ -1334,6 +1361,17 @@ pub fn render_png(dir: &std::path::Path) {
             };
             if name == "crowded" {
                 bar.set_tray_fold(false, 0.0);
+                // (With an app of its own size of name and menus there is room for a little of it.)
+                let app = std::mem::replace(&mut bar.app_name, "Notepad".into());
+                let titles = bar.titles.clone();
+                for (k, file, n) in [(1, "live-crowded-music", 3), (5, "live-crowded-device", 3), (2, "live-crowded-both", 4), (0, "live-crowded-timer", 5), (0, "live-crowded-none", 6)] {
+                    bar.titles.clone_from(&titles);
+                    bar.titles.truncate(n);
+                    set_live(&mut bar, &g, &pal, live_sample(k), 1.0);
+                    shot(&mut bar, file);
+                }
+                (bar.app_name, bar.titles) = (app, titles);
+                set_live(&mut bar, &g, &pal, Default::default(), 1.0);
                 shot(&mut bar, "crowded-folded");
                 bar.set_tray_fold(true, 1.0);
                 shot(&mut bar, "crowded-open");
@@ -1391,6 +1429,7 @@ pub fn render_png(dir: &std::path::Path) {
             }
             bar.order = crate::ui::barorder::DEFAULT;
             bar.focus = false;
+            live_png(dir, &g, &pal, &mut bar, &shot);
             // Down over an app in full screen: in place, with a menu open, and half way.
             bar.set_over(true);
             bar.over_t = Spring::at(1.0);
@@ -1435,6 +1474,77 @@ pub fn render_png(dir: &std::path::Path) {
     }
     crate::ui::dock::render_label_png(&g, dir);
     crate::ui::tip::render_png(&g, dir);
+}
+
+/// The live capsule's states for the renders: 0 = a timer, 1 = music, 2 = both, 3 = a timer's last
+/// minute, 4 = paused, 5 = headphones, 6 = their battery low, 7 = music paused, without artwork.
+#[cfg(aroot_dev)]
+fn live_sample(k: usize) -> crate::ui::live::Live {
+    use crate::system::devices::{Art, BtKind};
+    use crate::ui::live::{Device, Live, Music, TimerView};
+    let art = || {
+        // A sunset: a warm sky, a sun, dark hills.
+        let n = 64u32;
+        let px = (0..n * n)
+            .flat_map(|i| {
+                let (x, y) = ((i % n) as f32 / n as f32, (i / n) as f32 / n as f32);
+                let sun = (x - 0.62).hypot(y - 0.42) < 0.2;
+                let hill = y > 0.72 + 0.1 * (x * 7.0).sin();
+                let (r, g, b) = if hill { (0.20, 0.08, 0.30) } else if sun { (1.0, 0.86, 0.45) } else { (0.96 - 0.2 * y, 0.35 + 0.25 * y, 0.55 - 0.2 * y) };
+                [(b * 255.0) as u8, (g * 255.0) as u8, (r * 255.0) as u8, 255]
+            })
+            .collect();
+        Some(Art { size: n, px: std::sync::Arc::new(px) })
+    };
+    let timer = |text: &str, part: f32, paused: bool| Some(TimerView { text: text.into(), part, paused });
+    let music = |playing: bool, art| Some(Music { title: "Blinding Lights".into(), playing, art });
+    let phones = |level: u8| Some(Device { name: "AirPods Pro".into(), kind: BtKind::Headphones, level });
+    match k {
+        0 => Live { timer: timer("18 min", 0.72, false), ..Default::default() },
+        1 => Live { music: music(true, art()), ..Default::default() },
+        2 => Live { timer: timer("18 min", 0.72, false), music: music(true, art()), ..Default::default() },
+        3 => Live { timer: timer("0:42", 0.07, false), ..Default::default() },
+        4 => Live { timer: timer("7:35", 0.3, true), ..Default::default() },
+        5 => Live { device: phones(80), ..Default::default() },
+        6 => Live { device: phones(15), ..Default::default() },
+        _ => Live { music: music(false, None), ..Default::default() },
+    }
+}
+
+/// Show `live` as it is `part` (0..1) of the way in.
+#[cfg(aroot_dev)]
+fn set_live(bar: &mut Bar, g: &Gfx, pal: &Palette, live: crate::ui::live::Live, part: f32) {
+    bar.live = live;
+    bar.render(g, pal);
+    bar.capsule.rest(part);
+    // (Other menus for the sample: at rest too.)
+    bar.left_a = Spring::at(1.0);
+}
+
+/// The live capsule in every state, with its menu open, on its way in, and in a contrast theme.
+#[cfg(aroot_dev)]
+fn live_png(dir: &std::path::Path, g: &Gfx, pal: &Palette, bar: &mut Bar, shot: &dyn Fn(&mut Bar, &str)) {
+    for (k, name) in ["timer", "music", "both", "last", "paused", "device", "device-low", "music-paused"].into_iter().enumerate() {
+        set_live(bar, g, pal, live_sample(k), 1.0);
+        shot(bar, &format!("live-{name}"));
+    }
+    set_live(bar, g, pal, live_sample(1), 1.0);
+    bar.active = Some(Seg::Live);
+    shot(bar, "live-open");
+    bar.active = None;
+    bar.capsule.rest(0.45);
+    shot(bar, "live-growing");
+    if pal.dark {
+        // A contrast theme: an outline, no status colours.
+        let (white, black) = (col(1.0, 1.0, 1.0, 1.0), col(0.0, 0.0, 0.0, 1.0));
+        let contrast = Palette { hc: true, glass: black, text: white, accent: col(0.1, 0.92, 1.0, 1.0), ..*pal };
+        for (k, name) in [(2, "both"), (4, "paused"), (6, "device-low")] {
+            set_live(bar, g, &contrast, live_sample(k), 1.0);
+            bar.render(g, &contrast);
+            let _ = bar.surf.save_png(&dir.join(format!("live-contrast-{name}.png")));
+        }
+    }
+    set_live(bar, g, pal, Default::default(), 1.0);
 }
 
 /// The menu bars of several displays (`(width, height, scale, dimmed, app)`) for the off-screen

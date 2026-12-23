@@ -12,12 +12,17 @@
 //! - Software Direct2D like every other Aroot surface (no GPU). Created when opened, destroyed
 //!   when closed; the Windows values are read when a pane opens and kept current only while it
 //!   is open (`live.rs`). Never shown while a game is in front.
+//! - It opens on the display in use, its height follows the display it is on (and the user's
+//!   own drag of the top or bottom edge), and it changes scale in place (`rescale`).
 
 pub mod catalog;
 mod gallery; // the widget gallery's cards (Settings > Widgets)
 pub mod live;
 pub mod model;
 pub mod panes;
+pub(crate) mod pictures; // the drawn pictures to pick from (Appearance, icon styles)
+#[cfg(all(test, aroot_dev))]
+mod tests;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -50,6 +55,9 @@ const FRAME_MS: u32 = 16;
 // Geometry (DIP), measured against macOS Tahoe System Settings.
 const WIN_W: f32 = 780.0;
 const WIN_H: f32 = 640.0;
+/// The lowest the window gets, and the room it leaves on its display.
+const MIN_H: f32 = 360.0;
+const ROOM_H: f32 = 120.0;
 /// The sidebar column (the floating panel sits inside it with an 8 DIP margin).
 const SIDE_W: f32 = 215.0;
 const SIDE_ROW: f32 = 28.0;
@@ -70,13 +78,13 @@ const HEAD_GAP: f32 = 8.0;
 const NAV_W: f32 = 29.0;
 const NAV_H: f32 = 30.0;
 /// Tahoe's mini switch in a form: the iOS 26 proportions (track ≈ 2.2 : 1, a capsule knob).
-const SWITCH_W: f32 = 40.0;
-const SWITCH_H: f32 = 18.0;
+pub(crate) const SWITCH_W: f32 = 40.0;
+pub(crate) const SWITCH_H: f32 = 18.0;
 
 /// Accent swatches: diameter and gap (DIP).
-const SWATCH_D: f32 = 18.0;
+pub(crate) const SWATCH_D: f32 = 18.0;
 const SWATCH_GAP: f32 = 7.0;
-const SWATCHES_W: f32 = SWATCH_D * 9.0 + SWATCH_GAP * 8.0;
+pub(crate) const SWATCHES_W: f32 = SWATCH_D * 9.0 + SWATCH_GAP * 8.0;
 /// Picture choices (Appearance, Icon style): thumbnail size, gap, the name under each, the row.
 const PIC_W: f32 = 66.0;
 const PIC_H: f32 = 44.0;
@@ -141,6 +149,16 @@ enum Gs {
     Accent,
 }
 
+/// Where a layout puts the window.
+enum Place {
+    /// Where it is.
+    Keep,
+    /// In the middle of its display.
+    Center,
+    /// Where Windows suggests, the pointer kept over the same part of the title bar.
+    At(RECT, Option<POINT>),
+}
+
 /// What the app gets back from a mouse or key event.
 pub enum Outcome {
     None,
@@ -155,6 +173,125 @@ pub enum Outcome {
     Popup { items: Vec<String>, sel: usize, at: POINT, act: Act },
 }
 
+thread_local! {
+    /// The height the user gave the window (layout DIP), until Aroot quits: System Settings
+    /// opens again as tall as it was left (macOS).
+    static LAST_H: std::cell::Cell<f32> = const { std::cell::Cell::new(WIN_H) };
+}
+
+/// The window's client height (px) on a display `mon_h` px high: what is wanted (layout DIP),
+/// with room left around it.
+fn fit_h(want: f32, mon_h: f32, s: f32) -> f32 {
+    (want * s).min(mon_h - ROOM_H * s).max(MIN_H * s).round()
+}
+
+/// Where a window `w` px wide goes when Windows suggests `at` for it: the pointer that drags it
+/// stays over the same part of the title bar, though our width isn't the suggested one (Windows'
+/// text size may grow less on another display).
+fn place_in(at: &RECT, w: i32, pointer: Option<POINT>) -> (i32, i32) {
+    let aw = at.right - at.left;
+    match pointer {
+        Some(p) if aw > 0 && w != aw && p.x >= at.left && p.x < at.right => {
+            let part = (p.x - at.left) as f32 / aw as f32;
+            (p.x - (part * w as f32).round() as i32, at.top)
+        }
+        _ => (at.left, at.top),
+    }
+}
+
+/// Which control a widget is, wherever a layout puts it: its action, its row's title and a
+/// chip's own name.
+#[derive(Clone, Debug, PartialEq)]
+struct Id {
+    i: usize,
+    act: Act,
+    title: String,
+    chip: String,
+}
+
+/// Is `b` the control `a` was? Actions that carry a place in a list (a Wi-Fi network, a game)
+/// are told apart by their names, the others by the action.
+fn same_control(a: &Id, b: &Id) -> bool {
+    if a.act.in_list() {
+        std::mem::discriminant(&a.act) == std::mem::discriminant(&b.act) && a.title == b.title && a.chip == b.chip
+    } else {
+        a.act.same(b.act)
+    }
+}
+
+/// `was` among the controls there are now: at its old place, else by its name, else the only
+/// one with its action.
+fn find_again(was: &Id, now: &[Id]) -> Option<usize> {
+    let fits: Vec<&Id> = now.iter().filter(|n| same_control(was, n)).collect();
+    fits.iter()
+        .find(|n| n.i == was.i && n.title == was.title)
+        .or_else(|| fits.iter().find(|n| n.title == was.title && n.chip == was.chip))
+        .or_else(|| fits.first().filter(|_| fits.len() == 1))
+        .map(|n| n.i)
+}
+
+/// The text and symbol formats of one scale (`Settings::set_scale` makes them all again).
+struct Fonts {
+    fmt: IDWriteTextFormat,
+    fmt_note: IDWriteTextFormat,
+    fmt_head: IDWriteTextFormat,
+    fmt_title: IDWriteTextFormat,
+    fmt_hero: IDWriteTextFormat,
+    fmt_hero_text: IDWriteTextFormat,
+    fmt_seg: IDWriteTextFormat,
+    fmt_center: IDWriteTextFormat,
+    /// The selected picture's name (macOS: bold).
+    fmt_center_sel: IDWriteTextFormat,
+    fmt_card_title: IDWriteTextFormat,
+    icon_tile: IDWriteTextFormat,
+    /// The symbol in the icon-style pictures.
+    icon_pic: IDWriteTextFormat,
+    icon_row: IDWriteTextFormat,
+    icon_hero: IDWriteTextFormat,
+    icon_small: IDWriteTextFormat,
+    /// The toolbar's back / forward chevrons.
+    icon_nav: IDWriteTextFormat,
+}
+
+impl Fonts {
+    fn new(g: &Gfx, s: f32) -> windows::core::Result<Fonts> {
+        let f = Fonts {
+            fmt: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_note: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_head: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            fmt_title: g.text_format(15.0 * s, DWRITE_FONT_WEIGHT_BOLD)?,
+            fmt_hero: g.text_format_scaled(20.0 * s, s, DWRITE_FONT_WEIGHT_BOLD)?,
+            fmt_hero_text: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_seg: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_center: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
+            fmt_center_sel: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            fmt_card_title: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            icon_tile: g.icon_format((12.0 * s).round())?,
+            icon_pic: g.icon_format((15.0 * s).round())?,
+            icon_row: g.icon_format((15.0 * s).round())?,
+            icon_hero: g.icon_format((32.0 * s).round())?,
+            icon_small: g.icon_format((12.0 * s).round())?,
+            icon_nav: g.icon_format((13.0 * s).round())?,
+        };
+        let center = |f: &IDWriteTextFormat| unsafe {
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+        center(&f.fmt_seg);
+        center(&f.fmt_center);
+        center(&f.fmt_center_sel);
+        center(&f.fmt_hero);
+        center(&f.fmt_hero_text);
+        unsafe {
+            let _ = f.fmt_hero_text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = f.fmt_hero_text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = f.fmt_note.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = f.icon_small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.icon_nav.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        Ok(f)
+    }
+}
+
 pub struct Settings {
     pub hwnd: HWND,
     surf: Surface,
@@ -166,7 +303,7 @@ pub struct Settings {
     pub live: Live,
     /// The layout's scale: the display's (`dpi_s`) times Windows' text size.
     s: f32,
-    dpi_s: f32,
+    pub dpi_s: f32,
     w: f32,
     h: f32,
     scroll: f32,
@@ -230,6 +367,17 @@ pub struct Settings {
     slider_notes: Vec<(usize, usize)>,
     /// The window's outer size as last set, and the caption's (dark, colour) as last set.
     placed: Option<(i32, i32)>,
+    /// The height wanted (layout DIP): the default, or what the user dragged the window to.
+    want_h: f32,
+    /// The pointer (client px) while it is over the window: a layout or a scroll finds the
+    /// hovered control again.
+    mouse: Option<(f32, f32)>,
+    /// Delete on a chip moves the focus by place (to the next chip), not along with its control.
+    focus_stays: bool,
+    /// The control just clicked: it isn't previewed until the pointer has left it.
+    quiet: Option<Act>,
+    /// The hovered option the desktop shows right now (`App::settings_hover`).
+    shown: Option<Act>,
     frame: Option<(bool, u32)>,
     /// The palette values this window draws with outside the preview card, and the card's.
     chrome: Vec<f32>,
@@ -238,25 +386,7 @@ pub struct Settings {
     card_bmp: std::cell::RefCell<Option<(crate::ui::glasscard::CardKey, ID2D1Bitmap)>>,
     /// The widget gallery's previews, likewise.
     widget_bmps: gallery::Cache,
-    fmt: IDWriteTextFormat,
-    fmt_note: IDWriteTextFormat,
-    fmt_head: IDWriteTextFormat,
-    fmt_title: IDWriteTextFormat,
-    fmt_hero: IDWriteTextFormat,
-    fmt_hero_text: IDWriteTextFormat,
-    fmt_seg: IDWriteTextFormat,
-    fmt_center: IDWriteTextFormat,
-    /// The selected picture's name (macOS: bold).
-    fmt_center_sel: IDWriteTextFormat,
-    fmt_card_title: IDWriteTextFormat,
-    icon_tile: IDWriteTextFormat,
-    /// The symbol in the icon-style pictures.
-    icon_pic: IDWriteTextFormat,
-    icon_row: IDWriteTextFormat,
-    icon_hero: IDWriteTextFormat,
-    icon_small: IDWriteTextFormat,
-    /// The toolbar's back / forward chevrons.
-    icon_nav: IDWriteTextFormat,
+    f: Fonts,
     fx: Vec<(Act, Fx)>,
     clock: crate::ui::motion::Clock,
 }
@@ -272,39 +402,44 @@ fn utf16(t: &str) -> Vec<u16> {
 }
 
 /// The swatch `k`'s circle inside the swatch row `r`.
-fn swatch_rect(r: &D2D_RECT_F, k: usize, s: f32) -> D2D_RECT_F {
+pub(crate) fn swatch_rect(r: &D2D_RECT_F, k: usize, s: f32) -> D2D_RECT_F {
     let x = r.left + k as f32 * (SWATCH_D + SWATCH_GAP) * s;
     rf(x, r.top, x + SWATCH_D * s, r.top + SWATCH_D * s)
 }
 
 /// Picture `k`'s thumbnail inside the pictures strip `r` (its name goes under it).
-fn pic_rect(r: &D2D_RECT_F, k: usize, s: f32) -> D2D_RECT_F {
+pub(crate) fn pic_rect(r: &D2D_RECT_F, k: usize, s: f32) -> D2D_RECT_F {
     let x = r.left + k as f32 * (PIC_W + PIC_GAP) * s;
     rf(x.round(), r.top, (x + PIC_W * s).round(), (r.top + PIC_H * s).round())
 }
 
+/// The width of a strip of `n` pictures (DIP).
+pub(crate) fn pics_width(n: usize) -> f32 {
+    n as f32 * (PIC_W + PIC_GAP) - PIC_GAP
+}
+
 /// The picture under `x` (the nearest one) of `n`.
-fn pic_at(r: &D2D_RECT_F, n: usize, x: f32, s: f32) -> usize {
+pub(crate) fn pic_at(r: &D2D_RECT_F, n: usize, x: f32, s: f32) -> usize {
     (((x - r.left + PIC_GAP * s / 2.0) / ((PIC_W + PIC_GAP) * s)).floor().max(0.0) as usize).min(n.saturating_sub(1))
 }
 
 /// The swatch under `x` (the nearest one).
-fn swatch_at(r: &D2D_RECT_F, x: f32, s: f32) -> usize {
+pub(crate) fn swatch_at(r: &D2D_RECT_F, x: f32, s: f32) -> usize {
     (((x - r.left + SWATCH_GAP * s / 2.0) / ((SWATCH_D + SWATCH_GAP) * s)).floor().max(0.0) as usize).min(8)
 }
 
 /// Window background, card and line colours.
-struct Colors {
-    bg: D2D1_COLOR_F,
-    card: D2D1_COLOR_F,
-    card_edge: D2D1_COLOR_F,
-    line: D2D1_COLOR_F,
-    control: D2D1_COLOR_F,
-    raised: D2D1_COLOR_F,
+pub(crate) struct Colors {
+    pub(crate) bg: D2D1_COLOR_F,
+    pub(crate) card: D2D1_COLOR_F,
+    pub(crate) card_edge: D2D1_COLOR_F,
+    pub(crate) line: D2D1_COLOR_F,
+    pub(crate) control: D2D1_COLOR_F,
+    pub(crate) raised: D2D1_COLOR_F,
     side: D2D1_COLOR_F,
 }
 
-fn colors(pal: &Palette) -> Colors {
+pub(crate) fn colors(pal: &Palette) -> Colors {
     if pal.hc {
         let o = pal.opaque.unwrap_or(pal.glass);
         return Colors { bg: o, card: o, card_edge: pal.text, line: pal.text3, control: pal.control, raised: o, side: o };
@@ -359,6 +494,7 @@ fn meets(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
 impl Settings {
     /// Create the window (hidden) on `pane`; `refresh` lays it out and places it (on the primary
     /// display).
+    #[cfg(aroot_dev)]
     pub fn open(g: &Gfx, pane: Pane, s: f32, _dark: bool) -> windows::core::Result<Settings> {
         Self::open_on(g, pane, s, textsize::monitor_at(POINT { x: 0, y: 0 }))
     }
@@ -367,25 +503,102 @@ impl Settings {
     /// the window.
     pub fn open_on(g: &Gfx, pane: Pane, s: f32, mon: RECT) -> windows::core::Result<Settings> {
         let hinst = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None)? };
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), crate::app::MAIN_CLASS, w!("System Settings"), style, 0, 0, 100, 100, None, None, Some(hinst.into()), None)? };
+        // (The sizing border: the height can be dragged, `hit_frame` and `limits` keep the width.)
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
+        let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), crate::app::MAIN_CLASS, w!("System Settings"), style, mon.left + 40, mon.top + 40, 100, 100, None, None, Some(hinst.into()), None)? };
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, crate::app::ROLE_SETTINGS);
         }
         // No surface or fonts: the hidden window goes again instead of staying for good.
-        // (The window with a margin; its height may shrink to 360 DIP + 120 around it.)
-        let z = textsize::zoom(s, textsize::size(&mon), (WIN_W + 20.0, 480.0));
-        let mut st = Self::build(g, hwnd, pane, s * z).inspect_err(|_| unsafe {
+        let mut st = Self::build(g, hwnd, pane, s * Self::zoom(s, &mon)).inspect_err(|_| unsafe {
             let _ = DestroyWindow(hwnd);
         })?;
         st.dpi_s = s;
         Ok(st)
     }
 
+    /// How far Windows' text size enlarges the window on display `mon` of scale `s`.
+    /// (The window with a margin; its height may shrink to 360 DIP + 120 around it.)
+    fn zoom(s: f32, mon: &RECT) -> f32 {
+        textsize::zoom(s, textsize::size(mon), (WIN_W + 20.0, MIN_H + ROOM_H))
+    }
+
+    /// The window is on a display of another scale now, or Windows' text size changed: every
+    /// size, text format and picture is made again in this same window, at `at` (screen px).
+    /// What the user was doing stays: pane, scroll, search, typed text, focus, a drag.
+    /// `pointer`: the title bar is being dragged by it.
+    pub fn rescale(&mut self, g: &Gfx, cfg: &Config, dpi_s: f32, mon: RECT, at: RECT, pointer: Option<POINT>) -> windows::core::Result<()> {
+        let s = dpi_s * Self::zoom(dpi_s, &mon);
+        if s != self.s {
+            self.f = Fonts::new(g, s)?;
+            let k = s / self.s;
+            self.scroll *= k;
+            self.side_scroll *= k;
+            self.drag_x *= k;
+            self.s = s;
+            self.mouse = None;
+            *self.card_bmp.borrow_mut() = None;
+            self.widget_bmps = Default::default();
+        }
+        self.dpi_s = dpi_s;
+        // Nothing laid out so far counts.
+        self.w = 0.0;
+        self.placed = None;
+        self.lay_out(g, cfg, mon, Place::At(at, pointer));
+        Ok(())
+    }
+
+    /// Would display `mon` lay the window out at another size (scale and text size)?
+    pub fn outgrown(&self, dpi_s: f32, mon: &RECT) -> bool {
+        (dpi_s * Self::zoom(dpi_s, mon) - self.s).abs() > 0.001 || dpi_s != self.dpi_s
+    }
+
+    /// WM_NCHITTEST: only the top and bottom edges resize (macOS System Settings).
+    pub fn hit_frame(hit: u32) -> u32 {
+        match hit {
+            HTLEFT | HTRIGHT => HTBORDER,
+            HTTOPLEFT | HTTOPRIGHT => HTTOP,
+            HTBOTTOMLEFT | HTBOTTOMRIGHT => HTBOTTOM,
+            h => h,
+        }
+    }
+
+    /// WM_GETMINMAXINFO: the width stays, the height goes from the lowest to what the display has.
+    pub fn limits(&self, mm: &mut MINMAXINFO, mon: &RECT) {
+        let mon_h = (mon.bottom - mon.top) as f32;
+        let (w, lo) = self.outer(fit_h(0.0, mon_h, self.s));
+        let (_, hi) = self.outer(fit_h(f32::MAX / 1.0e6, mon_h, self.s));
+        mm.ptMinTrackSize = POINT { x: w, y: lo };
+        mm.ptMaxTrackSize = POINT { x: w, y: hi };
+    }
+
+    /// WM_SIZE from the user's drag of an edge: the client height is `h` px now.
+    pub fn user_sized(&mut self, h: i32) {
+        let h = h as f32;
+        if h < 1.0 || h == self.h || self.w < 1.0 {
+            return;
+        }
+        self.h = h;
+        self.want_h = h / self.s;
+        LAST_H.with(|l| l.set(self.want_h));
+        self.placed = Some(self.outer(h));
+        self.scroll = self.scroll.clamp(0.0, (self.content_h - h).max(0.0));
+        self.side_scroll = self.side_scroll.clamp(0.0, (self.side_h - h).max(0.0));
+        let _ = self.surf.resize(self.w as i32, h as i32);
+        self.invalidate();
+    }
+
+    /// The outer size of a window whose client area is `h` px high (its width is fixed).
+    fn outer(&self, h: f32) -> (i32, i32) {
+        unsafe {
+            let style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
+            let mut r = RECT { left: 0, top: 0, right: (WIN_W * self.s).floor() as i32, bottom: h as i32 };
+            let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), (96.0 * self.dpi_s).round() as u32);
+            (r.right - r.left, r.bottom - r.top)
+        }
+    }
+
     fn build(g: &Gfx, hwnd: HWND, pane: Pane, s: f32) -> windows::core::Result<Settings> {
-        let center = |f: &IDWriteTextFormat| unsafe {
-            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        };
         let st = Settings {
             hwnd,
             surf: Surface::new(g, 1, 1)?,
@@ -438,42 +651,20 @@ impl Settings {
             blocks: Vec::new(),
             slider_notes: Vec::new(),
             placed: None,
+            want_h: LAST_H.with(|h| h.get()),
+            mouse: None,
+            focus_stays: false,
+            quiet: None,
+            shown: None,
             frame: None,
             chrome: Vec::new(),
             card_look: [0.0; 3],
             card_bmp: std::cell::RefCell::new(None),
             widget_bmps: Default::default(),
-            fmt: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            fmt_note: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            fmt_head: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            fmt_title: g.text_format(15.0 * s, DWRITE_FONT_WEIGHT_BOLD)?,
-            fmt_hero: g.text_format_scaled(20.0 * s, s, DWRITE_FONT_WEIGHT_BOLD)?,
-            fmt_hero_text: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            fmt_seg: g.text_format_scaled(12.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            fmt_center: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_NORMAL)?,
-            fmt_center_sel: g.text_format_scaled(11.0 * s, s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            fmt_card_title: g.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            icon_tile: g.icon_format((12.0 * s).round())?,
-            icon_pic: g.icon_format((15.0 * s).round())?,
-            icon_row: g.icon_format((15.0 * s).round())?,
-            icon_hero: g.icon_format((32.0 * s).round())?,
-            icon_small: g.icon_format((12.0 * s).round())?,
-            icon_nav: g.icon_format((13.0 * s).round())?,
+            f: Fonts::new(g, s)?,
             fx: Vec::new(),
             clock: crate::ui::motion::Clock::new(),
         };
-        center(&st.fmt_seg);
-        center(&st.fmt_center);
-        center(&st.fmt_center_sel);
-        center(&st.fmt_hero);
-        center(&st.fmt_hero_text);
-        unsafe {
-            let _ = st.fmt_hero_text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            let _ = st.fmt_hero_text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            let _ = st.fmt_note.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            let _ = st.icon_small.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let _ = st.icon_nav.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
         Ok(st)
     }
 
@@ -560,14 +751,18 @@ impl Settings {
         std::mem::take(&mut self.password)
     }
 
-    /// Lay out the current pane for `cfg`, size the window and repaint.
+    /// Lay out the current pane for `cfg`, size the window for display `mon` (the one it is on)
+    /// and repaint; `center`: put it in the middle of `mon`.
     pub fn refresh(&mut self, g: &Gfx, cfg: &Config, mon: RECT, center: bool) {
+        self.lay_out(g, cfg, mon, if center { Place::Center } else { Place::Keep });
+    }
+
+    fn lay_out(&mut self, g: &Gfx, cfg: &Config, mon: RECT, place: Place) {
         let s = self.s;
-        let mon_h = (mon.bottom - mon.top) as f32;
-        let h = (WIN_H * s).min(mon_h - 120.0 * s).max(360.0 * s).floor();
+        let h = fit_h(self.want_h, (mon.bottom - mon.top) as f32, s);
         let w = (WIN_W * s).floor();
         let page = panes::build(self.pane, &self.ctx(cfg)).blocks;
-        let same_frame = !center && h == self.h && w == self.w && self.laid_pane == Some(self.pane) && !self.reveal_mark && !self.reveal_side;
+        let same_frame = matches!(place, Place::Keep) && h == self.h && w == self.w && self.laid_pane == Some(self.pane) && !self.reveal_mark && !self.reveal_side;
         if same_frame && self.search.trim() == self.found_for && self.side_same() {
             if page == self.blocks {
                 // Nothing this pane shows changed (a value of another pane, the same value again).
@@ -586,18 +781,27 @@ impl Settings {
         self.w = w;
         self.layout(g, cfg, page);
         let _ = self.surf.resize(self.w as i32, self.h as i32);
-        unsafe {
-            let style = WINDOW_STYLE(GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32);
-            let mut r = RECT { left: 0, top: 0, right: self.w as i32, bottom: self.h as i32 };
-            let dpi = (96.0 * self.dpi_s) as u32;
-            let _ = windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi);
-            let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-            if center {
+        let (ww, wh) = self.outer(self.h);
+        let at = match place {
+            Place::Center => {
                 let x = mon.left + ((mon.right - mon.left) - ww) / 2;
                 let y = mon.top + ((mon.bottom - mon.top) - wh) / 3;
-                let _ = SetWindowPos(self.hwnd, None, x, y.max(mon.top + 40), ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+                Some((x, y.max(mon.top + 40)))
+            }
+            Place::At(at, pointer) => Some(place_in(&at, ww, pointer)),
+            Place::Keep => None,
+        };
+        unsafe {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if let Some((x, y)) = at {
+                let _ = SetWindowPos(self.hwnd, None, x, y, ww, wh, flags);
+                // A move to a display of another scale may have resized it on the way.
+                let mut r = RECT::default();
+                if GetWindowRect(self.hwnd, &mut r).is_ok() && (r.right - r.left, r.bottom - r.top) != (ww, wh) {
+                    let _ = SetWindowPos(self.hwnd, None, x, y, ww, wh, flags);
+                }
             } else if self.placed != Some((ww, wh)) {
-                let _ = SetWindowPos(self.hwnd, None, 0, 0, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+                let _ = SetWindowPos(self.hwnd, None, 0, 0, ww, wh, flags | SWP_NOMOVE);
             }
             self.placed = Some((ww, wh));
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -660,7 +864,7 @@ impl Settings {
         if let Some(n) = note {
             let k = self.slider_notes.iter().find(|(wi, _)| *wi == i).map(|(_, t)| *t)?;
             let (r, ..) = self.texts.get(k)?.clone();
-            self.texts[k].1 = fit_text(g, &self.fmt_note, &n, r.right - r.left);
+            self.texts[k].1 = fit_text(g, &self.f.fmt_note, &n, r.right - r.left);
             dirty.push(r);
         }
         self.widgets[i].k = K::Slider(v, en);
@@ -716,6 +920,11 @@ impl Settings {
             self.hover = None;
             self.focus = None;
         }
+        // The controls with the focus and under a drag, to be found again below: a list may
+        // come back in another order (Wi-Fi after a scan).
+        let focus = self.focus.take().filter(|i| *i < self.widgets.len());
+        let focus_id = focus.and_then(|i| self.id_of(i));
+        let drag = self.drag.and_then(|i| Some((self.id_of(i)?, self.value_act(i, self.drag_x))));
         self.widgets.clear();
         self.texts.clear();
         self.glyphs.clear();
@@ -772,7 +981,28 @@ impl Settings {
             self.wtitle.resize(self.widgets.len(), String::new());
         }
         let bottom = y + 8.0 * s;
-        self.focus = self.focus.filter(|i| *i < self.widgets.len());
+        let now: Vec<Id> = (0..self.widgets.len()).filter_map(|i| self.id_of(i)).collect();
+        self.focus = if std::mem::take(&mut self.focus_stays) {
+            focus.filter(|i| *i < self.widgets.len())
+        } else {
+            focus_id.and_then(|id| {
+                find_again(&id, &now).or_else(|| match id.act {
+                    // A gallery widget taken off with its −: the focus goes back to its preview.
+                    Act::WidgetRemove(k, size) => find_again(&Id { act: Act::WidgetAdd(k, size), ..id }, &now),
+                    _ => None,
+                })
+            })
+        };
+        if let Some((id, last)) = drag {
+            match find_again(&id, &now) {
+                Some(i) => self.drag = Some(i),
+                // Its row is gone: the drag ends with the value it had.
+                None => {
+                    self.end_drag();
+                    self.dropped = last;
+                }
+            }
+        }
         if self.press.is_some_and(|i| self.widget_id(i) != self.press_id) {
             self.end_press();
         }
@@ -798,6 +1028,62 @@ impl Settings {
             }
         }
         self.side_scroll = self.side_scroll.clamp(0.0, side_max);
+        self.rehover();
+    }
+
+    /// The control under a pointer that didn't move itself (a layout, a scroll).
+    fn rehover(&mut self) {
+        if self.drag.is_none() {
+            self.hover = self.mouse.and_then(|(x, y)| self.hit(x, y));
+        }
+    }
+
+    /// What control widget `i` is.
+    fn id_of(&self, i: usize) -> Option<Id> {
+        let w = self.widgets.get(i)?;
+        let chip = if let K::Chip(t) = &w.k { t.clone() } else { String::new() };
+        Some(Id { i, act: w.act, title: self.wtitle.get(i).cloned().unwrap_or_default(), chip })
+    }
+
+    /// The Dock or glass option under the pointer that only changes how things look, with the
+    /// value a click there would set: shown on the desktop until the pointer leaves it. None
+    /// while something is pressed or dragged, and on the control just clicked.
+    pub fn hover_act(&self) -> Option<Act> {
+        if self.drag.is_some() || self.press.is_some() {
+            return None;
+        }
+        let (i, (x, y)) = (self.hover?, self.mouse?);
+        let w = self.widgets.get(i)?;
+        if self.quiet.is_some_and(|q| q.same(w.act)) {
+            return None;
+        }
+        match (&w.k, w.act) {
+            (K::Slider(_, true), Act::IconSize(_) | Act::Mag(_) | Act::Glass(_)) => {}
+            // (Off: what it looks like on. On: nothing to show without the pointer in the Dock.)
+            (K::Switch(false, true), Act::MagOn) => {}
+            (K::Pictures(kind, sel), Act::IconStyle(_)) => {
+                let k = pic_at(&w.r, kind.labels().len(), x, self.s);
+                let p = pic_rect(&w.r, k, self.s);
+                if k == *sel || !wg::inside(&rf(p.left, p.top, p.right, p.bottom + PIC_LABEL * self.s), x, self.cy(y)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        self.value_act(i, x)
+    }
+
+    /// The hovered option the desktop shows now (marked on its control); None = none.
+    pub fn set_shown(&mut self, a: Option<Act>) {
+        if a == self.shown {
+            return;
+        }
+        for x in [self.shown, a].into_iter().flatten() {
+            if let Some(r) = self.widgets.iter().find(|w| w.act.same(x)).map(|w| w.r) {
+                self.invalidate_content(&inflate(&r, 14.0 * self.s, 8.0 * self.s));
+            }
+        }
+        self.shown = a;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -816,7 +1102,7 @@ impl Settings {
         self.hero_title = Some(bottom);
         if !text.is_empty() {
             let avail = (right - left - 2.0 * pad - 80.0 * s).max(10.0);
-            let lines = (g.measure(&self.fmt_hero_text, text) / avail).ceil().clamp(1.0, 4.0);
+            let lines = (g.measure(&self.f.fmt_hero_text, text) / avail).ceil().clamp(1.0, 4.0);
             let th = lines * 16.0 * s;
             self.texts.push((rf(left + pad + 40.0 * s, bottom, right - pad - 40.0 * s, bottom + th + 2.0 * s), text.to_string(), Ts::HeroText));
             bottom += th + 2.0 * s;
@@ -859,7 +1145,7 @@ impl Settings {
         self.cards.push(rf(left, top, right, y));
         if let Some(f) = foot {
             let avail = (right - left - 8.0 * s).max(10.0);
-            let lines = (g.measure(&self.fmt_note, f) / avail).ceil().clamp(1.0, 4.0);
+            let lines = (g.measure(&self.f.fmt_note, f) / avail).ceil().clamp(1.0, 4.0);
             let fh = lines * 14.0 * s;
             self.texts.push((rf(left + 4.0 * s, y + 6.0 * s, right - 4.0 * s, y + 6.0 * s + fh + 2.0 * s), f.to_string(), Ts::Note));
             y += fh + 8.0 * s;
@@ -911,7 +1197,7 @@ impl Settings {
             }
             Ctl::Popup(items, sel, en) => {
                 let label = items.get(*sel).cloned().unwrap_or_default();
-                let w = g.measure(&self.fmt, &label) + 34.0 * s;
+                let w = g.measure(&self.f.fmt, &label) + 34.0 * s;
                 let c = rf(cr - w + 4.0 * s, cy - ctl_h / 2.0, cr + 4.0 * s, cy + ctl_h / 2.0);
                 self.widgets.push(Widget { r: c, k: K::Popup(items.clone(), *sel, *en), act: row.act });
                 ctl_left = c.left;
@@ -930,8 +1216,8 @@ impl Settings {
                 }
                 if !v.is_empty() {
                     let max = ((r.right - r.left) * 0.55).max(60.0 * s);
-                    let text = fit_text(g, &self.fmt, v, max);
-                    let w = g.measure(&self.fmt, &text);
+                    let text = fit_text(g, &self.f.fmt, v, max);
+                    let w = g.measure(&self.f.fmt, &text);
                     self.texts.push((rf(x - w - 1.0 * s, r.top, x + 1.0 * s, r.bottom), text, Ts::Value));
                     x -= w + 8.0 * s;
                 }
@@ -949,14 +1235,14 @@ impl Settings {
                 self.widgets.push(Widget { r, k: K::Whole, act: row.act });
             }
             Ctl::Button(label, en) => {
-                let w = g.measure(&self.fmt, label) + 26.0 * s;
+                let w = g.measure(&self.f.fmt, label) + 26.0 * s;
                 let c = rf(cr - w, cy - 12.0 * s, cr, cy + 12.0 * s);
                 self.widgets.push(Widget { r: c, k: K::Push(label.clone(), *en, false), act: row.act });
                 ctl_left = c.left;
             }
             Ctl::Buttons(items) => {
                 let gap = 8.0 * s;
-                let ws: Vec<f32> = items.iter().map(|(l, ..)| g.measure(&self.fmt, l) + 26.0 * s).collect();
+                let ws: Vec<f32> = items.iter().map(|(l, ..)| g.measure(&self.f.fmt, l) + 26.0 * s).collect();
                 let mut x = cr - ws.iter().sum::<f32>() - gap * (items.len().saturating_sub(1)) as f32;
                 ctl_left = x;
                 for ((label, en, prominent, act), w) in items.iter().zip(ws) {
@@ -985,7 +1271,7 @@ impl Settings {
             Ctl::Busy(t) => {
                 let mut x = cr;
                 if !t.is_empty() {
-                    let w = g.measure(&self.fmt, t);
+                    let w = g.measure(&self.f.fmt, t);
                     self.texts.push((rf(x - w, r.top, x + 1.0 * s, r.bottom), t.clone(), Ts::Value));
                     x -= w + 10.0 * s;
                 }
@@ -1012,20 +1298,20 @@ impl Settings {
         // Label (+ note), cut to the room left of the control.
         let lr = (ctl_left - 12.0 * s).max(tx + 20.0 * s);
         if !row.title.is_empty() {
-            let title = fit_text(g, &self.fmt, &row.title, lr - tx);
+            let title = fit_text(g, &self.f.fmt, &row.title, lr - tx);
             if matches!(row.ctl, Ctl::Pictures(..)) {
                 // Picture rows: the label at the pictures' top (macOS), the note under it.
                 let t0 = r.top + 12.0 * s;
                 self.texts.push((rf(tx, t0, lr, t0 + 19.0 * s), title, Ts::Body));
                 if !row.note.is_empty() {
-                    let note = fit_text(g, &self.fmt_note, &row.note, lr - tx);
+                    let note = fit_text(g, &self.f.fmt_note, &row.note, lr - tx);
                     self.texts.push((rf(tx, t0 + 19.0 * s, lr, t0 + 36.0 * s), note, Ts::Note));
                 }
             } else if row.note.is_empty() {
                 self.texts.push((rf(tx, r.top, lr, r.bottom), title, Ts::Body));
             } else {
                 self.texts.push((rf(tx, r.top + 7.0 * s, lr, r.top + 26.0 * s), title, Ts::Body));
-                let note = fit_text(g, &self.fmt_note, &row.note, lr - tx);
+                let note = fit_text(g, &self.f.fmt_note, &row.note, lr - tx);
                 self.texts.push((rf(tx, r.top + 26.0 * s, lr, r.bottom - 4.0 * s), note, Ts::Note));
                 if matches!(row.ctl, Ctl::Slider(..)) {
                     self.slider_notes.push((idx, self.texts.len() - 1));
@@ -1079,11 +1365,11 @@ impl Settings {
         };
         let mut out = Vec::new();
         for (i, name) in games.iter().enumerate() {
-            let w = g.measure(&self.fmt_seg, name) + 40.0 * s;
+            let w = g.measure(&self.f.fmt_seg, name) + 40.0 * s;
             out.push(Widget { r: place(w.min(maxx - left - pad)), k: K::Chip(name.clone()), act: Act::RemoveGame(i) });
         }
         let label = "+ Add Running App…".to_string();
-        let w = g.measure(&self.fmt_seg, &label) + 28.0 * s;
+        let w = g.measure(&self.f.fmt_seg, &label) + 28.0 * s;
         out.push(Widget { r: place(w), k: K::Chip(label), act: Act::AddGame });
         self.widgets.extend(out);
         let bottom = yy + ch + pad;
@@ -1219,7 +1505,7 @@ impl Settings {
             rt.FillRectangle(&rf(*x0, *y, *x1, *y + s.max(1.0) * 0.5_f32.max(1.0 / s)), brush);
         }
         for (r, glyph, tint) in self.tiles.iter().filter(|(r, ..)| meets(&inflate(r, 2.0 * s, 2.0 * s), &v)) {
-            let f = if r.right - r.left > 40.0 * s { &self.icon_hero } else { &self.icon_small };
+            let f = if r.right - r.left > 40.0 * s { &self.f.icon_hero } else { &self.f.icon_small };
             self.tile(g, rt, brush, r, *glyph, *tint, f, pal);
         }
         for (r, glyph, st, a) in self.glyphs.iter().filter(|(r, ..)| meets(&inflate(r, 2.0 * s, 2.0 * s), &v)) {
@@ -1229,19 +1515,19 @@ impl Settings {
                 Gs::Accent => pal.accent,
             };
             brush.SetColor(&with_a(colr, colr.a * a));
-            let f = if r.bottom - r.top > 16.0 * s { &self.icon_row } else { &self.icon_small };
+            let f = if r.bottom - r.top > 16.0 * s { &self.f.icon_row } else { &self.f.icon_small };
             let mut buf = [0u16; 2];
             rt.DrawText(glyph.encode_utf16(&mut buf), f, r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
         for (r, t, st) in self.texts.iter().filter(|(r, ..)| meets(&inflate(r, 2.0 * s, 2.0 * s), &v)) {
             let (f, colr) = match st {
-                Ts::Body => (&self.fmt, pal.text),
-                Ts::Note => (&self.fmt_note, pal.text2),
-                Ts::Head => (&self.fmt_head, pal.text),
-                Ts::Value => (&self.fmt, pal.text2),
-                Ts::HeroTitle => (&self.fmt_hero, pal.text),
-                Ts::HeroText => (&self.fmt_hero_text, pal.text2),
-                Ts::Center => (&self.fmt_center, pal.text2),
+                Ts::Body => (&self.f.fmt, pal.text),
+                Ts::Note => (&self.f.fmt_note, pal.text2),
+                Ts::Head => (&self.f.fmt_head, pal.text),
+                Ts::Value => (&self.f.fmt, pal.text2),
+                Ts::HeroTitle => (&self.f.fmt_hero, pal.text),
+                Ts::HeroText => (&self.f.fmt_hero_text, pal.text2),
+                Ts::Center => (&self.f.fmt_center, pal.text2),
             };
             self.text(rt, brush, r, t, f, colr);
         }
@@ -1318,12 +1604,18 @@ impl Settings {
             K::Seg(labels, sel) => {
                 let label = |l: &str, lr: &D2D_RECT_F| {
                     brush.SetColor(&pal.text);
-                    rt.DrawText(&utf16(l), &self.fmt_seg, lr, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    rt.DrawText(&utf16(l), &self.f.fmt_seg, lr, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 };
                 segmented::draw_inset(rt, brush, &r, labels, *sel, (c.control, c.raised, c.line), &label, s);
             }
             K::Slider(v, en) => {
                 slider::draw_inline(rt, brush, &r, *v, *en, c.control, pal, s);
+                // The value the desktop shows while the pointer rests here: a small ring.
+                if let Some(x) = self.shown.filter(|a| a.same(w.act)).and(self.mouse).map(|m| m.0.clamp(r.left, r.right)) {
+                    let cy = (r.top + r.bottom) / 2.0;
+                    brush.SetColor(&with_a(pal.accent, 0.9));
+                    rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(x, cy), radiusX: 4.0 * s, radiusY: 4.0 * s }, brush, 1.5 * s, None);
+                }
                 if matches!(w.act, Act::Glass(_)) {
                     self.draw_glass_ends(g, rt, brush, &r, pal);
                 }
@@ -1337,7 +1629,7 @@ impl Settings {
                 }
                 let label = items.get(*sel).cloned().unwrap_or_default();
                 let fg = if *en { pal.text } else { pal.text3 };
-                self.text(rt, brush, &rf(r.left + 11.0 * s, r.top, r.right - 18.0 * s, r.bottom), &label, &self.fmt, fg);
+                self.text(rt, brush, &rf(r.left + 11.0 * s, r.top, r.right - 18.0 * s, r.bottom), &label, &self.f.fmt, fg);
                 let cx = r.right - 13.0 * s;
                 let cy = (r.top + r.bottom) / 2.0;
                 brush.SetColor(&if *en { pal.text2 } else { pal.text3 });
@@ -1353,7 +1645,7 @@ impl Settings {
                     brush.SetColor(&with_a(pal.text, 0.04));
                     rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, (r.bottom - r.top) / 2.0), brush);
                 }
-                self.text(rt, brush, &r, label, &self.fmt_seg, if *en { fg } else { pal.text3 });
+                self.text(rt, brush, &r, label, &self.f.fmt_seg, if *en { fg } else { pal.text3 });
             }
             K::Swatches(sel) => {
                 for (k, a) in Accent::SWATCHES.iter().enumerate() {
@@ -1366,20 +1658,25 @@ impl Settings {
             K::Pictures(kind, sel) => {
                 for (k, label) in kind.labels().iter().enumerate() {
                     let p = pic_rect(&r, k, s);
-                    self.draw_picture(g, rt, brush, pal, *kind, k, &p);
+                    pictures::draw(g, rt, brush, pal, *kind, k, &p, &self.f.icon_pic, s);
                     let rad = 7.0 * s;
                     if k == *sel {
                         // The selection ring in the accent colour, a little outside the picture.
                         let gp = 2.5 * s;
                         brush.SetColor(&pal.accent);
                         rt.DrawRoundedRectangle(&rr(p.left - gp, p.top - gp, p.right + gp, p.bottom + gp, rad + gp), brush, 2.5 * s, None);
+                    } else if self.shown == Some(w.act.with_index(k as u8)) {
+                        // The one the desktop shows while the pointer rests on it.
+                        let gp = 2.5 * s;
+                        brush.SetColor(&with_a(pal.accent, 0.45));
+                        rt.DrawRoundedRectangle(&rr(p.left - gp, p.top - gp, p.right + gp, p.bottom + gp, rad + gp), brush, 1.5 * s, None);
                     } else {
                         brush.SetColor(&c.line);
                         rt.DrawRoundedRectangle(&rr(p.left + 0.5, p.top + 0.5, p.right - 0.5, p.bottom - 0.5, rad), brush, 1.0, None);
                     }
                     let lr = rf(p.left - 8.0 * s, p.bottom + 5.0 * s, p.right + 8.0 * s, p.bottom + PIC_LABEL * s);
                     // The selected one's name in bold (macOS 27 Appearance).
-                    let (f, fg) = if k == *sel { (&self.fmt_center_sel, pal.text) } else { (&self.fmt_center, pal.text2) };
+                    let (f, fg) = if k == *sel { (&self.f.fmt_center_sel, pal.text) } else { (&self.f.fmt_center, pal.text2) };
                     self.text(rt, brush, &lr, label, f, fg);
                 }
             }
@@ -1394,12 +1691,12 @@ impl Settings {
                 // The Wi‑Fi password shows as dots; DNS servers as typed.
                 let shown: String = if self.dns_for.is_some() { self.password.clone() } else { "•".repeat(self.password.chars().count()) };
                 if self.password.is_empty() {
-                    self.text(rt, brush, &tr, ph, &self.fmt, pal.text3);
+                    self.text(rt, brush, &tr, ph, &self.f.fmt, pal.text3);
                 } else {
-                    self.text(rt, brush, &tr, &shown, &self.fmt, pal.text);
+                    self.text(rt, brush, &tr, &shown, &self.f.fmt, pal.text);
                 }
                 if self.field_focus {
-                    let tw = if self.password.is_empty() { 0.0 } else { g.measure(&self.fmt, &shown) };
+                    let tw = if self.password.is_empty() { 0.0 } else { g.measure(&self.f.fmt, &shown) };
                     brush.SetColor(&pal.accent);
                     let x = (tr.left + tw + 1.0 * s).min(tr.right);
                     rt.FillRectangle(&rf(x, r.top + 5.0 * s, x + 1.5 * s, r.bottom - 5.0 * s), brush);
@@ -1411,7 +1708,7 @@ impl Settings {
                 brush.SetColor(&if add { with_a(pal.accent, 0.18) } else if hot { with_a(c.control, c.control.a * 1.8) } else { c.control });
                 rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, h / 2.0), brush);
                 let tr = if add { r } else { rf(r.left, r.top, r.right - 16.0 * s, r.bottom) };
-                self.text(rt, brush, &tr, t, &self.fmt_seg, if add { pal.accent } else { pal.text });
+                self.text(rt, brush, &tr, t, &self.f.fmt_seg, if add { pal.accent } else { pal.text });
                 if !add {
                     brush.SetColor(&if hot { pal.text } else { pal.text2 });
                     let (cx, cy, k) = (r.right - 13.0 * s, (r.top + r.bottom) / 2.0, 3.2 * s);
@@ -1420,93 +1717,6 @@ impl Settings {
                 }
             }
         }
-    }
-
-    /// One picture of a `Pictures` row, drawn (no image files): Appearance's Light / Dark /
-    /// Auto as a small desktop with a window in that appearance (Auto: light left, dark right),
-    /// the icon styles as an app icon in that style on the wallpaper.
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_picture(&self, g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, kind: Pics, k: usize, p: &D2D_RECT_F) {
-        let s = self.s;
-        let (w, h) = (p.right - p.left, p.bottom - p.top);
-        let Ok(shape) = g.d2d.CreateRoundedRectangleGeometry(&rr(p.left, p.top, p.right, p.bottom, 7.0 * s)) else { return };
-        // A blue wave wallpaper, lighter or darker.
-        let wall = |dark: bool| {
-            let (a, b) = if dark { (col(0.14, 0.27, 0.62, 1.0), col(0.04, 0.07, 0.24, 1.0)) } else { (col(0.52, 0.72, 0.98, 1.0), col(0.17, 0.36, 0.88, 1.0)) };
-            if let Some(br) = linear(rt, pt(p.left, p.top), pt(p.right, p.bottom), &[(0.0, a), (1.0, b)]) {
-                rt.FillRectangle(p, &br);
-            }
-            brush.SetColor(&col(1.0, 1.0, 1.0, if dark { 0.10 } else { 0.22 }));
-            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(p.left + 0.15 * w, p.bottom + 0.05 * h), radiusX: 0.75 * w, radiusY: 0.42 * h }, brush);
-        };
-        with_clip(rt, &shape, || match kind {
-            Pics::Appearance => {
-                let scene = |dark: bool| {
-                    wall(dark);
-                    // The menu bar, then a window with its three lights.
-                    brush.SetColor(&if dark { col(0.0, 0.0, 0.0, 0.45) } else { col(1.0, 1.0, 1.0, 0.6) });
-                    rt.FillRectangle(&rf(p.left, p.top, p.right, p.top + 5.0 * s), brush);
-                    let win = rf(p.left + 0.30 * w, p.top + 0.36 * h, p.right - 0.08 * w, p.bottom - 0.10 * h);
-                    brush.SetColor(&col(0.0, 0.0, 0.0, 0.18));
-                    rt.FillRoundedRectangle(&rr(win.left, win.top + 1.0 * s, win.right, win.bottom + 1.0 * s, 3.5 * s), brush);
-                    brush.SetColor(&if dark { col(0.17, 0.17, 0.18, 1.0) } else { col(0.98, 0.98, 0.98, 1.0) });
-                    rt.FillRoundedRectangle(&rr(win.left, win.top, win.right, win.bottom, 3.5 * s), brush);
-                    brush.SetColor(&if dark { col(1.0, 1.0, 1.0, 0.10) } else { col(0.0, 0.0, 0.0, 0.06) });
-                    rt.FillRectangle(&rf(win.left + 3.0 * s, win.top + 9.0 * s, win.left + 0.30 * (win.right - win.left), win.bottom - 3.0 * s), brush);
-                    for (i, c) in [col(1.0, 0.37, 0.34, 1.0), col(1.0, 0.74, 0.18, 1.0), col(0.16, 0.79, 0.25, 1.0)].iter().enumerate() {
-                        brush.SetColor(c);
-                        let d = 1.5 * s;
-                        rt.FillEllipse(&D2D1_ELLIPSE { point: pt(win.left + 4.5 * s + i as f32 * 4.2 * s, win.top + 4.5 * s), radiusX: d, radiusY: d }, brush);
-                    }
-                };
-                scene(k == 1);
-                if k == 2 {
-                    rt.PushAxisAlignedClip(&rf(p.left + w / 2.0, p.top, p.right, p.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
-                    scene(true);
-                    rt.PopAxisAlignedClip();
-                }
-            }
-            Pics::IconStyle => {
-                wall(pal.dark || k == 1);
-                let d = 28.0 * s;
-                let (cx, cy) = ((p.left + p.right) / 2.0, (p.top + p.bottom) / 2.0);
-                let Some(tile) = g.squircle(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0, d * 0.225) else { return };
-                let blue = col(0.22, 0.60, 1.0, 1.0);
-                let glyph = match k {
-                    // Default: the app's own colours.
-                    0 => {
-                        if let Some(br) = linear(rt, pt(cx, cy - d / 2.0), pt(cx, cy + d / 2.0), &[(0.0, col(0.40, 0.75, 1.0, 1.0)), (1.0, col(0.08, 0.42, 0.98, 1.0))]) {
-                            rt.FillGeometry(&tile, &br, None);
-                        }
-                        col(1.0, 1.0, 1.0, 1.0)
-                    }
-                    // Dark: a dark tile, the symbol in colour.
-                    1 => {
-                        brush.SetColor(&col(0.12, 0.12, 0.13, 1.0));
-                        rt.FillGeometry(&tile, brush, None);
-                        blue
-                    }
-                    // Clear: frosted glass, a white symbol.
-                    2 => {
-                        brush.SetColor(&col(1.0, 1.0, 1.0, 0.30));
-                        rt.FillGeometry(&tile, brush, None);
-                        brush.SetColor(&col(1.0, 1.0, 1.0, 0.55));
-                        rt.DrawGeometry(&tile, brush, 1.0 * s, None);
-                        col(1.0, 1.0, 1.0, 0.95)
-                    }
-                    // Tinted: one colour from the accent, on a dark tile.
-                    _ => {
-                        let a = pal.accent;
-                        brush.SetColor(&col(a.r * 0.30, a.g * 0.30, a.b * 0.30, 1.0));
-                        rt.FillGeometry(&tile, brush, None);
-                        col(0.55 + a.r * 0.45, 0.55 + a.g * 0.45, 0.55 + a.b * 0.45, 1.0)
-                    }
-                };
-                brush.SetColor(&glyph);
-                let mut buf = [0u16; 2];
-                rt.DrawText('\u{E753}'.encode_utf16(&mut buf), &self.icon_pic, &rf(cx - d / 2.0, cy - d / 2.0, cx + d / 2.0, cy + d / 2.0), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-            }
-        });
     }
 
     unsafe fn paint_toolbar(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, c: &Colors) {
@@ -1540,13 +1750,13 @@ impl Settings {
                 rt.FillRoundedRectangle(&rr(l, r.top + i, rr_, r.bottom - i, h / 2.0 - i), brush);
             }
             brush.SetColor(&if can { pal.text } else { pal.text3 });
-            rt.DrawText(glyph.encode_utf16(&mut buf), &self.icon_nav, &r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            rt.DrawText(glyph.encode_utf16(&mut buf), &self.f.icon_nav, &r, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
         // A pane with a hero names itself there; its name comes up in the toolbar once the hero's
         // title has scrolled under it (macOS 27 General: no toolbar title above the hero).
         if self.hero_title.is_none_or(|b| self.scroll + TOOLBAR_H * s > b) {
             let tx = fwd.right + 14.0 * s;
-            self.text(rt, brush, &rf(tx, back.top, self.w - 20.0 * s, back.bottom), self.pane.title(), &self.fmt_title, pal.text);
+            self.text(rt, brush, &rf(tx, back.top, self.w - 20.0 * s, back.bottom), self.pane.title(), &self.f.fmt_title, pal.text);
         }
         if self.scroll > 0.5 {
             brush.SetColor(&c.line);
@@ -1601,13 +1811,13 @@ impl Settings {
         let mut buf = [0u16; 2];
         brush.SetColor(&pal.text2);
         let mg = rf(f.left + 6.0 * s, f.top, f.left + 24.0 * s, f.bottom);
-        rt.DrawText('\u{E721}'.encode_utf16(&mut buf), &self.icon_small, &mg, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText('\u{E721}'.encode_utf16(&mut buf), &self.f.icon_small, &mg, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         let tr = rf(f.left + 28.0 * s, f.top, f.right - 24.0 * s, f.bottom);
         if self.search.is_empty() {
-            self.text(rt, brush, &tr, "Search", &self.fmt, pal.text3);
+            self.text(rt, brush, &tr, "Search", &self.f.fmt, pal.text3);
         } else {
-            let t = fit_text(g, &self.fmt, &self.search, tr.right - tr.left);
-            self.text(rt, brush, &tr, &t, &self.fmt, pal.text);
+            let t = fit_text(g, &self.f.fmt, &self.search, tr.right - tr.left);
+            self.text(rt, brush, &tr, &t, &self.f.fmt, pal.text);
             // Clear button (ⓧ).
             let cx = f.right - 13.0 * s;
             let cy = (f.top + f.bottom) / 2.0;
@@ -1619,7 +1829,7 @@ impl Settings {
             rt.DrawLine(pt(cx - k, cy + k), pt(cx + k, cy - k), brush, 1.4 * s, &g.round);
         }
         if self.search_focus {
-            let tw = if self.search.is_empty() { 0.0 } else { g.measure(&self.fmt, &self.search) };
+            let tw = if self.search.is_empty() { 0.0 } else { g.measure(&self.f.fmt, &self.search) };
             let x = (tr.left + tw + 1.0 * s).min(tr.right);
             brush.SetColor(&pal.accent);
             rt.FillRectangle(&rf(x, f.top + 6.0 * s, x + 1.5 * s, f.bottom - 6.0 * s), brush);
@@ -1640,12 +1850,12 @@ impl Settings {
             let cy = (r.top + r.bottom) / 2.0;
             let d = 20.0 * s;
             let t = rf((r.left + 6.0 * s).round(), (cy - d / 2.0).round(), (r.left + 6.0 * s + d).round(), (cy + d / 2.0).round());
-            self.tile(g, rt, brush, &t, pane.glyph(), pane.tint(), &self.icon_tile, pal);
+            self.tile(g, rt, brush, &t, pane.glyph(), pane.tint(), &self.f.icon_tile, pal);
             let lr = rf(t.right + 9.0 * s, r.top, r.right - 6.0 * s, r.bottom);
-            self.text(rt, brush, &lr, pane.title(), &self.fmt, if sel { pal.on_accent } else { pal.text });
+            self.text(rt, brush, &lr, pane.title(), &self.f.fmt, if sel { pal.on_accent } else { pal.text });
         }
         if self.side.is_empty() && !self.search.trim().is_empty() {
-            self.text(rt, brush, &rf(p.left, SIDE_TOP * s + 8.0 * s, p.right, SIDE_TOP * s + 30.0 * s), "No Results", &self.fmt_seg, pal.text3);
+            self.text(rt, brush, &rf(p.left, SIDE_TOP * s + 8.0 * s, p.right, SIDE_TOP * s + 30.0 * s), "No Results", &self.f.fmt_seg, pal.text3);
         }
         rt.SetTransform(&windows_numerics::Matrix3x2::identity());
         // Rows scrolled under the search field fade out instead of ending in a hard cut.
@@ -1709,17 +1919,17 @@ impl Settings {
             let mut buf = [0u16; 2];
             let v = glyphs[k].encode_utf16(&mut buf);
             if k < 3 {
-                rt.DrawText(v, &self.icon_small, &b, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                rt.DrawText(v, &self.f.icon_small, &b, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             } else {
                 let h = b.bottom - b.top;
-                rt.DrawText(v, &self.icon_small, &rf(b.left + 4.0 * s, b.top, b.left + h, b.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-                self.text(rt, brush, &rf(b.left + h, b.top, b.right - 6.0 * s, b.bottom), "Search", &self.fmt, pal.text2);
+                rt.DrawText(v, &self.f.icon_small, &rf(b.left + 4.0 * s, b.top, b.left + h, b.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                self.text(rt, brush, &rf(b.left + h, b.top, b.right - 6.0 * s, b.bottom), "Search", &self.f.fmt, pal.text2);
             }
         }
         let tx = photo.left + 4.0 * s;
         let ty = photo.bottom + 9.0 * s;
-        self.text(rt, brush, &rf(tx, ty, photo.right, ty + 18.0 * s), "Evening Waves", &self.fmt_card_title, pal.text);
-        self.text(rt, brush, &rf(tx, ty + 19.0 * s, photo.right, r.bottom - 4.0 * s), "Soft light on the water, drawn by Aroot.", &self.fmt_note, pal.text2);
+        self.text(rt, brush, &rf(tx, ty, photo.right, ty + 18.0 * s), "Evening Waves", &self.f.fmt_card_title, pal.text);
+        self.text(rt, brush, &rf(tx, ty + 19.0 * s, photo.right, r.bottom - 4.0 * s), "Soft light on the water, drawn by Aroot.", &self.f.fmt_note, pal.text2);
     }
 
     /// The symbols at the glass slider's ends: clear glass (an outline) and tinted glass (filled).
@@ -1750,9 +1960,8 @@ impl Settings {
         let n = (*cur - step).clamp(0.0, max);
         if (n - *cur).abs() > 0.1 {
             *cur = n;
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.rehover();
+            self.invalidate();
         }
     }
 
@@ -1842,6 +2051,11 @@ impl Settings {
         self.value_act(i, self.drag_x)
     }
 
+    /// The slider being dragged, with its value.
+    pub fn dragging_act(&self) -> Option<Act> {
+        self.value_act(self.drag?, self.drag_x)
+    }
+
     /// What widget `i` is: its action and its row's title.
     fn widget_id(&self, i: usize) -> Option<(Act, String)> {
         let w = self.widgets.get(i)?;
@@ -1886,6 +2100,8 @@ impl Settings {
     /// WM_MOUSELEAVE: the pointer left the window, so nothing is hovered.
     pub fn mouse_left(&mut self) {
         self.tracking = false;
+        self.mouse = None;
+        self.quiet = None;
         if self.hover.take().is_some() | self.hover_side.take().is_some() {
             self.invalidate();
         }
@@ -1960,6 +2176,7 @@ impl Settings {
                 Outcome::None
             }
             WM_MOUSEMOVE => {
+                self.mouse = Some((x, y));
                 if let Some(i) = self.drag {
                     // The button came up where we did not see it (Alt+Tab, capture lost).
                     if unsafe { GetKeyState(VK_LBUTTON.0 as i32) } >= 0 {
@@ -1982,6 +2199,9 @@ impl Settings {
                 } else {
                     self.side_hit(x, y)
                 };
+                if self.quiet.is_some_and(|q| !h.and_then(|i| self.widgets.get(i)).is_some_and(|w| w.act.same(q))) {
+                    self.quiet = None;
+                }
                 if h != self.hover || hs != self.hover_side {
                     self.hover = h;
                     self.hover_side = hs;
@@ -2022,6 +2242,7 @@ impl Settings {
                     return self.open_pane(p, true);
                 }
                 if let Some(i) = self.hit(x, y) {
+                    self.quiet = self.widgets.get(i).map(|w| w.act);
                     if self.widgets.get(i).is_some_and(|w| matches!(w.k, K::Slider(_, true))) {
                         self.drag = Some(i);
                         self.drag_x = x;
@@ -2234,6 +2455,8 @@ impl Settings {
                 if last && i > 0 && self.widgets.get(i - 1).is_some_and(|w| matches!(w.act, Act::RemoveGame(_))) {
                     self.focus = Some(i - 1);
                 }
+                // The chip after it takes its place, and the focus.
+                self.focus_stays = true;
                 match self.value_act(i, r.left) {
                     Some(a) => Outcome::Set(a, true),
                     None => Outcome::None,
@@ -2322,7 +2545,7 @@ impl Settings {
 
 /// One accent swatch: the colour (Multicolour as a spectrum), a faint rim, and a white dot
 /// when selected (macOS).
-unsafe fn draw_swatch(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: &D2D_RECT_F, a: Accent, selected: bool, pal: &Palette, s: f32) {
+pub(crate) unsafe fn draw_swatch(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: &D2D_RECT_F, a: Accent, selected: bool, pal: &Palette, s: f32) {
     let rad = (c.right - c.left) / 2.0;
     let (cx, cy) = ((c.left + c.right) / 2.0, (c.top + c.bottom) / 2.0);
     let shape = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad };

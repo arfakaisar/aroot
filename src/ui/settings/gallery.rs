@@ -43,7 +43,7 @@ impl Settings {
         let pad = PAD * s;
         let k = kind_index(kind) as u8;
         self.texts.push((rf(left + pad, y + 10.0 * s, right - pad, y + 29.0 * s), kind.title().into(), Ts::Body));
-        let note = fit_text(g, &self.fmt_note, note, right - left - 2.0 * pad);
+        let note = fit_text(g, &self.f.fmt_note, note, right - left - 2.0 * pad);
         self.texts.push((rf(left + pad, y + 28.0 * s, right - pad, y + 44.0 * s), note, Ts::Note));
         let mut top = (y + 56.0 * s).round();
         let mut x = left + pad;
@@ -105,7 +105,7 @@ impl Settings {
         }
         self.draw_badge(rt, brush, pal, &badge(r, s, false), true, hot, down, g);
         let lr = rf(p.left - 10.0 * s, p.bottom + 3.0 * s, p.right + 10.0 * s, p.bottom + LABEL_H * s);
-        let (f, c) = if on { (&self.fmt_center_sel, pal.text) } else { (&self.fmt_center, pal.text2) };
+        let (f, c) = if on { (&self.f.fmt_center_sel, pal.text) } else { (&self.f.fmt_center, pal.text2) };
         let name = if count > 1 { format!("{} ({count})", size.title()) } else { size.title().to_string() };
         self.text(rt, brush, &lr, &name, f, c);
     }

@@ -78,6 +78,12 @@ impl Tone {
         !self.adaptive || self.luma.is_some()
     }
 
+    /// Over something else entirely from here on (another display): the next reading decides at
+    /// once, as the first one does.
+    pub fn forget(&mut self) {
+        (self.luma, self.since) = (None, None);
+    }
+
     pub fn theme(&self) -> bool {
         self.theme
     }

@@ -39,6 +39,12 @@ pub(super) fn moving() -> bool {
     true
 }
 
+/// An event after which a game window may no longer (or again) fill its display: hidden or closed,
+/// minimized, away with or back on its virtual desktop. Events about its parts don't count.
+fn watched_change(event: u32, object: i32, child: i32) -> bool {
+    object == OBJID_WINDOW.0 && child == 0 && matches!(event, EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_MINIMIZESTART)
+}
+
 /// Event time of the last minimize event (debug: how late the genie reacts).
 pub(super) static MIN_EVENT_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -52,12 +58,13 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
     // Game mode: only what can end it (foreground, minimize) is posted; window list changes
     // are noted for one rescan afterwards. No flyouts, fill checks or desktop-switch reveals.
     let game = GAME.load(Ordering::Relaxed);
+    // The game window that keeps game mode on, or the menu bar and Dock beside it, went away
+    // behind another window (own fullscreen detection): nothing else looks then.
+    if watched_change(event, id_object, _child) && crate::system::fullscreen::is_watched(_hwnd) {
+        let _ = PostMessageW(Some(ctrl), WM_APP_FULLSCREEN, WPARAM(0), LPARAM(0));
+    }
     if event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE {
         if game {
-            // The game window that keeps game mode on (own fullscreen detection) went away.
-            if event == EVENT_OBJECT_HIDE && crate::system::fullscreen::is_watched(_hwnd) {
-                let _ = PostMessageW(Some(ctrl), WM_APP_FULLSCREEN, WPARAM(0), LPARAM(0));
-            }
             return;
         }
         if id_object == OBJID_WINDOW.0 && _child == 0 && !_hwnd.is_invalid() {
@@ -100,7 +107,7 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
             let root = if root.is_invalid() { _hwnd } else { root };
             MOVING.store(root.0 as isize, Ordering::Relaxed);
             // The window may be dragged under the glass: follow at full rate from the start.
-            crate::ui::liquid::hurry();
+            crate::ui::liquid::hurry(root);
         }
         return;
     }
@@ -128,15 +135,11 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
     }
     if event == EVENT_SYSTEM_FOREGROUND {
         if !game {
-            crate::ui::liquid::hurry();
+            crate::ui::liquid::hurry(_hwnd);
         }
         let _ = PostMessageW(Some(ctrl), WM_APP_FOREGROUND, WPARAM(0), LPARAM(0));
     } else if id_object == OBJID_WINDOW.0 && game {
         RESCAN_PENDING.store(true, Ordering::Relaxed);
-        // The watched game window cloaked (another virtual desktop) or back: look again.
-        if crate::system::fullscreen::is_watched(_hwnd) {
-            let _ = PostMessageW(Some(ctrl), WM_APP_FULLSCREEN, WPARAM(0), LPARAM(0));
-        }
     } else if id_object == OBJID_WINDOW.0 {
         let _ = PostMessageW(Some(ctrl), WM_APP_RESCAN, WPARAM(0), LPARAM(0));
         if event == EVENT_OBJECT_UNCLOAKED {
@@ -200,4 +203,22 @@ pub(super) unsafe extern "system" fn addr_cb(_ctx: *const core::ffi::c_void, _ro
 /// The level itself is read on the UI thread (`update_link`), together with the route.
 pub(super) unsafe extern "system" fn net_cb(_ctx: *const core::ffi::c_void, _hint: NL_NETWORK_CONNECTIVITY_HINT) {
     let _ = PostMessageW(Some(ctrl_hwnd()), WM_APP_NET, WPARAM(0), LPARAM(0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_can_end_a_game_behind_another_window() {
+        for e in [EVENT_OBJECT_HIDE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZESTART] {
+            assert!(watched_change(e, OBJID_WINDOW.0, 0));
+            assert!(!watched_change(e, OBJID_CARET.0, 0), "a part of the window");
+            assert!(!watched_change(e, OBJID_WINDOW.0, 3));
+        }
+        // These have a look of their own.
+        for e in [EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND] {
+            assert!(!watched_change(e, OBJID_WINDOW.0, 0));
+        }
+    }
 }

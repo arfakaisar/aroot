@@ -108,9 +108,9 @@ impl App {
                     self.close_panel(false);
                     self.render_bar();
                 }
-                Some(Seg::TrayMore) => {
+                Some(s @ (Seg::TrayMore | Seg::Clock | Seg::Live)) => {
                     self.close_panel(false);
-                    self.open_bar_menu(Seg::TrayMore);
+                    self.open_bar_menu(s);
                 }
                 _ => {}
             },
@@ -206,6 +206,7 @@ impl App {
         if seg == Seg::Focus {
             self.panel.focus_view(&self.gfx, &self.pal);
         }
+        self.center_opens();
         self.panel.show(&self.gfx, &self.pal, kind, item, top, self.mon, self.scale);
         // (A Wi‑Fi attempt that came along from the previous panel keeps its timeout.)
         if let Some(ms) = self.panel.want_refresh.take() {
@@ -228,6 +229,7 @@ impl App {
             return;
         }
         self.panel.hide();
+        self.center_save();
         if self.game_mode {
             self.panel.finish_close();
         } else if self.panel.closing() {
@@ -278,6 +280,8 @@ impl App {
     /// A brightness value waits to be sent (slider drag, keys, a throttled drag step): send it
     /// shortly (at most one call in flight; the worker applies only the newest value).
     pub(super) fn arm_bright(&mut self) {
+        // (Everything the panel takes ends here: Edit Controls' changes are saved too.)
+        self.center_save();
         if self.panel.pending_bright.is_some() && !self.bright_armed {
             self.bright_armed = true;
             self.one_shot(TIMER_PANEL_BRIGHT, 60);

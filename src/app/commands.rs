@@ -54,7 +54,6 @@ pub(super) fn global_command(cmd: u32) {
             let p = crate::config::path().to_string_lossy().into_owned();
             shell::open_async("explorer.exe", Some(&format!("/select,\"{p}\"")));
         }
-        CMD_AUTOSTART => shell::set_autostart(!shell::autostart_enabled()),
         _ => {}
     }
 }
@@ -92,7 +91,57 @@ impl App {
         if self.game_mode {
             self.guest_spotlight_on(mon);
         }
-        crate::ui::spotlight::open(&self.pal, self._backdrop.as_ref(), mon, s, windows);
+        let gentle = self.fg_protected();
+        crate::ui::spotlight::open(&self.pal, self._backdrop.as_ref(), mon, s, windows, gentle);
+    }
+
+    /// A window picked in Spotlight comes to the front as from the Dock (a minimized one with the
+    /// genie), while Spotlight still has the foreground. A game's window gets the plain request
+    /// only: no injected input, no shared input state with its thread.
+    pub(super) fn spotlight_pick(&mut self, h: HWND) {
+        if unsafe { !IsWindow(Some(h)).as_bool() } {
+            return;
+        }
+        if self.game_mode || self.game_window(h) {
+            shell::restore_window(h);
+            unsafe {
+                let _ = SetForegroundWindow(h);
+            }
+        } else {
+            self.bring_forward(h);
+        }
+    }
+
+    /// `h` belongs to a game (one that runs now, or a listed one; anything while the list can't be
+    /// read). By name from the process snapshot, no handle.
+    pub(super) fn game_window(&mut self, h: HWND) -> bool {
+        if self.cfg.is_unreadable() || sysinfo::is_game_window(h) {
+            return true;
+        }
+        let cfg = &self.cfg;
+        self.procs.begin_pass();
+        self.procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()))
+    }
+
+    /// Quick Capture (src/ui/capture): `capture_hotkey`, `aroot --capture`, the workflow menu; the
+    /// same again closes it. On the display of the window in front, never over a game.
+    pub(super) fn open_capture(&mut self) {
+        if self.game_mode {
+            return;
+        }
+        self.close_menu(false);
+        self.close_panel(false);
+        crate::ui::spotlight::hide_now();
+        let fg = unsafe { GetForegroundWindow() };
+        let mut space = self.spotlight_space();
+        if !fg.is_invalid() && !self.is_own(fg) && !unsafe { IsIconic(fg) }.as_bool() {
+            let r = crate::ui::textsize::monitor_of(fg);
+            if !super::game_mode::stage_game_display(&r) {
+                space = self.space_at(((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+            }
+        }
+        let gentle = self.fg_protected();
+        crate::ui::capture::toggle(&self.pal, self._backdrop.as_ref(), space.0, space.1, gentle);
     }
 
     /// Where Spotlight opens: on the display the Dock is on while it visits one, otherwise on
@@ -134,123 +183,6 @@ impl App {
         crate::ui::dialog::open(kind, &self.pal, self._backdrop.as_ref(), self.mon, self.scale, apps, guard);
     }
 
-    /// Mission Control (ui/mission): `mission_hotkey`, Window > Mission Control, `aroot
-    /// --mission`. On the display in use, with the Dock's windows (listed games left out by
-    /// name: no process is opened). Never in game mode.
-    pub(super) fn open_mission(&mut self) {
-        // (Nor while a game runs on another display: no thumbnails of it, ADR-026.)
-        if self.game_mode || self.staged() || crate::ui::mission::is_open() {
-            return;
-        }
-        self.close_menu(false);
-        self.close_panel(false);
-        self.fold_tray(true);
-        self.close_preview();
-        self.hide_tip();
-        // The bar over a fullscreen app would stay under the overlay.
-        self.over_end();
-        crate::ui::spotlight::hide_now();
-        crate::ui::traffic_plate::suspend_all();
-        let (mon, s) = self.spotlight_space();
-        let wins = self.mission_windows();
-        // The Dock stays above the overlay on its display, up even when it hides itself.
-        let here = self.dock_space().0 == mon;
-        if here && self.dock.wants_hidden() && !self.revealed {
-            self.revealed = true;
-            self.update_dock_visibility();
-        }
-        let dock = here.then(|| self.dock.rest_bounds());
-        let space = crate::ui::mission::Space { mon, s, dock };
-        if crate::ui::mission::open(&self.gfx, &self.pal, self._backdrop.as_ref(), space, wins, self.last_fg, self.dock.fg) {
-            if here {
-                self.raise_dock();
-            }
-            self.start_anim();
-        } else {
-            self.arm_conceal(400);
-        }
-    }
-
-    /// The windows Mission Control shows (the Dock's) and those it only outlines on other
-    /// desktops' tiles, games left out by name: no process is opened.
-    fn mission_windows(&mut self) -> crate::ui::mission::Wins {
-        // (With one desktop, what the shell hides is only suspended apps.)
-        let elsewhere = if crate::system::spaces::read().list.len() > 1 { crate::system::spaces::hidden_windows() } else { Vec::new() };
-        let cfg = &self.cfg;
-        let procs = &mut self.procs;
-        procs.begin_pass();
-        let mut game = |h: HWND| cfg.is_unreadable() || sysinfo::is_game_window(h) || procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()));
-        let mut here = Vec::new();
-        for it in &self.dock.items {
-            for &h in &it.windows {
-                if !game(h) {
-                    here.push(crate::ui::mission::win(h, &it.name));
-                }
-            }
-        }
-        let elsewhere = elsewhere.into_iter().filter(|&h| !game(h)).map(|h| h.0 as isize).collect();
-        crate::ui::mission::Wins { here, elsewhere }
-    }
-
-    /// Mission Control on its way to another desktop (ADR-035).
-    pub(super) fn mission_spaces(&mut self, need: usize) {
-        match need {
-            crate::ui::mission::NEED_KEYS => {
-                // The last look may be older than the desktop that just came up.
-                self.evaluate_game_mode();
-                let game = self.game_runs();
-                crate::ui::mission::press(game);
-            }
-            crate::ui::mission::NEED_WINDOWS => {
-                // The Dock's list is still the other desktop's.
-                self.scan_windows();
-                let wins = self.mission_windows();
-                if crate::ui::mission::arrived(wins) {
-                    if self.dock_space().0 == self.spotlight_space().0 {
-                        self.raise_dock();
-                    }
-                    self.start_anim();
-                }
-            }
-            // It closed under way: a Dock it brought up may slide away again.
-            _ => self.arm_conceal(400),
-        }
-    }
-
-    /// A listed game runs anywhere, in front or not (or that can't be ruled out): no keys are
-    /// sent then. Names from a fresh snapshot, no handles.
-    fn game_runs(&mut self) -> bool {
-        if self.game_mode || self.staged() || self.cfg.is_unreadable() || sysinfo::is_game_window(unsafe { GetForegroundWindow() }) {
-            return true;
-        }
-        let mut found = false;
-        let cfg = &self.cfg;
-        let read = sysinfo::each_process(|_, _, exe| found = found || cfg.is_game(&exe.to_lowercase()));
-        found || !read
-    }
-
-    pub(super) fn toggle_mission(&mut self) {
-        if crate::ui::mission::is_open() {
-            crate::ui::mission::close();
-            self.start_anim();
-        } else {
-            self.open_mission();
-        }
-    }
-
-    /// Mission Control's frame: the window it picked comes to the front (the dock's way), and a
-    /// Dock it brought up may slide away again once it is gone.
-    pub(super) fn mission_frame(&mut self) -> bool {
-        let t = crate::ui::mission::frame();
-        if let Some(h) = t.activate {
-            self.activate(h);
-        }
-        if t.closed {
-            self.arm_conceal(400);
-        }
-        t.more
-    }
-
     pub(super) fn toggle_spotlight(&mut self) {
         if crate::ui::spotlight::is_open() {
             crate::ui::spotlight::close();
@@ -264,11 +196,14 @@ impl App {
     /// kept for the bar's next render (after the game).
     pub(super) fn apply_wf(&mut self, acts: Vec<crate::features::Action>) {
         use crate::features::Action;
-        // Notifications are kept in game mode too (no banner there: `notify_glue`).
-        let (notes, acts): (Vec<Action>, Vec<Action>) = acts.into_iter().partition(|a| matches!(a, Action::Notify { .. }));
+        // Notifications are kept in game mode too (no banner there: `notify_glue`), and a timer
+        // starts (nothing shows).
+        let (notes, acts): (Vec<Action>, Vec<Action>) = acts.into_iter().partition(|a| matches!(a, Action::Notify { .. } | Action::Timer(_)));
         for n in notes {
-            if let Action::Notify { title, body, app } = n {
-                self.notify_script(title, body, app);
+            match n {
+                Action::Notify { title, body, app } => self.notify_script(title, body, app),
+                Action::Timer(ms) => self.set_timer(ms),
+                _ => {}
             }
         }
         if self.game_mode {
@@ -294,7 +229,8 @@ impl App {
                     }
                 }
                 Action::HideUi(secs) => self.hide_ui(secs),
-                Action::Notify { .. } => {}
+                Action::Capture => self.open_capture(),
+                Action::Notify { .. } | Action::Timer(_) => {}
                 Action::FocusTab(h, title) => {
                     if unsafe { IsWindow(Some(h)).as_bool() } {
                         self.bring_forward(h);
@@ -336,7 +272,7 @@ impl App {
             self.one_shot(TIMER_KEYS, 70);
             return;
         }
-        if self.desk_command(cmd, data) || self.desktop_command(cmd) || self.status_command(cmd, data) {
+        if self.desk_command(cmd, data) || self.desktop_command(cmd) || self.status_command(cmd, data) || self.live_command(cmd, data) {
             return;
         }
         let item = match ctx {
@@ -349,6 +285,7 @@ impl App {
             341 => self.open_spotlight(),
             CMD_MISSION => self.open_mission(),
             super::game_mode::CMD_GAME_STATS => self.toggle_game_stats(false),
+            super::play_on::CMD_PLAY_ON => self.pick_game_display(data.max(0) as usize),
             CMD_LAUNCH => {
                 if let Some(i) = item {
                     self.launch(i);
@@ -419,18 +356,9 @@ impl App {
                 }
             }
             CMD_SHOW_APP_WINDOWS => {
+                // macOS "Show All Windows": App Exposé.
                 if let Some(i) = item {
-                    // macOS "Show All Windows": this app's windows side by side (the preview card).
-                    // The dock must stay up for it (smart hide would have taken it away).
-                    if self.dock.wants_hidden() {
-                        self.revealed = true;
-                        self.update_dock_visibility();
-                    }
-                    let saved = self.cfg.window_previews;
-                    self.cfg.window_previews = true;
-                    self.open_preview(i);
-                    self.cfg.window_previews = saved;
-                    self.arm_conceal(1500);
+                    self.open_expose(i);
                 }
             }
             CMD_HIDE_ITEM => {
@@ -453,6 +381,8 @@ impl App {
             CMD_EDIT_CONFIG => self.open_settings(crate::ui::settings::Pane::General),
             CMD_SETTINGS => self.open_settings(crate::ui::settings::Pane::General),
             CMD_SETTINGS_PICK => self.settings_pick(data),
+            CMD_AUTOSTART => self.toggle_autostart(),
+            CMD_WELCOME => self.open_welcome(),
             CMD_STACK_OPEN => {
                 if let Some(p) = self.stack.paths.get(data.max(0) as usize) {
                     shell::open_async(p, None);
@@ -495,7 +425,10 @@ impl App {
                 for h in std::mem::take(&mut self.amenu.hidden) {
                     unsafe {
                         if IsWindow(Some(h)).as_bool() && IsIconic(h).as_bool() {
-                            let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+                            // (An administrator app's window only takes the title bar's command.)
+                            if !ShowWindowAsync(h, SW_SHOWNOACTIVATE).as_bool() {
+                                shell::restore_window(h);
+                            }
                         }
                     }
                 }

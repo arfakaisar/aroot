@@ -15,6 +15,14 @@ One main process, single UI thread, no async runtime (helper processes: below). 
 | `src/util.rs` | logging, UTF-16 helpers |
 | `src/ui/` | everything visible — see [[Rendering and Glass]] and [[Status Panels]]. Big surfaces are folders: `panel/`, `spotlight/`, `dialog/` (all process-ending code in `dialog/force_quit.rs`), `appmenus/`, `genie/`, `desk/` (desktop widgets, [[HIG Widgets]]; app side in `app/desk_glue.rs`) |
 | `src/ui/widgets/` | shared controls drawn the same everywhere (HIG consistency): switch, slider, segmented, buttons, focus ring, spinner, text field, fades, outside-click watch, micro-animation springs |
+| `src/app/session.rs`, `decide.rs` | locked, asleep or remote ([[ADR-037 The lock screen is no game]]); the game mode decision as one pure function with tests |
+| `src/app/missed.rs` | system messages that arrive while `App` is busy are noted and handled right after |
+| `src/app/live_glue.rs`, `src/ui/live.rs`, `src/features/timer.rs` | the menu bar's live capsule and timers ([[ADR-046 Live capsule and timer]]) |
+| `src/app/pour_glue.rs`, `src/ui/pour.rs` | popups pouring out of the Dock ([[ADR-048 Glass pours out of the Dock]]) |
+| `src/ui/dock_ghost.rs`, `src/ui/dock/comp.rs` | the old Dock's picture while the Dock changes displays ([[ADR-039 Dock hand-over between displays]]); the compositor experiment ([[ADR-049 Dock icons in the compositor]]) |
+| `src/ui/motion/` | one clock per display, even steps ([[ADR-040 One clock per display]]) |
+| `src/system/topology.rs`, `appbar` | displays by identity; Explorer's AppBar calls on their own thread ([[ADR-038 Displays by identity, Explorer off the UI thread]]) |
+| `src/system/health.rs` | notes in the log when Aroot's own threads, handles or graphics objects have grown |
 | `src/system/json.rs` | the one JSON reader (Windows Terminal settings, workflow events) |
 | `src/system/reg.rs`, `backup.rs` | the one registry reader/writer (missing and unreadable are different answers) and the shared part of every registry backup file; `backup_fixtures.rs` keeps the formats on disk readable |
 | `src/system/update.rs` | "Check for Updates": the one network request, only on a click ([[ADR-031 Check for updates]]); its window is `ui/dialog/about_aroot.rs` |

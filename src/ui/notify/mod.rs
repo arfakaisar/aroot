@@ -10,7 +10,8 @@
 //! Banners (`banner.rs`): our own glass windows, never activated, topmost. They slide in from
 //! the right (Reduce Motion: fade), stack newest on top (at most three), leave after
 //! `SHOW_MS` unless the pointer rests on them, go with a swipe to the right (kept in the list)
-//! or with their close button (cleared). A click opens what the notification is about.
+//! or with their close button (cleared). A click opens what the notification is about. Resting
+//! the pointer on one opens a row of actions: Open, Mute 1 Hour (`mute.rs`), Dismiss.
 //!
 //! Safety (vault: Game and Anti-cheat Safety): nothing here polls. A banner's dismiss timer
 //! runs only while it is on screen; its frames come from the app's animation loop only while
@@ -34,12 +35,14 @@ use crate::ui::icons::Pixels;
 use crate::ui::textsize;
 
 mod banner;
+mod mute;
 #[cfg(aroot_dev)]
 mod shots;
 
 #[cfg(aroot_dev)]
 pub use shots::render_png;
 pub(crate) use banner::draw_close;
+pub use mute::MuteView;
 
 /// Posted to the app's control window: wParam = `NOTIFY_*`, lParam = a notification id.
 pub const WM_APP_NOTIFY: u32 = WM_APP + 152;
@@ -49,9 +52,11 @@ pub const NOTIFY_ANIM: usize = 1;
 pub const NOTIFY_OPEN: usize = 2;
 /// A banner's close button: cleared by the user (lParam = id).
 pub const NOTIFY_CLOSE: usize = 3;
+/// A banner's "Mute 1 Hour" (lParam = id).
+pub const NOTIFY_MUTE: usize = 4;
 
 /// Notifications kept for the Notification Center (today's; the oldest goes first).
-const MAX_NOTES: usize = 64;
+pub const MAX_NOTES: usize = 64;
 /// Banners on screen at once (a fourth pushes the oldest out; it stays in the list).
 pub const MAX_BANNERS: usize = 3;
 /// How long a banner stays (ms) and, after the pointer left it, how long it lingers.
@@ -107,6 +112,13 @@ pub struct Note {
     pub day: i64,
 }
 
+impl Note {
+    /// A click has something to open (a script's note is only text).
+    fn opens(&self) -> bool {
+        self.origin != Origin::Aroot(Act::None)
+    }
+}
+
 /// A notification to add.
 pub struct New {
     pub group: String,
@@ -131,9 +143,10 @@ pub struct Group {
     pub key: String,
     pub app: String,
     pub icon: Icon,
+    /// All of them, newest first (the panel stacks them).
     pub notes: Vec<NoteView>,
-    /// Notifications of this app not listed (the newest few are).
-    pub more: usize,
+    /// No banners for now (`mute.rs`).
+    pub muted: bool,
 }
 
 #[derive(Clone)]
@@ -143,6 +156,8 @@ pub struct NoteView {
     pub body: String,
     pub when: String,
     pub icon: Icon,
+    /// A click has something to open.
+    pub opens: bool,
 }
 
 /// What the panel or the app asks of the list.
@@ -158,10 +173,14 @@ pub enum Request {
     Open(u64),
     /// Clear one notification (a card's close button).
     Dismiss(u64),
+    /// No banners from this app for an hour (group key, app name); its notifications are still listed.
+    Mute(String, String),
+    Unmute(String),
 }
 
 struct State {
     notes: Vec<Note>,
+    mutes: Vec<mute::Mute>,
     next: u64,
     banners: Vec<banner::Banner>,
     place: Place,
@@ -207,6 +226,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
             if s.is_none() {
                 *s = Some(State {
                     notes: Vec::new(),
+                    mutes: Vec::new(),
                     next: 1,
                     banners: Vec::new(),
                     place: Place { right: 0, top: 0, s: 1.0 },
@@ -333,20 +353,68 @@ pub fn new_day() {
     with(|st| st.notes.retain(|n| n.day >= today));
 }
 
-/// The Notification Center's groups: newest app first, its three newest notifications each.
+/// The Notification Center's groups: newest app first, all its notifications, newest first.
 pub fn groups() -> Vec<Group> {
-    with(|st| build_groups(&st.notes, Instant::now())).unwrap_or_default()
+    with(|st| {
+        let now = mute::unix_now();
+        build_groups(&st.notes, Instant::now(), |k| mute::is_on(&st.mutes, k, now))
+    })
+    .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- muted apps
+
+/// Start: the apps muted before a restart.
+pub fn load_mutes() {
+    let text = std::fs::read_to_string(mute::file()).unwrap_or_default();
+    with(|st| st.mutes = mute::parse(&text, mute::unix_now()));
+}
+
+/// The muted apps, for the Notification Center (those whose hour is over are forgotten).
+pub fn mutes() -> Vec<MuteView> {
+    with(|st| {
+        let now = mute::unix_now();
+        let n = st.mutes.len();
+        st.mutes.retain(|m| mute::live(m, now));
+        if st.mutes.len() != n {
+            st.save_mutes();
+        }
+        st.mutes.iter().map(|m| MuteView { key: m.key.clone(), app: m.app.clone(), until: crate::features::timer::clock(m.until * 1000) }).collect()
+    })
+    .unwrap_or_default()
+}
+
+/// No banners from app `key` for an hour; the ones on screen leave. true = frames needed.
+pub fn mute(key: &str, app: &str) -> bool {
+    with(|st| {
+        mute::add(&mut st.mutes, key, app, mute::unix_now());
+        st.save_mutes();
+        let ids: Vec<u64> = st.notes.iter().filter(|n| n.group == key).map(|n| n.id).collect();
+        ids.iter().fold(false, |a, id| st.dismiss_banner(*id, false) | a)
+    })
+    .unwrap_or(false)
+}
+
+pub fn unmute(key: &str) {
+    with(|st| {
+        st.mutes.retain(|m| m.key != key);
+        st.save_mutes();
+    });
+}
+
+/// The app of notification `id`: its group key and name.
+pub fn app_of(id: u64) -> Option<(String, String)> {
+    with(|st| st.notes.iter().find(|n| n.id == id).map(|n| (n.group.clone(), n.app.clone()))).flatten()
 }
 
 /// Group `notes` by app, newest first (shared with the off-screen renders).
-fn build_groups(notes: &[Note], now: Instant) -> Vec<Group> {
+fn build_groups(notes: &[Note], now: Instant, muted: impl Fn(&str) -> bool) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     for n in notes.iter().rev() {
-        let view = NoteView { id: n.id, title: n.title.clone(), body: n.body.clone(), when: when(now.saturating_duration_since(n.at).as_secs(), n.clock), icon: n.icon.clone() };
+        let view = NoteView { id: n.id, title: n.title.clone(), body: n.body.clone(), when: when(now.saturating_duration_since(n.at).as_secs(), n.clock), icon: n.icon.clone(), opens: n.opens() };
         match out.iter_mut().find(|g| g.key == n.group) {
-            Some(g) if g.notes.len() < 3 => g.notes.push(view),
-            Some(g) => g.more += 1,
-            None => out.push(Group { key: n.group.clone(), app: n.app.clone(), icon: n.icon.clone(), notes: vec![view], more: 0 }),
+            Some(g) => g.notes.push(view),
+            None => out.push(Group { key: n.group.clone(), app: n.app.clone(), icon: n.icon.clone(), notes: vec![view], muted: muted(&n.group) }),
         }
     }
     out
@@ -356,6 +424,18 @@ fn build_groups(notes: &[Note], now: Instant) -> Vec<Group> {
 #[allow(dead_code)] // the bar's clock badge (later)
 pub fn count() -> usize {
     with(|st| st.notes.len()).unwrap_or(0)
+}
+
+/// The Notification Center opens: it lists what the banners show, so they leave. true = frames
+/// needed.
+pub fn leave_all() -> bool {
+    with(|st| {
+        for b in st.banners.iter_mut() {
+            b.leave(false);
+        }
+        !st.banners.is_empty()
+    })
+    .unwrap_or(false)
 }
 
 /// Game mode (or quitting): every banner goes at once, with its timer. The list stays.
@@ -378,8 +458,11 @@ pub fn frame() -> bool {
         let place = st.place;
         let mut moving = false;
         let mut done = Vec::new();
+        // (A banner opening its actions is drawn again; the others only move.)
+        let g = if st.banners.iter().any(|b| b.growing()) { st.gfx() } else { None };
+        let pal = st.pal;
         for (i, b) in st.banners.iter_mut().enumerate() {
-            let (m, gone) = b.step(dt, &place);
+            let (m, gone) = b.step(g.as_ref(), &pal, dt, &place);
             moving |= m;
             if gone {
                 done.push(i);
@@ -429,6 +512,9 @@ impl State {
     /// Put note `id` on screen as the newest banner. true = frames needed.
     fn show_banner(&mut self, id: u64, bd: Option<&Backdrop>) -> bool {
         let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() else { return false };
+        if mute::is_on(&self.mutes, &note.group, mute::unix_now()) {
+            return false;
+        }
         let Some(g) = self.gfx() else { return false };
         if self.place.right <= 0 && self.place.top == 0 {
             return false;
@@ -477,8 +563,16 @@ impl State {
         for b in self.banners.iter_mut() {
             b.slot(y, jump, &self.place);
             if !b.leaving() {
-                y += b.h + gap;
+                y += b.slot_h() + gap;
             }
+        }
+    }
+
+    fn save_mutes(&self) {
+        let file = mute::file();
+        let r = if self.mutes.is_empty() { std::fs::remove_file(&file) } else { std::fs::write(&file, mute::render(&self.mutes)) };
+        if let Err(e) = r.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+            crate::util::log(&format!("notify-muted.txt: {e}"));
         }
     }
 
@@ -502,6 +596,9 @@ impl State {
 #[derive(Default)]
 pub struct IconCache(RefCell<Vec<CachedIcon>>);
 
+/// Icons `IconCache` keeps although the last frame didn't draw them.
+const KEEP_ICONS: usize = 32;
+
 struct CachedIcon {
     /// Held, so the pointer can't be reused by other pixels while the entry lives.
     px: Arc<Pixels>,
@@ -517,11 +614,13 @@ impl IconCache {
         self.0.borrow_mut().clear();
     }
 
-    /// After a frame: drop the icons it didn't draw (a frame that drew none, such as one
-    /// showing a bitmap of the content, keeps them all).
+    /// After a frame: drop the icons it didn't draw, once there are more than a screenful (a
+    /// scrolled list needs them again in a moment). A frame that drew none, such as one showing
+    /// a bitmap of the content, keeps them all.
     pub fn sweep(&self) {
         let mut v = self.0.borrow_mut();
-        if !v.iter().any(|c| c.used) {
+        if v.len() <= KEEP_ICONS || !v.iter().any(|c| c.used) {
+            v.iter_mut().for_each(|c| c.used = false);
             return;
         }
         v.retain(|c| c.used);
@@ -545,7 +644,7 @@ impl IconCache {
 
 /// Draw a notification's icon into `r`: an app's icon on its uniform tile (unless the user
 /// turned uniform icons off), a glyph on a rounded tile. `glyph_font` = an icon-font format of
-/// about half the tile's height (None: no glyph).
+/// about half the tile's height (None: no glyph). The opacity set on `brush` counts for all of it.
 ///
 /// # Safety
 /// `rt` must be between `BeginDraw` and `EndDraw`.
@@ -585,7 +684,7 @@ unsafe fn draw_icon_in(cache: Option<&IconCache>, g: &Gfx, rt: &ID2D1RenderTarge
             None => bake(),
         };
         if let Some(bmp) = bmp {
-            rt.DrawBitmap(&bmp, Some(&apptile::dest(c, cell)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+            rt.DrawBitmap(&bmp, Some(&apptile::dest(c, cell)), brush.GetOpacity(), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             return;
         }
     }
@@ -595,7 +694,7 @@ unsafe fn draw_icon_in(cache: Option<&IconCache>, g: &Gfx, rt: &ID2D1RenderTarge
         None => plain(),
     };
     if let Some(bmp) = bmp {
-        draw_image(rt, px, &bmp, r);
+        draw_image(rt, px, &bmp, r, brush.GetOpacity());
     }
 }
 
@@ -609,7 +708,7 @@ pub unsafe fn draw_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, ic
     match icon {
         Icon::Image(px) => {
             if let Some(bmp) = crate::ui::icons::to_bitmap(rt, px) {
-                draw_image(rt, px, &bmp, r);
+                draw_image(rt, px, &bmp, r, brush.GetOpacity());
             }
         }
         Icon::Glyph(ch, (cr, cg, cb)) => {
@@ -627,7 +726,7 @@ pub unsafe fn draw_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, ic
 }
 
 /// An app's icon as Windows draws it (`bmp` made from `px`), its content box filling `r`.
-unsafe fn draw_image(rt: &ID2D1RenderTarget, px: &Pixels, bmp: &ID2D1Bitmap, r: D2D_RECT_F) {
+unsafe fn draw_image(rt: &ID2D1RenderTarget, px: &Pixels, bmp: &ID2D1Bitmap, r: D2D_RECT_F, a: f32) {
     // The icon's content box fills the square (padding trimmed off like the Dock's).
     let (x0, y0, x1, y1) = px.bbox;
     let src = (x1 > x0 && y1 > y0).then(|| rf(x0 as f32, y0 as f32, x1 as f32, y1 as f32));
@@ -637,7 +736,7 @@ unsafe fn draw_image(rt: &ID2D1RenderTarget, px: &Pixels, bmp: &ID2D1Bitmap, r: 
     let (w, h) = (bw * k, bh * k);
     let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
     let dst = rf(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
-    rt.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src.as_ref().map(|s| s as *const _));
+    rt.DrawBitmap(bmp, Some(&dst), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src.as_ref().map(|s| s as *const _));
 }
 
 #[cfg(test)]
@@ -660,13 +759,12 @@ mod tests {
     }
 
     #[test]
-    fn groups_are_newest_first_with_three_notes_each() {
+    fn groups_are_newest_first_with_every_note() {
         let notes = vec![note(1, "a", 500), note(2, "b", 400), note(3, "a", 300), note(4, "a", 200), note(5, "a", 100), note(6, "c", 50)];
-        let g = build_groups(&notes, Instant::now());
+        let g = build_groups(&notes, Instant::now(), |k| k == "b");
         assert_eq!(g.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), ["c", "a", "b"]);
-        let a = &g[1];
-        assert_eq!(a.notes.iter().map(|n| n.id).collect::<Vec<_>>(), [5, 4, 3]);
-        assert_eq!(a.more, 1);
-        assert_eq!(g[2].more, 0);
+        assert_eq!(g[1].notes.iter().map(|n| n.id).collect::<Vec<_>>(), [5, 4, 3, 1]);
+        assert_eq!(g.iter().map(|g| g.muted).collect::<Vec<_>>(), [false, false, true]);
+        assert!(!g[0].notes[0].opens, "a script's note is only text");
     }
 }

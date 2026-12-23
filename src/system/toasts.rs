@@ -340,14 +340,15 @@ pub fn stop() {
 }
 
 /// Take toast `id` out of Windows' notification center (the user dismissed or opened ours).
-pub fn remove_toast(id: u32) {
+/// false = the helper isn't there or didn't answer.
+pub fn remove_toast(id: u32) -> bool {
     let mut bytes = wire::seal(TOKEN.load(Ordering::Relaxed), &wire::encode_id(id));
     let me = HWND(WINDOW.with(|w| w.get()) as *mut _);
     unsafe {
-        let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), None, &HSTRING::from(wire::HELPER_CLASS), None) else { return };
+        let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), None, &HSTRING::from(wire::HELPER_CLASS), None) else { return false };
         let cds = COPYDATASTRUCT { dwData: wire::TAG_REMOVE, cbData: bytes.len() as u32, lpData: bytes.as_mut_ptr() as *mut _ };
         let mut res = 0usize;
-        let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(me.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut res));
+        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(me.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut res)).0 != 0
     }
 }
 

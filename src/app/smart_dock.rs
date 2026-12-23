@@ -8,16 +8,25 @@ const LOCATION_REST: Duration = Duration::from_secs(1);
 
 impl App {
     pub(super) fn should_hide_dock(&self) -> bool {
+        // On its way to another display.
+        if self.dock_goes.is_some() {
+            return true;
+        }
         let menu_on_dock = self.menu.is_open() && matches!(self.menu_ctx, Some(MenuCtx::Item(_)) | Some(MenuCtx::DockBg));
-        if menu_on_dock || self.preview.open {
+        // (Also until glass is back that pours into it.)
+        if menu_on_dock || self.preview.open || self.dock.kbd.is_some() || self.poured().is_some() {
             return false;
         }
         // Visiting another monitor: up while called there (like auto-hide).
         if self.dock_away.is_some() {
             return !self.revealed;
         }
+        // Its display is off while unused: away with the rest.
+        if self.dock_screen_off() {
+            return true;
+        }
         // An app in full screen: away until called from the bottom edge, in every mode.
-        if self.full_app.is_some() {
+        if self.dock_over_app() {
             return !self.revealed;
         }
         match self.cfg.dock_mode {
@@ -59,10 +68,9 @@ impl App {
         if !self.game_mode {
             // Moved by something other than a drag (Win+arrow, an app placing its own window):
             // resting glass follows at full rate from here. Once per burst, so that an app that
-            // keeps moving its window doesn't hold the rate up.
-            if moves {
-                crate::ui::liquid::hurry();
-            }
+            // keeps moving its window doesn't hold the rate up. (And when it comes to another
+            // display on its way, also in a drag.)
+            crate::ui::liquid::moved(unsafe { GetForegroundWindow() }, moves);
             // The fullscreen app came out of full screen without a shell report, or the front app
             // went into it (F11, a game going borderless after its splash screen): own
             // fullscreen detection, needed where the shell sends no report (shell mode).
@@ -84,7 +92,9 @@ impl App {
         let cover = self.compute_cover();
         if cover != self.cover {
             self.cover = cover;
-            if !cover {
+            // (One of our own windows in front, a menu or the Dock itself, uncovers nothing; over an
+            // app in full screen it is the pointer that keeps the Dock up. `TIMER_CONCEAL` ends both.)
+            if !cover && !self.dock_over_app() && !self.is_own(unsafe { GetForegroundWindow() }) {
                 self.revealed = false;
                 self.kill(TIMER_CONCEAL);
             }

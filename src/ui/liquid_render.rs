@@ -20,8 +20,8 @@ use super::{blob, ensure, mip_count, plan, some, texture, Plan, Tex, FORMAT};
 use crate::ui::backdrop::Look;
 use crate::ui::gfx::{self, Glass, Gfx, Palette, Surface};
 
-struct Gpu {
-    dev: ID3D11Device,
+pub(super) struct Gpu {
+    pub(super) dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
     blur: ID3D11PixelShader,
@@ -30,7 +30,7 @@ struct Gpu {
     cbuf: ID3D11Buffer,
 }
 
-unsafe fn gpu() -> Result<Gpu> {
+pub(super) unsafe fn gpu() -> Result<Gpu> {
     let (mut dev, mut ctx) = (None, None);
     let mut made = Err(Error::from(E_FAIL));
     for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
@@ -92,7 +92,7 @@ struct Shape {
 /// Render one glass through the live shader: `img` = the whole background (BGRA, opaque),
 /// returns the w x h face (BGRA).
 unsafe fn face(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, sh: &Shape, dark: bool, s: f32) -> Result<Vec<u8>> {
-    let Plan { mut cb, level, margin } = match sh.merge {
+    let mut p = match sh.merge {
         Some(((ax, ay, aw, ah, ar), (bx, by, bw, bh, br), k)) => {
             let mut p = plan(sh.look, dark as u8 as f32, aw, ah, ar, s);
             let (bwf, bhf) = (bw as f32, bh as f32);
@@ -104,12 +104,18 @@ unsafe fn face(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, sh: &Shape, dar
         None => plan(sh.look, dark as u8 as f32, sh.w, sh.h, sh.radius, s),
     };
     if let Some((px, py, hover, press, spread)) = sh.ptr {
-        cb.ptr = [px, py, hover, press];
-        cb.misc[2] = spread;
+        p.cb.ptr = [px, py, hover, press];
+        p.cb.misc[2] = spread;
     }
-    let (x0, y0) = ((sh.x - margin).max(0), (sh.y - margin).max(0));
-    let x1 = (sh.x + sh.w as i32 + margin).min(iw as i32);
-    let y1 = (sh.y + sh.h as i32 + margin).min(ih as i32);
+    draw(g, img, iw, ih, p, (sh.x, sh.y, sh.w, sh.h))
+}
+
+/// The passes of `p` over the `x`, `y`, `w`, `h` part of the background: its face (BGRA).
+pub(super) unsafe fn draw(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, p: Plan, (x, y, w, h): (i32, i32, u32, u32)) -> Result<Vec<u8>> {
+    let Plan { mut cb, level, margin } = p;
+    let (x0, y0) = ((x - margin).max(0), (y - margin).max(0));
+    let x1 = (x + w as i32 + margin).min(iw as i32);
+    let y1 = (y + h as i32 + margin).min(ih as i32);
     let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
     let mut src: Option<Tex> = None;
     let mut tmp: Option<Tex> = None;
@@ -118,12 +124,12 @@ unsafe fn face(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, sh: &Shape, dar
     ensure(&g.dev, &mut tmp, lw, lh, 1)?;
     let out_level = some(src.as_mut())?.level_rtv(&g.dev, level)?;
     let (src, tmp) = (some(src.as_ref())?, some(tmp.as_ref())?);
-    let dst = texture(&g.dev, sh.w, sh.h, 1)?;
+    let dst = texture(&g.dev, w, h, 1)?;
     let ctx = &g.ctx;
     let bx = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 };
     ctx.CopySubresourceRegion(&src.tex, 0, 0, 0, 0, img, 0, Some(&bx));
     ctx.GenerateMips(&src.srv);
-    cb.src = [(sh.x - x0) as f32, (sh.y - y0) as f32, 1.0 / src.w as f32, 1.0 / src.h as f32];
+    cb.src = [(x - x0) as f32, (y - y0) as f32, 1.0 / src.w as f32, 1.0 / src.h as f32];
     cb.blur[0] = 1.0 / lw as f32;
     ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx.VSSetShader(&g.vs, None);
@@ -152,11 +158,11 @@ unsafe fn face(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, sh: &Shape, dar
     pass(&out_level, &tmp.srv, &g.blur, lw, lh);
     cb.blur = [lw as f32, lh as f32, 0.0, level as f32];
     upload(&cb)?;
-    pass(&dst.rtv, &src.srv, &g.glass, sh.w, sh.h);
+    pass(&dst.rtv, &src.srv, &g.glass, w, h);
     // Read back.
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: sh.w,
-        Height: sh.h,
+        Width: w,
+        Height: h,
         MipLevels: 1,
         ArraySize: 1,
         Format: FORMAT,
@@ -171,10 +177,10 @@ unsafe fn face(g: &Gpu, img: &ID3D11Texture2D, iw: u32, ih: u32, sh: &Shape, dar
     ctx.CopySubresourceRegion(&st, 0, 0, 0, 0, &dst.tex, 0, None);
     let mut m = D3D11_MAPPED_SUBRESOURCE::default();
     ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
-    let mut px = vec![0u8; (sh.w * sh.h * 4) as usize];
-    for y in 0..sh.h as usize {
-        let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), sh.w as usize * 4);
-        px[y * sh.w as usize * 4..(y + 1) * sh.w as usize * 4].copy_from_slice(row);
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h as usize {
+        let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w as usize * 4);
+        px[y * w as usize * 4..(y + 1) * w as usize * 4].copy_from_slice(row);
     }
     ctx.Unmap(&st, 0);
     Ok(px)
