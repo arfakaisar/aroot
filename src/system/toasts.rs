@@ -16,8 +16,9 @@
 //! does not). In game mode toasts only go into the list (`notify_glue`), as tray balloons do.
 
 use std::cell::{Cell, RefCell};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::core::*;
@@ -25,6 +26,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::identity;
@@ -133,11 +135,15 @@ fn turn_on() -> std::result::Result<String, String> {
     let id = identity::install()?;
     let access = run_helper(&helper, &["--request-access"])?;
     if !access.lines().any(|l| l.trim() == "access=allowed") {
-        return Err(format!("notification access not granted ({}); allow Aroot in Settings > Privacy & security > Notifications", access.trim().replace('\n', ", ")));
+        return Err(no_access(&access.trim().replace('\n', ", ")));
     }
     let apps = apps_in(SETTINGS);
     let n = banners_off_at(SETTINGS, &apps, &backup_path())?;
     Ok(format!("{id}; access allowed; Windows' banners off for {n} app(s)"))
+}
+
+fn no_access(what: &str) -> String {
+    format!("notification access not granted ({what}); allow Aroot in Settings > Privacy & security > Notifications")
 }
 
 fn turn_off() -> std::result::Result<String, String> {
@@ -268,9 +274,44 @@ pub enum Event {
 
 thread_local! {
     static QUEUE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-    static CTRL: Cell<isize> = const { Cell::new(0) };
     static WINDOW: Cell<isize> = const { Cell::new(0) };
-    static CHILD: RefCell<Option<std::process::Child>> = const { RefCell::new(None) };
+    static CHILD: RefCell<Option<Running>> = const { RefCell::new(None) };
+}
+
+/// The app's control window (what `WM_APP_NOTIFY` is posted to).
+static CTRL: AtomicIsize = AtomicIsize::new(0);
+
+/// The helper, and Windows' own wait for its end (`NOTIFY_HELPER_GONE`; no thread of ours).
+struct Running {
+    child: std::process::Child,
+    wait: HANDLE,
+}
+
+impl Running {
+    fn new(child: std::process::Child) -> Running {
+        let mut wait = HANDLE::default();
+        let r = unsafe { RegisterWaitForSingleObject(&mut wait, HANDLE(child.as_raw_handle()), Some(ended), Some(child.id() as usize as *const _), INFINITE, WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE) };
+        if let Err(e) = r {
+            log(&format!("notification takeover: the helper's end won't be noticed: {e}"));
+        }
+        Running { child, wait }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.wait.is_invalid() {
+            // Waits for a callback under way (it only posts a message).
+            unsafe {
+                let _ = UnregisterWaitEx(self.wait, Some(INVALID_HANDLE_VALUE));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn ended(pid: *mut core::ffi::c_void, _timeout: bool) {
+    let ctrl = HWND(CTRL.load(Ordering::Relaxed) as *mut _);
+    let _ = PostMessageW(Some(ctrl), crate::ui::notify::WM_APP_NOTIFY, WPARAM(NOTIFY_HELPER_GONE), LPARAM(pid as isize));
 }
 
 /// The helper's process id (only its messages are taken).
@@ -290,17 +331,21 @@ fn new_token() -> u64 {
 /// wParam of `WM_APP_NOTIFY` when the helper sent something (`take_events`).
 pub const NOTIFY_TOASTS: usize = 20;
 
+/// wParam of `WM_APP_NOTIFY` when a helper ended (lParam = its process id, for `helper_ended`).
+pub const NOTIFY_HELPER_GONE: usize = 23;
+
 pub fn take_events() -> Vec<Event> {
     QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
-/// Start the helper (once; the takeover is on). `ctrl` = the app's control window.
-pub fn start(ctrl: HWND) {
-    let running = CHILD.with(|c| c.borrow_mut().as_mut().is_some_and(|ch| matches!(ch.try_wait(), Ok(None))));
+/// Start the helper (once; the takeover is on). `ctrl` = the app's control window. false = it can't
+/// be started (`why_not`).
+pub fn start(ctrl: HWND) -> bool {
+    let running = CHILD.with(|c| c.borrow_mut().as_mut().is_some_and(|r| matches!(r.child.try_wait(), Ok(None))));
     if running {
-        return;
+        return true;
     }
-    CTRL.with(|c| c.set(ctrl.0 as isize));
+    CTRL.store(ctrl.0 as isize, Ordering::Relaxed);
     let win = WINDOW.with(|w| {
         if w.get() == 0 {
             w.set(create_window().0 as isize);
@@ -310,7 +355,7 @@ pub fn start(ctrl: HWND) {
     let Some(exe) = identity::helper_path().filter(|p| p.exists()) else {
         set_helper(Helper::Failed(format!("{} is missing", identity::EXE)));
         log(&format!("notification takeover: {} is missing next to aroot.exe", identity::EXE));
-        return;
+        return false;
     };
     set_helper(Helper::Starting);
     let token = new_token();
@@ -318,19 +363,63 @@ pub fn start(ctrl: HWND) {
     match std::process::Command::new(&exe).args(["--listen", &win.to_string(), &std::process::id().to_string(), &format!("{token:x}")]).spawn() {
         Ok(ch) => {
             HELPER_PID.store(ch.id(), Ordering::Relaxed);
-            CHILD.with(|c| *c.borrow_mut() = Some(ch));
+            CHILD.with(|c| *c.borrow_mut() = Some(Running::new(ch)));
+            true
         }
         Err(e) => {
             set_helper(Helper::Failed(e.to_string()));
             log(&format!("notification takeover: cannot start the helper: {e}"));
+            false
         }
     }
 }
 
+/// `NOTIFY_HELPER_GONE`: the helper `pid` ended. true = it was the one in use (not one stopped by
+/// `stop`), and `why_not` says why it ended.
+pub fn helper_ended(pid: isize) -> bool {
+    if pid == 0 || pid != HELPER_PID.load(Ordering::Relaxed) as isize {
+        return false;
+    }
+    CHILD.with(|c| c.borrow_mut().take());
+    HELPER_PID.store(0, Ordering::Relaxed);
+    if matches!(takeover_state().helper, Helper::Stopped | Helper::Starting | Helper::Listening) {
+        set_helper(Helper::Failed("the notification helper ended".into()));
+    }
+    true
+}
+
+/// Why no helper runs, for the switch in Settings.
+pub fn why_not() -> String {
+    match takeover_state().helper {
+        Helper::Access(a) => no_access(&a),
+        Helper::NoIdentity => "Aroot's package isn't registered for this folder".into(),
+        Helper::Failed(e) => e,
+        _ => "the notification helper doesn't run".into(),
+    }
+}
+
+/// The helper's window, by its process (an older one may still be on its way out).
+fn helper_window() -> Option<HWND> {
+    let pid = HELPER_PID.load(Ordering::Relaxed);
+    let class = HSTRING::from(wire::HELPER_CLASS);
+    let mut last = None;
+    unsafe {
+        while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), last, &class, None) {
+            let mut p = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut p));
+            if pid != 0 && p == pid {
+                return Some(h);
+            }
+            last = Some(h);
+        }
+    }
+    None
+}
+
 /// Stop the helper (takeover off, quit). It also ends by itself when Aroot does.
 pub fn stop() {
-    unsafe {
-        if let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), None, &HSTRING::from(wire::HELPER_CLASS), None) {
+    if let Some(h) = helper_window() {
+        unsafe {
             let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
@@ -339,17 +428,27 @@ pub fn stop() {
     set_helper(Helper::Stopped);
 }
 
-/// Take toast `id` out of Windows' notification center (the user dismissed or opened ours).
-/// false = the helper isn't there or didn't answer.
-pub fn remove_toast(id: u32) -> bool {
-    let mut bytes = wire::seal(TOKEN.load(Ordering::Relaxed), &wire::encode_id(id));
-    let me = HWND(WINDOW.with(|w| w.get()) as *mut _);
-    unsafe {
-        let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), None, &HSTRING::from(wire::HELPER_CLASS), None) else { return false };
-        let cds = COPYDATASTRUCT { dwData: wire::TAG_REMOVE, cbData: bytes.len() as u32, lpData: bytes.as_mut_ptr() as *mut _ };
-        let mut res = 0usize;
-        SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(me.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, Some(&mut res)).0 != 0
+/// Take these toasts out of Windows' notification center (the user dismissed or opened ours).
+/// On a worker: the helper may be reading Windows' list for some seconds, and sends to our thread
+/// meanwhile.
+pub fn remove_toasts(ids: Vec<u32>) {
+    static LANE: super::Serial = super::Serial::new("aroot-toast-remove", false);
+    if ids.is_empty() {
+        return;
     }
+    let me = WINDOW.with(|w| w.get());
+    LANE.run(move || unsafe {
+        let Some(h) = helper_window() else { return };
+        for ids in ids.chunks(wire::IDS_MAX) {
+            let mut bytes = wire::seal(TOKEN.load(Ordering::Relaxed), &wire::encode_ids(ids));
+            let cds = COPYDATASTRUCT { dwData: wire::TAG_REMOVE, cbData: bytes.len() as u32, lpData: bytes.as_mut_ptr() as *mut _ };
+            let mut res = 0usize;
+            if SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(me as usize), LPARAM(&cds as *const _ as isize), SMTO_NORMAL, 15_000, Some(&mut res)).0 == 0 {
+                log(&format!("notification takeover: {} toast(s) stay in Windows' center, the helper didn't answer", ids.len()));
+                return;
+            }
+        }
+    });
 }
 
 fn create_window() -> HWND {
@@ -399,7 +498,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     };
     if let Some(ev) = ev {
         QUEUE.with(|q| q.borrow_mut().push(ev));
-        let ctrl = HWND(CTRL.with(|c| c.get()) as *mut _);
+        let ctrl = HWND(CTRL.load(Ordering::Relaxed) as *mut _);
         let _ = PostMessageW(Some(ctrl), crate::ui::notify::WM_APP_NOTIFY, WPARAM(NOTIFY_TOASTS), LPARAM(0));
     }
     LRESULT(1)

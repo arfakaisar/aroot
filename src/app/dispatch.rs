@@ -223,6 +223,10 @@ impl App {
                 self.kill(id);
                 self.flush_cfg();
             }
+            super::notify_glue::TIMER_NOTIFY_HELPER => {
+                self.kill(id);
+                self.notify_helper();
+            }
             TIMER_PLATES => {
                 self.kill(id);
                 self.traffic_update(false);

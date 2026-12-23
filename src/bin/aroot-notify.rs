@@ -35,7 +35,7 @@ use windows::UI::Notifications::{KnownNotificationBindings, UserNotification, Us
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use windows::ApplicationModel::Background::{BackgroundTaskBuilder, BackgroundTaskRegistration, UserNotificationChangedTrigger};
 use windows::UI::Notifications::NotificationKinds;
@@ -258,7 +258,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_COPYDATA => {
             let Some(cds) = (lp.0 as *const COPYDATASTRUCT).as_ref() else { return LRESULT(0) };
-            if cds.dwData != wire::TAG_REMOVE || cds.lpData.is_null() || cds.cbData > 72 {
+            if cds.dwData != wire::TAG_REMOVE || cds.lpData.is_null() || cds.cbData as usize > 8 + 11 * wire::IDS_MAX {
                 return LRESULT(0);
             }
             // Only Aroot (the process that started us) may ask.
@@ -269,8 +269,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let sealed = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
             let Some(bytes) = wire::unseal(TOKEN.load(std::sync::atomic::Ordering::Relaxed), sealed) else { return LRESULT(0) };
-            if let Some(id) = wire::decode_id(bytes) {
-                if let Ok(l) = UserNotificationListener::Current() {
+            if let Ok(l) = UserNotificationListener::Current() {
+                for id in wire::decode_ids(bytes) {
                     let _ = l.RemoveNotification(id);
                 }
             }
@@ -278,6 +278,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         // The package's background task: a toast came or went.
         wire::WM_HELPER_SYNC => {
+            TRIES.store(0, Ordering::Relaxed);
+            sync(true);
+            LRESULT(0)
+        }
+        // Not everything reached Aroot: once more in a moment.
+        WM_AGAIN => {
+            SetTimer(Some(hwnd), 1, 2000, None);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let _ = KillTimer(Some(hwnd), 1);
             sync(true);
             LRESULT(0)
         }
@@ -349,6 +360,7 @@ fn listen(aroot: HWND, parent: u32) -> i32 {
         let task = register_task();
         // Kept as well: where Windows does deliver it, it costs nothing extra (same sync).
         let handler = TypedEventHandler::<UserNotificationListener, UserNotificationChangedEventArgs>::new(|_, _| {
+            TRIES.store(0, Ordering::Relaxed);
             sync(true);
             Ok(())
         });
@@ -392,18 +404,54 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static ME: AtomicIsize = AtomicIsize::new(0);
 /// Toast ids already told to Aroot (or there before we started).
 static KNOWN: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+/// To our own window: `sync` again soon (`sync_later`).
+const WM_AGAIN: u32 = WM_APP + 1;
+/// How often `sync` was tried again since Windows last woke us.
+static TRIES: AtomicU32 = AtomicU32::new(0);
+const TRIES_MAX: u32 = 5;
+
+/// Aroot was too busy to listen, or Windows' list couldn't be read: again in 2 s, a few times.
+/// (After that the next toast brings what is missing too.)
+fn sync_later() {
+    if TRIES.fetch_add(1, Ordering::Relaxed) < TRIES_MAX {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(ME.load(Ordering::Relaxed) as *mut _)), WM_AGAIN, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Windows' list can't be read. Access was taken away: say so and end (Aroot then gives Windows'
+/// own banners back).
+fn list_failed() {
+    let a = access();
+    if a == Some(UserNotificationListenerAccessStatus::Allowed) {
+        return sync_later();
+    }
+    let (to, me) = (HWND(TARGET.load(Ordering::Relaxed) as *mut _), HWND(ME.load(Ordering::Relaxed) as *mut _));
+    send(to, me, wire::TAG_STATE, format!("access={}", access_text(a)).as_bytes());
+    unsafe {
+        let _ = PostMessageW(Some(me), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
 
 /// Compare Windows' center with what Aroot was told: new toasts go to Aroot (`tell`), gone
-/// ones are reported removed. Returns how many toasts are in the center. Runs on a toast (the
-/// background task or the event), never on a timer.
+/// ones are reported removed; what didn't reach Aroot is told next time. Returns how many toasts
+/// are in the center. Runs on a toast (the background task or the event), and a few times more
+/// when that failed (`sync_later`).
 fn sync(tell: bool) -> Option<u32> {
-    let l = UserNotificationListener::Current().ok()?;
-    let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok().and_then(|op| wait(op, 3000))?;
+    let list = UserNotificationListener::Current().and_then(|l| l.GetNotificationsAsync(NotificationKinds::Toast)).ok().and_then(|op| wait(op, 3000));
+    let Some(list) = list else {
+        if tell {
+            list_failed();
+        }
+        return None;
+    };
     let n = list.Size().ok()?;
     let mut guard = KNOWN.lock().ok()?;
     let known = guard.get_or_insert_with(HashSet::new);
     let (to, me) = (HWND(TARGET.load(Ordering::Relaxed) as *mut _), HWND(ME.load(Ordering::Relaxed) as *mut _));
     let mut now = HashSet::new();
+    let mut late = Vec::new();
     for i in 0..n {
         let Ok(t) = list.GetAt(i) else { continue };
         let Ok(id) = t.Id() else { continue };
@@ -413,7 +461,9 @@ fn sync(tell: bool) -> Option<u32> {
         }
         match read_toast(&t) {
             Some(x) => {
-                send(to, me, wire::TAG_ADDED, &wire::encode_toast(&x));
+                if !send(to, me, wire::TAG_ADDED, &wire::encode_toast(&x)) {
+                    late.push(id);
+                }
             }
             // Logged (no content) so a toast that never shows can be told from one never seen.
             None => {
@@ -423,11 +473,15 @@ fn sync(tell: bool) -> Option<u32> {
     }
     if tell {
         let fresh = now.difference(known).count();
-        let gone_n = known.difference(&now).count();
-        send(to, me, wire::TAG_STATE, format!("toast sync: {fresh} new, {gone_n} gone").as_bytes());
-        for gone in known.difference(&now) {
-            send(to, me, wire::TAG_REMOVED, &wire::encode_id(*gone));
+        let gone: Vec<u32> = known.difference(&now).copied().collect();
+        send(to, me, wire::TAG_STATE, format!("toast sync: {fresh} new, {} gone", gone.len()).as_bytes());
+        let unsaid: Vec<u32> = gone.into_iter().filter(|id| !send(to, me, wire::TAG_REMOVED, &wire::encode_id(*id))).collect();
+        if !(late.is_empty() && unsaid.is_empty()) {
+            sync_later();
         }
+        // Aroot doesn't know of these yet.
+        now.retain(|id| !late.contains(id));
+        now.extend(unsaid);
     }
     *known = now;
     Some(n)
@@ -451,28 +505,43 @@ fn our_tasks() -> Vec<windows::ApplicationModel::Background::IBackgroundTaskRegi
     v
 }
 
-/// Register "start the helper's task on every toast" once. A short word for the log.
+/// Our own registration (`register_task`).
+static TASK_ID: Mutex<Option<GUID>> = Mutex::new(None);
+
+/// Register "start the helper's task on every toast", in place of earlier registrations: the
+/// helper that made them takes them away when it ends. A short word for the log.
 fn register_task() -> String {
-    if !our_tasks().is_empty() {
-        return "kept".into();
-    }
-    let r = (|| -> Result<()> {
+    let old = our_tasks();
+    let r = (|| -> Result<GUID> {
         let b = BackgroundTaskBuilder::new()?;
         b.SetName(&HSTRING::from(wire::TASK_NAME))?;
         b.SetTaskEntryPoint(&HSTRING::from(wire::TASK_CLASS))?;
         b.SetTrigger(&UserNotificationChangedTrigger::Create(NotificationKinds::Toast)?)?;
-        b.Register()?;
-        Ok(())
+        b.Register()?.TaskId()
     })();
     match r {
-        Ok(()) => "registered".into(),
+        Ok(id) => {
+            *TASK_ID.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+            for t in old {
+                // (Windows may have handed out the old one again.)
+                if t.TaskId().is_ok_and(|t| t != id) {
+                    let _ = t.Unregister(true);
+                }
+            }
+            "registered".into()
+        }
+        Err(_) if !old.is_empty() => "kept".into(),
         Err(e) => format!("failed ({:#010x} {})", e.code().0, e.message()),
     }
 }
 
+/// Take our registration away, not that of a helper started since.
 fn unregister_task() {
+    let own = *TASK_ID.lock().unwrap_or_else(|e| e.into_inner());
     for r in our_tasks() {
-        let _ = r.Unregister(true);
+        if own.is_none() || r.TaskId().ok() == own {
+            let _ = r.Unregister(true);
+        }
     }
 }
 

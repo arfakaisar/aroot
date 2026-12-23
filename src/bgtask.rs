@@ -27,8 +27,12 @@ struct Task;
 impl IBackgroundTask_Impl for Task_Impl {
     fn Run(&self, _instance: Ref<'_, IBackgroundTaskInstance>) -> Result<()> {
         unsafe {
-            if let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), None, &HSTRING::from(wire::HELPER_CLASS), None) {
+            // (Every one: a helper that is on its way out may still have its window.)
+            let class = HSTRING::from(wire::HELPER_CLASS);
+            let mut last = None;
+            while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), last, &class, None) {
                 let _ = PostMessageW(Some(h), wire::WM_HELPER_SYNC, WPARAM(0), LPARAM(0));
+                last = Some(h);
             }
         }
         Ok(())

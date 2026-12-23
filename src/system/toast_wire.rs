@@ -22,7 +22,7 @@ pub const TAG_ADDED: usize = 0x4E54_0001;
 pub const TAG_REMOVED: usize = 0x4E54_0002;
 /// helper → Aroot: what the helper is doing ("listening", "no-identity", "access=denied", "error: ...").
 pub const TAG_STATE: usize = 0x4E54_0003;
-/// Aroot → helper: take this toast out of Windows' notification center (its id).
+/// Aroot → helper: take these toasts out of Windows' notification center (their ids).
 pub const TAG_REMOVE: usize = 0x4E54_0010;
 
 const SEP: char = '\u{1f}';
@@ -71,13 +71,27 @@ pub fn decode_toast(bytes: &[u8]) -> Option<Toast> {
     Some(Toast { id, aumid: clip(f[1], PATH_MAX), app: clip(f[2], APP_MAX), title: clip(f[3], TITLE_MAX), body: clip(f[4], BODY_MAX), logo: clip(f[5], PATH_MAX) })
 }
 
-/// A toast id as bytes (`TAG_REMOVED`, `TAG_REMOVE`).
+/// A toast id as bytes (`TAG_REMOVED`).
+#[allow(dead_code)] // the helper's side
 pub fn encode_id(id: u32) -> Vec<u8> {
     id.to_string().into_bytes()
 }
 
 pub fn decode_id(bytes: &[u8]) -> Option<u32> {
     std::str::from_utf8(bytes).ok()?.trim().parse().ok()
+}
+
+/// The most ids in one `TAG_REMOVE` (more than Aroot's list holds).
+pub const IDS_MAX: usize = 256;
+
+/// Toast ids as bytes (`TAG_REMOVE`).
+pub fn encode_ids(ids: &[u32]) -> Vec<u8> {
+    ids.iter().take(IDS_MAX).map(|i| i.to_string()).collect::<Vec<_>>().join(" ").into_bytes()
+}
+
+#[allow(dead_code)] // the helper's side
+pub fn decode_ids(bytes: &[u8]) -> Vec<u32> {
+    String::from_utf8_lossy(bytes).split(' ').filter_map(|i| i.parse().ok()).take(IDS_MAX).collect()
 }
 
 /// A message with the session's token in front (8 bytes, little-endian). Aroot makes the token
@@ -144,6 +158,10 @@ mod tests {
     fn ids_round_trip() {
         assert_eq!(decode_id(&encode_id(7)), Some(7));
         assert_eq!(decode_id(b"x"), None);
+        assert_eq!(decode_ids(&encode_ids(&[7, u32::MAX, 0])), [7, u32::MAX, 0]);
+        assert!(decode_ids(b"").is_empty() && encode_ids(&[]).is_empty());
+        assert_eq!(decode_ids(b"1 x 99999999999 2"), [1, 2]);
+        assert!(encode_ids(&[u32::MAX; 1000]).len() <= IDS_MAX * 11);
     }
 
     #[test]

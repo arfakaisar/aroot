@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::*;
 use crate::system::toasts;
 use crate::system::tray;
+use crate::ui::icons::Pixels;
 use crate::ui::notify::{self, Act, Icon, New, Origin, Place, Request};
 
 /// wParam of `notify::WM_APP_NOTIFY` for Focus's answer (`devices::focus_ask`).
@@ -20,6 +21,10 @@ pub const NOTIFY_TAKEOVER: usize = 21;
 /// wParam of `notify::WM_APP_NOTIFY`: turning the takeover on finished (lParam = the request's
 /// generation × 2 + 1 when done).
 const NOTIFY_TAKEOVER_DONE: usize = 22;
+/// wParam of `notify::WM_APP_NOTIFY`: an app's icon for its toasts is loaded (`LOADED`).
+const NOTIFY_ICON: usize = 24;
+/// The notification helper ended: start it once more.
+pub(super) const TIMER_NOTIFY_HELPER: usize = 500;
 
 thread_local! {
     /// Notifications waiting for Focus's answer before their banner shows.
@@ -31,7 +36,46 @@ thread_local! {
     /// What was asked of the notification takeover last.
     static ASKED: RefCell<Asked> = const { RefCell::new(Asked { gen: 0, turning_on: false }) };
     /// Each app's icon for its toasts (looked up once per app).
-    static TOAST_ICONS: RefCell<HashMap<String, Option<Arc<crate::ui::icons::Pixels>>>> = RefCell::new(HashMap::new());
+    static TOAST_ICONS: RefCell<HashMap<String, Option<Arc<Pixels>>>> = RefCell::new(HashMap::new());
+    /// Toasts waiting for their app's icon, in the order they came (app, note).
+    static HELD: RefCell<Vec<(String, New)>> = const { RefCell::new(Vec::new()) };
+    /// When the helper was last started again after it ended by itself.
+    static RESTARTED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Loads the apps' icons (reading a file or asking the shell can take a while).
+static ICON_LANE: crate::system::Serial = crate::system::Serial::new("aroot-toast-icon", true);
+/// Icons just loaded (None: the app has none).
+static LOADED: std::sync::Mutex<Vec<(String, Option<Pixels>)>> = std::sync::Mutex::new(Vec::new());
+
+/// One icon being loaded. Whatever happens to it the notes waiting for it are shown: it says so
+/// when it goes.
+struct Loading {
+    aumid: String,
+    ctrl: isize,
+    px: Option<Pixels>,
+}
+
+impl Loading {
+    fn load(&mut self, logo: &str) {
+        let file = (!logo.is_empty()).then(|| crate::ui::icons::load_image(logo, 64, 64)).flatten();
+        self.px = file.or_else(|| crate::ui::icons::load(&format!("shell:AppsFolder\\{}", self.aumid), 64));
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        LOADED.lock().unwrap_or_else(|e| e.into_inner()).push((std::mem::take(&mut self.aumid), self.px.take()));
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.ctrl as *mut _)), notify::WM_APP_NOTIFY, WPARAM(NOTIFY_ICON), LPARAM(0));
+        }
+    }
+}
+
+/// The helper ended at `now` (ms): start it again? Once; when it ends again within ten minutes it
+/// never will stay.
+fn start_again(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|t| now.saturating_sub(t) >= 10 * 60_000)
 }
 
 /// Turning the notification takeover on and off, in the order asked (both write the same backup).
@@ -105,10 +149,46 @@ impl App {
         self.notify_layout();
         notify::load_mutes();
         self.notify_day();
-        toasts::set_on(self.cfg.notify_takeover);
-        if self.cfg.notify_takeover {
-            toasts::start(ctrl_hwnd());
+        // Windows' banners are off, whatever config.ini says now (deleted, edited, not readable).
+        if toasts::takeover_state().banners_off && !self.cfg.notify_takeover {
+            if self.cfg.is_unreadable() {
+                // Ours then, for this session (nothing is saved meanwhile).
+                self.cfg.notify_takeover = true;
+            } else {
+                TAKEOVER_LANE.run(|| {
+                    let _ = toasts::set_takeover(false);
+                });
+            }
         }
+        toasts::set_on(self.cfg.notify_takeover);
+        self.notify_helper();
+    }
+
+    /// The takeover is on: its helper runs, or Windows' own banners come back.
+    pub(super) fn notify_helper(&mut self) {
+        if self.cfg.notify_takeover && !toasts::start(ctrl_hwnd()) {
+            self.helper_lost();
+        }
+    }
+
+    /// The helper ended by itself, or can't be started. Once it is started again; then the takeover
+    /// goes off, or no app's notification would show anywhere.
+    fn helper_lost(&mut self) {
+        // (While turning on: `takeover_on_done` starts it.)
+        if !self.cfg.notify_takeover || ASKED.with(|a| a.borrow().turning_on) {
+            return;
+        }
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        let why = toasts::why_not();
+        if start_again(RESTARTED.get(), now) {
+            log(&format!("notification takeover: {why}; one more try"));
+            RESTARTED.set(Some(now));
+            return self.one_shot(TIMER_NOTIFY_HELPER, 3000);
+        }
+        log(&format!("notification takeover: {why}; Windows shows its own banners again"));
+        self.set_notify_takeover(false);
+        set_on_error(Some(why));
+        self.refresh_settings(false);
     }
 
     /// Notification takeover on or off (the Settings switch, `aroot --notify-takeover`). On runs
@@ -167,10 +247,12 @@ impl App {
             self.cfg.notify_takeover = true;
             self.save_cfg();
             toasts::set_on(true);
-            toasts::start(ctrl_hwnd());
+            RESTARTED.set(None);
             // Windows must keep the toasts it reads: the Notification Center part goes.
             self.takeover_parts_changed();
         }
+        // (Also when it was on before: the helper may have ended meanwhile.)
+        self.notify_helper();
         // The switch moves, or says why it didn't.
         self.refresh_settings(false);
     }
@@ -184,11 +266,11 @@ impl App {
                     if !self.cfg.notify_takeover {
                         continue;
                     }
+                    // (The helper tells a toast again when it isn't sure we heard it.)
+                    if TOAST_APPS.with(|m| m.borrow().contains_key(&t.id)) {
+                        continue;
+                    }
                     toasts::banners_off_for(&t.aumid);
-                    let icon = match toast_icon(&t.aumid, &t.logo) {
-                        Some(px) => Icon::Image(px),
-                        None => Icon::Glyph(notify::G_BELL, notify::BLUE),
-                    };
                     TOAST_APPS.with(|m| {
                         let mut m = m.borrow_mut();
                         // Notes leave the list on their own (64 kept): keep this map small too.
@@ -202,10 +284,12 @@ impl App {
                         m.insert(t.id, t.aumid.clone());
                     });
                     let group = format!("toast:{}", t.aumid.to_lowercase());
-                    self.notify_post(New { group, app: t.app, title: t.title, body: t.body, icon, origin: Origin::Toast(t.id) });
+                    let icon = Icon::Glyph(notify::G_BELL, notify::BLUE);
+                    self.toast_post(t.aumid, t.logo, New { group, app: t.app, title: t.title, body: t.body, icon, origin: Origin::Toast(t.id) });
                 }
                 toasts::Event::Removed(id) => {
                     // Gone from Windows' center (the app took it back, or it was cleared there).
+                    HELD.with(|h| h.borrow_mut().retain(|(_, n)| !matches!(n.origin, Origin::Toast(i) if i == id)));
                     anim |= notify::withdraw(Origin::Toast(id));
                     TOAST_APPS.with(|m| m.borrow_mut().remove(&id));
                 }
@@ -214,6 +298,45 @@ impl App {
         self.notify_center_refresh();
         if anim {
             self.start_anim();
+        }
+    }
+
+    /// Post an app's toast with the app's icon: the logo the helper saved, else the shell's icon
+    /// for the app. The first one waits until it is loaded.
+    fn toast_post(&mut self, aumid: String, logo: String, mut n: New) {
+        if let Some(px) = TOAST_ICONS.with(|m| m.borrow().get(&aumid).cloned()) {
+            n.icon = px.map_or(n.icon, Icon::Image);
+            return self.notify_post(n);
+        }
+        // (Nothing is loaded over a game: it only goes into the list.)
+        if self.game_mode {
+            return self.notify_post(n);
+        }
+        let first = HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.push((aumid.clone(), n));
+            h.iter().filter(|(a, _)| *a == aumid).count() == 1
+        });
+        if first {
+            let mut l = Loading { aumid, ctrl: ctrl_hwnd().0 as isize, px: None };
+            ICON_LANE.run(move || l.load(&logo));
+        }
+    }
+
+    /// `NOTIFY_ICON`: the toasts that waited for it.
+    fn on_toast_icons(&mut self) {
+        for (aumid, px) in std::mem::take(&mut *LOADED.lock().unwrap_or_else(|e| e.into_inner())) {
+            let px = px.map(Arc::new);
+            TOAST_ICONS.with(|m| m.borrow_mut().insert(aumid.clone(), px.clone()));
+            let ready: Vec<New> = HELD.with(|h| {
+                let (now, wait) = h.take().into_iter().partition::<Vec<_>, _>(|(a, _)| *a == aumid);
+                *h.borrow_mut() = wait;
+                now.into_iter().map(|(_, n)| n).collect()
+            });
+            for mut n in ready {
+                n.icon = px.clone().map_or(n.icon, Icon::Image);
+                self.notify_post(n);
+            }
         }
     }
 
@@ -322,6 +445,8 @@ impl App {
         match what {
             notify::NOTIFY_ANIM if !self.game_mode => self.start_anim(),
             toasts::NOTIFY_TOASTS => self.on_toasts(),
+            NOTIFY_ICON => self.on_toast_icons(),
+            toasts::NOTIFY_HELPER_GONE if toasts::helper_ended(arg) => self.helper_lost(),
             NOTIFY_TAKEOVER => self.set_notify_takeover(arg != 0),
             NOTIFY_TAKEOVER_DONE => self.takeover_on_done(arg >> 1, arg & 1 != 0),
             notify::NOTIFY_OPEN => self.notify_open(arg as u64),
@@ -378,7 +503,7 @@ impl App {
                 if let Some(aumid) = TOAST_APPS.with(|m| m.borrow_mut().remove(&id)) {
                     toasts::launch(aumid);
                 }
-                toasts::remove_toast(id);
+                toasts::remove_toasts(vec![id]);
             }
             Origin::Aroot(Act::OpenDates) => {
                 let acts = self.wf.command(crate::features::CMD_TODAY_OPEN, 0);
@@ -391,19 +516,19 @@ impl App {
     /// The user cleared these (close button, Clear, Clear All): tray apps hear that their
     /// balloon was dismissed (`NIN_BALLOONTIMEOUT`, as when Explorer's balloon is closed).
     fn notify_closed(&mut self, notes: Vec<notify::Note>) {
-        let mut helper = true;
+        let mut toasts_gone = Vec::new();
         for n in notes {
             match n.origin {
                 Origin::Tray(icon) => tray::balloon_event(icon, tray::NIN_BALLOONTIMEOUT),
                 // Dismissed here = dismissed in Windows' notification center too.
                 Origin::Toast(id) => {
                     TOAST_APPS.with(|m| m.borrow_mut().remove(&id));
-                    // (A helper that doesn't answer isn't waited for once per toast.)
-                    helper = helper && toasts::remove_toast(id);
+                    toasts_gone.push(id);
                 }
                 Origin::Aroot(_) => {}
             }
         }
+        toasts::remove_toasts(toasts_gone);
         self.notify_center_refresh();
     }
 
@@ -493,23 +618,24 @@ impl App {
     }
 }
 
-/// An app's icon for its toasts: the logo the helper saved, else the shell's icon for the app.
-fn toast_icon(aumid: &str, logo: &str) -> Option<Arc<crate::ui::icons::Pixels>> {
-    if let Some(hit) = TOAST_ICONS.with(|m| m.borrow().get(aumid).cloned()) {
-        return hit;
-    }
-    let px = (!logo.is_empty())
-        .then(|| crate::ui::icons::load_image(logo, 64, 64))
-        .flatten()
-        .or_else(|| crate::ui::icons::load(&format!("shell:AppsFolder\\{aumid}"), 64))
-        .map(Arc::new);
-    TOAST_ICONS.with(|m| m.borrow_mut().insert(aumid.to_string(), px.clone()));
-    px
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_that_ended_is_started_once() {
+        assert!(start_again(None, 5));
+        assert!(!start_again(Some(1000), 4000));
+        assert!(!start_again(Some(1000), 600_999));
+        assert!(start_again(Some(1000), 601_000), "it ran for a while: another try");
+    }
+
+    #[test]
+    fn an_icon_that_never_loads_still_reports() {
+        drop(Loading { aumid: "a!b".into(), ctrl: 0, px: None });
+        let l = std::mem::take(&mut *LOADED.lock().unwrap());
+        assert!(l.len() == 1 && l[0].0 == "a!b" && l[0].1.is_none());
+    }
 
     #[test]
     fn takeover_requests() {
