@@ -921,6 +921,17 @@ missing, a running app left saved, Firefox's `prefs.js` copy put back and a crea
   under 0.1 s / 10 s. Then drag a window, or scroll a page, under the dock or menu bar: the glass follows it
   (first change within one slow frame, ≤ 250 ms, then every frame at full rate; `renders` rises again), and the slow rate returns ~1.5 s after it stops.
 
+## Glass at rest (ADR-012, 2026-12-23), `AROOT_DEBUG=1`
+- [ ] Live wallpaper, nothing touched: "liquid stats" says `x2` from 10 s on; a mouse move brings `x1` back within a second.
+- [ ] After 5 minutes: "nobody there, picture held", no more stats lines, CPU near 0. The mouse: moving again at once. Only typing:
+  within a minute. A window that comes to the front by itself: moving again for a moment, then held.
+- [ ] Widgets on a display without the Dock: half the rate of those beside the Dock.
+- [ ] A caret or spinner behind the Dock shows in the glass; when it stops, "renders" stops too.
+- [ ] Transparency effects off: "liquid glass: off", screenshots show the Dock. On again: glass is back everywhere.
+- [ ] End a game: no "lens: baked" line before "liquid glass: on".
+- [ ] No other glass on the display for over 10 s, then a menu or the hidden Dock: no visible flash of empty glass.
+- [ ] Drag a window along the menu bar and over the Dock: the bar's fill and the smart Dock follow as before.
+
 ## The Dock moves between displays (`dock_display=follow`, ADR-036)
 - [ ] Rest on the other display's bottom edge: the Dock slides out here and up there, sharp from its first frame, and stays.
 - [ ] A scroll bar or button at the bottom of a maximized window there can be used without calling the Dock.

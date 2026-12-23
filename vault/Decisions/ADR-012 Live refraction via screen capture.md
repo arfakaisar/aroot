@@ -221,3 +221,52 @@ largest thing Aroot does. So the full rate is for glass somebody works with, and
 
 > [!todo] Measure live: the scene above, the same with a still wallpaper, and the "liquid stats" line (`AROOT_DEBUG=1`)
 > for both. No number above was measured with this amendment.
+
+## Amendment (2026-12-23): rest sooner, hold with nobody there
+**Not measured yet**: the reasons below come from measurements of the version before this one, the effect of the changes does not.
+
+Measured before, live wallpaper, Dock and three widgets on the 1920x1080 display: 64 Mcycles/s from 3 to 60 s after the last
+input, 39 after 60 s, when the rate halves. With the Dock on the 2560x1600 display and widgets on the other: about 143.
+
+| Pace (`ui/liquid/pace.rs`) | When | Frames under the Dock, bar, panels | Desktop glass |
+|---|---|---|---|
+| Full | as before: glass touched, a window dragged or in front, the first 1.5 s of a change | the display's, at most `glass_fps` | the same |
+| Ambient | motion goes on, somebody is there | about 20/s | about 10/s |
+| Ambient, slower | on battery; **no input for 10 s** (was 60); **a display without the Dock**: half each, together at most a quarter | 10 or 5/s | 5 or 2.5/s |
+| Slow | only changes elsewhere | 4/s | 4/s |
+| **Held** | **no input for 5 minutes**, nothing touched or moved in the last 1.5 s | none: no session, the glass keeps its picture | none |
+
+- **Coming back from Held.** Windows has no event for input that is not a hook, so while (and only while) a picture is held the
+  process registers for raw mouse input (`RegisterRawInputDevices`, `RIDEV_INPUTSINK`, a message-only window, `liquid/wake.rs`).
+  The first message unregisters it and starts the capture at full rate: one wake per pause, none while the mouse lies still.
+  Not the keyboard: a program that listens to every key in the background is what a keylogger looks like. Somebody who only
+  types is noticed with the next window event or the clock's minute. A `stir` (glass placed, a window in front) ends it at once too.
+  In game mode and behind the lock screen there is no capture, so nothing is held or registered.
+- When 10 s or 5 minutes are over is read (`GetLastInputInfo`) with frames that come anyway: no timer of its own.
+- **Limit of a quarter**: slower than that, a frame of desktop glass comes later than `STILL` (600 ms) and every one would
+  count as motion that stopped.
+- **A film watched for 5 minutes without input** holds the glass too.
+
+**Changes inside our own windows** are no longer simply dropped. A caret, a spinner or a small video behind the Dock looks
+like our own redraw. One reading (100 ms after the glass was last drawn or read at the earliest, 200 ms at the ambient rates)
+tells them apart; it draws nothing, so it can't come back as a change. While readings differ the glass follows every frame; a
+30 fps video on a 60 Hz capture is followed at about half its rate (our own redraw between two pictures reads as equal). No
+frame, no reading: nothing at rest.
+
+**Less kept and restarted**
+- Solid surfaces (transparency effects off, a contrast theme, the energy saver): the renderer is shut down, device and capture
+  exclusion included. It starts again when they are glass again.
+- The still of a capture no glass needs goes after 10 s (8 MB at 1080p, 16 at 2560x1600). Glass that shows later waits for the
+  first frame of the new session.
+- The wallpaper is not baked for the Dock's edge ([[ADR-011 DWM effect graph for glass]]) when Liquid Glass is about to start: 174
+  and 194 ms after a game.
+- The content windows of a glass that has none are looked for once a second at most, not with every render.
+- **Not done: waiting longer before slowing down**, to save sessions. By the bench above a frame at full rate costs about 1 ms
+  of CPU, so one second at 20 instead of 60 frames saves about 40 ms: probably more than the two sessions around it cost.
+
+**Trial, off**: `AROOT_GPU_THREADS=0` (developer builds) creates the device with
+`D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`. The driver's 20 threads were 30 % of the process's CPU. Windows'
+documentation advises against the flag for general use: kept only if the process's cycles go down.
+
+> [!todo] Measure live: CPU per scene (3-9 s, 10-60 s, over 5 min without input), the Dock on the second display, a spinner behind
+> the Dock, transparency effects off, the end of a game, and the trial.

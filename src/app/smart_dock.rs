@@ -193,19 +193,13 @@ impl App {
         } else {
             sysinfo::window_pid(fg)
         };
-        if self.sys.loc_hook.map(|(_, p)| p) == Some(pid) || (pid == 0 && self.sys.loc_hook.is_none()) {
+        let next = (pid != 0).then_some(pid);
+        if self.sys.loc_hook == next {
             return;
         }
-        if let Some((h, _)) = self.sys.loc_hook.take() {
-            unsafe {
-                let _ = UnhookWinEvent(h);
-            }
-        }
-        if pid != 0 {
-            let h = unsafe { SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(loc_event), pid, 0, WINEVENT_OUTOFCONTEXT) };
-            if !h.is_invalid() {
-                self.sys.loc_hook = Some((h, pid));
-            }
+        self.sys.loc_hook = next.filter(|_| move_hook::follow(pid));
+        if next.is_none() {
+            move_hook::follow(0);
         }
     }
 

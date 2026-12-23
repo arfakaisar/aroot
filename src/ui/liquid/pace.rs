@@ -2,6 +2,8 @@
 //! whose backdrop just started to change, follows the display. Content that simply goes on changing
 //! under resting glass (a live wallpaper, a video) is followed at a fraction of that: the capture
 //! session itself gets the longer interval, so the frames between don't even reach this process.
+//! With nobody at the PC it is followed more slowly still, and after some minutes not at all: the
+//! picture is held until input comes or something happens to the glass (amendment of 2026-12-23).
 //! Only decisions here, no Windows calls.
 
 use std::time::{Duration, Instant};
@@ -17,6 +19,8 @@ pub(super) enum Rate {
     Under,
     /// Nothing under glass changes while the screen goes on changing elsewhere.
     Slow,
+    /// Nobody has been there for `HOLD_AFTER`: no capture at all, the glass keeps its picture.
+    Held,
 }
 
 impl Rate {
@@ -49,13 +53,21 @@ const AGAIN: Duration = Duration::from_millis(600);
 /// After a change on its own, and then no frame at all for this long: the last picture may have
 /// been left out (it came too soon after the one before). Longer than a clock's second.
 const LONE_STILL: Duration = Duration::from_millis(1500);
-/// Nobody touched the PC for this long: ambient motion is followed at half its rate.
-const AWAY: Duration = Duration::from_secs(60);
+/// Nobody touched the PC for this long (reading, watching): ambient motion is followed at half its
+/// rate.
+const AWAY: Duration = Duration::from_secs(10);
+/// For this long: not at all (`Rate::Held`).
+const HOLD_AFTER: Duration = Duration::from_secs(5 * 60);
+/// The ambient intervals never get longer than this many times: with more of them a frame of resting
+/// desktop glass would come later than `STILL` (every one a motion that seems to have stopped).
+const STRETCH_MAX: i64 = 4;
 
-/// How many times longer the ambient intervals are now: on battery twice, with nobody there twice
-/// as well. (With the energy saver on glass is solid and nothing is captured, `backdrop::solid`.)
-pub(super) fn stretch(battery: bool, idle: Duration) -> i64 {
-    (if battery { 2 } else { 1 }) * (if idle >= AWAY { 2 } else { 1 })
+/// How many times longer the ambient intervals are now: twice on battery, twice with nobody there,
+/// twice on a display `beside` the one with the Dock. (With the energy saver on glass is solid and
+/// nothing is captured, `backdrop::solid`.)
+pub(super) fn stretch(battery: bool, idle: Duration, beside: bool) -> i64 {
+    let twice = |on: bool| if on { 2 } else { 1 };
+    (twice(battery) * twice(idle >= AWAY) * twice(beside)).min(STRETCH_MAX)
 }
 
 /// The capture intervals (100 ns units) for ambient motion on a monitor at `hz`: (Dock and panels,
@@ -108,6 +120,17 @@ impl Pace {
         self.rate = Rate::Full;
     }
 
+    /// Nobody has touched the PC for `idle`. true = from now on the picture is held: no frame comes any
+    /// more until `stir`. Never within a moment of a touch or a moving window.
+    pub fn hold(&mut self, now: Instant, idle: Duration) -> bool {
+        if self.rate == Rate::Held || idle < HOLD_AFTER || self.stirred(now) {
+            return false;
+        }
+        self.rate = Rate::Held;
+        self.lone = None;
+        true
+    }
+
     /// Was it stirred a moment ago?
     pub fn stirred(&self, now: Instant) -> bool {
         now.duration_since(self.stir) < AMBIENT_AFTER
@@ -127,6 +150,10 @@ impl Pace {
     /// A frame came and changed something under the Dock, the bar or a panel (`top`) or under
     /// desktop glass (`under`); `own` = it held only our own redraws. The rate from here on.
     pub fn seen(&mut self, now: Instant, top: bool, under: bool, own: bool) -> Rate {
+        // (A reading of the held picture that comes back late.)
+        if self.rate == Rate::Held {
+            return self.rate;
+        }
         let quiet = now.duration_since(self.hit) >= SLOW_QUIET;
         if top || under {
             if quiet || self.rate == Rate::Slow || now.duration_since(self.frame) >= STILL {
@@ -306,13 +333,39 @@ mod tests {
 
     #[test]
     fn slower_on_battery_and_with_nobody_there() {
-        let min = Duration::from_secs(60);
-        assert_eq!([stretch(false, ms(0)), stretch(true, ms(0)), stretch(false, min), stretch(true, min)], [1, 2, 2, 4]);
+        let (now, gone) = (ms(9_900), ms(10_000));
+        assert_eq!([stretch(false, now, false), stretch(true, now, false), stretch(false, gone, false), stretch(true, gone, false)], [1, 2, 2, 4]);
+        // A display without the Dock: half of what the one with it gets, down to the limit.
+        assert_eq!([stretch(false, now, true), stretch(true, now, true), stretch(false, gone, true), stretch(true, gone, true)], [2, 4, 4, 4]);
         // Even then frames come sooner than the screen would count as still.
         for hz in [50u32, 60, 75, 144, 165] {
             let (top, under) = rest_intervals(hz, 10_000_000 / hz as i64);
-            assert!(Duration::from_nanos(top.max(under) as u64 * 4 * 100) < STILL);
+            assert!(Duration::from_nanos((top.max(under) * STRETCH_MAX) as u64 * 100) < STILL);
         }
+    }
+
+    #[test]
+    fn with_nobody_there_the_picture_is_held() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 3000, 16, true, true), Rate::Ambient);
+        assert!(!p.hold(t0 + ms(3000), HOLD_AFTER - ms(1)));
+        assert!(p.hold(t0 + ms(3000), HOLD_AFTER));
+        // Nothing to look at by a timer, and nothing that was still under way starts it again.
+        assert!(!p.watched() && !p.rate().resting());
+        assert_eq!(p.settle(t0 + ms(9000)), None);
+        assert_eq!(p.seen(t0 + ms(3010), true, true, false), Rate::Held);
+        assert!(!p.hold(t0 + ms(9000), HOLD_AFTER), "told once");
+        // Input, or a window that comes to the front by itself: full rate at once.
+        p.stir(t0 + ms(60_000));
+        assert_eq!(p.rate(), Rate::Full);
+        assert!(!p.hold(t0 + ms(60_000) + AMBIENT_AFTER - ms(1), HOLD_AFTER), "not while something happens to it");
+        assert_eq!(run(&mut p, t0, 60_016, 61_400, 16, true, false), Rate::Full);
+        // Still nobody there: held again when that is over, whatever the rate.
+        assert!(p.hold(t0 + ms(61_500), HOLD_AFTER));
+        let mut p = Pace::new(t0);
+        assert_eq!(run(&mut p, t0, 16, 5000, 16, false, false), Rate::Slow);
+        assert!(p.hold(t0 + ms(5000), HOLD_AFTER), "frames of changes elsewhere wake us too");
     }
 
     #[test]

@@ -74,7 +74,9 @@ reference recording `references/dockrefpc.mp4` (MyDockFinder on this PC, 46 s, 1
 ## Efficiency
 - **No polling.** Window moves come from `EVENT_OBJECT_LOCATIONCHANGE`, hooked **only for the foreground
   process** (out-of-context, re-targeted on every focus change, removed in game mode). Top-level windows only, and
-  coalesced: a window drag queues at most one message at a time.
+  coalesced: a window drag queues at most one message at a time. Windows sends the event for the pointer too, up to a
+  thousand a second, and it can't be filtered: the hook has a thread of its own (`app/move_hook.rs`) that naps 16 ms after
+  one of those, except during a drag.
 - Minimize/restore from `EVENT_SYSTEM_MINIMIZESTART/END` (rare events).
 - While the dock is hidden and at rest, its blur window is switched off: DWM does no blur work for it.
   Only the transparent icon layer stays, with an invisible 3 px trigger strip at the bottom edge.

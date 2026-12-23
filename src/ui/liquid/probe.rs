@@ -264,6 +264,8 @@ pub(super) struct Track {
     /// Place and fingerprint of what the glass shows.
     last: Option<(Place, u64)>,
     same: u32,
+    /// The last reading was of the same place as the one before and differed: it is changing.
+    moves: bool,
     /// Bumped when the glass shows something no reading belongs to: older ones don't count.
     pub epoch: u32,
 }
@@ -273,11 +275,17 @@ impl Track {
     pub fn reset(&mut self) {
         self.last = None;
         self.same = 0;
+        self.moves = false;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
     pub fn quiet(&self, ambient: bool) -> bool {
         self.same >= if ambient { 1 } else { QUIET }
+    }
+
+    /// Do the readings show that what lies under the glass is changing right now?
+    pub fn moves(&self) -> bool {
+        self.moves
     }
 
     /// A reading is back: true = what it read is not what the last one read.
@@ -288,11 +296,40 @@ impl Track {
         let new = Some((r.place, r.hash));
         if new == self.last {
             self.same = self.same.saturating_add(1);
+            self.moves = false;
             return false;
         }
+        self.moves = self.last.is_some_and(|(place, _)| place == r.place);
         self.last = new;
         self.same = 0;
         true
+    }
+}
+
+/// What a glass does about a change that lies wholly inside our own window over it (`own_change`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Own {
+    /// Draw from this frame (and read it).
+    Draw,
+    /// Read what is under it; draw only if that differs.
+    Read,
+    /// Look at it again in this long.
+    Later(Duration),
+}
+
+/// Such a change is nearly always our own redraw: DWM reports those although the windows are not in
+/// the frame, and drawing the glass for them would come back as the next one, for ever. But a caret, a
+/// spinner or a small video behind the glass looks the same. A reading tells them apart and draws
+/// nothing, so it can't come back: at most one every `gap`, counted from when the glass was last
+/// drawn or read (`since`; None = never). While the readings differ (`moves`) the glass follows
+/// every frame, until one of them is equal. (A picture that changes with every second frame only has
+/// such an equal one between, our own redraw: it is followed at about half its rate. Drawing on
+/// through equal readings would cost a render for each of our redraws.)
+pub(super) fn own_change(moves: bool, since: Option<Duration>, gap: Duration) -> Own {
+    match since {
+        _ if moves => Own::Draw,
+        Some(t) if t < gap => Own::Later(gap - t),
+        _ => Own::Read,
     }
 }
 
@@ -369,16 +406,86 @@ mod tests {
         }
         assert!(w.quiet(false));
         assert!(w.read(&reading(&w, 8)), "changed");
-        assert!(!w.quiet(false), "live again at once");
+        assert!(!w.quiet(false) && w.moves(), "live again at once");
         // Same content somewhere else is not the same picture.
         let mut moved = reading(&w, 8);
         moved.place.0 = 5;
-        assert!(w.read(&moved));
+        assert!(w.read(&moved) && !w.moves());
         // A reading from before the glass was drawn without one says nothing about it.
         let old = reading(&w, 8);
         w.reset();
         assert!(!w.read(&old) && !w.quiet(false));
         assert!(w.read(&reading(&w, 8)));
+    }
+
+    /// A glass on a screen where only changes inside its own window are reported: `behind(ms)` = what
+    /// lies under it then, `own(ms)` = our window redraws by itself. Frames every 16 ms while something
+    /// changed; a drawn glass is a change too. (draws, readings, what it shows, the last frame's time).
+    fn own_window(ms: u64, behind: impl Fn(u64) -> u64, own: impl Fn(u64) -> bool) -> (u32, u32, u64, u64) {
+        let gap = Duration::from_millis(100);
+        let mut w = Track::default();
+        assert!(w.read(&reading(&w, behind(0))));
+        let (mut shows, mut at) = (behind(0), 0u64);
+        let (mut draws, mut reads, mut last) = (0, 0, 0);
+        // Something was drawn in the last frame; a look at it is due.
+        let (mut drawn, mut later) = (false, None);
+        for t in (16..ms).step_by(16) {
+            let frame = drawn || own(t) || behind(t) != behind(t - 16);
+            drawn = false;
+            if frame {
+                last = t;
+            }
+            if !frame && later.is_none_or(|d| t < d) {
+                continue;
+            }
+            match own_change(w.moves(), Some(Duration::from_millis(t - at)), gap) {
+                Own::Draw if frame => {
+                    (draws, reads, drawn) = (draws + 1, reads + 1, true);
+                    (shows, at, later) = (behind(t), t, None);
+                    w.read(&reading(&w, shows));
+                }
+                Own::Later(d) => later = Some(t + d.as_millis() as u64),
+                _ => {
+                    reads += 1;
+                    (at, later) = (t, None);
+                    if w.read(&reading(&w, behind(t))) {
+                        (draws, drawn, shows) = (draws + 1, true, behind(t));
+                    }
+                }
+            }
+        }
+        (draws, reads, shows, last)
+    }
+
+    #[test]
+    fn a_change_inside_our_own_window_is_read() {
+        let gap = Duration::from_millis(100);
+        assert_eq!(own_change(false, None, gap), Own::Read);
+        assert_eq!(own_change(false, Some(gap), gap), Own::Read);
+        assert_eq!(own_change(false, Some(gap / 4), gap), Own::Later(gap * 3 / 4), "never forgotten");
+        assert_eq!(own_change(true, Some(gap / 4), gap), Own::Draw);
+        // Nothing happens: nothing at all.
+        assert_eq!(own_window(10_000, |_| 7, |_| false), (0, 0, 7, 0));
+        // We redraw once, and for a second (a pointer along the Dock): nothing is drawn for it.
+        let (draws, reads, _, last) = own_window(10_000, |_| 7, |t| t == 1600);
+        assert_eq!((draws, reads, last), (0, 1, 1600));
+        let (draws, reads, ..) = own_window(10_000, |_| 7, |t| (1600..2600).contains(&t));
+        assert!(draws == 0 && (5..=12).contains(&reads), "{reads} readings");
+        // A caret behind it: seen both times, and the screen comes to rest between.
+        let caret = |t: u64| (t / 528) % 2;
+        let (draws, _, shows, _) = own_window(5000, caret, |_| false);
+        assert_eq!(shows, caret(4999));
+        assert!((9..=30).contains(&draws), "{draws} draws for 9 blinks");
+        // One change and never another: shown, and then it is quiet (no loop).
+        let (draws, reads, shows, last) = own_window(60_000, |t| (t >= 1600) as u64, |_| false);
+        assert_eq!(shows, 1);
+        assert!(draws <= 3 && reads <= 5 && last < 2200, "{draws} draws, {reads} readings, last frame at {last}");
+        // A small video with a new picture in every frame that comes (as at the ambient rates):
+        // all of them. With one in every second frame: about half.
+        let (draws, ..) = own_window(5000, |t| t / 16, |_| false);
+        assert!(draws > 300, "{draws} draws for 312 pictures");
+        let (draws, ..) = own_window(5000, |t| t / 32, |_| false);
+        assert!((70..=156).contains(&draws), "{draws} draws for 156 pictures");
     }
 
     /// The whole way on the software renderer: a texture, its mips, the reading and its luma.

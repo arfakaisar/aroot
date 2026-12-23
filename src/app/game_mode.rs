@@ -374,6 +374,9 @@ impl App {
         }
         log("game on another display: over, menu bar and Dock back");
         crate::system::health::check("game over");
+        // (Not baked for the layout below when Liquid Glass comes back right after it.)
+        let lens = self.lens_wanted();
+        self.dock.lens.set_enabled(lens);
         // (Liquid Glass and the glass hosts come back in there.)
         self.on_display_change();
         if std::mem::take(&mut self.pend.liquid) {

@@ -8,9 +8,11 @@
 //!    network path can block for the SMB timeout); results are posted back to the UI thread.
 //!  - Wallpaper tone (menu bar text colour), computed off the UI thread.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -723,58 +725,123 @@ fn answer(job: IconJob) -> IconResult {
     IconResult { req: job.src, src, px, light: job.light, fit: job.fit, same: None }
 }
 
-/// Two worker threads (one stuck on a dead network path doesn't hold up the rest), each with
-/// its own COM apartment. Idle workers block on a channel: no CPU while nothing loads.
+/// What is left to load and who does it.
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    /// Worker threads there are, and how many of them wait for a job.
+    threads: usize,
+    waiting: usize,
+    /// The loader is gone.
+    closed: bool,
+}
+
+impl Queue {
+    /// Does the job just added need another thread? (Two at most: one stuck on a dead network path
+    /// doesn't hold up the rest.)
+    fn short(&self) -> bool {
+        self.threads < 2 && self.jobs.len() > self.waiting
+    }
+}
+
+/// What the workers share with the loader.
+struct Desk {
+    queue: Mutex<Queue>,
+    call: Condvar,
+    out: Sender<IconResult>,
+    stamps: Sender<Vec<(String, u64)>>,
+    /// Told `msg` about every answer.
+    notify: isize,
+    msg: u32,
+}
+
+impl Desk {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next job. None = there was none for `idle` (or the loader is gone): the thread is counted
+    /// out under the same lock that adds jobs, so none is left behind.
+    fn next(&self, idle: Duration) -> Option<Job> {
+        let mut q = self.queue();
+        q.waiting += 1;
+        while q.jobs.is_empty() && !q.closed {
+            let (g, r) = self.call.wait_timeout(q, idle).unwrap_or_else(|e| e.into_inner());
+            q = g;
+            if r.timed_out() {
+                break;
+            }
+        }
+        q.waiting -= 1;
+        let job = q.jobs.pop_front().filter(|_| !q.closed);
+        if job.is_none() {
+            q.threads -= 1;
+        }
+        job
+    }
+
+    fn work(&self) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        while let Some(job) = self.next(IDLE_EXIT) {
+            match job {
+                Job::Load(job) => drop(self.out.send(answer(job))),
+                Job::Stamps(srcs) => {
+                    let v = srcs.into_iter().map(|s| {
+                        let v = stamp(&s);
+                        (s, v)
+                    });
+                    let _ = self.stamps.send(v.collect());
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.notify as *mut _)), self.msg, WPARAM(0), LPARAM(0));
+            }
+        }
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// A worker without a job for this long ends (its thread and COM apartment go; the next job starts
+/// one again).
+const IDLE_EXIT: Duration = Duration::from_secs(30);
+
+/// Up to two worker threads, each with its own COM apartment, only while there is something to load
+/// and `IDLE_EXIT` after it.
 pub struct IconLoader {
-    tx: Sender<Job>,
+    desk: Arc<Desk>,
     rx: Receiver<IconResult>,
     stamps: Receiver<Vec<(String, u64)>>,
+}
+
+impl Drop for IconLoader {
+    fn drop(&mut self) {
+        self.desk.queue().closed = true;
+        self.desk.call.notify_all();
+    }
 }
 
 impl IconLoader {
     /// Results are announced by posting `msg` to `notify`.
     pub fn new(notify: HWND, msg: u32) -> IconLoader {
-        let (jtx, jrx) = channel::<Job>();
-        let (rtx, rrx) = channel::<IconResult>();
+        let (out, rx) = channel::<IconResult>();
         let (stx, srx) = channel::<Vec<(String, u64)>>();
-        let jrx = Arc::new(Mutex::new(jrx));
-        let target = notify.0 as isize;
-        for n in 0..2 {
-            let jrx = Arc::clone(&jrx);
-            let (rtx, stx) = (rtx.clone(), stx.clone());
-            let _ = std::thread::Builder::new().name(format!("aroot-icons-{n}")).spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-                }
-                loop {
-                    let job = match jrx.lock() {
-                        Ok(g) => g.recv(),
-                        Err(p) => p.into_inner().recv(),
-                    };
-                    let Ok(job) = job else { break };
-                    let sent = match job {
-                        Job::Load(job) => rtx.send(answer(job)).is_ok(),
-                        Job::Stamps(srcs) => stx
-                            .send(
-                                srcs.into_iter()
-                                    .map(|s| {
-                                        let v = stamp(&s);
-                                        (s, v)
-                                    })
-                                    .collect(),
-                            )
-                            .is_ok(),
-                    };
-                    if !sent {
-                        break;
-                    }
-                    unsafe {
-                        let _ = PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(0), LPARAM(0));
-                    }
-                }
-            });
+        let desk = Desk { queue: Mutex::default(), call: Condvar::new(), out, stamps: stx, notify: notify.0 as isize, msg };
+        IconLoader { desk: Arc::new(desk), rx, stamps: srx }
+    }
+
+    fn add(&self, job: Job) {
+        let mut q = self.desk.queue();
+        q.jobs.push_back(job);
+        if q.short() {
+            let desk = Arc::clone(&self.desk);
+            if std::thread::Builder::new().name(format!("aroot-icons-{}", q.threads)).spawn(move || desk.work()).is_ok() {
+                q.threads += 1;
+            }
         }
-        IconLoader { tx: jtx, rx: rrx, stamps: srx }
+        drop(q);
+        self.desk.call.notify_one();
     }
 
     pub fn request(&self, src: &str, sizes: Vec<i32>) {
@@ -797,12 +864,12 @@ impl IconLoader {
     }
 
     fn ask(&self, src: &str, sizes: Vec<i32>, fit: Fit, fresh: bool, have: Option<String>) {
-        let _ = self.tx.send(Job::Load(IconJob { src: src.to_string(), sizes, light: LIGHT_TILES.load(Ordering::Relaxed), fit, fresh, have }));
+        self.add(Job::Load(IconJob { src: src.to_string(), sizes, light: LIGHT_TILES.load(Ordering::Relaxed), fit, fresh, have }));
     }
 
     /// Have the files behind these icons changed? Answered through `drain_stamps`.
     pub fn request_stamps(&self, srcs: Vec<String>) {
-        let _ = self.tx.send(Job::Stamps(srcs));
+        self.add(Job::Stamps(srcs));
     }
 
     /// (source, `stamp`) lists that finished since the last call.
@@ -970,6 +1037,34 @@ pub fn spawn_tone(req: ToneRequest, notify: HWND, msg: u32, gen: isize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workers_come_and_go() {
+        // One job: one thread; a second one while that is busy: another; never a third.
+        let mut q = Queue::default();
+        let job = || Job::Stamps(Vec::new());
+        q.jobs.push_back(job());
+        assert!(q.short());
+        (q.threads, q.waiting) = (1, 1);
+        assert!(!q.short(), "one waits for it");
+        q.waiting = 0;
+        assert!(q.short());
+        q.threads = 2;
+        assert!(!q.short());
+        // A worker takes what is there, then leaves and is counted out.
+        let l = IconLoader::new(HWND::default(), 0);
+        l.desk.queue().threads = 1;
+        l.desk.queue().jobs.push_back(job());
+        assert!(l.desk.next(Duration::ZERO).is_some());
+        assert!(l.desk.next(Duration::from_millis(1)).is_none());
+        {
+            let q = l.desk.queue();
+            assert_eq!((q.threads, q.waiting), (0, 0));
+        }
+        // The next request starts one again, and is answered.
+        l.request_stamps(vec!["C:\\nothing here".into()]);
+        assert_eq!(l.stamps.recv_timeout(Duration::from_secs(20)).map(|v| v.len()), Ok(1));
+    }
 
     /// 4×4 icon: `fill` everywhere, `mark` in the middle 2×2 (BGRA straight → premultiplied).
     fn icon(fill: [u8; 4], mark: [u8; 4]) -> Pixels {

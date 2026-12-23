@@ -54,6 +54,8 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
         EVENT_SYSTEM_FOREGROUND => 2,
         _ => 3,
     });
+    // (Glass that holds its picture with nobody there: somebody may be back. Else one flag.)
+    crate::ui::liquid::input_back();
     let ctrl = ctrl_hwnd();
     // Game mode: only what can end it (foreground, minimize) is posted; window list changes
     // are noted for one rescan afterwards. No flyouts, fill checks or desktop-switch reveals.

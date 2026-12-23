@@ -13,8 +13,9 @@
 //! - one render = a copy of the region under the glass, a separable Gaussian at 1/2^L size and
 //!   one full-size pass. Well under a millisecond of GPU for a dock or a menu;
 //! - content that goes on changing under resting glass (a live wallpaper) is followed at about 20
-//!   frames a second, desktop glass at 10 (`pace`), half of that on battery or with nobody at the
-//!   PC, and only where no window hides it (`cover`);
+//!   frames a second, desktop glass at 10 (`pace`), half of that on battery, with nobody at the
+//!   PC or on a display without the Dock, and only where no window hides it (`cover`). After five
+//!   minutes without input it is not followed at all until somebody is back (`wake`);
 //! - nothing waits for the GPU: what is read back (did the content change, how bright is it) is
 //!   copied now and picked up a frame or a one-shot timer later (`probe`).
 //!
@@ -62,11 +63,12 @@ mod cover; // which part of desktop glass no window hides
 mod pace; // how often a capture wakes us
 mod probe; // asynchronous readback: did what is under a glass change, how bright is it
 mod tone; // small glass turning light or dark with what is behind it
+mod wake; // tells that input is back while the picture is held
 
 pub(crate) use adapter::create_device;
 use cover::{overlap, shift, uncovered};
 use pace::{due, rest_intervals, stretch, Pace, Rate};
-use probe::{Ask, Probe, Reading, Track, READ_LATE, READ_WAIT};
+use probe::{own_change, Ask, Own, Probe, Reading, Track, READ_LATE, READ_WAIT};
 use tone::{Tone, Turn};
 
 // ---------------------------------------------------------------- optics
@@ -790,6 +792,11 @@ struct Cap {
     interval: i64,
     /// The session's first frame (a full one: it says nothing about what changes).
     fresh: bool,
+    /// Given back since then because no glass showed (`release`): glass that shows again starts it.
+    released: Option<Instant>,
+    /// Given back although glass shows: its picture is held (`Rate::Held`) until `retune` sees another
+    /// rate. Nothing else starts it.
+    parked: bool,
     /// Frame interval while glass here follows the screen (100 ns units): the monitor's own
     /// refresh, at most `glass_fps` (`full_interval`).
     full: i64,
@@ -842,6 +849,12 @@ const COVER_TTL: Duration = Duration::from_millis(250);
 const READ_GAP: Duration = Duration::from_millis(200);
 /// While ambient motion lasts, whether it stopped is looked at about this often.
 const SETTLE_LOOK: Duration = Duration::from_millis(600);
+/// The same at the full rate, for changes inside our own windows (`own_change`).
+const OWN_GAP: Duration = Duration::from_millis(100);
+/// The still of a capture nobody looks at is kept this long: a menu opened again or a Dock called
+/// back right away shows it at once. Later the screen looks different anyway, and it is as big as the
+/// display (16 MB at 2560x1600): the glass waits for the first frame instead.
+const KEEP_STILL: Duration = Duration::from_secs(10);
 /// A capture session that couldn't be started for a new rate is tried again after this long.
 const RETRY: Duration = Duration::from_secs(1);
 /// The most a smooth glass follows the screen (Hz), whatever the monitor runs at.
@@ -941,6 +954,8 @@ impl Cap {
             Rate::Ambient => self.rest.0 * self.calm,
             Rate::Under => self.rest.1 * self.calm,
             Rate::Slow => SLOW,
+            // (Runs no session.)
+            Rate::Held => self.interval,
         }
     }
 
@@ -960,7 +975,7 @@ impl Cap {
     /// monitor-size buffers, ~49 MB at 2560x1600, kept for nothing while the smart dock is
     /// hidden). One still copy of the last frame stays, so glass that shows again (at a new place
     /// or size) renders from it at once, exactly as from the held frame before, until the new
-    /// session's first frame.
+    /// session's first frame. (For `KEEP_STILL`, unless the glass still shows: `parked`.)
     fn release(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext) {
         self.stop();
         // Only a live frame is swapped for a still. A capture released again before its new
@@ -973,6 +988,14 @@ impl Cap {
             }
         }
         self.close_pools();
+        self.released = Some(Instant::now());
+    }
+
+    /// How long the still of a released capture is kept from now on (zero = no longer); None = there
+    /// is none, or glass shows it.
+    fn still_for(&self) -> Option<Duration> {
+        let since = self.released.filter(|_| !self.parked && self.session.is_none() && self.frame.is_some())?;
+        Some(KEEP_STILL.saturating_sub(since.elapsed()))
     }
 
     /// Holds a live capture frame (its pool must stay open).
@@ -1075,6 +1098,9 @@ struct Surf {
     /// Owned content windows excluded from capture too.
     owned_done: bool,
     owned: Vec<HWND>,
+    /// How often they were looked for in vain, and when last (`look_for_owned`).
+    owned_looks: u32,
+    owned_at: Option<Instant>,
     /// Render target view of the drawing surface's texture (the same texture comes back from
     /// `BeginDraw` until the surface is resized).
     view: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
@@ -1106,6 +1132,8 @@ struct Surf {
     /// motion: desktop glass takes every second frame of the Dock's).
     work: Option<Instant>,
     late: bool,
+    /// Something changed inside our own window over it since: ours, or behind it (`own_change`).
+    doubt: bool,
     /// Two shapes melted into one glass (`place_merged`); None = the window's own shape.
     merge: Option<Merge>,
     tiles: Option<Tiles>,
@@ -1118,6 +1146,13 @@ struct Surf {
     /// Faded out at: its GPU resources are freed `KEEP_HIDDEN` later unless it shows again first
     /// (a menu or panel opened again right away doesn't build its surface and textures anew).
     hidden_at: Option<Instant>,
+}
+
+/// Look for the content windows a glass owns now? They are made after it, but before it first shows:
+/// looked for with its first renders, then once a second at most. Some glass never has any (the
+/// second shape of Spotlight, the neck of a pour), and it is the glass that renders every frame.
+fn look_for_owned(looks: u32, since: Option<Duration>) -> bool {
+    looks < 3 || since.is_none_or(|t| t >= Duration::from_secs(1))
 }
 
 /// How long a faded-out glass keeps its surface and textures.
@@ -1345,6 +1380,8 @@ struct Engine {
     pend_due: Option<Instant>,
     /// When a session that failed to start for a new rate is tried again (`retune`).
     retry: Option<Instant>,
+    /// When `presence` last looked.
+    presence_at: Option<Instant>,
     /// The pointer light of interactive glass and the light/dark change of small glass ease with the
     /// app's animation frames (`step`); where those don't run (developer tools), on this timer.
     /// Both only while something changes; when the last step was.
@@ -1394,6 +1431,8 @@ thread_local! {
     static LOST: Cell<bool> = const { Cell::new(false) };
     /// When the app was last asked to restart after a device loss.
     static LOST_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Lost twice in a row: off until somebody starts it.
+    static GAVE_UP: Cell<bool> = const { Cell::new(false) };
     /// The last reason `start` failed (logged once, not on every display change).
     static START_ERR: RefCell<String> = const { RefCell::new(String::new()) };
 }
@@ -1465,8 +1504,23 @@ fn idle_for() -> Duration {
         if !GetLastInputInfo(&mut li).as_bool() {
             return Duration::ZERO;
         }
-        Duration::from_millis(windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) as u64)
+        // (Half the counter's range and more: input newer than the tick just read.)
+        let ms = windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) as i32;
+        Duration::from_millis(ms.max(0) as u64)
     }
+}
+
+/// Something reached us that can mean somebody is back (a window event, the clock's minute): while a
+/// picture is held, look whether there was input since. Else one flag is read.
+pub fn input_back() {
+    if wake::waiting() && idle_for() < Duration::from_secs(60) {
+        input_seen();
+    }
+}
+
+/// There was input: held pictures are followed again, at full rate from here.
+fn input_seen() {
+    with(|e| e.back());
 }
 
 /// One animation frame of the glass that turns light or dark or carries the pointer's light: every
@@ -1543,6 +1597,7 @@ fn device_lost() {
             ok
         });
     if !restart {
+        GAVE_UP.with(|g| g.set(true));
         crate::util::log("liquid glass: lost again, DWM glass until the next display change");
     }
     let hwnd = crate::app::ctrl_hwnd();
@@ -1626,10 +1681,17 @@ pub fn active() -> bool {
     ENGINE.with(|e| e.try_borrow().map(|g| g.as_ref().is_some_and(|e| !e.failed)).unwrap_or(false))
 }
 
+/// Will `start` work, as far as known? (Not on a Windows it can't run on, after a start that
+/// failed, or once it was given up.) For what is only worth doing without Liquid Glass.
+pub fn expected() -> bool {
+    capture_ok() != Some(false) && !GAVE_UP.with(|g| g.get()) && START_ERR.with(|s| s.borrow().is_empty())
+}
+
 /// Start the renderer (`fps` = frame cap for what is behind the glass). `freeze` = test mode,
 /// see `Engine::freeze`. false = not available here (old Windows, no GPU): DWM glass is used.
 pub fn start(comp: &Compositor, fps: u32, freeze: bool) -> bool {
     PARAMS.with(|p| *p.borrow_mut() = Some((comp.clone(), fps, freeze)));
+    GAVE_UP.with(|g| g.set(false));
     if active() {
         return true;
     }
@@ -1721,6 +1783,10 @@ pub fn warm(r: RECT) {
         let mon = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
         let new = e.warm.is_none_or(|w| w.0 != mon);
         e.warm = Some((mon, Instant::now() + WARM_FOR));
+        if let Some(ci) = e.cap_index(mon).filter(|c| e.caps[*c].parked) {
+            e.caps[ci].pace.stir(Instant::now());
+            e.retune(ci);
+        }
         if new {
             e.sync_caps();
         }
@@ -1737,6 +1803,7 @@ pub fn opacity(hwnd: HWND, a: f32) {
                 e.stir(i);
             }
             if (was <= 0.0) != (a <= 0.0) {
+                e.surfs[i].owned_looks = 0;
                 e.sync_caps();
                 if a > 0.0 {
                     e.surfs[i].hidden_at = None;
@@ -1908,7 +1975,11 @@ pub fn pour(hwnd: HWND, p: Option<Pour>, render: bool) {
 
 /// Exclude another of our windows from capture (genie overlays: they pass over the dock).
 pub fn exclude(hwnd: HWND) {
-    EXTRA.with(|x| x.borrow_mut().push(hwnd));
+    EXTRA.with(|x| {
+        let mut x = x.borrow_mut();
+        x.retain(|h| unsafe { IsWindow(Some(*h)).as_bool() });
+        x.push(hwnd);
+    });
     with(|e| e.exclude(hwnd));
 }
 
@@ -2073,6 +2144,7 @@ impl Engine {
             pend_timer: 0,
             pend_due: None,
             retry: None,
+            presence_at: None,
             easing: false,
             ptr_timer: 0,
             ptr_last: None,
@@ -2081,6 +2153,7 @@ impl Engine {
     }
 
     fn close(mut self) {
+        wake::wait(false);
         for t in [self.pend_timer, self.ptr_timer] {
             if t != 0 {
                 unsafe {
@@ -2143,6 +2216,8 @@ impl Engine {
                     need: RECT::default(),
                     owned_done: false,
                     owned: Vec::new(),
+                    owned_looks: 0,
+                    owned_at: None,
                     view: None,
                     region: (0, 0),
                     probe: Probe::default(),
@@ -2157,6 +2232,7 @@ impl Engine {
                     missed: false,
                     work: None,
                     late: false,
+                    doubt: false,
                     merge: None,
                     tiles: None,
                     pour: None,
@@ -2216,6 +2292,8 @@ impl Engine {
         if self.freeze || hwnd.is_invalid() || self.excluded.contains(&hwnd) {
             return;
         }
+        // Windows that are gone (their handles can be another window's one day).
+        self.excluded.retain(|h| unsafe { IsWindow(Some(*h)).as_bool() });
         if self.recording {
             // Excluded when the recording ends.
             self.excluded.push(hwnd);
@@ -2229,12 +2307,15 @@ impl Engine {
     }
 
     /// Content windows owned by a glass host sit on the glass: exclude them too (they are
-    /// created after the host, so this runs until one is found).
+    /// created after the host, so they are looked for more than once, `look_for_owned`).
     fn exclude_owned(&mut self, i: usize) {
-        if self.surfs[i].owned_done || self.freeze {
+        let s = &mut self.surfs[i];
+        if s.owned_done || self.freeze || !look_for_owned(s.owned_looks, s.owned_at.map(|t| t.elapsed())) {
             return;
         }
-        let host = self.surfs[i].hwnd;
+        s.owned_looks = s.owned_looks.saturating_add(1);
+        s.owned_at = Some(Instant::now());
+        let host = s.hwnd;
         let mut found: Vec<HWND> = Vec::new();
         unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
             let v = &mut *(l.0 as *mut (HWND, Vec<HWND>));
@@ -2292,7 +2373,7 @@ impl Engine {
         if !self.freeze && unsafe { IsWindowVisible(s.hwnd).as_bool() } {
             // Released = it had frames and has no session now (a capture that never started is
             // not retried on every fade frame).
-            let released = s.mon.and_then(|m| self.cap_index(m)).is_some_and(|ci| self.caps[ci].session.is_none() && self.caps[ci].frame.is_some());
+            let released = s.mon.and_then(|m| self.cap_index(m)).map(|ci| &self.caps[ci]).is_some_and(|c| c.session.is_none() && c.released.is_some() && !c.parked);
             if released {
                 self.sync_caps();
             }
@@ -2390,11 +2471,21 @@ impl Engine {
             let surfs = &self.surfs;
             self.caps.retain(|c| surfs.iter().any(|s| s.mon == Some(c.mon)) || warm == Some(c.mon));
             for c in &mut self.caps {
-                if !wanted.contains(&c.mon) && (c.session.is_some() || c.pool.is_some()) {
+                if wanted.contains(&c.mon) {
+                    continue;
+                }
+                if std::mem::take(&mut c.parked) {
+                    // Its glass went meanwhile: like any other released one from here.
+                    c.released = Some(now);
+                } else if c.session.is_some() || c.pool.is_some() {
                     c.release(&dev, &ctx);
                 }
             }
+            if let Some(wait) = self.caps.iter().filter_map(|c| c.still_for()).min() {
+                self.schedule(wait);
+            }
         }
+        self.sync_wake();
         for m in wanted {
             if self.failed {
                 break;
@@ -2413,7 +2504,7 @@ impl Engine {
                 },
             };
             let c = &self.caps[ci];
-            if c.session.is_none() && !(self.freeze && c.frame.is_some()) {
+            if c.session.is_none() && !c.parked && !(self.freeze && c.frame.is_some()) {
                 self.caps[ci].pace = Pace::new(now);
                 if let Err(e) = self.start_cap(ci) {
                     crate::util::log(&format!("liquid glass: capture start failed: {e:?}"));
@@ -2447,16 +2538,72 @@ impl Engine {
         COVER_TTL * self.caps.iter().map(|c| c.calm).max().unwrap_or(1) as u32
     }
 
-    /// How much slower ambient motion is followed right now: read when a capture comes to rest, with
-    /// each look at whether the motion goes on, and when the power source changes. No timer of
-    /// its own.
+    /// The display the Dock is on (or was last): glass on another one is followed more slowly.
+    fn dock_mon(&self) -> Option<HMONITOR> {
+        self.surfs.iter().find(|s| s.look == Look::Dock && !s.under).and_then(|s| s.mon)
+    }
+
+    /// How many times longer the ambient intervals of `mon` are now.
+    fn calm(&self, mon: HMONITOR, idle: Duration) -> i64 {
+        stretch(BATTERY.load(std::sync::atomic::Ordering::Relaxed), idle, self.dock_mon().is_some_and(|m| m != mon))
+    }
+
+    /// How much slower ambient motion is followed right now, and whether it still is with nobody
+    /// there: read when a capture comes to rest, with the frames that come after that (now and
+    /// then), with each look at whether the motion goes on, and when the power source changes. No
+    /// timer of its own.
     fn presence(&mut self) {
-        let calm = stretch(BATTERY.load(std::sync::atomic::Ordering::Relaxed), idle_for());
+        let (now, idle) = (Instant::now(), idle_for());
+        self.presence_at = Some(now);
         for ci in 0..self.caps.len() {
+            let calm = self.calm(self.caps[ci].mon, idle);
             if std::mem::replace(&mut self.caps[ci].calm, calm) != calm && self.caps[ci].pace.rate().resting() {
                 self.retune(ci);
             }
+            if self.caps[ci].session.is_some() && !self.freeze && !held_full() && self.caps[ci].pace.hold(now, idle) {
+                self.park(ci);
+            }
         }
+    }
+
+    /// Nobody is there: capture `ci` ends and its glass keeps the picture it has. (A still of the
+    /// frame stays, so that glass that is touched draws at once.)
+    fn park(&mut self, ci: usize) {
+        if !wake::wait(true) {
+            // Nobody would tell when to go on.
+            self.caps[ci].pace.stir(Instant::now());
+            return;
+        }
+        // Desktop glass that left the last change for a later frame: there is none.
+        for i in 0..self.surfs.len() {
+            if self.surfs[i].late && self.surfs[i].mon == Some(self.caps[ci].mon) && self.seen(i) {
+                self.render(i);
+            }
+        }
+        let c = &mut self.caps[ci];
+        c.release(&self.device, &self.ctx);
+        c.parked = true;
+        if crate::util::debug() {
+            crate::util::log(&format!("liquid: nobody there, picture held on {}", c.name));
+        }
+    }
+
+    /// Input is waited for only while a picture is held.
+    fn sync_wake(&self) {
+        if wake::waiting() && !self.caps.iter().any(|c| c.parked) {
+            wake::wait(false);
+        }
+    }
+
+    /// Somebody is there again: what was held is followed at full rate from here.
+    fn back(&mut self) {
+        for ci in 0..self.caps.len() {
+            if self.caps[ci].parked {
+                self.caps[ci].pace.stir(Instant::now());
+                self.retune(ci);
+            }
+        }
+        self.sync_wake();
     }
 
     /// Glass `i` moves, fades or is pointed at: its monitor is followed at full rate.
@@ -2502,6 +2649,9 @@ impl Engine {
             } else {
                 self.presence();
             }
+        } else if self.presence_at.is_none_or(|t| now.duration_since(t) >= SETTLE_LOOK) && !c.pace.stirred(now) {
+            // (One question to Windows; the slow rate has no timer that would ask it.)
+            self.presence();
         }
         if self.caps[ci].pace.watched() {
             // Notices when the motion stops (`flush_pending`).
@@ -2514,10 +2664,13 @@ impl Engine {
     /// rate is fixed per session).
     fn retune(&mut self, ci: usize) {
         let c = &mut self.caps[ci];
-        if self.freeze || c.session.is_none() || c.wanted() == c.interval {
+        let still = if c.parked { c.pace.rate() == Rate::Held } else { c.session.is_none() || c.wanted() == c.interval };
+        if self.freeze || still {
             return;
         }
         c.stop();
+        c.parked = false;
+        self.sync_wake();
         if let Err(e) = self.start_cap(ci) {
             crate::util::log(&format!("liquid glass: capture restart failed: {e:?}"));
             // Without a session no frame comes that could start it again: one more try, so glass
@@ -2552,6 +2705,7 @@ impl Engine {
             let ran = c.session.is_some();
             c.stop();
             c.pace = Pace::new(Instant::now());
+            c.parked = false;
             if let Ok(mut f) = fresh {
                 std::mem::swap(&mut c.item, &mut f.item);
                 (c.origin, c.full, c.rest, c.white) = (f.origin, f.full, f.rest, f.white);
@@ -2586,9 +2740,11 @@ impl Engine {
             pace: Pace::new(Instant::now()),
             interval: full,
             fresh: false,
+            released: None,
+            parked: false,
             full,
             rest: rest_intervals(if hz > 1 { hz } else { DEFAULT_HZ }, full),
-            calm: stretch(BATTERY.load(std::sync::atomic::Ordering::Relaxed), idle_for()),
+            calm: self.calm(mon, idle_for()),
             name,
             stats: Stats::default(),
             white: crate::system::display::advanced_sdr_white(mon),
@@ -2641,6 +2797,7 @@ impl Engine {
         c.interval = interval;
         c.pace.started(Instant::now());
         c.fresh = true;
+        c.released = None;
         if let Some(old) = c.pool.replace(pool) {
             c.retire(old);
         }
@@ -2692,7 +2849,7 @@ impl Engine {
         let (ox, oy) = self.caps[ci].origin;
         let size = self.caps[ci].size;
         let reported = !dirty.is_empty();
-        self.drop_own(&mut dirty, (ox, oy), size);
+        let ours = self.drop_own(&mut dirty, (ox, oy), size);
         let own = reported && !full && dirty.is_empty();
         // No rectangles, or (nearly) the whole monitor: the glass goes by its readings (`Track`).
         // So does a session's first frame, which always is a whole one.
@@ -2757,13 +2914,15 @@ impl Engine {
                 continue;
             }
             let near = wide || dirty.iter().any(|d| overlap(d, &s.need));
+            // Or only something inside our own window over it: our redraw, or not (`own_change`).
+            let mut ours_near = !near && !self.freeze && ours.iter().any(|d| overlap(d, &s.need));
             let mut hit = s.stale || s.late || first || s.surface.is_none() || near;
             let shown = self.freeze || unsafe { IsWindowVisible(s.hwnd).as_bool() };
             // Desktop glass: a change near it may be a window over it (the capture shows that
             // window, not the wallpaper): looked at only then. What changes under windows alone is
             // not seen, nothing is while they cover all of it, and then it holds no capture; the
             // next change there (a window leaving) looks again.
-            if s.under && !self.freeze && shown && (hit || s.covered) {
+            if s.under && !self.freeze && shown && (hit || ours_near || s.covered) {
                 self.look_covers(look);
                 let s = &mut self.surfs[i];
                 let seen = !s.covered && (wide || dirty.iter().any(|d| s.see.iter().any(|r| overlap(&shift(*d, ox, oy), r))));
@@ -2781,6 +2940,7 @@ impl Engine {
                     continue;
                 }
                 hit = seen || s.stale || s.late || first || s.surface.is_none();
+                ours_near &= ours.iter().any(|d| s.see.iter().any(|r| overlap(&shift(*d, ox, oy), r)));
             }
             // A hidden window (menus, the panel and the preview hide at a small opacity) needs no
             // render and must not hold the capture at full rate: only marked, and rendered before
@@ -2792,6 +2952,16 @@ impl Engine {
                 continue;
             }
             visible = true;
+            if ours_near && !hit {
+                match self.own_change(i, now) {
+                    Own::Draw => hit = true,
+                    Own::Read => self.check(i),
+                    Own::Later(wait) => {
+                        self.surfs[i].doubt = true;
+                        self.schedule(wait);
+                    }
+                }
+            }
             let s = &self.surfs[i];
             let must = s.stale || first || s.surface.is_none();
             // Nothing to draw, or drawn from this very frame already (see `collect` above).
@@ -2817,7 +2987,7 @@ impl Engine {
                 continue;
             }
             (top, under) = (top | !s.under, under | s.under);
-            self.surfs[i].track = wide && !self.freeze;
+            self.surfs[i].track = (wide || ours_near) && !self.freeze;
             self.render(i);
         }
         self.flush();
@@ -2840,21 +3010,29 @@ impl Engine {
         }
         // Slower while the changes are elsewhere or just go on by themselves; full rate again on the
         // first one that reaches glass, or when somebody touches it.
-        self.paced(ci, now, (top, under), own);
+        // (Not our own after all when glass was drawn for it.)
+        self.paced(ci, now, (top, under), own && !top && !under);
+    }
+
+    /// What glass `i` does about a change inside our own window over it.
+    fn own_change(&self, i: usize, now: Instant) -> Own {
+        let s = &self.surfs[i];
+        let resting = s.mon.and_then(|m| self.cap_index(m)).is_some_and(|ci| self.caps[ci].pace.rate().resting());
+        own_change(s.watch.moves(), s.work.map(|t| now.saturating_duration_since(t)), if resting { READ_GAP } else { OWN_GAP })
     }
 
     /// Take the changes out of `dirty` (px on a monitor of `size` at `ox`, `oy`) that lie entirely
-    /// inside one of our own windows. The glass's own place is known; the windows it carries are
-    /// asked for only when a change is left over.
-    fn drop_own(&self, dirty: &mut Vec<RECT>, (ox, oy): (i32, i32), size: SizeInt32) {
+    /// inside one of our own windows, and return them. The glass's own place is known; the windows it
+    /// carries are asked for only when a change is left over.
+    fn drop_own(&self, dirty: &mut Vec<RECT>, (ox, oy): (i32, i32), size: SizeInt32) -> Vec<RECT> {
         let mut owned: Option<Vec<RECT>> = None;
-        dirty.retain(|d| {
+        let mine = |d: &mut RECT| {
             if wide(std::slice::from_ref(d), size.Width, size.Height) {
-                return true;
+                return false;
             }
             let d = shift(*d, ox, oy);
             if self.surfs.iter().any(|s| s.opacity > 0.0 && cover::within(&d, &rect_of(s.rect)) && unsafe { IsWindowVisible(s.hwnd).as_bool() }) {
-                return false;
+                return true;
             }
             let owned = owned.get_or_insert_with(|| {
                 let wins = self.surfs.iter().filter(|s| s.opacity > 0.0).flat_map(|s| s.owned.iter());
@@ -2865,8 +3043,9 @@ impl Engine {
                     })
                     .collect()
             });
-            !owned.iter().any(|o| cover::within(&d, o))
-        });
+            owned.iter().any(|o| cover::within(&d, o))
+        };
+        dirty.extract_if(.., mine).collect()
     }
 
     /// The "liquid stats" line of capture `ci` (`AROOT_DEBUG=1`), with its first frame 5 s or more
@@ -3022,7 +3201,7 @@ impl Engine {
             }
         };
         self.surfs[i].work = Some(Instant::now());
-        self.surfs[i].late = false;
+        (self.surfs[i].late, self.surfs[i].doubt) = (false, false);
         if r.is_err() {
             // Drawing it instead finds out (and reports) what is wrong.
             self.surfs[i].watch.reset();
@@ -3102,6 +3281,20 @@ impl Engine {
                 self.paced(ci, Instant::now(), (!u, u), false);
             }
         }
+        // Changes inside our own windows that came too soon after the glass was drawn or read.
+        for i in 0..self.surfs.len() {
+            if !self.surfs[i].doubt {
+                continue;
+            }
+            if !self.seen(i) {
+                (self.surfs[i].doubt, self.surfs[i].stale) = (false, true);
+                continue;
+            }
+            match self.own_change(i, Instant::now()) {
+                Own::Later(wait) => self.schedule(wait),
+                Own::Draw | Own::Read => self.check(i),
+            }
+        }
         self.flush();
         for i in 0..self.surfs.len() {
             if self.surfs[i].tone.waiting() {
@@ -3120,6 +3313,13 @@ impl Engine {
         }
         if let Some(wait) = self.surfs.iter().filter_map(|s| s.hidden_at).map(|t| KEEP_HIDDEN.saturating_sub(t.elapsed())).min() {
             self.schedule(wait.max(Duration::from_millis(50)));
+        }
+        for ci in 0..self.caps.len() {
+            match self.caps[ci].still_for() {
+                Some(wait) if wait.is_zero() => self.caps[ci].frame = None,
+                Some(wait) => self.schedule(wait),
+                None => {}
+            }
         }
         let now = Instant::now();
         if self.recheck {
@@ -3182,7 +3382,7 @@ impl Engine {
                 let s = &mut self.surfs[i];
                 s.seen = seq;
                 s.work = Some(Instant::now());
-                (s.late, s.missed) = (false, false);
+                (s.late, s.missed, s.doubt) = (false, false, false);
                 if s.fails > 0 {
                     crate::util::log(&format!("liquid glass: render works again after {} failures", s.fails));
                     s.fails = 0;
@@ -3802,6 +4002,18 @@ mod tests {
             let n = (v / frame).ceil();
             assert!(n * frame - v > 0.2 * frame && v - (n - 1.0) * frame > 0.2 * frame, "{hz} Hz");
         }
+    }
+
+    #[test]
+    fn owned_windows_are_not_looked_for_every_frame() {
+        // A shape that never has one, rendered every 16 ms for two seconds.
+        let (mut looks, mut at) = (0u32, None::<u64>);
+        for t in (0..2000u64).step_by(16) {
+            if look_for_owned(looks, at.map(|a| Duration::from_millis(t - a))) {
+                (looks, at) = (looks + 1, Some(t));
+            }
+        }
+        assert_eq!(looks, 4, "its first three renders and once a second later");
     }
 
     #[test]
