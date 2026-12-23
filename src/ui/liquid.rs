@@ -2713,7 +2713,6 @@ impl Engine {
             // Every glass here was hidden with ShowWindow at its opacity (the smart dock): the
             // session and pool go like for opacity 0. `place`, `opacity` or `shown` bring them back.
             self.sync_caps();
-            return;
         }
     }
 
