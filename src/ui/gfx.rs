@@ -841,7 +841,7 @@ pub unsafe fn glass_shadow(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush,
 /// over `draw_glass_as(Glass::Clear, ..)`: the rim once more, lit mostly from the upper left, so
 /// the plate reads as a plate on any wallpaper (macOS 27). Nothing on an opaque surface.
 pub(crate) unsafe fn clear_rim(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, pal: &Palette) {
-    if pal.opaque.is_none() && !pal.hc {
+    if pal.opaque.is_none() && !pal.hc && !crate::ui::backdrop::shader_rim() {
         glass_rim(g, rt, rect, radius, s, if pal.dark { 0.30 } else { 0.45 }, 0.10);
     }
 }
@@ -910,6 +910,31 @@ pub(crate) unsafe fn glass_rim(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F
                 region(x0, y0, x1, y1, &gb);
             }
         }
+    }
+}
+
+/// How dark the line outside the vertical sides of Liquid Glass is (macOS 27, measured: what is
+/// left of the backdrop there is 0.4 at the Dock, 0.22 at a dark menu, 0.69 at a light one).
+pub(crate) fn side_dark(kind: Glass, dark: bool) -> f32 {
+    match (kind, dark) {
+        (Glass::Clear, _) => 0.55,
+        (_, true) => 0.70,
+        (_, false) => 0.31,
+    }
+}
+
+/// Liquid Glass has its light along the top and the bottom (in the shader) and a thin dark line
+/// outside the vertical sides (`a`), fading out round the corners.
+pub(crate) unsafe fn side_line(g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_RECT_F, radius: f32, s: f32, a: f32) {
+    let h = rect.bottom - rect.top;
+    if a <= 0.0 || h < 1.0 {
+        return;
+    }
+    let u = (glass_corner(radius, rect.right - rect.left, h) / h).clamp(0.02, 0.5);
+    let k = |v: f32| col(0.0, 0.0, 0.0, a * v);
+    let stops = [(0.0, k(0.10)), (u * 0.45, k(0.45)), (u, k(1.0)), (1.0 - u, k(1.0)), (1.0 - u * 0.45, k(0.45)), (1.0, k(0.10))];
+    if let (Some(ring), Some(b)) = (g.glass_ring(rect, radius, 0.75 * s, 0.0), linear(rt, pt(0.0, rect.top), pt(0.0, rect.bottom), &stops)) {
+        rt.FillGeometry(&ring, &b, None);
     }
 }
 
@@ -1034,7 +1059,7 @@ unsafe fn chrome_cached(kind: Glass, g: &Gfx, rt: &ID2D1RenderTarget, rect: D2D_
         tb[1],
         tb[2],
         tb[3],
-        shadow as u32 | (pal.hc as u32) << 1 | (crate::ui::backdrop::dwm_face() as u32) << 2,
+        shadow as u32 | (pal.hc as u32) << 1 | (crate::ui::backdrop::dwm_face() as u32) << 2 | (crate::ui::backdrop::shader_rim() as u32) << 3,
         pal.glass_shadow.to_bits(),
         pal.contour.to_bits(),
         pal.rim.to_bits(),
@@ -1133,7 +1158,8 @@ unsafe fn draw_glass_direct(kind: Glass, g: &Gfx, rt: &ID2D1RenderTarget, rect: 
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     let radius = radius.max(0.0).min(w / 2.0).min(h / 2.0);
     let Some(geom) = g.glass_shape(rect, radius) else { return };
-    if shadow && !pal.hc {
+    // (Clear Liquid Glass throws none.)
+    if shadow && !pal.hc && !(kind == Glass::Clear && pal.opaque.is_none() && crate::ui::backdrop::shader_rim()) {
         // Apple: radius 24, y +8, opacity 0.25 (light) to 0.5, darker for small shapes, none
         // for clear glass. Our surfaces leave ~18-30 DIP of margin, so the blur is narrower.
         let small = SMALL_OVERRIDE.with(|o| o.get()).unwrap_or_else(|| ((140.0 * s - w.min(h)) / (100.0 * s)).clamp(0.0, 1.0));
@@ -1177,6 +1203,11 @@ unsafe fn draw_glass_direct(kind: Glass, g: &Gfx, rt: &ID2D1RenderTarget, rect: 
         brush.SetColor(&tint);
         rt.FillGeometry(&geom, &brush, None);
     }
+    if kind != Glass::Solo && crate::ui::backdrop::shader_rim() {
+        // The light in the rim is the shader's; outside the vertical sides a dark line.
+        side_line(g, rt, rect, radius, s, side_dark(kind, pal.dark));
+        return;
+    }
     // Dark contour just outside the edge: separates the glass from light backdrops.
     if pal.contour > 0.0 {
         if let Some(c) = g.glass_ring(rect, radius, 0.75 * s, 0.0) {
@@ -1200,7 +1231,8 @@ unsafe fn sim_face(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush
     };
     // Liquid Glass (the default): the shader's face over a flat backdrop, adaptive fill included.
     if crate::config::Config::default().liquid_glass {
-        brush.SetColor(&backdrop::liquid_px(&backdrop::liquid_face(look, pal.dark), bg, bg));
+        let d = (rect.right - rect.left).min(rect.bottom - rect.top) / s;
+        brush.SetColor(&backdrop::liquid_px(&backdrop::liquid_face(look, pal.dark, d), bg, bg));
         rt.FillGeometry(geom, brush, None);
         return;
     }
@@ -1310,6 +1342,12 @@ impl Palette {
         } else {
             self.menu_glass
         }
+    }
+
+    /// The look on glass that is dark in both modes (Control Center's modules, macOS 27).
+    pub fn on_tiles(&self) -> Palette {
+        // (Secondary text a little stronger: over white these are mid grey.)
+        Palette { accent: self.accent, text2: col(1.0, 1.0, 1.0, 0.74), ..Self::base(true, crate::ui::backdrop::tint()) }
     }
 
     /// Fingerprint of everything that changes how baked glass, labels and tiles look (dark,

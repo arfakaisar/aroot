@@ -71,6 +71,10 @@ section here before its tag is pushed.
 - The log says once per game what was taken for a game and why.
 
 ### Changed
+- **Liquid Glass looks like macOS 27's.** The picture behind it folds back on itself along the edge as in thick glass, colours
+  behind it stay strong instead of turning grey, and the light runs along the top and bottom edge in the colour of what
+  is there. It bends the same at every corner radius, so menus have it too.
+- Control Center has no panel behind it any more: every control is a piece of glass of its own over a slightly dimmed screen.
 - A Dock on the fastest display runs its menus, previews and genie at that display's refresh rate.
 - The strip that calls the Dock is one row of pixels: scroll bars and buttons at the bottom of a window stay yours.
 - Folders in the Dock open their list right away, also on slow drives; the icons fill in.

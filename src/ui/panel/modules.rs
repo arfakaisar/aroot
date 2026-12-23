@@ -352,7 +352,12 @@ impl Panel {
         let s = self.s;
         let y = self.cc_grid(12.0 * s, false);
         let mid = CC_W * s / 2.0;
-        let r = rf(mid - 52.0 * s, y - 3.0 * s, mid + 52.0 * s, y + 19.0 * s);
+        // (Its own piece of glass is a little taller than the plain text on the panel.)
+        let up = if self.tiled() { 3.0 } else { 0.0 } * s;
+        let r = rf(mid - 52.0 * s, y - 3.0 * s, mid + 52.0 * s, y + 19.0 * s + up);
+        if self.tiled() {
+            self.els.push(El::Pill(r));
+        }
         self.els.push(El::Row { r, id: A_EDIT });
         self.text(r, "Edit Controls", Font::Small, true, Align::Center);
         (CC_W, y + 27.0 * s)
@@ -495,7 +500,7 @@ impl Panel {
     fn mod_toggle(&mut self, m: Module, size: Size, r: D2D_RECT_F) {
         let s = self.s;
         let (ch, on, pending, sub, id) = self.mod_state(m);
-        self.els.push(El::Card(r));
+        self.els.push(if size == Size::Wide { El::Pill(r) } else { El::Card(r) });
         if size == Size::Wide {
             // Without a view of its own the whole module is the button: one stop for the keyboard.
             let (toggle, more) = match m {

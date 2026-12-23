@@ -114,6 +114,9 @@ impl Panel {
             self.anim_kick = true;
         }
         let rt: &ID2D1RenderTarget = &self.surf.rt;
+        let tiled = self.tiled();
+        let on_tiles = pal.on_tiles();
+        let pal = if tiled { &on_tiles } else { pal };
         let rad = panel_radius(self.kind) * s;
         let glass = self.glass_now();
         // Content follows the bloom (scaled around the same origin as the glass).
@@ -125,11 +128,17 @@ impl Panel {
             rt.BeginDraw();
             rt.SetTransform(&Matrix3x2::identity());
             rt.Clear(Some(&self.shot_bg.unwrap_or(col(0.0, 0.0, 0.0, 0.0))));
-            draw_glass(g, rt, glass, rad, s, pal, pal.text_glass(false), true);
             let Some(brush) = self.brush.clone() else {
                 let _ = rt.EndDraw(None, None);
                 return;
             };
+            if tiled {
+                // Between the modules a click still belongs to the panel.
+                brush.SetColor(&col(0.0, 0.0, 0.0, 2.0 / 255.0));
+                rt.FillRectangle(&glass, &brush);
+            } else {
+                draw_glass(g, rt, glass, rad, s, pal, pal.text_glass(false), true);
+            }
             // While the view changes, content is clipped to the (moving) glass.
             let clip = if self.hanim.is_some() || self.xfade.is_some() { g.rounded(glass, rad) } else { None };
             // The views are drawn inside the glass: their layers need no more room than it.
@@ -217,6 +226,7 @@ impl Panel {
                 rt.SetTransform(&wg::scaled_at(&tf, 1.0 - k, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0));
             }
         };
+        let tiled = live && self.tiled();
         let mut list = None;
         for e in els {
             match e {
@@ -235,7 +245,10 @@ impl Panel {
                         }
                     }
                 }
-                El::Card(r) => platter(g, rt, brush, *r, crate::ui::radii::CARD * s, s, pal),
+                // (Its glass is the shader's: only the dark line outside its sides is drawn here.)
+                El::Card(r) if tiled => side_line(g, rt, *r, super::anim::TILE_RADIUS * s, s, side_dark(Glass::Clear, true)),
+                El::Pill(r) if tiled => side_line(g, rt, *r, (r.bottom - r.top) / 2.0, s, side_dark(Glass::Clear, true)),
+                El::Card(r) | El::Pill(r) => platter(g, rt, brush, *r, crate::ui::radii::CARD * s, s, pal),
                 El::Art(r) => {
                     // (The Now Playing view's large one lies on the panel like a sleeve.)
                     let large = r.bottom - r.top > 100.0 * s;
@@ -301,7 +314,15 @@ impl Panel {
                         } else {
                             crate::ui::radii::POPOVER_ROW
                         };
-                        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad * s), brush);
+                        let (w, h) = (r.right - r.left, r.bottom - r.top);
+                        let rad = if !tiled {
+                            rad * s
+                        } else if w > h * 1.3 {
+                            h / 2.0
+                        } else {
+                            (super::anim::TILE_RADIUS - 3.0) * s
+                        };
+                        rt.FillRoundedRectangle(&rr(r.left, r.top, r.right, r.bottom, rad), brush);
                     }
                 }
                 El::Text { r, t, f, dim, a, lay, .. } => {

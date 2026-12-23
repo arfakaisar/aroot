@@ -243,6 +243,13 @@ fn shapes(w: u32, h: u32, s: f32) -> Vec<Shape> {
         merge: None,
         ptr: Some((r(150.0), r(60.0), 1.0, 1.0, 0.6)),
     });
+    // A desktop widget, and three Control Center modules (each its own piece of glass).
+    let y0 = (h as f32 * 0.42) as i32;
+    let clear = |look, x: f32, y: f32, w: f32, h: f32, rad: f32| Shape { look, kind: Some(Glass::Clear), x: r(x) as i32, y: y0 + r(y) as i32, w: r(w) as u32, h: r(h) as u32, radius: r(rad), labels: &[], merge: None, ptr: None };
+    v.push(clear(Look::Widget, 24.0, 0.0, 158.0, 158.0, 22.0));
+    v.push(clear(Look::Tile, 24.0, 176.0, 140.0, 64.0, 32.0));
+    v.push(clear(Look::Tile, 176.0, 176.0, 64.0, 64.0, 32.0));
+    v.push(clear(Look::Tile, 24.0, 252.0, 216.0, 64.0, 24.0));
     v.retain(|s| s.x >= 0 && s.y >= 0 && s.x as u32 + s.w <= w && s.y as u32 + s.h <= h);
     v
 }
@@ -339,6 +346,7 @@ unsafe fn one(g: &Gpu, gx: &Gfx, path: &Path, out: &Path, dark: bool, tint: f32,
 /// See the module comment. Returns the report (also written to `liquid-render.txt`).
 pub fn render_png(dir: &Path, images: &[PathBuf], tint: f32, s: f32) -> String {
     let _ = std::fs::create_dir_all(dir);
+    crate::ui::backdrop::pretend_face(true);
     let mut rep = format!("liquid-render tint {tint} scale {s}\r\n");
     unsafe {
         let g = match gpu() {
@@ -351,6 +359,12 @@ pub fn render_png(dir: &Path, images: &[PathBuf], tint: f32, s: f32) -> String {
             for dark in [false, true] {
                 let out = dir.join(format!("liquid-{stem}-{}.png", if dark { "dark" } else { "light" }));
                 rep.push_str(&format!("{}\r\n", out.display()));
+                let cc = dir.join(format!("cc-{stem}-{}.png", if dark { "dark" } else { "light" }));
+                if let Some((pix, _, _)) = crate::ui::icons::load_image_ex(&img.to_string_lossy(), 2560, 1600) {
+                    if let Err(e) = crate::ui::panel::render_cc_over(&gx, &pix.data, (pix.w, pix.h), dark, s, &cc) {
+                        rep.push_str(&format!("  control center failed: {e:?}\r\n"));
+                    }
+                }
                 match one(&g, &gx, img, &out, dark, tint, s) {
                     Ok(r) => rep.push_str(&r),
                     Err(e) => rep.push_str(&format!("  failed: {e:?}\r\n")),

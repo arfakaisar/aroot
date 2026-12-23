@@ -176,7 +176,7 @@ unsafe fn sheets(g: &Gpu, gx: &Gfx, dir: &Path, kind: Kind, dark: bool, photo: b
     let popup = popup.ok_or_else(|| bad("popup"))?;
     let base = wall(gx, w, h, s, dark, photo).ok_or_else(|| bad("wall"))?;
     let tex = texture_of(g, &base, w, h)?;
-    let src = Source { plate, radius, x, w: iw, s, rim: (pal.rim, pal.rim_fill), contour: pal.contour };
+    let src = Source { plate, radius, x, w: iw, s, contour: crate::ui::gfx::side_dark(gfx::Glass::Regular, pal.dark) };
     let open = Run::open(src, popup.2, r * s, None).ok_or_else(|| bad("no pour"))?;
     let close = Run::close(src, popup.2, r * s).ok_or_else(|| bad("no pour back"))?;
     let mut sc = Scene { g, tex, w, h, s, dark, base, gx, pal, dock, run: open, popup };

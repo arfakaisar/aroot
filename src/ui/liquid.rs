@@ -71,56 +71,47 @@ use tone::{Tone, Turn};
 
 // ---------------------------------------------------------------- optics
 
-/// How one kind of glass bends, blurs and catches light (DIP). Apple (reverse-engineered and
-/// measured on macOS 27, see the vault note): the centre stays nearly sharp (a light mip blur),
-/// all the bending happens in an edge band whose width follows the corner radius (`LENS_K`), and
-/// content just outside the shape (`LENS_PULL` x the band) bends into it; the light sits in the rim: a thin bright line (software, `gfx::glass_rim`)
-/// over a soft inner glow from the upper left, with a faint inner shade along the lower edge.
+/// How one kind of glass bends, blurs and catches light, as measured on macOS 27 (vault: Liquid
+/// Glass Analysis §6). `d` = the shorter side of the shape in DIP: the lens follows the size, not
+/// the corners. A pixel near the edge shows what lies `amount` further *inside*, so the backdrop
+/// folds back on itself along the rim like in a thick pane; the centre isn't bent at all.
 #[derive(Clone, Copy)]
 struct Optics {
-    /// Gaussian sigma of the backdrop blur.
+    /// Gaussian sigma of the backdrop blur (DIP).
     blur: f32,
-    /// Fixed band width and pull (DIP) for glass without a lens (the bar); 0 = from the shape
-    /// (`LENS_K`, `LENS_PULL`): one lens for every glass with an edge.
-    zone: f32,
+    /// How far inside the outermost pixel looks, and how deep the lens reaches (DIP).
     amount: f32,
-    /// Inner glow: strength of the key light (upper left; the opposite diagonal gets
-    /// `GLOW_FILL` of it), and its falloff width from the edge.
-    glow: f32,
-    glow_w: f32,
-    /// Inner shade along the lower edge (multiplies the face; 0 = none).
-    shade: f32,
-    /// Share of the unblurred backdrop at the rim, falling to none at the inner end of the lens
-    /// band: the bent content is crisp at the edge, the centre stays soft.
+    zone: f32,
+    /// Share of the unblurred backdrop at the rim, falling to none at the inner end of the lens.
     sharp: f32,
-    /// Over bright backdrops: share of a coarser blur (more diffusion) ...
-    diffuse: f32,
-    /// ... and, on light glass, how much a hairline just inside the rim darkens.
-    hair: f32,
+    /// Share of a wide, unbent blur laid into it (frosts big glass that holds text).
+    frost: f32,
+    /// The bright line along the top and bottom edge: how bright it is, how much of it is mixed in
+    /// at the very edge, and how fast it fades toward the vertical sides (exponent of |n.y|).
+    rim: (f32, f32, f32),
 }
 
-/// One material (macOS 27 Liquid Glass): the Dock, widgets, menus, panels and Spotlight share
-/// the lens, the glow and the shade; only the blur differs (the clear variant keeps the backdrop
-/// sharp, regular glass that holds text frosts it a little).
-fn optics(look: Look) -> Optics {
-    let lit = Optics { blur: 3.0, zone: 0.0, amount: 0.0, glow: 0.26, glow_w: 4.0, shade: 0.05, sharp: 0.75, diffuse: 0.5, hair: 0.18 };
+/// `t` = `glass_tint`: more of it frosts big glass more.
+fn optics(look: Look, dark: bool, d: f32, t: f32) -> Optics {
+    // Small glass is clear, big glass frosted.
+    let big = ((d - 64.0) / 96.0).clamp(0.0, 1.0);
+    let regular = Optics {
+        blur: 1.2 + 2.8 * big,
+        amount: (d / 2.0).min(60.0),
+        zone: (d / 4.0).min(20.0),
+        sharp: 0.5,
+        frost: 0.8 * big * (0.35 + 1.2 * t).min(1.0),
+        rim: (1.2, if dark { 0.17 } else { 0.13 }, 7.0),
+    };
     match look {
-        Look::Dock => Optics { blur: 1.0, ..lit },
-        Look::Large => Optics { blur: 3.5, ..lit },
-        Look::Bar => Optics { blur: 3.5, zone: 4.0, amount: 6.0, glow: 0.0, glow_w: 1.0, shade: 0.0, sharp: 0.0, hair: 0.0, ..lit },
-        _ => lit,
+        Look::Dock => Optics { blur: 1.0, amount: 0.18 * d, zone: 0.08 * d, frost: 0.0, rim: if dark { (0.83, 0.50, 2.7) } else { (1.0, 0.42, 2.7) }, ..regular },
+        Look::Widget => Optics { blur: 1.0, frost: 0.0, rim: (0.95, 0.34, 4.0), ..regular },
+        Look::Tile => Optics { blur: 2.0, amount: 80.0, zone: (0.225 * d).min(25.0), frost: 0.0, rim: (0.95, 0.30, 4.0), ..regular },
+        // The menu bar has no edge.
+        Look::Bar => Optics { blur: 3.5, amount: 0.0, zone: 1.0, sharp: 0.0, frost: 0.0, rim: (1.0, 0.0, 7.0) },
+        _ => regular,
     }
 }
-
-/// The lens band is this share of the corner radius (macOS 27: a widget, r 22 pt, bends ~12 pt
-/// of its edge; the Dock and Spotlight about as much, a menu, r 12 pt, ~6 pt), within
-/// `LENS_MIN..=LENS_MAX` DIP and never more than 0.4 of the half size.
-const LENS_K: f32 = 0.55;
-const LENS_MIN: f32 = 4.0;
-const LENS_MAX: f32 = 16.0;
-/// The outermost pixel of the band samples this many band widths outside the edge: the
-/// backdrop bends outward near the rim (squeezed about 2x into the band), the centre stays flat.
-const LENS_PULL: f32 = 1.1;
 
 /// Coloured edge (ADR-050): how much more than green the lens bends blue, and less red (share of
 /// the bend). The bend is the largest at the rim and gone at the inner end of the band, so the
@@ -148,10 +139,6 @@ pub fn try_prism(bend: f32, sheen: f32) {
     PRISM_NOW.with(|p| p.set((bend.clamp(0.0, 1.0), sheen.clamp(0.0, 1.0))));
 }
 
-/// The opposite diagonal's light relative to the key light (Apple: a key and a fill light).
-const GLOW_FILL: f32 = 0.55;
-/// Dark glass: light gathers along the lower edge too (macOS 27 dark glass glows at the bottom).
-const GLOW_FILL_DARK: f32 = 0.9;
 /// Mip level whose texels average what lies under the content for the adaptive legibility
 /// at 100% (2^5 = 32 px squares: about one line of menu text plus its padding); one level more
 /// per doubling of the display scale, so the square stays about 32 DIP (`adapt_level`).
@@ -187,9 +174,8 @@ fn plan(look: Look, tone: f32, w: u32, h: u32, radius: f32, s: f32) -> Plan {
     let side = if tone < 0.5 { l.adapt } else { d.adapt };
     let cb = Cb {
         refr: mix(l.refr, d.refr),
-        mr: mix(l.mr, d.mr),
-        mg: mix(l.mg, d.mg),
-        mb: mix(l.mb, d.mb),
+        face: mix(l.face, d.face),
+        rim: mix(l.rim, d.rim),
         fill: mix(l.fill, d.fill),
         lit: mix(l.lit, d.lit),
         edge: mix(l.edge, d.edge),
@@ -200,19 +186,10 @@ fn plan(look: Look, tone: f32, w: u32, h: u32, radius: f32, s: f32) -> Plan {
 }
 
 fn plan_for(look: Look, dark: bool, w: u32, h: u32, radius: f32, s: f32) -> Plan {
-    let o = optics(look);
-    let half = w.min(h) as f32 / 2.0;
-    let radius = radius.clamp(0.0, half);
-    // The band follows the shape (its corner radius); a small shape gets a narrower band that
-    // bends as much relative to it (same profile).
-    let (zone, amount) = if o.zone > 0.0 {
-        let zone_px = o.zone * s;
-        let zone = zone_px.min(half * 0.85).max(1.0);
-        (zone, o.amount * s * zone / zone_px)
-    } else {
-        let zone = (radius * LENS_K).clamp(LENS_MIN * s, LENS_MAX * s).min(half * 0.4).max(1.0);
-        (zone, zone * LENS_PULL)
-    };
+    let short = w.min(h) as f32;
+    let o = optics(look, dark, short / s, backdrop::tint());
+    let radius = radius.clamp(0.0, short / 2.0);
+    let (zone, amount) = ((o.zone * s).max(1.0), o.amount * s);
     let sigma = o.blur * s;
     // (The blur writes into its level, so a glass with a sharp rim blurs a coarser one as soon as
     // the blur is wide enough for it: level 0 then keeps the backdrop as it is.)
@@ -221,29 +198,29 @@ fn plan_for(look: Look, dark: bool, w: u32, h: u32, radius: f32, s: f32) -> Plan
     // spread (variance 1/3 texel²): the Gaussian makes up only the rest.
     let at_level = sigma / (1u32 << level) as f32;
     let at_level = if level > 0 { (at_level * at_level - 1.0 / 3.0).max(0.1).sqrt() } else { at_level };
-    // (The bar has no edge to colour: its band is only the line along its foot.)
-    let (prism, sheen) = if o.zone > 0.0 { (0.0, 0.0) } else { PRISM_NOW.with(|p| p.get()) };
-    let margin = (amount * (1.0 + prism) + 3.0 * sigma + 2.0).ceil() as i32;
-    let fx = backdrop::liquid_face(look, dark);
-    let col = |c: usize| [fx.face[c], fx.face[4 + c], fx.face[8 + c], fx.face[16 + c]];
-    let glow = if dark { o.glow * 0.6 } else { o.glow };
+    // (The bar has no edge to colour.)
+    let (prism, sheen) = if look == Look::Bar { (0.0, 0.0) } else { PRISM_NOW.with(|p| p.get()) };
+    // The lens looks inside: past the glass only where it is smaller than the bend, plus the blur.
+    let margin = ((amount * (1.0 + prism) - short).max(0.0) + 3.0 * sigma + 2.0).ceil() as i32;
+    let fx = backdrop::liquid_face(look, dark, short / s);
     let cb = Cb {
         dst: [0.0, 0.0, w as f32, h as f32],
         shape: [w as f32 / 2.0, h as f32 / 2.0, crate::ui::gfx::glass_corner(radius, w as f32, h as f32), crate::ui::gfx::glass_exponent(radius, w as f32, h as f32)],
-        refr: [zone, amount, glow, o.glow_w * s],
+        // (The lens's own corners are rounder than the shape's where it reaches deeper than them:
+        // sharp ones would show a crease along the diagonal.)
+        refr: [zone, amount, (1.25 * zone).max(radius).min(short / 2.0), 4.0 * s],
         src: [0.0; 4],
-        mr: col(0),
-        mg: col(1),
-        mb: col(2),
+        face: [fx.black, fx.white, fx.sat, fx.limit],
+        rim: [o.rim.0, o.rim.1, 0.95 * s, o.rim.2],
         fill: [fx.fill.r, fx.fill.g, fx.fill.b, fx.fill.a],
         blur: [0.0, 0.0, at_level, level as f32],
         adapt: [adapt_level(s) as f32, fx.target, if fx.darken { 1.0 } else { 0.0 }, fx.adapt],
-        lit: [if dark { o.shade * 0.5 } else { o.shade }, 2.0 * o.glow_w * s, if dark { GLOW_FILL_DARK } else { GLOW_FILL }, sheen],
+        lit: [0.03, 0.0, 0.0, sheen],
         cen: [w as f32 / 2.0, h as f32 / 2.0, 0.0, 0.0],
         two: [0.0; 4],
         ptr: [0.0; 4],
         misc: [0.0, s, 0.0, 0.0],
-        edge: [if level > 0 { o.sharp } else { 0.0 }, o.diffuse, if dark { 0.0 } else { o.hair }, prism],
+        edge: [if level > 0 { o.sharp } else { 0.0 }, o.frost, if dark { 1.0 } else { 0.0 }, prism],
         neck: [0.0; 4],
         pour: [0.0; 4],
         trim: [0.0; 4],
@@ -261,9 +238,9 @@ fn plan_pour(look: Look, tone: f32, m: &Pour, (x, y): (i32, i32)) -> Plan {
     p.cb.cen = [bx - x + bw / 2.0, by - y + bh / 2.0, px - x + pw / 2.0, py - y + ph / 2.0];
     p.cb.two = [pw / 2.0, ph / 2.0, crate::ui::gfx::glass_corner(m.plate_r, pw, ph), crate::ui::gfx::glass_exponent(m.plate_r, pw, ph)];
     p.cb.neck = [m.neck[0] - x, m.neck[1] - y, m.neck[2] - x, m.neck[3] - y];
-    p.cb.pour = [m.half, m.k.max(0.01), m.fade.max(0.01), m.rim.0 * m.light];
+    p.cb.pour = [m.half, m.k.max(0.01), m.fade.max(0.01), 0.0];
     p.cb.misc[3] = m.join.max(0.01);
-    p.cb.trim = [s.round().max(1.0), m.rim.1, 0.75 * s, m.contour * m.light];
+    p.cb.trim = [0.0, 0.0, 0.75 * s, m.contour * m.light];
     p
 }
 
@@ -283,21 +260,23 @@ const SHADER: &str = r#"
 cbuffer C : register(b0) {
     float4 dst;   // viewport x, y; glass w, h (px)
     float4 shape; // half w, half h, corner size, superellipse exponent
-    float4 refr;  // zone, amount, glow, glow width (px)
+    float4 refr;  // lens: how deep it reaches, how far inside its rim looks, its corners' radius; width of the pointer's light (px)
     float4 src;   // glass origin in source texels; 1/source w, 1/source h
-    float4 mr; float4 mg; float4 mb; // face matrix, one output channel each (w = offset)
+    float4 face;  // luma goes to black .. white, saturation, luma limit of bright backdrops
+    float4 rim;   // the bright line: brightness, share at the edge, width (px), exponent of |n.y|
     float4 fill;  // straight-alpha fill
     float4 blur;  // blur: texel step (uv), sigma (texels), source mip; glass: blurred level's size, -, its mip
     float4 adapt; // mip of the local average, target luminance, 1 = darken / 0 = lighten, strength
-    float4 lit;   // inner shade, its width (px), fill light / key light, coloured edge: strength of its sheen
+    float4 lit;   // the bright line's soft tail; several pieces: how dark the screen around them is, how far that fades (px); coloured edge: strength of its sheen
     float4 cen;   // centre of the shape; centre of the second shape (px from the glass origin)
     float4 two;   // second shape: half w, half h, corner size, superellipse exponent (x 0 = none)
     float4 ptr;   // pointer (px from the glass origin), hover, press (0..1)
     float4 misc;  // blend width of the two shapes (px), DIP scale, press spread (0..1); pouring glass: blend width of shape and plate (px)
-    float4 edge;  // sharp share at the rim; over bright backdrops: extra diffusion, dark hairline; coloured edge: how much further blue bends than green
+    float4 edge;  // sharp share at the rim; frost; 1 = dark glass; coloured edge: how much further blue bends than green
+    // (Several pieces: `neck` = the middle and half size of the dimmed area.)
     float4 neck;  // pouring glass (`Pour`): the neck's end in the shape and the one in the plate (`two`)
-    float4 pour;  // half width of the neck (below 0: parted), its blend width (0 = none), how deep it reaches into the plate (px), outline light
-    float4 trim;  // pouring glass: the rim's width (px), its fill light / key light, the dark contour's width (px) and strength
+    float4 pour;  // half width of the neck (below 0: parted), its blend width (0 = none), how deep it reaches into the plate (px), -
+    float4 trim;  // pouring glass: -, -, the dark side line's width (px) and strength
 };
 Texture2D tex : register(t0);
 SamplerState smp : register(s0);
@@ -330,6 +309,30 @@ float4 blur1(VO i) : SV_TARGET {
 // Inside a corner the distance is the superellipse's level set over its gradient length, a close
 // estimate; its curvature starts at 0 where the straight edge ends, so the band bends without a
 // seam there and follows the rim all the way round.
+//
+// Deeper than a few pixels the normal turns into the one of a shape with rounder corners
+// (`refr.z`): the lens reaches past the centre of small corners, where the outline's own normal
+// jumps from one side to the other and would leave a crease.
+float2 round_normal(float2 q, float2 hs, float2 own, float depth) {
+    float2 d = abs(q) - hs + min(refr.z, min(hs.x, hs.y));
+    float2 u = max(d, 0.0);
+    float l = length(u);
+    if (l < 1e-3) {
+        return own;
+    }
+    float2 m = lerp(own, u / l * float2(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0), smoothstep(0.0, 3.0 * misc.y, depth));
+    return m / max(length(m), 1e-4);
+}
+
+// How deep the lens has it here: the outline's own depth at the edge, further in the one of that
+// rounder shape (same reason).
+float lens_depth(float2 q, float2 hs, float din) {
+    float r = min(refr.z, min(hs.x, hs.y));
+    float2 d = abs(q) - hs + r;
+    float dl = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+    return lerp(din, -dl, smoothstep(0.0, refr.x, din));
+}
+
 float outline(float2 q, float4 sh, out float2 n) {
     float2 sg = float2(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0);
     float r = max(sh.z, 1e-3);
@@ -342,11 +345,13 @@ float outline(float2 q, float4 sh, out float2 n) {
         float s = pow(k, 1.0 / e);
         float2 g = pow(u, e - 1.0) * pow(k, 1.0 / e - 1.0);
         float gl = max(length(g), 1e-4);
-        n = g / gl * sg;
-        return (s - 1.0) * r / gl;
+        float o = (s - 1.0) * r / gl;
+        n = round_normal(q, sh.xy, g / gl * sg, -o);
+        return o;
     }
-    n = (d.x > d.y ? float2(1.0, 0.0) : float2(0.0, 1.0)) * sg;
-    return max(d.x, d.y) - r;
+    float o = max(d.x, d.y) - r;
+    n = round_normal(q, sh.xy, (d.x > d.y ? float2(1.0, 0.0) : float2(0.0, 1.0)) * sg, -o);
+    return o;
 }
 
 // Two outlines melted together within k of each other, as `field` does.
@@ -438,10 +443,16 @@ float3 backdrop(float2 uv, float lvl, float2 size) {
     return lvl > 0.5 ? smooth(uv, size, lvl) : tex.SampleLevel(smp, uv, lvl).rgb;
 }
 
-// The face: luma remap + saturation (one matrix), then the variant's fill.
-float3 face(float3 c) {
-    float3 o = saturate(float3(dot(c, mr.xyz) + mr.w, dot(c, mg.xyz) + mg.w, dot(c, mb.xyz) + mb.w));
-    return lerp(o, fill.rgb, fill.a);
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// The face: bright backdrops are held back (`face.w`), then the luma goes to black .. white and the
+// colour gets stronger, then the variant's fill. `backdrop::liquid_px` is its mirror on the CPU.
+float3 tone(float3 c) {
+    float y = dot(c, LUMA);
+    float k = saturate(1.0 - y * (1.0 - face.w));
+    c = k * y + k * (1.0 + 0.3 * (1.0 - k)) * (c - y);
+    y = dot(c, LUMA);
+    return lerp(saturate(face.x + (face.y - face.x) * y + face.z * (c - y)), fill.rgb, fill.a);
 }
 
 // Adaptive legibility: the extra fill that brings a plate of colour o to the target luminance
@@ -465,38 +476,46 @@ float4 sdr(VO i) : SV_TARGET {
 
 float4 glass(VO i) : SV_TARGET {
     float2 p = i.pos.xy - dst.xy;
+    // Several pieces of glass in one window: the screen around them is dimmed a little.
+    float dim = 0.0;
+    [branch] if (lit.y > 0.0) {
+        dim = lit.y * (1.0 - smoothstep(0.0, lit.z, length(max(abs(p - neck.xy) - neck.zw, 0.0))));
+    }
+    if (refr.x <= 0.0) {
+        return float4(0.0, 0.0, 0.0, dim);
+    }
     // The shape may run past the bottom of the glass (`shape_h`); outside it the glass is clear,
     // antialiased over one pixel (the glass draws its own outline: no clip path to rebuild).
     float2 n;
     float din, rest = 0.0, open = 1.0;
     [branch] if (pour.y > 0.0) {
         din = -poured(p, n, open);
-        // Its dark contour lies outside (the software chrome draws it for glass at rest).
-        rest = trim.w * saturate(din + 0.5 + trim.z) * open;
+        // Its dark side line lies outside (the software chrome draws it for glass at rest).
+        rest = trim.w * saturate(din + 0.5 + trim.z) * open * n.x * n.x;
     } else {
         din = -field(p, n);
     }
     float cover = saturate(din + 0.5) * open;
     if (cover + rest <= 0.0) {
-        return 0.0;
+        return float4(0.0, 0.0, 0.0, dim);
     }
-    // Quarter-circle lens profile: 0 at the inner end of the zone, the full amount at the edge.
-    float t = saturate(1.0 - din / refr.x);
-    float2 off = refr.y * (1.0 - sqrt(1.0 - t * t)) * n;
+    float deep = two.x > 0.0 || pour.y > 0.0 ? din : lens_depth(p - cen.xy, shape.xy, din);
+    // Quarter-circle lens: nothing at its inner end, at the edge the backdrop from `refr.y` further
+    // inside. Between the two the picture folds back on itself.
+    float t = saturate(1.0 - deep / refr.x);
+    float root = sqrt(max(1.0 - t * t, 1e-4));
+    float2 off = -refr.y * (1.0 - root) * n;
     // blur.xy = size of the blurred level; the adaptive level's size follows from it.
     float2 uv = (p + off + src.xy) * src.zw;
     float3 c = backdrop(uv, blur.w, blur.xy);
     float3 avg = backdrop((p + src.xy) * src.zw, adapt.x, blur.xy * exp2(blur.w - adapt.x));
-    // Bright backdrops (a white page): more diffusion, so dark text behind turns into soft shade.
-    float bright = smoothstep(0.6, 0.95, dot(avg, float3(0.2126, 0.7152, 0.0722)));
-    [branch] if (edge.y * bright > 0.0) {
-        float wide = min(blur.w + 2.0, adapt.x);
-        c = lerp(c, smooth(uv, blur.xy * exp2(blur.w - wide), wide), edge.y * bright);
-    }
-    // The rim bends the backdrop as it is, the blur takes over toward the centre. The squeezed
-    // content is read between levels 0 and 1, or thin lines would shimmer.
+    // The rim shows the backdrop as it is, the blur takes over toward the centre. The lens squeezes it
+    // along the normal: four reads over the texels one pixel covers, or thin lines would shimmer.
     [branch] if (edge.x * t > 0.0) {
-        c = lerp(c, tex.SampleLevel(smp, uv, 0.5).rgb, edge.x * t * t);
+        float2 w = n * clamp(abs(1.0 - refr.y / refr.x * t / root), 1.0, 8.0) * 0.25 * src.zw;
+        float3 crisp = tex.SampleLevel(smp, uv - 1.5 * w, 0.0).rgb + tex.SampleLevel(smp, uv - 0.5 * w, 0.0).rgb
+            + tex.SampleLevel(smp, uv + 0.5 * w, 0.0).rgb + tex.SampleLevel(smp, uv + 1.5 * w, 0.0).rgb;
+        c = lerp(c, crisp * 0.25, edge.x * t);
     }
     // Coloured edge: glass bends blue more than green and red less, so what has contrast behind the
     // rim gets thin coloured fringes, and a plain backdrop stays as it is (the glass has no colour
@@ -510,52 +529,52 @@ float4 glass(VO i) : SV_TARGET {
         float3 b0 = tex.SampleLevel(smp, uv + 0.5 * st, lv).rgb;
         float3 b1 = tex.SampleLevel(smp, uv + st, lv).rgb;
         float3 bent = float3((2.0 * r1.r + r0.r) / 3.0, (r0.g + 2.0 * mid.g + b0.g) / 4.0, (b0.b + 2.0 * b1.b) / 3.0);
-        c = saturate(c + (bent - mid) * (blur.w > 0.5 ? edge.x * t * t : 1.0));
+        c = saturate(c + (bent - mid) * (blur.w > 0.5 ? edge.x * t : 1.0));
     }
-    float3 o = lerp(face(c), fill.rgb, need(face(avg)));
-    // Inner glow: a key light from the upper left and a weaker fill light on the opposite
-    // diagonal, strongest at the edge and fading inward (the thin rim line is drawn in software).
-    // The pointer over interactive glass turns the light toward itself (at most ~15 degrees)
-    // and lights the rim near it; a press blooms from the press point and spreads.
-    float2 key = float2(-0.70710678, -0.70710678);
-    float2 to = ptr.xy - cen.xy;
-    if (ptr.z > 0.0 && dot(to, to) > 1.0) {
-        key = normalize(key + 0.27 * ptr.z * normalize(to));
+    // Frost: a wide blur of what really lies here, unbent. Dark glass first loses what is brighter
+    // than it, light glass what is darker, so text behind goes before colour does.
+    [branch] if (edge.y > 0.0) {
+        float wide = min(blur.w + 2.0, adapt.x);
+        float3 b = smooth((p + src.xy) * src.zw, blur.xy * exp2(blur.w - wide), wide);
+        float3 held = c - 0.9 * lerp(min(c - b, 0.0), max(c - b, 0.0), edge.z);
+        c = lerp(c, lerp(held, b, 0.5), min(edge.y * 2.0, 1.0) * saturate(deep / refr.x));
+        c = lerp(c, b, max(edge.y * 2.0 - 1.0, 0.0));
     }
-    float d = dot(n, key);
+    float3 o = tone(c);
+    o = lerp(o, fill.rgb, need(tone(avg)));
+    // The bright line along the top and the bottom, in the colour of the glass there; the vertical sides
+    // have none (a dark line outside sets them off, `gfx::side_line`).
     float e = max(din, 0.0);
+    float up = pow(max(abs(n.y), 1e-4), rim.w);
+    float3 hue = o / max(max(o.r, max(o.g, o.b)), 0.05);
+    float line_ = rim.y * exp(-(e * e) / (rim.z * rim.z)) + lit.x * exp(-e / (3.0 * misc.y));
+    o = lerp(o, rim.x * lerp(1.0, hue, 0.45), saturate(line_ * up));
+    // The pointer over interactive glass lights what is near it, the rim most; a press blooms from
+    // the press point and spreads.
     float band = exp(-e / refr.w);
-    float l = refr.z * (d > 0.0 ? d : -lit.z * d) * band;
     float2 pp = p - ptr.xy;
     float r2 = dot(pp, pp);
     float hs = 40.0 * misc.y;
-    l += ptr.z * 0.10 * exp(-r2 / (2.0 * hs * hs)) * (0.3 + 0.7 * band);
+    float l = ptr.z * 0.10 * exp(-r2 / (2.0 * hs * hs)) * (0.3 + 0.7 * band);
     float ps = (24.0 + 24.0 * misc.z) * misc.y;
     l += ptr.w * 0.16 * exp(-r2 / (2.0 * ps * ps));
-    o = 1.0 - (1.0 - o) * (1.0 - saturate(l));
+    o = 1.0 - (1.0 - saturate(o)) * (1.0 - saturate(l));
     // Coloured edge: the light in the rim is split up like mother-of-pearl: one soft line whose hue
-    // drifts slowly along the outline (never stripes beside each other), brightest where the two
-    // lights fall and gone where neither does.
+    // drifts slowly along the outline (never stripes beside each other), brightest where light falls
+    // from the upper left and the lower right.
     [branch] if (lit.w * band > 0.004) {
         // (From the middle of the shape: glass pouring out of the Dock is drawn by two windows.)
         float2 m = p - cen.xy;
         float w = cos((m.x - 0.6 * m.y - 5.0 * e) / (38.0 * misc.y));
-        float3 hue = lerp(float3(0.74, 0.60, 1.0), w > 0.0 ? float3(1.0, 0.64, 0.56) : float3(0.44, 0.88, 1.0), abs(w));
-        float side = d > 0.0 ? d : -0.8 * d;
-        o = lerp(o, hue, lit.w * side * exp(-e / (1.7 * misc.y)));
+        float3 pearl = lerp(float3(0.74, 0.60, 1.0), w > 0.0 ? float3(1.0, 0.64, 0.56) : float3(0.44, 0.88, 1.0), abs(w));
+        float d = dot(n, float2(-0.70710678, -0.70710678));
+        o = lerp(o, pearl, lit.w * (d > 0.0 ? d : -0.8 * d) * exp(-e / (1.7 * misc.y)));
     }
-    // Inner shade: the lower edge turns away from the light.
-    o *= 1.0 - lit.x * saturate(n.y) * exp(-e / lit.y);
-    // Where the backdrop is bright, a dark hairline that starts at the rim and fades inward: white
-    // glass on a white window keeps an edge. (A line of its own further in reads as a double
-    // border.)
-    o *= 1.0 - edge.z * bright * exp(-e / (2.0 * misc.y));
-    // Pouring glass draws its own rim line, as the software chrome's (`gfx::glass_rim`).
-    o = lerp(o, 1.0, pour.w * (d > 0.0 ? d : -trim.y * d) * saturate(trim.x + 0.5 - din));
     // Half a code value of noise (interleaved gradient): soft glows and blurred gradients
     // don't band in 8 bits.
     o += (frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
-    return float4(saturate(o) * cover, cover + rest * (1.0 - cover));
+    float a = cover + rest * (1.0 - cover);
+    return float4(saturate(o) * cover, a + dim * (1.0 - a));
 }
 "#;
 
@@ -566,9 +585,8 @@ struct Cb {
     shape: [f32; 4],
     refr: [f32; 4],
     src: [f32; 4],
-    mr: [f32; 4],
-    mg: [f32; 4],
-    mb: [f32; 4],
+    face: [f32; 4],
+    rim: [f32; 4],
     fill: [f32; 4],
     blur: [f32; 4],
     adapt: [f32; 4],
@@ -1090,6 +1108,7 @@ struct Surf {
     late: bool,
     /// Two shapes melted into one glass (`place_merged`); None = the window's own shape.
     merge: Option<Merge>,
+    tiles: Option<Tiles>,
     /// Pouring out of the Dock (`pour`): instead of all of these shapes.
     pour: Option<Pour>,
     /// Interactive glass: the pointer's light (`pointer`).
@@ -1116,6 +1135,41 @@ pub struct Merge {
     pub k: f32,
 }
 
+/// Several pieces of glass in one window, each with its own lens and light, over a screen dimmed a
+/// little (Control Center). Pixels in the window; a piece: x, y, w, h and corner radius.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Tiles {
+    pub list: Vec<(i32, i32, i32, i32, f32)>,
+    /// The dimmed area (x, y, w, h) and how far around it that fades out.
+    pub area: (i32, i32, i32, i32),
+    pub fade: f32,
+}
+
+/// How much darker the screen is around them (macOS 27; `backdrop::liquid_face`'s tile counts on it).
+const TILES_DIM: f32 = 0.10;
+
+impl Tiles {
+    /// The passes over a glass whose shared constants are `base`: the dimmed screen first, then
+    /// every piece (its rect in the window).
+    fn passes(&self, base: &Cb, s: f32) -> Vec<(Cb, (i32, i32, u32, u32))> {
+        let (ax, ay, aw, ah) = self.area;
+        let mid = (ax as f32 + aw as f32 / 2.0, ay as f32 + ah as f32 / 2.0);
+        let full = (0, 0, base.dst[2] as u32, base.dst[3] as u32);
+        let at = |cb: Cb, x: i32, y: i32| Cb {
+            src: [base.src[0] + x as f32, base.src[1] + y as f32, base.src[2], base.src[3]],
+            blur: base.blur,
+            neck: [mid.0 - x as f32, mid.1 - y as f32, aw as f32 / 2.0, ah as f32 / 2.0],
+            lit: [cb.lit[0], TILES_DIM, self.fade.max(1.0), cb.lit[3]],
+            ptr: [base.ptr[0] - x as f32, base.ptr[1] - y as f32, base.ptr[2], base.ptr[3]],
+            misc: [0.0, cb.misc[1], base.misc[2], 0.0],
+            ..cb
+        };
+        let mut v = vec![(at(Cb { refr: [0.0; 4], ..*base }, 0, 0), full)];
+        v.extend(self.list.iter().filter(|r| r.2 > 1 && r.3 > 1).map(|&(x, y, w, h, r)| (at(plan(Look::Tile, 1.0, w as u32, h as u32, r, s).cb, x, y), (x, y, w as u32, h as u32))));
+        v
+    }
+}
+
 /// Glass pouring out of the Dock's plate (`ui::pour`): the shape, the plate and the neck that joins
 /// them. Screen pixels; fractions count, so it moves evenly.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1137,10 +1191,9 @@ pub struct Pour {
     pub join: f32,
     /// How deep into the plate this glass reaches while it turns into the Dock's.
     pub fade: f32,
-    /// How much of the outline the shader draws (the software chrome of the content takes over): rim
-    /// light, the lower right one's share of it, the dark contour (`gfx::Palette`).
+    /// How much of the dark line outside its sides the shader draws (the software chrome of the content
+    /// takes over), and how dark that is (`gfx::side_dark`).
     pub light: f32,
-    pub rim: (f32, f32),
     pub contour: f32,
     /// Display scale of the Dock (a window just moved to another display can still have the old one).
     pub s: f32,
@@ -1821,6 +1874,22 @@ pub fn merge(hwnd: HWND, m: Option<Merge>, render: bool) {
     });
 }
 
+/// Several pieces of glass in one window (see `Tiles`; `GlassHost::place_tiles`). None = the window's
+/// own shape again. `render` = draw it now.
+pub fn tiles(hwnd: HWND, t: Option<Tiles>, render: bool) {
+    with(|e| {
+        if let Some(i) = e.find(hwnd) {
+            if e.surfs[i].tiles != t {
+                e.surfs[i].tiles = t;
+                if render {
+                    e.stir(i);
+                    e.render(i);
+                }
+            }
+        }
+    });
+}
+
 /// The glass pours out of the Dock (see `Pour`): the window shows the part of it that lies over it.
 /// None = its own shape again. `render` = draw it now.
 pub fn pour(hwnd: HWND, p: Option<Pour>, render: bool) {
@@ -2089,6 +2158,7 @@ impl Engine {
                     work: None,
                     late: false,
                     merge: None,
+                    tiles: None,
                     pour: None,
                     ptr: Ptr::default(),
                     lit: false,
@@ -3181,6 +3251,12 @@ impl Engine {
                 }
                 p
             }
+            (None, None) if self.surfs[i].tiles.is_some() => {
+                // Every piece shares the copy and its blur: room for the smallest one's lens.
+                let short = self.surfs[i].tiles.iter().flat_map(|t| &t.list).map(|r| r.2.min(r.3)).min().unwrap_or(1).max(1) as u32;
+                let p = plan(Look::Tile, 1.0, short, short, 0.0, s);
+                Plan { cb: Cb { dst: [0.0, 0.0, w as f32, h as f32], ..p.cb }, ..p }
+            }
             (None, None) => plan(look, tone, w, shape_h, self.surfs[i].radius, s),
         };
         let ptr = self.surfs[i].ptr;
@@ -3381,6 +3457,14 @@ impl Engine {
     /// The glass pass of glass `i` into `rtv`, its top left corner at `x`, `y` there.
     unsafe fn paint(&self, i: usize, f: &Face, rtv: &ID3D11RenderTargetView, (x, y): (i32, i32)) -> Result<()> {
         let src = some(self.surfs[i].src.as_ref())?;
+        if let Some(t) = &self.surfs[i].tiles {
+            for (cb, (px, py, pw, ph)) in t.passes(&f.cb, f.cb.misc[1]) {
+                let (px, py) = (x + px, y + py);
+                self.upload(&Cb { dst: [px as f32, py as f32, pw as f32, ph as f32], ..cb })?;
+                self.pass(rtv, &src.srv, &self.ps_glass, (px, py, pw, ph));
+            }
+            return Ok(());
+        }
         self.upload(&Cb { dst: [x as f32, y as f32, f.w as f32, f.h as f32], ..f.cb })?;
         self.pass(rtv, &src.srv, &self.ps_glass, (x, y, f.w, f.h));
         Ok(())
@@ -3737,20 +3821,39 @@ mod tests {
     /// adaptive fill steps back where it changes sides.
     #[test]
     fn tone_blends_the_looks() {
-        for look in [Look::Dock, Look::Bar, Look::Regular] {
+        for look in [Look::Dock, Look::Bar, Look::Regular, Look::Widget] {
             let at = |t: f32| plan(look, t, 400, 80, 24.0, 1.5).cb;
             let (l, d) = (plan_for(look, false, 400, 80, 24.0, 1.5).cb, plan_for(look, true, 400, 80, 24.0, 1.5).cb);
-            assert!(at(0.0).fill == l.fill && at(1.0).fill == d.fill && at(1.0).mr == d.mr);
+            assert!(at(0.0).fill == l.fill && at(1.0).fill == d.fill && at(1.0).face == d.face);
             assert!(at(0.5).adapt[3] < 1e-6);
             let mut last = at(0.0);
             for k in 1..=50 {
                 let c = at(k as f32 / 50.0);
-                for (x, y) in [(c.fill, last.fill), (c.mr, last.mr), (c.edge, last.edge), (c.lit, last.lit)] {
+                for (x, y) in [(c.fill, last.fill), (c.face, last.face), (c.rim, last.rim), (c.edge, last.edge), (c.lit, last.lit)] {
                     assert!(x.iter().zip(y).all(|(a, b)| (a - b).abs() < 0.05), "{look:?} {k}");
                 }
                 last = c;
             }
         }
+    }
+
+    /// macOS 27's lens: by the shorter side (not the corners), looking inside, never further out than the
+    /// copy reaches.
+    #[test]
+    fn lens_follows_the_size_and_looks_inside() {
+        let lens = |look: Look, w: u32, h: u32, r: f32| plan(look, 1.0, w, h, r, 1.0);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        for r in [6.0, 12.0, 26.0] {
+            let p = lens(Look::Regular, 250, 200, r);
+            assert!(near(p.cb.refr[0], 20.0) && near(p.cb.refr[1], 60.0));
+        }
+        let card = lens(Look::Regular, 340, 75, 20.0).cb.refr;
+        assert!(near(card[0], 18.75) && near(card[1], 37.5));
+        let dock = lens(Look::Dock, 600, 64, 20.0).cb.refr;
+        assert!(near(dock[0], 5.12) && near(dock[1], 11.52));
+        // A small tile looks past its other side: that much more of the screen is copied.
+        let tile = lens(Look::Tile, 64, 64, 32.0);
+        assert!(tile.margin as f32 >= 80.0 - 64.0 && near(tile.cb.refr[0], 14.4));
     }
 
     /// The blur leaves level 0 (the sharp rim) alone wherever a sharp rim is asked for.
@@ -3765,9 +3868,6 @@ mod tests {
         for p in [&dock, &menu] {
             assert_eq!((p.cb.edge[3], p.cb.lit[3]), (PRISM, SHEEN));
         }
-        // What bends furthest still lies in the copy; the menu bar has no edge.
-        assert!(dock.margin as f32 >= dock.cb.refr[1] * (1.0 + PRISM));
-        assert!(dock.margin > plain.margin);
         assert_eq!((bar.cb.edge[3], bar.cb.lit[3]), (0.0, 0.0));
     }
 

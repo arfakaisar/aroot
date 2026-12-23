@@ -63,6 +63,10 @@ Direct2D **software** `DCRenderTarget` → DIB → `UpdateLayeredWindow` (global
 2. 1 DIP specular rim from two diagonal lights, `|n·L|`, baked per size
 3. 0.75 DIP dark contour just outside the edge
 
+With Liquid Glass running ([[ADR-052 Glass as macOS 27 draws it]]) 2 and 3 are not drawn: the shader has the light along the top
+and the bottom, and `side_line` adds a dark line outside the vertical sides. The Dock, widgets and Control Center modules
+throw no shadow then.
+
 The face colour is **not** drawn here any more. DWM draws it through an effect graph on the blur:
 `Top(Over(ColorMatrix_face(B), AlphaMask(ColorMatrix_edge(B), ringMask)), Flood(fill))`, with Apple's luma-remap
 values per look (`Look::Regular / Large / Bar / Dock / Plain` in `backdrop.rs`). The blur is clipped with the same
