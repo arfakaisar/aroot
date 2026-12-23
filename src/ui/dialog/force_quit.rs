@@ -6,15 +6,23 @@ pub fn force_quit_open() -> bool {
     find(|d| matches!(d.body, Body::Force { .. })).is_some()
 }
 
+/// The row of `was` in a newer list: the one with a window of it, else (its windows are other ones
+/// now) the one of its name with a process of it. A name alone may be another app's.
+pub(super) fn find_row(rows: &[FqRow], was: &FqRow) -> Option<usize> {
+    rows.iter()
+        .position(|r| r.windows.iter().any(|h| was.windows.contains(h)))
+        .or_else(|| rows.iter().position(|r| r.name == was.name && r.pids.iter().any(|p| was.pids.contains(p))))
+}
+
 /// The dock's app list changed while Force Quit is open.
 pub fn update_force_quit(mut apps: Vec<RunningApp>) {
     WINS.with(|c| {
         if let Ok(mut v) = c.try_borrow_mut() {
             for d in v.iter_mut() {
                 if let Body::Force { rows, sel, scroll, guard, procs, confirm, .. } = &mut d.body {
-                    let keep = sel.and_then(|i| rows.get(i)).map(|r| r.name.clone());
-                    *rows = build_rows(std::mem::take(&mut apps), guard, procs);
-                    let found = keep.and_then(|n| rows.iter().position(|r| r.name == n));
+                    let now = build_rows(std::mem::take(&mut apps), guard, procs);
+                    let found = sel.and_then(|i| rows.get(i)).and_then(|r| find_row(&now, r));
+                    *rows = now;
                     // The app the open sheet names is gone: the sheet goes too (never let it
                     // fall to another row, whose app Return would then end).
                     if found.is_none() {
@@ -379,7 +387,6 @@ impl Dlg {
     pub(super) fn check_hung(&mut self) {
         let Body::Force { rows, sel, scroll, confirm, .. } = &mut self.body else { return };
         let mut changed = false;
-        let keep = sel.and_then(|i| rows.get(i)).map(|r| r.name.clone());
         for r in rows.iter_mut() {
             r.windows.retain(|&h| unsafe { IsWindow(Some(h)).as_bool() });
             let hung = r.windows.iter().any(|&h| unsafe { IsHungAppWindow(h).as_bool() });
@@ -389,10 +396,11 @@ impl Dlg {
             }
         }
         let before = rows.len();
+        // The selected row's place once the closed ones are gone (None: it is one of them).
+        let found = sel.filter(|&i| rows.get(i).is_some_and(|r| !r.windows.is_empty())).map(|i| rows[..i].iter().filter(|r| !r.windows.is_empty()).count());
         rows.retain(|r| !r.windows.is_empty());
         if rows.len() != before {
             changed = true;
-            let found = keep.and_then(|n| rows.iter().position(|r| r.name == n));
             // The app the open sheet names is gone: close the sheet, never retarget it.
             if found.is_none() {
                 *confirm = false;
@@ -403,5 +411,29 @@ impl Dlg {
         if changed {
             self.redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sheet_stays_with_its_app() {
+        let row = |name: &str, windows: &[usize], pids: &[u32]| FqRow {
+            name: name.into(),
+            icon: String::new(),
+            windows: windows.iter().map(|&h| HWND(h as *mut _)).collect(),
+            pids: pids.iter().map(|&p| (p, "a.exe".into())).collect(),
+            hung: false,
+        };
+        let was = row("Player", &[0x20, 0x21], &[8]);
+        // Another app of the same name comes first in the list.
+        let rows = [row("Player", &[0x10], &[7]), row("Player", &[0x21], &[8])];
+        assert_eq!(find_row(&rows, &was), Some(1));
+        assert_eq!(find_row(&rows[..1], &was), None, "it is gone: the other one is not it");
+        // New windows of the same process; a web app of the same browser process is another app.
+        let rows = [row("Mail", &[0x40], &[8]), row("Player", &[0x30], &[8])];
+        assert_eq!(find_row(&rows, &was), Some(1));
     }
 }

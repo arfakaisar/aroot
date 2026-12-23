@@ -660,6 +660,8 @@ struct Editor {
     y: i32,
     fade: Option<Instant>,
     tracking: bool,
+    /// The wheel's part of a row so far (`wheel_rows`).
+    wheel: i32,
     /// A press in the field selects from here.
     anchor: Option<u32>,
     sync_queued: bool,
@@ -745,6 +747,7 @@ unsafe fn create_editor(w: &DeskItem, pal: &Palette, s: f32) -> Result<Editor> {
         y: 0,
         fade: None,
         tracking: false,
+        wheel: 0,
         anchor: None,
         sync_queued: false,
         searched: String::new(),
@@ -1165,7 +1168,8 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
             ed(|e| {
-                if e.v.wheel(d.signum() * 2) {
+                let up = crate::ui::widgets::wheel_rows(&mut e.wheel, d, 2);
+                if e.v.wheel(up) {
                     e.redraw();
                 }
             });
