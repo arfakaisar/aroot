@@ -896,6 +896,33 @@ pub(crate) fn decode(b: &[u8]) -> String {
     text.chars().filter(|&c| c != '\0').collect()
 }
 
+/// What the running settings and config.ini last had in common (as `render` writes it), and what
+/// the file said when an edit in it was last seen.
+static AGREED: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn is_blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
+}
+
+/// `mine` with what was edited in the file since `base` (all three as `render` writes them). A key
+/// that changed in both is `mine`'s: that change came last.
+fn merge(base: &str, mine: &str, theirs: &str) -> Config {
+    type Keys<'a> = std::collections::BTreeMap<&'a str, Vec<&'a str>>;
+    fn keys(text: &str) -> Keys<'_> {
+        let mut m = Keys::new();
+        for l in text.lines().filter(|l| !l.starts_with('#')) {
+            if let Some((k, _)) = l.split_once('=') {
+                m.entry(k).or_default().push(l);
+            }
+        }
+        m
+    }
+    let (base, mine, theirs) = (keys(base), keys(mine), keys(theirs));
+    let all: std::collections::BTreeSet<&str> = mine.keys().chain(theirs.keys()).copied().collect();
+    let lines: Vec<&str> = all.into_iter().flat_map(|k| if mine.get(k) == base.get(k) { theirs.get(k) } else { mine.get(k) }).flatten().copied().collect();
+    Config::parse(&lines.join("\r\n")).0
+}
+
 impl Config {
     /// Fresh defaults (with the Windows taskbar's pins), written to disk.
     fn fresh() -> Config {
@@ -915,10 +942,12 @@ impl Config {
             }
         };
         let text = decode(&bytes);
-        if text.chars().all(|c| c.is_whitespace() || c == '\u{feff}') {
+        if is_blank(&text) {
             return Config::fresh();
         }
         let (c, migrated) = Config::parse(&text);
+        let read = c.render();
+        *AGREED.lock().unwrap_or_else(|e| e.into_inner()) = Some((read.clone(), read));
         // Written back only after a version migration: a file the user edited (own comments,
         // order, keys of a newer build) is left as it is otherwise.
         if migrated {
@@ -1153,6 +1182,8 @@ impl Config {
         (c, version < CONFIG_VERSION || widgets_moved)
     }
 
+    /// Write config.ini. What was edited in it since it was read stays, for "Reload Aroot" to
+    /// take up.
     pub fn save(&self) {
         if self.unreadable {
             log("config.ini could not be read at startup; not overwriting it (fix it, then Reload Aroot)");
@@ -1160,13 +1191,27 @@ impl Config {
         }
         let s = self.render();
         let p = path();
+        let mut agreed = AGREED.lock().unwrap_or_else(|e| e.into_inner());
+        let now = read_with_retry(&p).ok();
+        let (mut text, mut seen) = (s.clone(), s.clone());
+        if let (Some((base, told)), Some(now)) = (&*agreed, now.as_deref().map(decode).filter(|t| !is_blank(t))) {
+            let theirs = Config::parse(&now).0.render();
+            if theirs != *base {
+                text = merge(base, &s, &theirs).render();
+                if theirs != *told {
+                    log("config.ini was edited: kept as it is there, used after Reload Aroot");
+                }
+                seen = text.clone();
+            }
+        }
         // Skip the write when nothing changed.
-        if std::fs::read(&p).ok().as_deref() == Some(s.as_bytes()) {
-            return;
+        if now.as_deref() != Some(text.as_bytes()) {
+            if let Err(e) = write_atomic(&p, text.as_bytes()) {
+                log(&format!("failed to save config: {e}"));
+                return;
+            }
         }
-        if let Err(e) = write_atomic(&p, s.as_bytes()) {
-            log(&format!("failed to save config: {e}"));
-        }
+        *agreed = Some((s, seen));
     }
 
     /// The file's text, with comments.
@@ -1463,6 +1508,27 @@ mod tests {
         assert!(!migrated);
         // And it stays empty (no empty name, no defaults) over a second round.
         assert_eq!(Config::parse(&back.render()).0.games, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_edit_in_the_file_survives_a_save() {
+        let base = Config { pins: vec!["a.exe".into()], ..Config::default() };
+        // Nothing edited: what Aroot has, whole.
+        let mine = Config { icon_size: 60.0, games: vec!["x.exe".into()], ..base.clone() };
+        assert_eq!(merge(&base.render(), &mine.render(), &base.render()).render(), mine.render());
+        // Edited: another size and theme, a pin more, no games. Aroot meanwhile: a size, the lights.
+        let theirs = Config { icon_size: 40.0, theme: Theme::Dark, pins: vec!["a.exe".into(), "b.exe".into()], games: Vec::new(), ..base.clone() };
+        let mine = Config { icon_size: 60.0, traffic_lights: false, ..base.clone() };
+        let got = merge(&base.render(), &mine.render(), &theirs.render());
+        assert_eq!(got.render(), Config { icon_size: 60.0, traffic_lights: false, ..theirs.clone() }.render());
+        // The next save, before a reload: Aroot's own view is the base, the edit is still there.
+        let next = Config { max_fps: 90, ..mine.clone() };
+        let again = merge(&mine.render(), &next.render(), &got.render());
+        assert_eq!(again.render(), Config { max_fps: 90, ..got.clone() }.render());
+        // The last pin taken out in Aroot is gone, the last one taken out in the file too.
+        let none = Config { pins: Vec::new(), ..base.clone() };
+        assert!(merge(&base.render(), &none.render(), &theirs.render()).pins.is_empty());
+        assert!(merge(&base.render(), &mine.render(), &none.render()).pins.is_empty());
     }
 
     #[test]

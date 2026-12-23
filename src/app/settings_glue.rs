@@ -1145,7 +1145,9 @@ impl App {
         let old_liquid = (self.cfg.liquid_glass, self.cfg.liquid_fps);
         self.game_listed = None;
         self.preview_end();
-        // Changes of the last moment are on disk before the file is read again.
+        let old_notify = self.cfg.notify_takeover;
+        // Changes of the last moment are on disk before the file is read again (beside what was
+        // edited there, `Config::save`).
         self.flush_cfg();
         let new_cfg = Config::load();
         if new_cfg.is_unreadable() {
@@ -1167,6 +1169,8 @@ impl App {
                 return;
             }
         }
+        // Turned on or off below, with everything that belongs to it (Windows' own banners).
+        let notify = std::mem::replace(&mut self.cfg.notify_takeover, old_notify);
         set_frame_period(self.cfg.max_fps);
         if self.cfg.genie != old_genie {
             self.apply_genie_setting();
@@ -1210,6 +1214,13 @@ impl App {
         self.apply_dock_mode();
         // spotlight_hotkey may have changed.
         self.register_hotkeys(!self.game_mode);
+        // The games list, game_other_display; game_stats; the traffic lights.
+        self.evaluate_game_mode();
+        self.perf_sync();
+        self.traffic_update(false);
+        if notify != old_notify {
+            self.set_notify_takeover(notify);
+        }
     }
 
     pub(super) fn save_and_apply(&mut self) {
