@@ -54,8 +54,6 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
         EVENT_SYSTEM_FOREGROUND => 2,
         _ => 3,
     });
-    // (Glass that holds its picture with nobody there: somebody may be back. Else one flag.)
-    crate::ui::liquid::input_back();
     let ctrl = ctrl_hwnd();
     // Game mode: only what can end it (foreground, minimize) is posted; window list changes
     // are noted for one rescan afterwards. No flyouts, fill checks or desktop-switch reveals.
@@ -108,7 +106,7 @@ pub(super) unsafe extern "system" fn win_event(_h: HWINEVENTHOOK, event: u32, _h
             let root = GetAncestor(_hwnd, GA_ROOT);
             let root = if root.is_invalid() { _hwnd } else { root };
             MOVING.store(root.0 as isize, Ordering::Relaxed);
-            // The window may be dragged under the glass: follow at full rate from the start.
+            // The window may be dragged under the glass.
             crate::ui::liquid::hurry(root);
         }
         return;

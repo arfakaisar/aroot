@@ -251,7 +251,7 @@ fn digest<'a>(rows: impl Iterator<Item = &'a [u8]>, glass: RECT, parts: &[RECT])
 }
 
 /// Unchanged readings in a row before a glass stops rendering on full-monitor dirty frames (one is
-/// enough for ambient motion: its readings lie far apart).
+/// enough for glass nobody touches: its readings lie far apart).
 const QUIET: u32 = 3;
 
 /// What lies under one glass, for frames where Windows reports (nearly) the whole monitor as
@@ -279,8 +279,8 @@ impl Track {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    pub fn quiet(&self, ambient: bool) -> bool {
-        self.same >= if ambient { 1 } else { QUIET }
+    pub fn quiet(&self, settled: bool) -> bool {
+        self.same >= if settled { 1 } else { QUIET }
     }
 
     /// Do the readings show that what lies under the glass is changing right now?
@@ -480,7 +480,7 @@ mod tests {
         let (draws, reads, shows, last) = own_window(60_000, |t| (t >= 1600) as u64, |_| false);
         assert_eq!(shows, 1);
         assert!(draws <= 3 && reads <= 5 && last < 2200, "{draws} draws, {reads} readings, last frame at {last}");
-        // A small video with a new picture in every frame that comes (as at the ambient rates):
+        // A small video with a new picture in every frame that comes (one slower than the display):
         // all of them. With one in every second frame: about half.
         let (draws, ..) = own_window(5000, |t| t / 16, |_| false);
         assert!(draws > 300, "{draws} draws for 312 pictures");

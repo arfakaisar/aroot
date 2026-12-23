@@ -270,3 +270,14 @@ documentation advises against the flag for general use: kept only if the process
 
 > [!todo] Measure live: CPU per scene (3-9 s, 10-60 s, over 5 min without input), the Dock on the second display, a spinner behind
 > the Dock, transparency effects off, the end of a game, and the trial.
+
+## Amendment (2026-12-23, later the same day): always at full rate
+Arfa: the glass always runs, smoothly; no fewer frames and no switching off. Smoothness goes before the CPU time here.
+- Gone: the ambient rates (20 and 10/s), the slow rate (4/s), half rates on battery, without input and beside the Dock, the held
+  picture after 5 minutes and the raw mouse input that ended it. The two amendments above describe what no longer exists
+  where they lower the rate.
+- One rate: the display's refresh, at most `glass_fps` (90), on a whole fraction of it (165 Hz -> 82.5).
+- What stays, because it can't be seen: a still screen sends no frames; hidden or fully covered glass isn't drawn; glass whose
+  backdrop doesn't change is read, not drawn; readings beside the drawing come at most 5 times a second once nobody touches it.
+- What stays for safety: nothing is captured in game mode, behind the lock screen or while Windows wants solid surfaces.
+- Side effect: no capture session is started again for a change of rate any more.

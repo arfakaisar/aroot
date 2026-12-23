@@ -133,8 +133,8 @@ moment nothing moves. Aroot respects Windows' *Animation effects*, *Transparency
 | Using the GPU | Only for Liquid Glass and while the genie plays. Both are released in game mode. The rest is software Direct2D. |
 | Competing with the game for cores | **EcoQoS**: Windows keeps Aroot on efficiency cores with low memory priority. |
 
-Measured on an i7-14700HX, CPU time per 10 s: 0.03 s at rest, 0.000 s with a full-screen game in front, and about 0.5 s while
-a live wallpaper moves behind the Liquid Glass (about 0.2% in Task Manager; turn the glass off and that is gone too).
+Measured on an i7-14700HX, CPU time per 10 s: 0.03 s at rest, 0.000 s with a full-screen game in front, and more while
+a live wallpaper moves behind the Liquid Glass, which follows it at your display's rate (turn the glass off and that is gone too).
 
 These rules are written down in [Game and Anti-cheat Safety](vault/Principles/Game%20and%20Anti-cheat%20Safety.md).
 Breaking any of them requires a written decision record.

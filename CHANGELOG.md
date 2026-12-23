@@ -63,7 +63,7 @@ section here before its tag is pushed.
   before you choose.
 - System Settings can be made taller or shorter by dragging its top or bottom edge.
 - Animations follow the refresh rate of the display they are on, on every display.
-- On battery, or after a minute without input, the glass follows a live wallpaper at half the rate.
+- Liquid Glass follows what moves behind it at your display's rate at all times (at most `glass_fps`), also on battery.
 - Settings shows your displays by name (Built-in Display, or the monitor's model) instead of Display 1 and Display 2.
 - The log notes when Aroot's own threads, handles or graphics objects have grown, to help find leaks.
 - Aroot knows when the PC is locked: live glass, new animations and game stats pause until you are back.
@@ -212,8 +212,6 @@ section here before its tag is pushed.
 - The logo menu says when config.ini couldn't be read, and the Workflow menu when the Quick Capture shortcut is taken.
 
 ### Changed
-- **Liquid Glass uses less of the processor at rest** over a moving wallpaper. It is back at its full rate the moment you
-  use the Dock or a widget. Measured with a live wallpaper: about 0.5 s of CPU per 10 s instead of 0.7.
 - The traffic lights read a title bar that stays the same less and less often, up to once a second.
 - The battery is yellow while Battery Saver is on.
 - The Battery, Wi-Fi and Calendar panels open under the left edge of their icon, as on macOS.

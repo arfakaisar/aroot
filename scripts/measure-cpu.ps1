@@ -7,9 +7,7 @@
 # from run to run, so the same work takes more or fewer seconds.
 #
 # For numbers that can be compared, keep the scene the same: display on, no input, the live wallpaper
-# playing (or paused) and the Dock visible (or hidden) in every run. After 60 s without input
-# Aroot follows a live wallpaper at half the rate: the last column says how long nobody had
-# touched the PC, so runs on either side of that are not mixed up.
+# playing (or paused) and the Dock visible (or hidden) in every run.
 #
 # Opens a query-only handle to processes named aroot and nothing else.
 param([int]$Windows = 5, [int]$Seconds = 10, [string]$Note = '')

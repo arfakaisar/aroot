@@ -1364,7 +1364,7 @@ impl Config {
         s.push_str(&format!("dock_lens={}\r\n", b(self.dock_lens)));
         s.push_str("# Liquid Glass: the glass refracts a live copy of what is behind it (off = DWM blur)\r\n");
         s.push_str(&format!("liquid_glass={}\r\n", b(self.liquid_glass)));
-        s.push_str("# Most frames per second the liquid glass follows moving content behind it (15-90, never more than the display's refresh;\r\n# a live wallpaper behind glass nobody touches is followed at about 20)\r\n");
+        s.push_str("# Most frames per second the liquid glass follows moving content behind it (15-90, never more than the display's refresh)\r\n");
         s.push_str(&format!("glass_fps={}\r\n\r\n", self.liquid_fps));
         s.push_str("# Minutes a second screen (not the primary) may go unused before it turns black; 0 = never\r\n");
         s.push_str(&format!("screen_off_min={}\r\n\r\n", self.screen_off_min));

@@ -216,8 +216,8 @@ URIs over simulated keys.
   always finishes.
 - [ ] Move the pointer over interactive glass and leave: the light eases in and out and nothing keeps running
   afterwards.
-- [ ] Live wallpaper with AROOT_DEBUG=1: 'liquid stats DISPLAYn' shows x1, x2 after 60 s without input, x2 on battery,
-  x4 with both. Touching the mouse brings x1 back at the next look.
+- [ ] Live wallpaper with AROOT_DEBUG=1: 'liquid stats DISPLAYn' shows as many renders as the wallpaper has frames, touched or
+  not, on battery too.
 - [ ] Click between apps on one display: the other display's stats show no extra sessions started.
 - [ ] Drag a window from one display to the other: the glass on the second is live as soon as the window arrives.
 - [ ] Pause the live wallpaper: the glass matches the last picture within about 2 s, then no CPU.
@@ -917,15 +917,9 @@ missing, a running app left saved, Firefox's `prefs.js` copy put back and a crea
   ~0.4 s CPU / 10 s, the same on the v1.0 build and today's).
 - [ ] Full-screen dirty fingerprint: with that spinner running (and nothing moving under the glass), the
   `liquid stats` line shows `N full-screen dirty` close to the frame count, `renders` near 0 and the rest as
-  `unchanged skipped`; within ~2 s the frame count drops to the slow rate (~20 frames / 5 s) and aroot's CPU is well
-  under 0.1 s / 10 s. Then drag a window, or scroll a page, under the dock or menu bar: the glass follows it
-  (first change within one slow frame, ≤ 250 ms, then every frame at full rate; `renders` rises again), and the slow rate returns ~1.5 s after it stops.
+  `unchanged skipped`; then drag a window, or scroll a page, under the dock or menu bar: the glass follows it (`renders` rises again).
 
 ## Glass at rest (ADR-012, 2026-12-23), `AROOT_DEBUG=1`
-- [ ] Live wallpaper, nothing touched: "liquid stats" says `x2` from 10 s on; a mouse move brings `x1` back within a second.
-- [ ] After 5 minutes: "nobody there, picture held", no more stats lines, CPU near 0. The mouse: moving again at once. Only typing:
-  within a minute. A window that comes to the front by itself: moving again for a moment, then held.
-- [ ] Widgets on a display without the Dock: half the rate of those beside the Dock.
 - [ ] A caret or spinner behind the Dock shows in the glass; when it stops, "renders" stops too.
 - [ ] Transparency effects off: "liquid glass: off", screenshots show the Dock. On again: glass is back everywhere.
 - [ ] End a game: no "lens: baked" line before "liquid glass: on".

@@ -285,7 +285,6 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
     let wc2 = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(anim_proc), hInstance: hinst.into(), lpszClassName: ac, ..Default::default() };
     RegisterClassExW(&wc2);
     let bd = Backdrop::new()?;
-    crate::ui::liquid::hold_full(true);
     let ok = crate::ui::liquid::start(&bd.compositor(), 60, false);
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     log.push_str(&format!("liquid: {ok}, {cores} logical cores, pid {}\n", std::process::id()));
@@ -332,12 +331,7 @@ unsafe fn bench_run(log: &mut String) -> Result<()> {
         last_input() == before
     };
     pump(400);
-    let mut ok = phase("1 full rate held, animating under both glasses", 6000, true, log);
-    if ok {
-        // As in the app: nobody touches the glass, so after 1.5 s the motion counts as ambient.
-        crate::ui::liquid::hold_full(false);
-        ok = phase("2a the first two seconds at rest", 2000, true, log) && phase("2b ambient, animating under both glasses", 6000, true, log);
-    }
+    let mut ok = phase("1 animating under both glasses, just touched", 1500, true, log) && phase("2 the same, nobody touches them", 6000, true, log);
     if ok {
         let _ = SetWindowPos(anim, None, bx + 1000, by, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         pump(300);

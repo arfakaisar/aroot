@@ -276,7 +276,6 @@ impl App {
                 self.extras_dirty = true;
                 self.desk_minute();
                 self.render_bar();
-                crate::ui::liquid::input_back();
                 crate::system::health::daily();
             }
             TIMER_GAME1 | TIMER_GAME2 | TIMER_PLAY_ON => {

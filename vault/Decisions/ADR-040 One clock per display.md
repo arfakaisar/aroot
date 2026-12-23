@@ -27,12 +27,8 @@ frames. And a window coming to the front on one display restarted the capture of
   glass and frame. The timer is left for developer tools, which have no frame loop.
 - **Only the display concerned wakes** (`liquid::hurry`, `moved`): a window that comes to the front or moves brings back the
   full capture rate on the displays it is on. One dragged across wakes the next display as it gets there.
-- **A change on its own stays slow**: a clock or a badge under resting glass draws the glass at 4 frames a second. A second
-  change within 600 ms brings the full rate back. Before, each one started a new capture session.
-- **Ambient motion** (live wallpaper) is followed at half the rate on battery and at half after 60 s without input (10 s since
-  2026-12-23, and not at all after 5 minutes: [[ADR-012 Live refraction via screen capture]]); both:
-  a quarter. The time since the last input is read when a frame or a pending look is there anyway: no new timer. With
-  the energy saver on, glass is solid and nothing is captured, as before.
+- **Ambient motion, slower captures**: gone since 2026-12-23, glass always runs at the display's rate
+  ([[ADR-012 Live refraction via screen capture]]). With the energy saver on, glass is solid and nothing is captured, as before.
 - **Capture interval**: a quarter of a refresh shorter than the whole fraction it is meant for, so a frame composed a little
   early isn't left for the next refresh.
 

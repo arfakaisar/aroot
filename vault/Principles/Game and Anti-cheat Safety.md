@@ -8,8 +8,6 @@ Hard rules. Any change that breaks one of these needs an ADR.
 1. **No injection.** Never load a DLL into another process; never patch explorer.exe. The other way round too: what loads
    other programs' code (the Properties sheet) runs in a short-lived helper, not in Aroot (ADR-030).
 2. **No global hooks.** No `SetWindowsHookEx`. WinEvents are `WINEVENT_OUTOFCONTEXT` only. Menus close via `WM_ACTIVATE`, not a mouse hook.
-   Raw *mouse* input is asked for only while Liquid Glass holds its picture (5 minutes without input) and until the first
-   message; never the keyboard, never in game mode ([[ADR-012 Live refraction via screen capture]]).
 3. **Never touch game processes.** Process names come from a Toolhelp snapshot. A handle
    (`PROCESS_QUERY_LIMITED_INFORMATION` only) is opened just for non-game processes that own a dock window, once per process.
    A running game's pid (any window filling a display as a game) is never opened either, listed or not (ADR-026).

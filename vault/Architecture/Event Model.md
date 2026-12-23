@@ -24,7 +24,6 @@ Aroot never polls. Idle = `GetMessageW` blocking = **0% CPU, 0 FPS**.
 | Clock timer | fires once per minute, aligned to the minute boundary; also samples which second screens are in use (`app/blank.rs`) and gives the desktop widgets the time (`ui/desk`: a widget is drawn again only when its own content changed and it is not covered; their colour follows the foreground event, the Batteries widget the power notifications; Bluetooth battery levels, which have no change event, are read on this tick on a worker while such a widget shows and a device is connected) |
 | Weather timer | one-shot, only while a Weather widget with a city can be seen: the next request, at most every 30 minutes ([[ADR-034 Weather over the network]]) |
 | Note folders | `FindFirstChangeNotificationW`, one waiting thread per note a Reminders widget shows (`features/tasks.rs`); ends when it hides or a game starts |
-| Raw mouse input (`RegisterRawInputDevices`, no hook) | somebody is back, only while Liquid Glass holds its picture after 5 minutes without input; the first message unregisters it (`ui/liquid/wake.rs`). Never the keyboard, never in game mode |
 | `WM_DEVICECHANGE` (a volume arrived) | Windows' own broadcast: the notes of the Reminders widgets on screen are read again (one may be on that drive) |
 
 Out-of-context WinEvents run in our own process — no DLL is loaded anywhere else (see [[Game and Anti-cheat Safety]]).

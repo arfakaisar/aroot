@@ -596,10 +596,7 @@ fn read_solid() -> bool {
         r != ERROR_SUCCESS || v != 0
     };
     let mut ps = SYSTEM_POWER_STATUS::default();
-    let known = unsafe { GetSystemPowerStatus(&mut ps).is_ok() };
-    let saver = known && ps.SystemStatusFlag == 1;
-    // (0 = on battery, 255 = unknown.) Live glass follows moving backdrops more slowly then.
-    crate::ui::liquid::set_battery(known && ps.ACLineStatus == 0);
+    let saver = unsafe { GetSystemPowerStatus(&mut ps).is_ok() } && ps.SystemStatusFlag == 1;
     // A contrast theme makes every surface opaque too (HIG Increase Contrast).
     !transparency || saver || crate::ui::appearance::high_contrast()
 }

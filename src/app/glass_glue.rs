@@ -8,11 +8,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::{create, App, ROLE_GENIE};
 use crate::ui::{backdrop, dock::comp};
 
-/// A window is being dragged or resized (the glass follows the screen at full rate until it ends).
-pub(crate) fn window_moving() -> bool {
-    super::moving()
-}
-
 impl App {
     /// `dock_compositor` (ADR-049) as the settings have it: the window for the Dock's visuals is
     /// made or goes. They show once Liquid Glass runs; until then nothing changes.

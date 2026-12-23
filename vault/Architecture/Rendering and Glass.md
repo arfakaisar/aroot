@@ -9,17 +9,12 @@ The face of every glass host (not `Look::Plain`) is rendered from a **live captu
 1. Windows.Graphics.Capture keeps the newest frame of each monitor that shows glass.
    - A surface re-renders only when a changed rectangle touches its sampling area, or when it moves.
    - Full rate = the monitor's refresh up to `glass_fps` (90), else a whole fraction of it (165 Hz → 82.5).
-   - Full rate is for glass somebody works with and for the first 1.5 s of any change. Motion that simply goes on (a
-     live wallpaper, a video) is followed at about 20 frames/s, at about 10 when only desktop widgets see it
-     (`liquid/pace.rs`; the session itself gets the longer interval). Half of that on battery, after 10 s without input
-     and on a display without the Dock (at most a quarter). After 5 minutes without input the picture is held: no capture
-     until the mouse moves or something happens to the glass (`liquid/wake.rs`).
+   - That rate is never lowered or held, whatever moves behind the glass and with nobody at the PC
+     (`liquid/pace.rs`; Arfa, 2026-12-23).
    - A change wholly inside our own window over a glass (our redraw, or a caret behind it) is read, not drawn (`own_change`).
-   - After 1.5 s (and at least 8 frames) with no change under glass, the capture slows to 4 frames/s. Placing, fading or
-     pointing at glass, a window starting to move or a foreground change bring it back at once (`liquid::hurry`).
    - Desktop widgets count only changes in the part no window hides (`liquid/cover.rs`).
-   - A screen that comes to rest gets one last frame at full rate, then no frames and no timer.
-   - `AROOT_DEBUG=1` logs "liquid stats" with a frame 5 s or more after the last line: frames per pace, our own redraws, renders, readings, and what
+   - A still screen sends no frames and there is no timer.
+   - `AROOT_DEBUG=1` logs "liquid stats" with a frame 5 s or more after the last line: frames, our own redraws, renders, readings, and what
      was not drawn and why.
    - Hidden glass is skipped; a monitor with no visible glass has no capture session (one still frame is kept for 10 s).
    - When Windows reports the whole monitor as changed, the glass goes by small asynchronous readings of its own area

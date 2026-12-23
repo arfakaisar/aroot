@@ -67,9 +67,8 @@ impl App {
         let moves = self.last_location.replace(Instant::now()).is_none_or(|t| t.elapsed() >= LOCATION_REST);
         if !self.game_mode {
             // Moved by something other than a drag (Win+arrow, an app placing its own window):
-            // resting glass follows at full rate from here. Once per burst, so that an app that
-            // keeps moving its window doesn't hold the rate up. (And when it comes to another
-            // display on its way, also in a drag.)
+            // what covers the widgets' glass may be another window now. Once per burst. (And when it
+            // comes to another display on its way, also in a drag.)
             crate::ui::liquid::moved(unsafe { GetForegroundWindow() }, moves);
             // The fullscreen app came out of full screen without a shell report, or the front app
             // went into it (F11, a game going borderless after its splash screen): own
