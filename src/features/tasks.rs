@@ -387,9 +387,19 @@ pub fn tick(file: &str, t: &Task, note: u64, to: Target) {
         wake();
         if let Err(e) = r {
             log(&format!("reminders: a task was not ticked: {e}"));
+            if let Ok(mut f) = FAILED.lock() {
+                f.push((file, t));
+            }
             post(to, 1);
         }
     });
+}
+
+/// Tasks `tick` could not tick, until they are asked for: (note, task).
+static FAILED: Mutex<Vec<(String, Task)>> = Mutex::new(Vec::new());
+
+pub fn take_failed() -> Vec<(String, Task)> {
+    FAILED.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
 }
 
 // ---------------------------------------------------------------- watching

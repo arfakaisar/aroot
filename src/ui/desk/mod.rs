@@ -20,7 +20,8 @@
 //! done to Explorer: the widgets are our own top-level windows, never children of the desktop.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use windows::core::*;
@@ -1445,7 +1446,8 @@ pub fn resumed() {
 pub fn tasks_news(failed: bool) {
     with(|d| {
         if failed {
-            d.data.ticked.clear();
+            let failed = tasks::take_failed();
+            d.data.ticked.retain(|t| !failed.contains(t));
         }
         if d.visible {
             d.read_feeds();
