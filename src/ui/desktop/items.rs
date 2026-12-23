@@ -315,8 +315,16 @@ pub fn renamed_path(path: &str, shown: &str, typed: &str) -> Option<String> {
     let parent = p.parent()?;
     let file = p.file_name()?.to_string_lossy().into_owned();
     // What the shown name lacks of the file name (".lnk", ".txt" when extensions are hidden).
-    let hidden = if file.len() > shown.len() && file.to_lowercase().starts_with(&shown.to_lowercase()) { file[shown.len()..].to_string() } else { String::new() };
+    let hidden = if file.to_lowercase().starts_with(&shown.to_lowercase()) { file.get(shown.len()..).unwrap_or("") } else { "" };
     let typed = typed.trim();
+    // A shortcut without its extension opens nothing: it stays on, also under a name of
+    // Windows' own ("Editor" for "Notepad.lnk").
+    let link = file.rfind('.').map(|k| &file[k..]).filter(|e| e.eq_ignore_ascii_case(".lnk") || e.eq_ignore_ascii_case(".url"));
+    let hidden = match link {
+        Some(e) if typed.to_lowercase().ends_with(&e.to_lowercase()) => "",
+        Some(e) => e,
+        None => hidden,
+    };
     if !valid_name(typed) {
         return None;
     }
@@ -381,6 +389,9 @@ mod tests {
         assert_eq!(renamed_path("C:\\D\\Notes.lnk", "Notes", "Ideas").as_deref(), Some("C:\\D\\Ideas.lnk"));
         assert_eq!(renamed_path("C:\\D\\a.txt", "a.txt", "b.md").as_deref(), Some("C:\\D\\b.md"));
         assert_eq!(renamed_path("C:\\D\\Folder", "Folder", "New").as_deref(), Some("C:\\D\\New"));
+        // Shown under a name of Windows' own; its extension typed as well.
+        assert_eq!(renamed_path("C:\\D\\Notepad.lnk", "Editor", "Notes").as_deref(), Some("C:\\D\\Notes.lnk"));
+        assert_eq!(renamed_path("C:\\D\\Site.url", "Site", "Home.URL").as_deref(), Some("C:\\D\\Home.URL"));
         assert_eq!(renamed_path("C:\\D\\a.txt", "a", "x/y"), None);
         assert_eq!(renamed_path("C:\\D\\a.txt", "a", "   "), None);
         assert!(!valid_name("name."));

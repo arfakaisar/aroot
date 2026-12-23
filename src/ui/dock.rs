@@ -1236,8 +1236,16 @@ impl Dock {
             let sizes: Vec<i32> = r.px.iter().map(|(s, _)| *s).collect();
             let sig = load_sig(&r.req, &sizes, r.light);
             let failed = r.px.iter().all(|(_, p)| p.is_none());
+            // (Also when it was asked for ahead in the meantime: an item waits for one load at a time.)
+            let mut waited = false;
+            for it in self.items.iter_mut().filter(|it| it.request_src() == r.req && it.icon_pending.as_deref() == Some(sig.as_str())) {
+                it.icon_pending = None;
+                waited = true;
+            }
             // Asked for ahead, for the display it may be called to (`warm`).
             if sizes != self.icon_sizes() && self.warm.as_ref().is_some_and(|w| w.0 == sizes) {
+                // (The next render asks for the sizes it needs now.)
+                any |= waited;
                 let squircle = self.squircle;
                 for it in self.items.iter_mut().filter(|it| !failed && it.kind != Kind::Trash && it.request_src() == r.req && it.fit(squircle) == r.fit) {
                     it.warm_px = Some((sig.clone(), r.px.clone()));
@@ -1247,9 +1255,6 @@ impl Dock {
             }
             let squircle = self.squircle;
             for it in self.items.iter_mut().filter(|it| it.request_src() == r.req) {
-                if it.icon_pending.as_deref() == Some(sig.as_str()) {
-                    it.icon_pending = None;
-                }
                 if failed {
                     it.icon_failed = Some(sig.clone());
                     any = true;
@@ -3196,6 +3201,24 @@ mod tests {
         // Most of it, and something beside the surface.
         assert_eq!(damage(&[(r(-5, -5, 90, 90), 1)], &[(r(-5, -5, 90, 90), 2)], full, true), Some(full));
         assert_eq!(damage(&[(r(200, 0, 210, 10), 1)], &[], full, true), None);
+    }
+
+    /// Icons asked for ahead for another display while an item waits for the very same load.
+    #[cfg(aroot_dev)]
+    #[test]
+    fn a_load_ahead_ends_the_wait_for_it() {
+        let mut b = Bench::new(3);
+        let sizes: Vec<i32> = b.d.icon_sizes().iter().map(|s| s + 7).collect();
+        let sig = load_sig(b.d.items[1].request_src(), &sizes, false);
+        b.d.items[1].icon_pending = Some(sig);
+        b.d.items[1].ask(&b.d.loader, sizes.clone(), b.d.squircle);
+        b.d.warm = Some((sizes, 55.0, 90.0));
+        let t0 = Instant::now();
+        while b.d.items[1].icon_pending.is_some() && t0.elapsed().as_secs() < 10 {
+            b.d.collect_icons();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(b.d.items[1].icon_pending.is_none());
     }
 
     /// The same through a real (hidden) window: a rescan that changed nothing costs no pixels.

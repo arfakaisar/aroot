@@ -767,6 +767,7 @@ fn liquid_sheet(g: &Gfx, pal: &Palette, s: f32, bg: &Pic, style: WidgetStyle, to
 /// colour, dimmed, and a widget being dragged. Writes desk-liquid.txt.
 pub fn render_liquid(dir: &std::path::Path, images: &[String]) {
     let _ = std::fs::create_dir_all(dir);
+    crate::ui::backdrop::pretend_face(true);
     let cfg = crate::config::Config::default();
     let mut report = Vec::new();
     let Ok(g) = Gfx::new() else { return };

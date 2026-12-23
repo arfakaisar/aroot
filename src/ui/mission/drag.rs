@@ -226,9 +226,14 @@ impl Mission {
         self.open && sent.is_some_and(|s| front == s.0 || front.is_invalid())
     }
 
-    /// Closing: no drag goes on, nothing moves.
+    /// Closing: no drag goes on, nothing moves. The window goes back from under the pointer.
     pub(super) fn forget_drag(&mut self) {
         if let Some(d) = self.drag.take() {
+            let sc = &mut self.screens[d.from];
+            let at = d.at.moved(-sc.ox as f32, -sc.oy as f32);
+            if let Some(e) = sc.entries.get_mut(d.i) {
+                e.slot = at;
+            }
             for (_, t) in d.copies {
                 unsafe {
                     let _ = DwmUnregisterThumbnail(t);

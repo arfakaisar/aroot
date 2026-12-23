@@ -32,6 +32,18 @@ pub fn xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
+/// Rows a list moves for a wheel message of `delta` when a notch (120) is `notch` rows. Touchpads
+/// and fine wheels send many small ones: `rest` keeps what isn't a row yet.
+pub fn wheel_rows(rest: &mut i32, delta: i32, notch: i32) -> i32 {
+    if (*rest > 0) != (delta > 0) {
+        *rest = 0;
+    }
+    *rest += delta * notch;
+    let rows = *rest / 120;
+    *rest %= 120;
+    rows
+}
+
 /// `(x, y)` lies in `r` (edges included).
 pub fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
@@ -83,6 +95,17 @@ mod tests {
     fn xy_is_signed() {
         assert_eq!(xy(LPARAM(0x0020_0010)), (16, 32));
         assert_eq!(xy(LPARAM(0xFFFE_FFFF)), (-1, -2));
+    }
+
+    #[test]
+    fn small_wheel_steps_add_up_to_rows() {
+        let mut rest = 0;
+        assert_eq!((wheel_rows(&mut rest, 120, 3), wheel_rows(&mut rest, -120, 3)), (3, -3));
+        // A touchpad: a notch in thirty parts is as far as a notch.
+        assert_eq!((0..30).map(|_| wheel_rows(&mut rest, -4, 3)).sum::<i32>(), -3);
+        // The other way at once, without paying back what was left.
+        assert_eq!(wheel_rows(&mut rest, -30, 3), 0);
+        assert_eq!(wheel_rows(&mut rest, 40, 3), 1);
     }
 
     #[test]

@@ -52,8 +52,26 @@ struct Entry {
     close: D2D_RECT_F,
     /// The app's thumbnail buttons that have room, in a row under the image.
     buttons: Vec<(Button, D2D_RECT_F)>,
+    /// Their pictures as drawn, made at the first draw.
+    pics: Vec<Option<Pic>>,
     /// How many the app has, those without room too.
     all_buttons: usize,
+}
+
+/// A button's picture on the card's surface.
+struct Pic {
+    bmp: ID2D1Bitmap,
+    /// A mask, drawn in the card's text colour.
+    tmpl: bool,
+}
+
+impl Pic {
+    fn new(rt: &ID2D1RenderTarget, px: &crate::ui::icons::Pixels) -> Option<Pic> {
+        use crate::ui::icons;
+        let tmpl = icons::is_single_colour(px) && neutral(px);
+        let bmp = if tmpl { icons::to_bitmap(rt, &icons::template(px)) } else { icons::to_bitmap(rt, px) }?;
+        Some(Pic { bmp, tmpl })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -297,7 +315,7 @@ impl Preview {
             let all_buttons = e.buttons.len();
             let n = all_buttons.min((cell_w / bw) as usize);
             let (bx, by) = ((cx0 + (cell_w - n as f32 * bw) / 2.0).round(), title_top - bw - (2.0 * s).round());
-            let buttons = e.buttons.into_iter().take(n).enumerate().map(|(k, b)| (b, rf(bx + k as f32 * bw, by, bx + (k + 1) as f32 * bw, by + bw))).collect();
+            let buttons: Vec<_> = e.buttons.into_iter().take(n).enumerate().map(|(k, b)| (b, rf(bx + k as f32 * bw, by, bx + (k + 1) as f32 * bw, by + bw))).collect();
             let cs = 18.0 * s;
             let title = if e.title.trim().is_empty() { "Untitled" } else { &e.title };
             let mut title = fit_text(g, &self.fmt, title, cell_w - cs - 10.0 * s);
@@ -312,6 +330,7 @@ impl Preview {
                 src: e.src,
                 cell: rf(cx0 - 6.0 * s, m + pad - 6.0 * s, cx0 + cell_w + 6.0 * s, title_top + title_h),
                 close: rf(cx0 + cell_w - cs, title_top + (title_h - cs) / 2.0, cx0 + cell_w, title_top + (title_h + cs) / 2.0),
+                pics: buttons.iter().map(|_| None).collect(),
                 buttons,
                 all_buttons,
             });
@@ -332,9 +351,10 @@ impl Preview {
             if now.len() != e.all_buttons || now.iter().zip(&e.buttons).any(|(a, (b, _))| a.id != b.id) {
                 return false;
             }
-            for (old, new) in e.buttons.iter_mut().zip(now) {
+            for ((old, pic), new) in e.buttons.iter_mut().zip(&mut e.pics).zip(now) {
                 if !old.0.same(&new) {
                     old.0 = new;
+                    *pic = None;
                     changed = true;
                 }
             }
@@ -572,6 +592,11 @@ impl Preview {
         let s = self.s;
         let m = self.margin;
         let rt: &ID2D1RenderTarget = &self.surf.rt;
+        for e in &mut self.entries {
+            for ((b, _), pic) in e.buttons.iter().zip(&mut e.pics).filter(|(_, p)| p.is_none()) {
+                *pic = b.image.as_ref().and_then(|px| Pic::new(rt, px));
+            }
+        }
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
@@ -601,9 +626,9 @@ impl Preview {
                 let v: Vec<u16> = tip.as_ref().unwrap_or(&e.title).encode_utf16().collect();
                 rt.DrawText(&v, &self.fmt, &tr, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
-                for (b, r) in &e.buttons {
+                for ((b, r), pic) in e.buttons.iter().zip(&e.pics) {
                     let over = hot && self.hover_button == Some(b.id);
-                    self.draw_button(rt, &brush, pal, b, r, over);
+                    self.draw_button(rt, &brush, pal, (b, pic.as_ref()), r, over);
                 }
 
                 if hot {
@@ -648,7 +673,7 @@ impl Preview {
 impl Preview {
     /// One of the app's buttons: a symbol of one colour in the card's text colour (many are drawn
     /// white for the dark taskbar), anything else as it is.
-    unsafe fn draw_button(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, b: &Button, r: &D2D_RECT_F, over: bool) {
+    unsafe fn draw_button(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, (b, pic): (&Button, Option<&Pic>), r: &D2D_RECT_F, over: bool) {
         let s = self.s;
         let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
         if over && b.enabled() {
@@ -657,19 +682,18 @@ impl Preview {
             let rad = (r.bottom - r.top) / 2.0 - s;
             rt.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rad, radiusY: rad }, brush);
         }
-        let Some(px) = &b.image else { return };
+        let Some(Pic { bmp, tmpl }) = pic else { return };
         let a = if b.enabled() || b.indicator() { 1.0 } else { 0.32 };
         let k = (SYMBOL * s).round();
         let to = rf((cx - k / 2.0).round(), (cy - k / 2.0).round(), (cx - k / 2.0).round() + k, (cy - k / 2.0).round() + k);
-        if crate::ui::icons::is_single_colour(px) && neutral(px) {
-            let Some(bmp) = crate::ui::icons::to_bitmap(rt, &crate::ui::icons::template(px)) else { return };
+        if *tmpl {
             // A mask needs aliased drawing (D2D); the symbol's own edges stay smooth.
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             brush.SetColor(&with_a(pal.text, pal.text.a * a));
-            rt.FillOpacityMask(&bmp, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&to), None);
+            rt.FillOpacityMask(bmp, brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, Some(&to), None);
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        } else if let Some(bmp) = crate::ui::icons::to_bitmap(rt, px) {
-            rt.DrawBitmap(&bmp, Some(&to), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        } else {
+            rt.DrawBitmap(bmp, Some(&to), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
         }
     }
 }

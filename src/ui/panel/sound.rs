@@ -284,8 +284,11 @@ impl Panel {
                 if !self.mix.mic_on {
                     return false;
                 }
+                // (A report from before our own change doesn't end the wait for it.)
+                if failed || m.as_ref().is_none_or(|m| Some(m.muted()) == self.mix.mic_want) {
+                    self.mix.mic_want = None;
+                }
                 self.mix.mic = Some(m);
-                self.mix.mic_want = None;
                 self.mix.mic_failed = failed;
             }
             News::Icon(src, px) => {

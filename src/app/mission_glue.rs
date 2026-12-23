@@ -113,6 +113,7 @@ impl App {
                 }
             }
             mission::ASK_ALL => self.mission_all(),
+            mission::ASK_WINDOWS => self.sync_mission(),
             mission::ASK_EXPOSE => {}
             _ => self.toggle_mission(),
         }
@@ -125,6 +126,27 @@ impl App {
             if mission::show(wins) {
                 self.start_anim();
             }
+        }
+    }
+
+    /// The window list was read again: what opened or closed while Mission Control is up.
+    pub(super) fn sync_mission(&mut self) {
+        if !mission::is_open() || mission::is_closing() {
+            return;
+        }
+        let app = if mission::is_expose() {
+            // (The app's last window is gone: nothing is left to show.)
+            let Some(i) = mission::windows().into_iter().find_map(|h| self.dock.find_by_hwnd(h)) else {
+                mission::close();
+                return;
+            };
+            Some(i)
+        } else {
+            None
+        };
+        let (wins, _) = self.mission_windows(app);
+        if mission::update(wins) {
+            self.start_anim();
         }
     }
 
@@ -164,10 +186,16 @@ impl App {
         found || !read
     }
 
-    /// The shortcut: open or close. In App Exposé it leads to Mission Control, as on macOS.
+    /// The shortcut: open or close. In App Exposé it leads to Mission Control, as on macOS. While
+    /// it goes away it turns back.
     pub(super) fn toggle_mission(&mut self) {
         if mission::is_expose() {
             self.mission_all();
+        } else if mission::is_closing() {
+            if !self.game_mode && !self.staged() && mission::reopen(self.last_fg) {
+                self.raise_dock();
+                self.start_anim();
+            }
         } else if mission::is_open() {
             mission::close();
             self.start_anim();

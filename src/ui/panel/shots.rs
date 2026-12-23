@@ -27,7 +27,7 @@ pub fn render_cc_over(g: &Gfx, bg: &[u8], (w, h): (u32, u32), dark: bool, s: f32
     let still = |(x, y, tw, th, radius): (i32, i32, i32, i32, f32)| crate::ui::liquid::StillGlass { rect: (sx + x, sy + y, tw, th), radius, look: crate::ui::backdrop::Look::Tile, dark: true, opacity: 1.0, scale: s };
     let glasses: Vec<_> = p.tiles().into_iter().map(still).collect();
     let base = crate::ui::liquid::render_still(bg, w, h, &glasses, false)?;
-    let mut out: Vec<u32> = base.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], 255])).collect();
+    let mut out: Vec<u32> = base.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], 255])).collect();
     let top = p.surf.pixels();
     for (k, px) in top.iter().enumerate() {
         let (x, y) = (sx + k as i32 % p.surf.w, sy + k as i32 / p.surf.w);

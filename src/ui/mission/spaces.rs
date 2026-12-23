@@ -486,6 +486,7 @@ impl Mission {
         }
         self.hover = None;
         self.pressed = None;
+        self.given = key_of(&wins.here);
         for (k, sc) in self.screens.iter_mut().enumerate() {
             sc.load(&wins.here, false, k == 0, false);
             sc.raise();

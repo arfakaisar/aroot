@@ -63,6 +63,15 @@ pub struct BarTray {
     pub px: std::sync::Arc<icons::Pixels>,
 }
 
+/// A tray icon ready to draw.
+struct TrayBmp {
+    /// Made from this generation of the icon, with `tray_mono` like this.
+    of: (u64, bool),
+    /// A mask drawn in the bar's text colour (`icons::template`).
+    tmpl: bool,
+    bmp: ID2D1Bitmap,
+}
+
 pub struct Bar {
     pub bg: HWND,
     pub fg: HWND,
@@ -121,9 +130,8 @@ pub struct Bar {
     /// What the expanded overflow holds at the last layout, nearest the chevron first: icons that
     /// didn't fit in the bar, then the hidden ones (`Seg::TrayHidden` indexes it).
     tray_inline: Vec<BarTray>,
-    /// Drawn tray icons by id: (generation, template?, bitmap). A template is a mask drawn in the
-    /// bar's text colour (`icons::template`).
-    tray_bmps: std::collections::HashMap<u64, (u64, bool, ID2D1Bitmap)>,
+    /// Drawn tray icons by id.
+    tray_bmps: std::collections::HashMap<u64, TrayBmp>,
     /// `tray_monochrome`: every tray icon as a template image (else only single-colour ones).
     pub tray_mono: bool,
     /// What runs right now, and the capsule that shows it.
@@ -149,6 +157,8 @@ pub struct Bar {
     dim: bool,
     dim_a: Spring,
     logo_px: Option<icons::Pixels>,
+    /// The file it was read from, the size it was read at, and when the file last changed.
+    logo_of: (String, u32, Option<std::time::SystemTime>),
     logo_bmp: Option<ID2D1Bitmap>,
     fmt: IDWriteTextFormat,
     fmt_bold: IDWriteTextFormat,
@@ -281,6 +291,7 @@ impl Bar {
             dim: false,
             dim_a: Spring::at(1.0),
             logo_px: None,
+            logo_of: (String::new(), 0, None),
             logo_bmp: None,
             fmt: g.text_format(13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             fmt_bold: g.text_format(13.0, DWRITE_FONT_WEIGHT_BOLD)?,
@@ -586,8 +597,14 @@ impl Bar {
             self.fmt_code = f;
         }
         let px = (self.h as f32 * 0.62).round() as u32;
-        self.logo_px = if logo_path.is_empty() { None } else { icons::load_image(logo_path, px, px) };
-        self.logo_bmp = None;
+        let changed = std::fs::metadata(logo_path).and_then(|m| m.modified()).ok();
+        let logo = (logo_path.to_string(), px, changed);
+        // (One that could not be read is tried again.)
+        if self.logo_of != logo || self.logo_px.is_none() {
+            self.logo_px = if logo_path.is_empty() { None } else { icons::load_image(logo_path, px, px) };
+            self.logo_bmp = None;
+            self.logo_of = logo;
+        }
         let _ = self.surf.resize(self.w, self.h);
         // A fresh DIB is all zero: the travel copy's empty face, re-placed with the bar.
         if let Ok(e) = Surface::new(g, self.w, self.h) {
@@ -1184,15 +1201,15 @@ impl Bar {
             // Dimmed a touch while pressed.
             let mono = self.tray_mono;
             let mut tray_icon = |t: &BarTray, x0: f32, op: f32, tn: &Tone| {
-                let fresh = self.tray_bmps.get(&t.id).map(|(g, m, _)| *g == t.gen && (*m || !mono)).unwrap_or(false);
-                if !fresh {
+                let of = (t.gen, mono);
+                if self.tray_bmps.get(&t.id).is_none_or(|b| b.of != of) {
                     let tmpl = mono || icons::is_single_colour(&t.px);
                     let b = if tmpl { icons::to_bitmap(rt, &icons::template(&t.px)) } else { icons::to_bitmap(rt, &t.px) };
-                    if let Some(b) = b {
-                        self.tray_bmps.insert(t.id, (t.gen, tmpl, b));
+                    if let Some(bmp) = b {
+                        self.tray_bmps.insert(t.id, TrayBmp { of, tmpl, bmp });
                     }
                 }
-                let Some((_, tmpl, b)) = self.tray_bmps.get(&t.id) else { return };
+                let Some(TrayBmp { tmpl, bmp: b, .. }) = self.tray_bmps.get(&t.id) else { return };
                 let sz = TRAY_ICON * s;
                 let (l, tp) = ((x0 + tpad).round(), (cy - sz / 2.0).round());
                 if *tmpl {

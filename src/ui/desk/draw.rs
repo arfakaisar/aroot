@@ -723,14 +723,35 @@ fn greyed(a: &Art, grey: f32) -> Option<Vec<u8>> {
     Some(px)
 }
 
+/// `greyed`, kept for as long as the artwork is this one: the widget is drawn again (its buttons,
+/// its text) without going through every pixel.
+fn greyed_once(a: Option<&Art>, grey: f32) -> Option<Rc<Vec<u8>>> {
+    /// The artwork it was made from, how grey, the pixels.
+    type Last = (Weak<Vec<u8>>, u32, Rc<Vec<u8>>);
+    thread_local! {
+        static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let (Some(a), Some((of, k, px))) = (a, &*last) {
+            if *k == grey.to_bits() && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, &a.px)) {
+                return Some(px.clone());
+            }
+        }
+        *last = a.and_then(|a| Some((Arc::downgrade(&a.px), grey.to_bits(), Rc::new(greyed(a, grey)?))));
+        last.as_ref().map(|l| l.2.clone())
+    })
+}
+
 /// The artwork in `r`, or a quiet tile with a note.
 #[allow(clippy::too_many_arguments)]
 unsafe fn artwork(g: &Gfx, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, f: &Fonts, ink: &Ink, s: f32, r: D2D_RECT_F, art: Option<&Art>) {
     let rad = 8.0 * s;
+    // (Also without an artwork: the last one's goes.)
+    let grey = if ink.art > 0.0 || art.is_none() { greyed_once(art, ink.art_grey) } else { None };
     if ink.art > 0.0 {
         if let (Some(a), Some(shape)) = (art, g.rounded(r, rad)) {
-            let grey = greyed(a, ink.art_grey);
-            let px = grey.as_ref().unwrap_or(&a.px);
+            let px: &Vec<u8> = grey.as_deref().unwrap_or(&a.px);
             let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
             if let Ok(bmp) = rt.CreateBitmap(D2D_SIZE_U { width: a.size, height: a.size }, Some(px.as_ptr() as *const _), a.size * 4, &props) {
                 with_clip(rt, &shape, || rt.DrawBitmap(&bmp, Some(&r), ink.art, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None));
@@ -833,5 +854,11 @@ mod tests {
         assert!(greyed(&a, 0.0).is_none());
         let g = greyed(&a, 1.0).unwrap();
         assert!(g[0] == g[1] && g[1] == g[2] && g[3] == 255 && g[0] == 54);
+        // Kept for this artwork and look; another one is worked out anew, none is forgotten.
+        let once = greyed_once(Some(&a), 1.0).unwrap();
+        assert!(*once == g && std::rc::Rc::ptr_eq(&once, &greyed_once(Some(&a), 1.0).unwrap()));
+        let b = Art { size: 1, px: std::sync::Arc::new(vec![255, 0, 0, 255]) };
+        assert_eq!(greyed_once(Some(&b), 1.0).unwrap()[0], 18);
+        assert!(greyed_once(Some(&b), 0.0).is_none() && greyed_once(None, 1.0).is_none());
     }
 }

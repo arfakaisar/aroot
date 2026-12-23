@@ -78,6 +78,8 @@ pub const WM_APP_MISSION: u32 = WM_APP + 120;
 pub const ASK_EXPOSE: usize = 2;
 /// Mission Control instead of App Exposé.
 pub const ASK_ALL: usize = 3;
+/// Its windows changed while it had no time for them: hand them in again (`update`).
+pub const ASK_WINDOWS: usize = 4;
 /// The macOS shortcut.
 pub const DEFAULT_HOTKEY: &str = "ctrl+up";
 
@@ -193,6 +195,9 @@ struct Mission {
     armed: Option<(usize, Hit)>,
     /// App Exposé for this app (None = Mission Control).
     app: Option<AppSet>,
+    /// The windows it was last handed (`key_of`), and whether others came at a bad moment.
+    given: Vec<(isize, bool)>,
+    late: bool,
     /// The rearrangement also changes the top: from this app (None = from the desktop strip).
     heads: bool,
     from_app: Option<AppSet>,
@@ -234,6 +239,16 @@ pub fn is_expose() -> bool {
     with(|m| m.open && m.app.is_some()).unwrap_or(false)
 }
 
+/// It is going away: the windows are on their way back.
+pub fn is_closing() -> bool {
+    with(|m| !m.open && matches!(m.phase, Phase::Exit(_))).unwrap_or(false)
+}
+
+/// The windows it shows.
+pub fn windows() -> Vec<HWND> {
+    with(|m| m.screens.iter().flat_map(|s| &s.entries).filter(|e| !e.leaving).map(|e| e.hwnd).collect()).unwrap_or_default()
+}
+
 /// One of the overlay's windows.
 pub fn owns(h: HWND) -> bool {
     !h.is_invalid() && with(|m| m.screens.iter().any(|s| s.owns(h))).unwrap_or(false)
@@ -263,6 +278,19 @@ pub fn open(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, on: &[Space], wins: W
 /// now.
 pub fn show(wins: Wins) -> bool {
     with(|m| m.change(wins)).unwrap_or(false)
+}
+
+/// Windows opened or closed while it is open. true = they rearrange.
+pub fn update(wins: Wins) -> bool {
+    with(|m| m.follow(wins)).unwrap_or(false)
+}
+
+/// The shortcut again while it is going away: it opens again from where the windows are. `prev` as
+/// for `open`. false = too late.
+pub fn reopen(prev: HWND) -> bool {
+    let Some(fg) = with(|m| m.turn_back(prev)).flatten() else { return false };
+    take_front(fg);
+    true
 }
 
 fn take_front(fg: HWND) {
@@ -389,6 +417,8 @@ fn create(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Result<Missi
         sent: None,
         armed: None,
         app: None,
+        given: Vec::new(),
+        late: false,
         heads: false,
         from_app: None,
         sp: spaces::Spaces::new(),
@@ -402,6 +432,23 @@ fn create(g: &Gfx, pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Result<Missi
 /// (activating one on another desktop makes Windows go there).
 fn can_return(h: HWND) -> bool {
     !h.is_invalid() && unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && !sysinfo::is_cloaked(h)
+}
+
+/// The windows handed in, in a fixed order, and which of them are on screen: tells whether the
+/// overlay has to look at them again.
+fn key_of(wins: &[Win]) -> Vec<(isize, bool)> {
+    let shows = |h: HWND| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && !sysinfo::is_cloaked(h);
+    let mut k: Vec<(isize, bool)> = wins.iter().map(|w| (w.hwnd.0 as isize, shows(w.hwnd))).collect();
+    k.sort_unstable();
+    k
+}
+
+/// A picked window that is gone by now: nothing is picked.
+fn settled(end: End, there: impl Fn(HWND) -> bool) -> End {
+    match end {
+        End::Pick(h) if !there(h) => End::Cancel,
+        e => e,
+    }
 }
 
 impl Mission {
@@ -457,6 +504,8 @@ impl Mission {
         self.heads = false;
         self.from_app = None;
         self.open_spaces(wins.elsewhere);
+        self.given = key_of(&wins.here);
+        self.late = false;
         let app = self.app.is_some();
         for (k, sc) in self.screens.iter_mut().enumerate() {
             sc.load(&wins.here, app, k == 0, false);
@@ -510,6 +559,7 @@ impl Mission {
             self.sp.elsewhere = wins.elsewhere;
             self.read_spaces();
         }
+        self.given = key_of(&wins.here);
         for (k, sc) in self.screens.iter_mut().enumerate() {
             sc.load(&wins.here, app, k == 0, true);
         }
@@ -519,6 +569,57 @@ impl Mission {
         self.apply(1.0);
         self.frames();
         true
+    }
+
+    /// Windows opened or closed meanwhile: what is left closes ranks, what is new joins.
+    fn follow(&mut self, wins: Wins) -> bool {
+        // (A desktop switch brings its own list.)
+        if !self.open || self.sp.busy() || wins.app.is_some() != self.app.is_some() {
+            return false;
+        }
+        let now = key_of(&wins.here);
+        if now == self.given {
+            return false;
+        }
+        if self.phase != Phase::Shown || self.drag.is_some() {
+            self.late = true;
+            return false;
+        }
+        self.given = now;
+        self.sp.elsewhere = wins.elsewhere;
+        let app = self.app.is_some();
+        for (k, sc) in self.screens.iter_mut().enumerate() {
+            sc.load(&wins.here, app, k == 0, true);
+        }
+        self.begin_shift(true);
+        // (The top stays as it is.)
+        self.heads = false;
+        self.render_all();
+        self.apply(1.0);
+        true
+    }
+
+    /// Going away: back to being open, from where the windows are now.
+    fn turn_back(&mut self, prev: HWND) -> Option<HWND> {
+        if self.open || !matches!(self.phase, Phase::Exit(_)) || self.sp.busy() {
+            return None;
+        }
+        self.open = true;
+        self.end = None;
+        self.prev = prev;
+        self.sent = None;
+        // (Nobody told it about windows that came or went since.)
+        self.late = true;
+        let app = self.app.is_some();
+        for sc in &mut self.screens {
+            // (A close in the middle of something else left the slots as they were just then.)
+            sc.arrange(app, false);
+            sc.raise();
+        }
+        self.start(Phase::Enter(self.v));
+        self.render_all();
+        self.apply(self.v);
+        Some(self.keys_to())
     }
 
     /// The windows go from where they were (`Entry::was`) to their slots; `heads` = the top changes
@@ -630,6 +731,9 @@ impl Mission {
         self.point();
         self.render_all();
         self.catch_up();
+        if std::mem::take(&mut self.late) {
+            self.ask_app(ASK_WINDOWS, 0);
+        }
     }
 
     /// Start closing. false = it was not open.
@@ -637,6 +741,7 @@ impl Mission {
         if !self.open {
             return false;
         }
+        let end = settled(end, |h| unsafe { IsWindow(Some(h)).as_bool() });
         self.open = false;
         self.pressed = None;
         self.armed = None;
@@ -1050,6 +1155,15 @@ pub fn win(hwnd: HWND, app: &str) -> Win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_that_is_gone_cannot_be_picked() {
+        let (a, b) = (HWND(0x10 as *mut _), HWND(0x20 as *mut _));
+        let there = |h: HWND| h == a;
+        assert_eq!(settled(End::Pick(a), there), End::Pick(a));
+        assert_eq!(settled(End::Pick(b), there), End::Cancel);
+        assert_eq!(settled(End::Lost, there), End::Lost);
+    }
 
     #[test]
     fn hotkey_labels() {

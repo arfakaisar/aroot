@@ -112,6 +112,7 @@ const WM_DT_SCAN: u32 = WM_APP + 162;
 const WM_DT_WALL: u32 = WM_APP + 163;
 const WM_DT_WATCH: u32 = WM_APP + 164;
 const WM_DT_ACTIVE: u32 = WM_APP + 165;
+/// A name field is done: wParam 1 = rename, lParam = the field.
 const WM_DT_EDIT_END: u32 = WM_APP + 166;
 /// The new windows' wallpaper is late: they show without it (one-shot, on the message window).
 const WALL_WAIT_TIMER: usize = 0x4457;
@@ -185,6 +186,8 @@ struct Desktop {
     focus: Option<usize>,
     /// desktop.txt: every item's cell.
     saved: HashMap<String, Cell>,
+    /// It is there but could not be read: nothing is written over it until it was.
+    unread: bool,
     loader: IconLoader,
     /// Icons by item key (pixels at `icon_px`), and the ones asked for.
     px: HashMap<String, Pixels>,
@@ -247,8 +250,14 @@ fn positions_file() -> std::path::PathBuf {
     crate::config::dir().join("desktop.txt")
 }
 
-fn load_positions() -> HashMap<String, Cell> {
-    std::fs::read_to_string(positions_file()).map(|t| grid::parse(&t)).unwrap_or_default()
+/// The icons' places (none yet: no file). Err = the file is there but can't be read now.
+fn load_positions(file: &std::path::Path) -> std::io::Result<HashMap<String, Cell>> {
+    match std::fs::read(file) {
+        // (A line that isn't text any more doesn't cost the others.)
+        Ok(t) => Ok(grid::parse(&String::from_utf8_lossy(&t))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// What the app hands over.
@@ -352,6 +361,10 @@ impl Desktop {
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let msg = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), MSG_CLASS, w!("aroot desktop events"), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst.into()), None)? };
         let loader = IconLoader::new(msg, WM_DT_ICONS);
+        let saved = load_positions(&positions_file());
+        if let Err(e) = &saved {
+            log(&format!("desktop: cannot read the icons' places yet: {e}"));
+        }
         Ok(Desktop {
             gfx,
             pal: *pal,
@@ -366,7 +379,8 @@ impl Desktop {
             labels: Vec::new(),
             label_fmt: None,
             focus: None,
-            saved: load_positions(),
+            unread: saved.is_err(),
+            saved: saved.unwrap_or_default(),
             loader,
             px: HashMap::new(),
             asked: HashSet::new(),
@@ -750,6 +764,11 @@ impl Desktop {
 
     /// Every item's cell; desktop.txt is written when items got their first cell (or `force`).
     fn layout_and_save(&mut self, force: bool) {
+        if self.unread {
+            if let Ok(saved) = load_positions(&positions_file()) {
+                (self.saved, self.unread) = (saved, false);
+            }
+        }
         let keys: Vec<String> = self.items.iter().map(|i| i.key.clone()).collect();
         let blocked = self.blocked();
         let (cells, added) = grid::place(&keys, &mut self.saved, self.grid.dims(), &blocked);
@@ -764,7 +783,11 @@ impl Desktop {
     }
 
     fn save_positions(&self) {
-        if let Err(e) = std::fs::write(positions_file(), grid::format(&self.saved)) {
+        if self.unread {
+            // What is in the file is not known: it stays.
+            return;
+        }
+        if let Err(e) = crate::config::write_atomic(&positions_file(), grid::format(&self.saved).as_bytes()) {
             log(&format!("desktop: cannot save positions: {e}"));
         }
     }
@@ -1011,10 +1034,13 @@ impl Desktop {
 
     // ------------------------------------------------------------ keyboard
 
-    fn key(&mut self, vk: VIRTUAL_KEY) -> bool {
+    /// `repeat`: the key is held down. Only the arrows go on then.
+    fn key(&mut self, vk: VIRTUAL_KEY, repeat: bool) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
         match vk {
+            VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => self.arrow(vk),
+            _ if repeat => return false,
             VK_RETURN => self.open_selected(),
             VK_DELETE => self.trash_selected(),
             VK_F2 => {
@@ -1028,7 +1054,6 @@ impl Desktop {
                 self.set_sel(all);
             }
             VK_N if ctrl && shift => self.new_folder(None),
-            VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => self.arrow(vk),
             _ => return false,
         }
         self.flush();
@@ -1100,6 +1125,7 @@ impl Desktop {
 
     fn clean_up(&mut self) {
         self.saved.clear();
+        self.unread = false;
         self.layout_and_save(true);
         self.flush();
     }
@@ -1591,7 +1617,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            if with(|d| d.key(VIRTUAL_KEY(wp.0 as u16))) == Some(true) {
+            // (Bit 30: the key was down already.)
+            if with(|d| d.key(VIRTUAL_KEY(wp.0 as u16), lp.0 & (1 << 30) != 0)) == Some(true) {
                 return LRESULT(0);
             }
         }
@@ -1608,8 +1635,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DT_EDIT_END => {
             with(|d| {
-                d.end_edit(wp.0 != 0);
-                d.flush();
+                // (Not the field that was opened since.)
+                if d.edit.as_ref().is_some_and(|e| e.hwnd.0 as isize == lp.0) {
+                    d.end_edit(wp.0 != 0);
+                    d.flush();
+                }
             });
             return LRESULT(0);
         }
@@ -1674,13 +1704,13 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     let parent = GetParent(hwnd).unwrap_or_default();
     match msg {
         WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 || wp.0 as u16 == VK_ESCAPE.0 => {
-            let _ = PostMessageW(Some(parent), WM_DT_EDIT_END, WPARAM((wp.0 as u16 == VK_RETURN.0) as usize), LPARAM(0));
+            let _ = PostMessageW(Some(parent), WM_DT_EDIT_END, WPARAM((wp.0 as u16 == VK_RETURN.0) as usize), LPARAM(hwnd.0 as isize));
             return LRESULT(0);
         }
         // No newline and no beep for them.
         WM_CHAR if wp.0 == 13 || wp.0 == 27 || wp.0 == 10 => return LRESULT(0),
         WM_KILLFOCUS => {
-            let _ = PostMessageW(Some(parent), WM_DT_EDIT_END, WPARAM(1), LPARAM(0));
+            let _ = PostMessageW(Some(parent), WM_DT_EDIT_END, WPARAM(1), LPARAM(hwnd.0 as isize));
         }
         _ => {}
     }
@@ -1689,6 +1719,20 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_layout_that_cannot_be_read_is_not_an_empty_one() {
+        let dir = std::env::temp_dir().join(format!("aroot-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("desktop.txt");
+        assert!(super::load_positions(&file).unwrap().is_empty(), "no file yet");
+        // (Reading a folder fails, but not with "not found".)
+        assert!(super::load_positions(&dir).is_err());
+        std::fs::write(&file, b"1\t2\tc:\\d\\a.txt\r\n3\t4\tc:\\d\\\xFF.txt\r\n5\t6\tc:\\d\\b.txt\r\n").unwrap();
+        let m = super::load_positions(&file).unwrap();
+        assert_eq!((m.get("c:\\d\\a.txt"), m.get("c:\\d\\b.txt")), (Some(&(1, 2)), Some(&(5, 6))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_class_is_the_one_the_desktop_checks_know() {
         let (main, edge) = unsafe { (super::CLASS.to_string().unwrap(), super::EDGE_CLASS.to_string().unwrap()) };

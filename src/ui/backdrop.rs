@@ -1242,8 +1242,8 @@ mod tests {
         }
     }
 
-    /// Liquid Glass: the fill grows with the tint, and the adaptive fill keeps primary labels
-    /// >= 4.5:1 on glass with text at every tint and size, in both themes, over the same
+    /// Liquid Glass: the fill grows with the tint, and the adaptive fill keeps primary labels at
+    /// 4.5:1 or more on glass with text, at every tint and size, in both themes, over the same
     /// backdrops (plus mid greys, where neither end of the remap helps).
     #[test]
     fn liquid_glass_keeps_text_contrast() {

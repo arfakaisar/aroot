@@ -27,7 +27,9 @@ windows, a global shortcut), so it needs this record first.
   Frames run on the app's paced animation loop ([[ADR-013 Smooth motion]], [[ADR-016 Pace to the primary display]])
   and only while something moves.
 - **Input**: hover or arrow keys select (blue rim, the title in a capsule below), a click or Return picks, Esc, a
-  click on empty space, the shortcut again or the overlay losing the focus close it.
+  click on empty space, the shortcut again or the overlay losing the focus close it. The shortcut during the exit
+  turns it back. Windows that open or close meanwhile join or leave with the rearrangement of [[ADR-045 Mission Control on every display]]
+  (the Dock's window scan, no watcher of its own).
 - **Entry points**: `mission_hotkey` (default `ctrl+up`, `off` = none) through `RegisterHotKey`; Window menu ›
   Mission Control; `aroot --mission` (toggle, for scripts); a switch in Settings › Dock.
 

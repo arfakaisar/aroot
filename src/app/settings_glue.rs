@@ -256,6 +256,23 @@ impl App {
         }
     }
 
+    /// A power event: the open Battery pane follows.
+    pub(super) fn settings_power(&mut self) {
+        let Some(st) = self.settings.as_mut().filter(|s| s.pane == Pane::Battery) else { return };
+        st.live.battery = controls::battery();
+        st.live.power_mode = controls::power_mode();
+        self.refresh_settings(false);
+    }
+
+    /// Another link reaches the internet, or none: the open Network pane follows.
+    pub(super) fn settings_link(&mut self) {
+        let Some(st) = self.settings.as_mut().filter(|s| s.pane == Pane::Network) else { return };
+        st.live.link = self.link.clone();
+        // (The adapters and their addresses, on a worker.)
+        crate::ui::settings::live::spawn_slow(self.dock.fg);
+        self.refresh_settings(false);
+    }
+
     /// `p` was left: stop what it watched (unless the open panel watches the same thing and
     /// stops it when it closes).
     pub(super) fn settings_leave(&mut self, p: Pane) {
@@ -890,8 +907,9 @@ impl App {
                 let Some(net) = st.live.wifi.as_ref().and_then(|w| w.nets.iter().find(|n| n.ssid == ssid)).cloned() else { return };
                 let sec = crate::system::wlan::Sec::from_scan(net.auth, net.cipher, net.secure);
                 if !crate::system::wlan::key_ok(sec, &key) {
+                    // What was typed stays, to be corrected.
+                    st.set_field(key);
                     st.live.wifi_error = Some((ssid, "Enter a valid password".into()));
-                    st.pw_for = None;
                     return;
                 }
                 st.pw_for = None;
@@ -900,6 +918,7 @@ impl App {
                 crate::system::wlan::join(crate::system::wlan::JoinReq { ssid, raw: net.raw.clone(), sec, cipher: net.cipher, key, ..Default::default() });
             }
             Act::WifiCancel => {
+                st.live.wifi_error = None;
                 st.pw_for = None;
                 let _ = st.take_password();
             }

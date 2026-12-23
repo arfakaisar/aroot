@@ -670,7 +670,7 @@ mod tests {
             assert!(from + apps <= to, "{from}..{to}");
         }
         assert_eq!(A_NC_LESS - A_NC_DISMISS, NOTE_SLOTS as u32);
-        assert!(NOTE_SLOTS > 2 * crate::ui::notify::MAX_NOTES);
-        assert!(APP_SLOTS >= crate::ui::notify::MAX_NOTES);
+        const { assert!(NOTE_SLOTS > 2 * crate::ui::notify::MAX_NOTES) };
+        const { assert!(APP_SLOTS >= crate::ui::notify::MAX_NOTES) };
     }
 }

@@ -60,12 +60,12 @@ impl App {
         let mut apps: Vec<switcher::AppInfo> = Vec::new();
         let mut ranks: Vec<Option<usize>> = Vec::new();
         for it in self.dock.items.iter().filter(|it| it.kind != Kind::Trash && !it.windows.is_empty()) {
-            // Games never show (by exe name from the snapshot; no process is opened).
+            // Games never show (by exe name from the snapshot, or by their window; no process is opened).
             let wins: Vec<HWND> = z
                 .iter()
                 .copied()
                 .filter(|h| it.windows.contains(h))
-                .filter(|&h| !(cfg.is_unreadable() || procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()))))
+                .filter(|&h| !(cfg.is_unreadable() || sysinfo::is_game_window(h) || procs.name(sysinfo::window_pid(h)).is_some_and(|n| cfg.protect(&n.to_lowercase()))))
                 .collect();
             if wins.is_empty() {
                 continue;

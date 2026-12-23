@@ -150,7 +150,7 @@ fn terminal(dir: &str, cmd: Option<&str>) {
         let d = quote_dir(dir);
         let args = match cmd {
             // In wt's command line `;` separates wt commands: escape it.
-            Some(c) => format!("-w new -d {d} pwsh {}", ps(c).replace(';', "\\;")),
+            Some(c) => format!("-w new -d {d} {} {}", crate::features::projects::powershell(), ps(c).replace(';', "\\;")),
             None => format!("-w new -d {d}"),
         };
         if start("wt.exe", &args, dir) {

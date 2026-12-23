@@ -146,7 +146,7 @@ impl Cache {
         Some((b.bmp.clone(), b.at))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, aroot_dev))]
     pub fn len(&self) -> usize {
         self.0.len()
     }

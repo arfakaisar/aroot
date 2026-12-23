@@ -248,6 +248,8 @@ struct Dlg {
     hover: Option<Hit>,
     press: Option<Hit>,
     tracking: bool,
+    /// The wheel's part of a row so far (`wheel_rows`).
+    wheel: i32,
     hits: Vec<(Hit, D2D_RECT_F)>,
     bitmaps: HashMap<(String, i32), Option<ID2D1Bitmap>>,
     wall_bmp: Option<ID2D1Bitmap>,

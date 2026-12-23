@@ -41,6 +41,7 @@ impl Dlg {
             hover: None,
             press: None,
             tracking: false,
+            wheel: 0,
             hits: Vec::new(),
             bitmaps: HashMap::new(),
             wall_bmp: None,

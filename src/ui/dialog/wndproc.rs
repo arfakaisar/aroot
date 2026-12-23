@@ -110,9 +110,10 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
             with_dlg(hwnd, |dl| {
+                let up = crate::ui::widgets::wheel_rows(&mut dl.wheel, d, 3);
                 if let Body::Force { rows, scroll, confirm: false, .. } = &mut dl.body {
                     let max = rows.len().saturating_sub(FQ_ROWS) as i32;
-                    let n = (*scroll as i32 - d.signum() * 3).clamp(0, max) as usize;
+                    let n = (*scroll as i32 - up).clamp(0, max) as usize;
                     if n != *scroll {
                         *scroll = n;
                         dl.redraw();

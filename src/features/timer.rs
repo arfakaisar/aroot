@@ -430,7 +430,7 @@ mod tests {
         assert_eq!((&w[..4], &w[8..12]), (&b"RIFF"[..], &b"WAVE"[..]));
         let len = u32::from_le_bytes([w[40], w[41], w[42], w[43]]) as usize;
         assert_eq!(w.len(), 44 + len);
-        let s: Vec<i16> = w[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let s: Vec<i16> = w[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         let top = s.iter().map(|x| x.unsigned_abs()).max().unwrap();
         assert!((8000..32000).contains(&top), "peak {top}");
         assert!(s.last().unwrap().abs() < 200 && s[0] == 0);
