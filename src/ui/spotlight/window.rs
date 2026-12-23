@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ui::widgets::xy;
+use crate::ui::window;
 
 /// Run `f` on the state unless it is busy (a re-entrant message) or not created.
 pub(super) fn with<R>(f: impl FnOnce(&mut Spot) -> R) -> Option<R> {
@@ -25,22 +26,12 @@ pub(crate) unsafe fn set_click_through(h: HWND, on: bool) {
 }
 
 pub(super) unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Result<Spot> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
+    window::class(CLASS, CS_DBLCLKS, Some(wndproc));
     let glass_ex = if bd.is_some() { backdrop::EX_STYLE } else { WINDOW_EX_STYLE(0) };
     let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-    let bg = CreateWindowExW(glass_ex | base | WS_EX_NOACTIVATE, CLASS, w!("aroot Spotlight glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    let bg2 = CreateWindowExW(glass_ex | base | WS_EX_NOACTIVATE, CLASS, w!("aroot Spotlight panel glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    let fg = CreateWindowExW(WS_EX_LAYERED | base, CLASS, w!("Spotlight"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None)?;
+    let bg = window::popup(glass_ex | base | WS_EX_NOACTIVATE, CLASS, h!("aroot Spotlight glass"), None)?;
+    let bg2 = window::popup(glass_ex | base | WS_EX_NOACTIVATE, CLASS, h!("aroot Spotlight panel glass"), None)?;
+    let fg = window::popup(WS_EX_LAYERED | base, CLASS, h!("Spotlight"), Some(bg))?;
     shell::exclude_from_peek(bg);
     shell::exclude_from_peek(bg2);
     shell::exclude_from_peek(fg);

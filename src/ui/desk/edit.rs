@@ -20,6 +20,7 @@ use crate::system::zones::{self, City};
 use crate::ui::dialog::shared_gfx;
 use crate::ui::widgets::{self as wg, button, inside, segmented, text_field as tf, xy};
 use crate::ui::{radii, textsize};
+use crate::ui::window;
 
 const CLASS_EDIT: PCWSTR = w!("arootDeskEdit");
 /// The field's text or selection changed.
@@ -722,19 +723,9 @@ unsafe fn create_editor(w: &DeskItem, pal: &Palette, s: f32) -> Result<Editor> {
     let kind = w.kind;
     let v = View::new(shared_gfx()?, pal, s, kind, &w.opt)?;
     let surf = Surface::new(&v.g, 1, 1)?;
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(editor_proc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS_EDIT,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
+    window::class(CLASS_EDIT, CS_DBLCLKS, Some(editor_proc));
     let title = HSTRING::from(format!("Edit {}", kind.title()));
-    let fg = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLASS_EDIT, &title, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
+    let fg = window::popup(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLASS_EDIT, &title, None)?;
     shell::exclude_from_peek(fg);
     let mut e = Editor {
         v,

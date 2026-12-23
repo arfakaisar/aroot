@@ -12,14 +12,13 @@
 
 use windows::core::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 
 use super::*;
-use crate::system::shell;
 use crate::ui::backdrop::{self, GlassHost};
 use crate::ui::motion::{snappy, Curve, Spring};
 use crate::ui::widgets::button;
+use crate::ui::window;
 
 const CLASS: PCWSTR = w!("arootBanner");
 /// A macOS banner: 344 pt wide, at least 64 pt high, continuous corners.
@@ -556,31 +555,9 @@ impl Banner {
 // ---------------------------------------------------------------- windows and input
 
 unsafe fn create() -> Result<(HWND, HWND)> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    // Fails once the class exists: fine.
-    RegisterClassExW(&wc);
+    window::class(CLASS, WNDCLASS_STYLES(0), Some(wndproc));
     let base = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-    let bg = CreateWindowExW(backdrop::EX_STYLE | base, CLASS, w!("aroot banner glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    match CreateWindowExW(WS_EX_LAYERED | base, CLASS, w!("aroot banner"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None) {
-        Ok(fg) => {
-            // Still there while Windows peeks at the desktop.
-            shell::exclude_from_peek(bg);
-            shell::exclude_from_peek(fg);
-            Ok((bg, fg))
-        }
-        Err(e) => {
-            let _ = DestroyWindow(bg);
-            Err(e)
-        }
-    }
+    window::pair(CLASS, (backdrop::EX_STYLE | base, h!("aroot banner glass")), (base, h!("aroot banner")))
 }
 
 fn cursor() -> POINT {

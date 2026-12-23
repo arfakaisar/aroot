@@ -3,6 +3,7 @@
 
 use super::strip::{State, Strip, View};
 use super::*;
+use crate::ui::window;
 
 /// A window shown: its live thumbnail and where it goes.
 pub(super) struct Entry {
@@ -119,10 +120,10 @@ impl Screen {
         let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         // The backdrop is all Composition content: no redirection bitmap (nothing to paint).
         let bg_ex = base | WS_EX_NOACTIVATE | if comp { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) };
-        let bg = CreateWindowExW(bg_ex, CLASS, w!("aroot Mission Control backdrop"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
+        let bg = window::popup(bg_ex, CLASS, h!("aroot Mission Control backdrop"), None)?;
         // The layer takes the keyboard (Esc, arrows, Return), so it can be activated.
-        let made = CreateWindowExW(WS_EX_LAYERED | base, CLASS, w!("Mission Control"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None)
-            .and_then(|fg| CreateWindowExW(WS_EX_LAYERED | base | WS_EX_NOACTIVATE, CLASS, w!("aroot Mission Control edge"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None).map(|row| (fg, row)));
+        let made = window::popup(WS_EX_LAYERED | base, CLASS, h!("Mission Control"), Some(bg))
+            .and_then(|fg| window::popup(WS_EX_LAYERED | base | WS_EX_NOACTIVATE, CLASS, h!("aroot Mission Control edge"), Some(bg)).map(|row| (fg, row)));
         let (fg, row) = match made {
             Ok(v) => v,
             Err(e) => {

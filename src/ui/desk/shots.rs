@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::system::devices::{Art, BtKind};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
 fn event(what: &str, label: &str, days: i64, approx: bool) -> CalEvent {
     // From Saturday, 12 December 2026.

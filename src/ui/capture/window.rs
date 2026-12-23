@@ -4,6 +4,7 @@
 use super::*;
 use crate::features::capture as notes;
 use crate::ui::widgets::xy;
+use crate::ui::window;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 
 /// A fade in or out under way.
@@ -73,24 +74,13 @@ pub(super) fn wins() -> Option<(HWND, HWND, HWND)> {
 }
 
 pub(super) unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32) -> Result<Cap> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
+    window::class(CLASS, CS_DBLCLKS, Some(wndproc));
     let view = View::new(*pal, s)?;
     let glass_ex = if bd.is_some() { backdrop::EX_STYLE } else { WINDOW_EX_STYLE(0) };
     let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-    let window = |ex, title, owner| CreateWindowExW(ex | base, CLASS, title, WS_POPUP, 0, 0, 1, 1, owner, None, Some(hinst.into()), None);
-    let bg = window(glass_ex | WS_EX_NOACTIVATE, w!("aroot Quick Capture glass"), None)?;
-    let bg2 = window(glass_ex | WS_EX_NOACTIVATE, w!("aroot Quick Capture panel glass"), None)?;
-    let fg = window(WS_EX_LAYERED, w!("Quick Capture"), Some(bg))?;
+    let bg = window::popup(glass_ex | WS_EX_NOACTIVATE | base, CLASS, h!("aroot Quick Capture glass"), None)?;
+    let bg2 = window::popup(glass_ex | WS_EX_NOACTIVATE | base, CLASS, h!("aroot Quick Capture panel glass"), None)?;
+    let fg = window::popup(WS_EX_LAYERED | base, CLASS, h!("Quick Capture"), Some(bg))?;
     for h in [bg, bg2, fg] {
         shell::exclude_from_peek(h);
     }

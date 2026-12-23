@@ -636,18 +636,8 @@ fn child_fits(h: HWND) -> bool {
 /// The plate window: a layered child of `parent`, or a layered popup (owned afterwards).
 unsafe fn create(parent: Option<HWND>, topmost: bool) -> Result<HWND> {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        // Double-clicks on the patch's title bar part zoom the window.
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    // Fails once the class exists: fine.
-    RegisterClassExW(&wc);
+    // Double-clicks on the patch's title bar part zoom the window.
+    crate::ui::window::class(CLASS, CS_DBLCLKS, Some(wndproc));
     match parent {
         // Layered child (Windows 8+, the manifest says so): no WM_PARENTNOTIFY to the app.
         Some(p) => CreateWindowExW(WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY | WS_EX_NOACTIVATE, CLASS, w!("aroot traffic lights"), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, Some(p), None, Some(hinst.into()), None),

@@ -22,13 +22,13 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::system::perf::{CpuTempSource, Fps, Sample};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::gfx::*;
+use crate::ui::window;
 
 /// Posted to the app's control window: wParam = `PERF_*`.
 pub const WM_APP_PERF: u32 = WM_APP + 190;
@@ -580,23 +580,9 @@ fn start_worker(pid: u32, fg: HWND, shared: Shared) -> Sender<u32> {
 }
 
 unsafe fn create() -> Result<(HWND, HWND)> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), hCursor: arrow_cursor(), lpszClassName: CLASS, ..Default::default() };
-    // Fails once the class exists: fine.
-    RegisterClassExW(&wc);
+    window::class(CLASS, WNDCLASS_STYLES(0), Some(wndproc));
     let base = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-    let bg = CreateWindowExW(backdrop::EX_STYLE | base, CLASS, w!("aroot game stats glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    match CreateWindowExW(WS_EX_LAYERED | base, CLASS, w!("aroot game stats"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None) {
-        Ok(fg) => {
-            crate::system::shell::exclude_from_peek(bg);
-            crate::system::shell::exclude_from_peek(fg);
-            Ok((bg, fg))
-        }
-        Err(e) => {
-            let _ = DestroyWindow(bg);
-            Err(e)
-        }
-    }
+    window::pair(CLASS, (backdrop::EX_STYLE | base, h!("aroot game stats glass")), (base, h!("aroot game stats")))
 }
 
 fn post(what: usize) {
