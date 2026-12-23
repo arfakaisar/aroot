@@ -60,6 +60,8 @@ pub(super) struct LiveState {
     media: Option<MediaInfo>,
     /// The music shows: it played since we listen, and isn't paused for long.
     playing: bool,
+    /// The player is gone for the moment: TIMER_LIVE_MUSIC runs with GONE_MS.
+    gone: bool,
     /// Bluetooth headphones and speakers connected so far.
     known: Vec<String>,
     device: Option<Device>,
@@ -258,7 +260,7 @@ impl App {
         match id {
             TIMER_LIVE_END => self.live_end(),
             TIMER_LIVE_MUSIC => {
-                self.live.playing = false;
+                (self.live.playing, self.live.gone) = (false, false);
                 self.live_refresh();
             }
             TIMER_LIVE_DEVICE => {
@@ -348,7 +350,9 @@ impl App {
             return;
         }
         self.live_catch_up();
-        let was = std::mem::take(&mut self.live.recheck) || self.live.media.as_ref().is_some_and(|m| m.playing);
+        // (A player that comes back paused gets the minute of paused music too.)
+        let back = std::mem::take(&mut self.live.gone);
+        let was = std::mem::take(&mut self.live.recheck) || back || self.live.media.as_ref().is_some_and(|m| m.playing);
         match m {
             Some(m) => {
                 if m.playing {
@@ -362,6 +366,7 @@ impl App {
             // The last thing it said stays until the next track is there, or it is really over.
             None if self.live.playing => {
                 self.one_shot(TIMER_LIVE_MUSIC, GONE_MS);
+                self.live.gone = true;
                 if let Some(m) = &mut self.live.media {
                     m.playing = false;
                 }
