@@ -708,6 +708,30 @@ pub fn with_a(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a, ..c }
 }
 
+/// 0xRRGGBB as channels 0..1.
+pub fn rgb3(c: u32) -> [f32; 3] {
+    [16, 8, 0].map(|sh| (c >> sh & 0xFF) as f32 / 255.0)
+}
+
+/// 0xRRGGBB with an alpha.
+pub fn hex(c: u32, a: f32) -> D2D1_COLOR_F {
+    let [r, g, b] = rgb3(c);
+    col(r, g, b, a)
+}
+
+/// `a` on its way to `b` (`t` kept to 0..1), channel by channel, the alpha too: straight alpha,
+/// not premultiplied.
+pub fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: f32, y: f32| x + (y - x) * t;
+    col(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
+}
+
+/// `mix` for channels alone (`t` is taken as it is).
+pub fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
 #[inline]
 pub fn rf(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }

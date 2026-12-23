@@ -183,7 +183,6 @@ pub fn dest(r: D2D_RECT_F, cell: f32) -> D2D_RECT_F {
 
 /// The neutral tile behind a free-form icon (and the glass of Clear / Tinted).
 fn tile_stops(look: &Look) -> [(f32, D2D1_COLOR_F); 2] {
-    let hex = |v: u32, a: f32| col(((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0, a);
     match look.style {
         WidgetStyle::Dark => [(0.0, hex(0x3A3A3C, 1.0)), (1.0, hex(0x2C2C2E, 1.0))],
         WidgetStyle::Clear if look.dark => [(0.0, col(1.0, 1.0, 1.0, 0.20)), (1.0, col(1.0, 1.0, 1.0, 0.08))],

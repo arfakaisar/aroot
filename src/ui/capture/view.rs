@@ -106,11 +106,6 @@ pub(super) struct View {
 /// Reminders.
 const TINTS: [(u8, u8, u8); 7] = [(255, 159, 10), (48, 209, 88), (191, 90, 242), (255, 55, 95), (64, 200, 224), (255, 214, 10), (110, 120, 255)];
 
-fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, k: f32) -> D2D1_COLOR_F {
-    let m = |a: f32, b: f32| a + (b - a) * k;
-    col(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
-}
-
 /// `C:\Users\me\Notes\Inbox.md` -> "Notes › Inbox".
 fn short_path(file: &str) -> String {
     let p = std::path::Path::new(file);

@@ -67,7 +67,7 @@ pub fn render_png(dir: &std::path::Path) {
             }
             let wall: Vec<u32> = crate::system::look::wallpaper::render(w as usize, h as usize, dark).into_iter().map(|p| p | 0xFF00_0000).collect();
             let mid = wall[(h as usize / 2) * w as usize + w as usize / 2];
-            let mid_c = col((mid >> 16 & 0xFF) as f32 / 255.0, (mid >> 8 & 0xFF) as f32 / 255.0, (mid & 0xFF) as f32 / 255.0, 1.0);
+            let mid_c = hex(mid, 1.0);
             let icons_src: Vec<String> = apps.iter().map(|a| a.1.to_string()).collect();
             let last = geo.n - 1;
             let mut shots: Vec<(String, usize, String, Vec<bool>)> = vec![

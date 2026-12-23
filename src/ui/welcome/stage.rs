@@ -46,16 +46,6 @@ pub(super) fn icon(size: f32) -> f32 {
     9.0 + (size.clamp(32.0, 96.0) - 32.0) / 64.0 * 15.0
 }
 
-fn hex(c: u32, a: f32) -> D2D1_COLOR_F {
-    col(((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, a)
-}
-
-fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
-    let t = t.clamp(0.0, 1.0);
-    let m = |x: f32, y: f32| x + (y - x) * t;
-    col(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
-}
-
 /// `m` with its origin moved to (x, y) and scaled by `k`.
 fn placed(m: &Matrix3x2, x: f32, y: f32, k: f32) -> Matrix3x2 {
     Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y } * *m
