@@ -64,10 +64,12 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--identity") {
         // Aroot's package identity (sparse package, ADR-023): install | remove | status.
+        util::console();
         std::process::exit(system::identity::cli(&args[i + 1..]));
     }
     if let Some(i) = args.iter().position(|a| a == "--notify-takeover") {
         // Every app's notifications as Aroot banners (ADR-023): on | off | status.
+        util::console();
         std::process::exit(notify_takeover_cli(args.get(i + 1).map(|s| s.as_str())));
     }
     if args.iter().any(|a| a == "--restore-taskbar") {
@@ -106,10 +108,12 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--app-titlebars") {
         // Native title bars in other apps' own settings: list | apply <id> | restore [ids].
+        util::console();
         std::process::exit(system::apptitle::cli(&args[i + 1..]));
     }
     if let Some(i) = args.iter().position(|a| a == "--tune") {
         // "Optimize Windows" (ADR-023): list | status | apply <ids> | restore [ids].
+        util::console();
         std::process::exit(system::tune::cli(&args[i + 1..]));
     }
     if let Some(i) = args.iter().position(|a| a == "--takeover") {
