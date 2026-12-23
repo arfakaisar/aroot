@@ -39,6 +39,7 @@ impl App {
         self.panel.wired = link.as_ref().filter(|l| l.kind == Kind::Wired).map(|l| (l.name.clone(), l.speed.clone()));
         self.link = link;
         self.render_bar();
+        self.settings_link();
         if self.panel.open {
             self.panel.refresh(&self.gfx, &self.pal);
             if self.panel.take_anim() {

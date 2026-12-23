@@ -211,3 +211,123 @@ fn focus_follows_its_control_through_a_new_order() {
     let go = [id(0, Act::Go(Pane::About), "About", ""), id(1, Act::Go(Pane::Storage), "Storage", "")];
     assert_eq!(find_again(&go[1], &go[..1]), None);
 }
+
+#[test]
+fn back_skips_the_pane_that_is_open() {
+    let mut h = vec![Pane::Sound, Pane::General, Pane::General];
+    // (A search led back to General.)
+    assert_eq!(step_from(Pane::General, &mut h), Some(Pane::Sound));
+    assert!(h.is_empty());
+    assert_eq!(step_from(Pane::General, &mut vec![Pane::General]), None);
+}
+
+#[test]
+fn fields_take_only_what_belongs_in_them() {
+    let add = |e, had: &str, t: &str| {
+        let mut s = had.to_string();
+        add_text(&mut s, t, e);
+        s
+    };
+    assert_eq!(add(Entry::Password, "", "pass word\r\n"), "pass word");
+    assert_eq!(add(Entry::Password, &"a".repeat(60), "bcdefgh").len(), 64);
+    assert_eq!(add(Entry::Servers, "", "1.1.1.1\n2606:4700::1111 (dns)"), "1.1.1.1 2606:4700::1111 d");
+    assert_eq!(add(Entry::Search, "", "wi\tfi"), "wifi");
+}
+
+/// The window itself, never shown.
+struct Hidden {
+    g: Gfx,
+    cfg: Config,
+    st: Settings,
+}
+
+const MON: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+
+impl Hidden {
+    fn new(p: Pane) -> Hidden {
+        let g = Gfx::new().unwrap();
+        let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("aroot settings test"), WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap();
+        let mut st = Settings::build(&g, hwnd, p, 1.0).unwrap();
+        st.live = Live::sample();
+        let mut h = Hidden { g, cfg: Config::default(), st };
+        h.lay();
+        h
+    }
+
+    fn lay(&mut self) {
+        self.st.refresh(&self.g, &self.cfg, MON, false);
+    }
+
+    fn widget(&self, act: Act) -> usize {
+        self.st.widgets.iter().position(|w| w.act.same(act)).expect("the control")
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        self.st.close();
+    }
+}
+
+#[test]
+fn the_keyboard_comes_back_when_the_field_goes() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+    let mut h = Hidden::new(Pane::Wifi);
+    let ssid = h.st.live.wifi.as_ref().unwrap().nets.iter().find(|n| !n.connected).unwrap().ssid.clone();
+    h.st.pw_for = Some(ssid);
+    h.st.set_field(String::new());
+    h.lay();
+    for c in "secret".encode_utf16() {
+        h.st.on_char(c);
+    }
+    assert!(h.st.field_focus && h.st.password == "secret");
+    // Tab goes on from the field, and comes back to it.
+    h.st.on_key(VK_TAB.0, false, false, false);
+    assert!(!h.st.field_focus && h.st.password == "secret");
+    h.st.on_key(VK_TAB.0, false, true, false);
+    assert!(h.st.field_focus);
+    // Return: the app takes the password, and the row goes with the next layout.
+    assert!(matches!(h.st.on_key(VK_RETURN.0, false, false, false), Outcome::Set(Act::WifiPassword, true)));
+    let _ = h.st.take_password();
+    h.st.pw_for = None;
+    h.lay();
+    assert!(!h.st.field_focus);
+    h.st.on_char(b's' as u16);
+    assert!(h.st.search == "s" && h.st.password.is_empty());
+
+    // The network is out of reach while its password is typed.
+    let mut h = Hidden::new(Pane::Wifi);
+    h.st.pw_for = h.st.live.wifi.as_ref().unwrap().nets.iter().find(|n| !n.connected).map(|n| n.ssid.clone());
+    h.st.set_field("half a pass".into());
+    h.lay();
+    assert!(h.st.field_focus);
+    h.st.live.wifi.as_mut().unwrap().nets.retain(|n| n.connected);
+    h.lay();
+    assert!(!h.st.field_focus && h.st.pw_for.is_none() && h.st.password.is_empty());
+}
+
+#[test]
+fn an_arrow_key_moves_the_repeat_delay_by_one() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+    let mut h = Hidden::new(Pane::Keyboard);
+    for (from, vk, to) in [(3, VK_RIGHT, 2), (2, VK_RIGHT, 1), (1, VK_RIGHT, 0), (0, VK_LEFT, 1), (2, VK_LEFT, 3)] {
+        h.st.live.input.key_delay = from;
+        h.lay();
+        h.st.focus = Some(h.widget(Act::KeyDelay(0.0)));
+        let Outcome::Set(Act::KeyDelay(v), true) = h.st.on_key(vk.0, false, false, false) else { panic!("nothing from {from}") };
+        // (As the app rounds it.)
+        assert_eq!(((1.0 - v) * 3.0).round() as u32, to, "from {from}");
+    }
+}
+
+#[test]
+fn leaving_a_pane_in_the_middle_of_a_drag_does_both() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+    let mut h = Hidden::new(Pane::Keyboard);
+    let i = h.widget(Act::KeyDelay(0.0));
+    (h.st.drag, h.st.drag_x) = (Some(i), h.st.widgets[i].r.right);
+    assert!(matches!(h.st.on_key(VK_TAB.0, true, false, false), Outcome::Pane(Pane::Keyboard)));
+    assert_ne!(h.st.pane, Pane::Keyboard);
+    h.lay();
+    assert!(matches!(h.st.take_dropped(), Some(Act::KeyDelay(v)) if v > 0.99));
+}

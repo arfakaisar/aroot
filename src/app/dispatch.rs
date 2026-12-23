@@ -887,9 +887,10 @@ impl App {
                     // battery percent) reads the link too. Two table lookups, no packet.
                     self.update_link();
                 }
-                // The Batteries widget: once per notification, like the bar.
+                // The Batteries widget and Settings > Battery: once per notification, like the bar.
                 if bar_msg || (self.bar.is_none() && role == ROLE_DOCK_FG) {
                     crate::ui::desk::power();
+                    self.settings_power();
                 }
                 // The open Battery panel follows power changes live (its power-setting
                 // notifications and the status broadcast arrive at the panel window).

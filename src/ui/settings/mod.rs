@@ -732,11 +732,16 @@ impl Settings {
         self.pane = p;
         self.scroll = 0.0;
         self.reveal_side = true;
+        self.close_field();
+        Some(old)
+    }
+
+    /// The inline field is gone, with what was typed: the keyboard is the window's again.
+    fn close_field(&mut self) {
         self.pw_for = None;
         self.dns_for = None;
         self.password.clear();
         self.field_focus = false;
-        Some(old)
     }
 
     /// Open the inline field with `text` in it, with the keyboard (manual DNS).
@@ -979,6 +984,10 @@ impl Settings {
                 Block::Widget { kind, note, on, .. } => y = self.lay_widget(g, left, right, y, kind, &note, &on, &q),
             }
             self.wtitle.resize(self.widgets.len(), String::new());
+        }
+        if !self.widgets.iter().any(|w| matches!(w.k, K::Field(_))) {
+            // (Joined, cancelled, or its network is out of reach.)
+            self.close_field();
         }
         let bottom = y + 8.0 * s;
         let now: Vec<Id> = (0..self.widgets.len()).filter_map(|i| self.id_of(i)).collect();
@@ -2145,7 +2154,7 @@ impl Settings {
     }
 
     fn go_back(&mut self) -> Outcome {
-        let target = self.history.pop().or(self.pane.parent());
+        let target = step_from(self.pane, &mut self.history).or(self.pane.parent());
         let here = self.pane;
         match target {
             Some(p) => {
@@ -2160,7 +2169,7 @@ impl Settings {
     }
 
     fn go_forward(&mut self) -> Outcome {
-        let Some(p) = self.forward.pop() else { return Outcome::None };
+        let Some(p) = step_from(self.pane, &mut self.forward) else { return Outcome::None };
         let here = self.pane;
         let out = self.open_pane(p, false);
         if matches!(out, Outcome::Pane(_)) {
@@ -2297,27 +2306,27 @@ impl Settings {
         if c.is_control() {
             return Outcome::None;
         }
-        if self.field_focus {
-            // DNS servers: addresses and separators only.
-            if self.dns_for.is_some() && !(c.is_ascii_hexdigit() || matches!(c, '.' | ':' | ',' | ' ')) {
-                return Outcome::None;
-            }
-            if self.password.chars().count() < 63 {
-                self.password.push(c);
-            }
-            self.invalidate();
-            return Outcome::None;
-        }
-        if !self.search_focus {
+        if !self.field_focus && !self.search_focus {
             // Typing anywhere starts a search (the field takes the keyboard).
             if c == ' ' {
                 return Outcome::None;
             }
             self.search_focus = true;
         }
-        if self.search.chars().count() < 60 {
-            self.search.push(c);
+        self.enter_text(&String::from(c))
+    }
+
+    /// Text typed or pasted into the field with the keyboard.
+    fn enter_text(&mut self, text: &str) -> Outcome {
+        if self.field_focus {
+            add_text(&mut self.password, text, if self.dns_for.is_some() { Entry::Servers } else { Entry::Password });
+            self.invalidate();
+            return Outcome::None;
         }
+        if !self.search_focus {
+            return Outcome::None;
+        }
+        add_text(&mut self.search, text, Entry::Search);
         self.after_search()
     }
 
@@ -2352,8 +2361,22 @@ impl Settings {
             self.invalidate();
             return Outcome::None;
         }
+        // (Not AltGr+V, which types a character on some keyboards.)
+        if ctrl && vk == VIRTUAL_KEY(b'V' as u16) && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0 {
+            // (The clipboard is read only for a field.)
+            let into = !repeat && (self.field_focus || self.search_focus);
+            return match into.then(|| clipboard_text(self.hwnd)).flatten() {
+                Some(t) => self.enter_text(&t),
+                None => Outcome::None,
+            };
+        }
         if self.field_focus {
             match vk {
+                VK_TAB if !ctrl => {
+                    self.held = None;
+                    self.focus = self.widgets.iter().position(|w| matches!(w.k, K::Field(_)));
+                    self.move_focus(shift);
+                }
                 VK_BACK => {
                     self.password.pop();
                     self.invalidate();
@@ -2409,9 +2432,14 @@ impl Settings {
             let n = list.len() as i32;
             let fin = me.end_drag();
             let out = me.open_pane(list[(i + d).rem_euclid(n) as usize], true);
-            match fin {
-                Some(a) => Outcome::Set(a, true),
-                None => out,
+            match (fin, &out) {
+                // (The app looks after the change of pane; the layout for it takes the value along.)
+                (Some(a), Outcome::Pane(_)) => {
+                    me.dropped = Some(a);
+                    out
+                }
+                (Some(a), _) => Outcome::Set(a, true),
+                (None, _) => out,
             }
         };
         if ctrl && vk == VK_TAB {
@@ -2463,7 +2491,8 @@ impl Settings {
                 }
             }
             (K::Slider(v, true), VK_LEFT | VK_RIGHT) => {
-                let Some(nv) = slider::stepped(*v, if vk == VK_LEFT { -1.0 } else { 1.0 }) else { return Outcome::None };
+                let k = key_steps(w.act);
+                let Some(nv) = slider::stepped(*v, if vk == VK_LEFT { -k } else { k }) else { return Outcome::None };
                 match self.value_act(i, slider::knob_x(&r, 0.0, nv)) {
                     Some(a) => Outcome::Set(a, true),
                     None => Outcome::None,
@@ -2515,6 +2544,9 @@ impl Settings {
         };
         let i = usable[k as usize];
         self.focus = Some(i);
+        // A text field takes the typing at once.
+        self.field_focus = matches!(self.widgets[i].k, K::Field(_));
+        self.search_focus &= !self.field_focus;
         let s = self.s;
         let r = self.widgets[i].r;
         let (top, bottom) = (r.top - 10.0 * s, r.bottom + 10.0 * s);
@@ -2540,6 +2572,77 @@ impl Settings {
         // The preview card's picture and its blur (megabytes) go with the window.
         self.card_bmp.borrow_mut().take();
         crate::ui::glasscard::release();
+    }
+}
+
+/// The last pane of `list` that is another one than `here` (a search may have come back to a pane
+/// that is in it), taken off with what follows it.
+fn step_from(here: Pane, list: &mut Vec<Pane>) -> Option<Pane> {
+    while let Some(p) = list.pop() {
+        if p != here {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Keyboard steps one press of ← / → moves a slider: a setting with few values goes from one to
+/// the next.
+fn key_steps(a: Act) -> f32 {
+    match a {
+        Act::KeyDelay(_) => 1.0 / 3.0 / slider::STEP,
+        _ => 1.0,
+    }
+}
+
+/// What a text field takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Entry {
+    Search,
+    Password,
+    /// Addresses and separators only.
+    Servers,
+}
+
+/// Add typed or pasted `text` to a field: only what it takes, up to its length.
+fn add_text(to: &mut String, text: &str, e: Entry) {
+    let max = match e {
+        Entry::Search => 60,
+        // (WPA2 also has a key form of 64 hex digits.)
+        Entry::Password => 64,
+        Entry::Servers => 200,
+    };
+    let room = max - to.chars().count().min(max);
+    let ok = |c: &char| !c.is_control() && (e != Entry::Servers || c.is_ascii_hexdigit() || matches!(c, '.' | ':' | ',' | ' '));
+    // (A pasted list of servers may have one on each line.)
+    let sep = |c: char| if e == Entry::Servers && c.is_control() { ' ' } else { c };
+    to.extend(text.chars().map(sep).filter(ok).take(room));
+}
+
+/// The text on the clipboard, for a paste into `owner`: at most what the longest field takes (and
+/// some line ends around it).
+fn clipboard_text(owner: HWND) -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX: usize = 512;
+    unsafe {
+        OpenClipboard(Some(owner)).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|h| {
+            let h = HGLOBAL(h.0);
+            let p = GlobalLock(h) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            // SAFETY: the block is locked and holds at least that many units.
+            let w = std::slice::from_raw_parts(p, (GlobalSize(h) / 2).min(MAX));
+            let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+            let t = String::from_utf16_lossy(&w[..end]);
+            let _ = GlobalUnlock(h);
+            Some(t)
+        });
+        let _ = CloseClipboard();
+        text
     }
 }
 
