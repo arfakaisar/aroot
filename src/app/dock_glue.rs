@@ -183,6 +183,7 @@ impl App {
         }
         self.scan_windows();
         self.sync_preview();
+        self.sync_mission();
         self.lens_check(true);
         self.bar_fill(false);
         self.render_dock();
