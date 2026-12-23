@@ -82,6 +82,7 @@ pub(crate) mod msgstats;
 mod menus;
 mod missed;
 mod mission_glue;
+mod move_hook;
 mod notify_glue;
 mod play_on;
 mod player;
@@ -433,8 +434,8 @@ struct SysHooks {
     net_handle: HANDLE,
     /// Interface, route and address change notifications (`CancelMibChangeNotify2`).
     netif_handles: Vec<HANDLE>,
-    /// LOCATIONCHANGE hook for the foreground process: (hook, pid).
-    loc_hook: Option<(HWINEVENTHOOK, u32)>,
+    /// The foreground process whose windows are followed (`move_hook`).
+    loc_hook: Option<u32>,
 }
 
 pub struct App {
@@ -1026,8 +1027,8 @@ impl App {
                 }
             }
             let _ = DeregisterShellHookWindow(self.dock.fg);
-            if let Some((h, _)) = self.sys.loc_hook.take() {
-                let _ = UnhookWinEvent(h);
+            if self.sys.loc_hook.take().is_some() {
+                move_hook::follow(0);
             }
         }
         self.genie.cancel_all();
