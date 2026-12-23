@@ -45,9 +45,18 @@ pub(super) fn is_lock(class: &str, exe: impl FnOnce() -> Option<String>) -> bool
 /// too.
 const COVERS: [(&str, &str); 2] = [("XamlWindow", "SnippingTool.exe"), ("XamlExplorerHostIslandWindow", "explorer.exe")];
 
-/// May a window of this class be a cover? (Then its program decides.)
-pub(super) fn cover_class(class: &str) -> bool {
-    COVERS.iter().any(|c| c.0 == class)
+/// Apps by class and program: Discord shows a screen share or a video in full screen in a window of
+/// its own, whose class anybody's window may have.
+const APPS: [(&str, &str); 1] = [("Zed::Window", "Discord.exe")];
+
+/// Does the class of this window leave open what it is, and its program decide (`is_cover`, `is_app`)?
+pub(super) fn program_decides(class: &str) -> bool {
+    COVERS.iter().chain(&APPS).any(|c| c.0 == class)
+}
+
+/// An app of `APPS`? `exe` is asked only for a window of such a class.
+pub(super) fn is_app(class: &str, exe: impl FnOnce() -> Option<String>) -> bool {
+    APPS.iter().find(|c| c.0 == class).is_some_and(|c| exe().is_some_and(|n| n.eq_ignore_ascii_case(c.1)))
 }
 
 /// One of Windows' own covers? `exe` is asked only for a window of such a class.

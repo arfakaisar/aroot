@@ -152,7 +152,7 @@ impl decide::World for Live<'_> {
             Kind::Lock
         } else if decide::is_cover(&class, || a.procs.name(sysinfo::window_pid(fg))) {
             Kind::Cover
-        } else if decide::app_class(&class) {
+        } else if decide::app_class(&class) || decide::is_app(&class, || a.procs.name(sysinfo::window_pid(fg))) {
             Kind::App
         } else {
             Kind::Other
@@ -218,8 +218,8 @@ impl decide::World for Live<'_> {
                 return TRUE;
             }
             let kind = if decide::app_class(&class) { Kind::App } else { Kind::Other };
-            // The lock screen, or a snip? Its name is asked below.
-            let ask = class == decide::LOCK_CLASS || decide::cover_class(&class);
+            // The lock screen, a snip, Discord? Its name is asked below.
+            let ask = class == decide::LOCK_CLASS || decide::program_decides(&class);
             let fills = covers_monitor(h, &c.det);
             c.found.push((
                 Win { id: h.0 as isize, pid: sysinfo::window_pid(h), kind, listed: false, mon: mi.rcMonitor, fills, zoomed: IsZoomed(h).as_bool(), shown: true, cloaked: false },
@@ -248,6 +248,9 @@ impl decide::World for Live<'_> {
                     continue;
                 }
                 w.listed = name.as_ref().is_some_and(|n| self.app.cfg.is_game(&n.to_lowercase()));
+                if ask.as_deref().is_some_and(|c| decide::is_app(c, || name.clone())) {
+                    w.kind = Kind::App;
+                }
                 if !w.listed && ask.is_some_and(|c| decide::is_cover(&c, || name)) {
                     continue;
                 }

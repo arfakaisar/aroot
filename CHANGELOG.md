@@ -183,6 +183,8 @@ section here before its tag is pushed.
 - Desktop icons keep their places when the file with them cannot be read for a moment. Holding Return or Delete acts
   once, and renaming a shortcut keeps it a shortcut.
 - Force Quit never moves its question to another app of the same name.
+- Watching a screen share in Discord in full screen is no longer taken for a game.
+- White text on desktop widgets reads over a live wallpaper too.
 - Touchpads scroll the Force Quit list and the widget options at a normal pace.
 - Notes that could not be saved come back in the order they were written.
 

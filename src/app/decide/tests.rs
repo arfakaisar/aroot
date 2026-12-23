@@ -155,7 +155,7 @@ impl Sim {
             Kind::Lock
         } else if is_cover(w.class, || Some(w.exe.into())) {
             Kind::Cover
-        } else if app_class(w.class) {
+        } else if app_class(w.class) || is_app(w.class, || Some(w.exe.into())) {
             Kind::App
         } else {
             Kind::Other
@@ -266,7 +266,7 @@ fn covers_are_known_by_class_and_program() {
     assert!(!is_cover("XamlExplorerHostIslandWindow", || exe("game.exe")));
     assert!(!is_cover("XamlWindow", || None), "in doubt it is judged as ever");
     assert!(!is_cover("UnrealWindow", || panic!("the program is asked only for those classes")));
-    assert!(cover_class("XamlWindow") && !cover_class("UnrealWindow"));
+    assert!(program_decides("XamlWindow") && !program_decides("UnrealWindow"));
 }
 
 #[test]
@@ -277,6 +277,25 @@ fn app_classes() {
     for c in ["UnrealWindow", "UnityWndClass", "SDL_app", "Qt5152QWindow", LOCK_CLASS, "GLFW30", ""] {
         assert!(!app_class(c), "{c}");
     }
+}
+
+/// A screen share in full screen is an app in full screen; the class alone says nothing.
+#[test]
+fn a_full_screen_discord_call_is_no_game() {
+    let share = |s: &mut Sim, exe| s.open(EDGE, "Zed::Window", exe, DESK.0).look();
+    assert_eq!(share(&mut Sim::new(&[DESK]), "Discord.exe"), Step::Show { full: Some(EDGE) });
+    assert_eq!(share(&mut Sim::new(&[DESK]), "game.exe"), HIDDEN);
+    assert_eq!(share(&mut Sim::new(&[DESK]), "listed.exe"), HIDDEN);
+    // Beside a game, or over one, it counts for as much as a browser in full screen does.
+    for on in [DESK.0, LAPTOP.0] {
+        let (mut s, mut b) = (Sim::new(&[DESK, LAPTOP]), Sim::new(&[DESK, LAPTOP]));
+        s.game(on).look();
+        b.game(on).look();
+        assert_eq!(share(&mut s, "Discord.exe"), b.video(DESK.0).look());
+    }
+    let mut s = Sim::new(&[DESK]);
+    s.exclusive = true;
+    assert_eq!(share(&mut s, "Discord.exe"), HIDDEN);
 }
 
 // ------------------------------------------------------------ one look
