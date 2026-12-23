@@ -540,7 +540,8 @@ impl Panel {
             unsafe {
                 match fields.get(i) {
                     Some((_, secret)) => {
-                        let limit = if *secret { 64 } else if sh.kind == SheetKind::Other { 32 } else { 256 };
+                        // (A key has at most 64; an account's password may be longer.)
+                        let limit = if *secret && sh.kind != SheetKind::Enterprise { 64 } else if sh.kind == SheetKind::Other { 32 } else { 256 };
                         SendMessageW(*e, EM_LIMITTEXT, Some(WPARAM(limit)), None);
                         // A password field blocks copying and IME; Show password reveals it.
                         let pc = if *secret && !sh.show_pw { 0x25CF } else { 0 };

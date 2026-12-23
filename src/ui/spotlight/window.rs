@@ -967,7 +967,8 @@ impl Spot {
         let Some(a) = ANSWER.lock().ok().and_then(|mut g| g.take()) else { return };
         let reduce = crate::ui::appearance::reduce_motion();
         let shown = self.shown;
-        let Some(c) = self.view.card.as_mut().filter(|c| c.id == a.id) else { return };
+        // (Not into a card on its way back into the field.)
+        let Some(c) = self.view.card.as_mut().filter(|c| c.id == a.id && !c.closing) else { return };
         if !a.status.is_empty() && a.status != c.status {
             let old = std::mem::replace(&mut c.status, a.status);
             // The first status replaces the query line the same way.
