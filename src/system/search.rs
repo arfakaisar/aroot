@@ -873,6 +873,12 @@ fn url_of(q: &str) -> Option<String> {
     (ok_host && TLDS.contains(&tld)).then(|| format!("https://{q}"))
 }
 
+/// `q` only looks like an address ("deploy.sh"): it may be a file's name as well.
+fn guessed_url(q: &str) -> bool {
+    let l = q.trim().to_lowercase();
+    url_of(&l).is_some() && !["http://", "https://", "www."].iter().any(|p| l.starts_with(p))
+}
+
 fn url_hit(url: &str) -> Hit {
     let mut h = Hit::new(Kind::Web, format!("Open {}", url.trim_start_matches("https://").trim_start_matches("http://")), "Website, in your default browser", Act::Open(url.into()), Icon::Glyph('\u{E774}', BLUE), "url");
     h.copy = url.into();
@@ -1226,7 +1232,11 @@ fn assemble(q: &str, filter: Filter, mut p: Pieces) -> Vec<Section> {
         None => None,
     };
     if let Some(t) = top {
-        sections.push(Section { title: "Top Hit".into(), hits: vec![t] });
+        // A file with exactly this name goes before an address that was only guessed.
+        let file = if t.kind == Kind::Web && guessed_url(q) { hits.iter().position(|h| h.path.is_some() && h.name.eq_ignore_ascii_case(q.trim())) } else { None };
+        let mut top: Vec<Hit> = file.map(|i| hits.remove(i)).into_iter().collect();
+        top.push(t);
+        sections.push(Section { title: "Top Hit".into(), hits: top });
     }
     if !p.extra.is_empty() {
         sections.push(Section { title: Kind::Dev.group().into(), hits: p.extra });
@@ -1307,7 +1317,7 @@ fn fast(q: &str, filter: Filter, cat: &Catalog, wins: &[WinEntry], usage: &Usage
         command_hits(&ql, usage, all, &mut p.hits);
         project_hits(&ql, cat, usage, all, &mut p.hits);
     }
-    let want_index = matches!(filter, Filter::All | Filter::Files) && ql.chars().count() >= 2 && p.top.is_none();
+    let want_index = matches!(filter, Filter::All | Filter::Files) && ql.chars().count() >= 2 && (p.top.is_none() || guessed_url(raw));
     (p, want_index)
 }
 
@@ -1739,6 +1749,21 @@ mod tests {
     }
 
     #[test]
+    fn a_file_named_like_an_address_comes_first() {
+        let search = |q: &str, files: &[&str]| {
+            let (mut p, index) = fast(q, Filter::All, &Catalog::default(), &[], &Usage::default(), None, &|| false);
+            p.hits.retain(|h| h.path.is_some());
+            p.hits.extend(files.iter().map(|f| file_hit(std::path::Path::new(f), false)));
+            let top = assemble(q, Filter::All, p).into_iter().next().unwrap();
+            (index, top.hits.into_iter().map(|h| h.name).collect::<Vec<_>>())
+        };
+        assert_eq!(search("deploy.sh", &["C:\\x\\deploy.sh.txt", "C:\\x\\Deploy.sh"]), (true, vec!["Deploy.sh".into(), "Open deploy.sh".into()]));
+        assert_eq!(search("deploy.sh", &["C:\\x\\deploy.sh.txt"]), (true, vec!["Open deploy.sh".into()]));
+        // An address typed out is one.
+        assert_eq!(search("https://deploy.sh", &["C:\\x\\deploy.sh"]), (false, vec!["Open deploy.sh".into()]));
+    }
+
+    #[test]
     fn fuzzy() {
         // One typo, a swap, a missing letter: still found, but below every real match.
         let typo = match_score("bluetooth & devices", "blutooth").unwrap();
@@ -1759,6 +1784,10 @@ mod tests {
         assert_eq!(url_of("https://x.y/z"), Some("https://x.y/z".into()));
         assert_eq!(url_of("notes.txt"), None);
         assert_eq!(url_of("hello world.com"), None);
+        assert!(guessed_url("deploy.sh") && guessed_url("Logo.AI") && guessed_url("github.com/microsoft"));
+        for q in ["https://deploy.sh", "www.deploy.sh", "notes.txt", "deploy"] {
+            assert!(!guessed_url(q), "{q}");
+        }
         assert!(expand_path("C:").is_some_and(|p| p == "C:\\"));
         assert!(expand_path("c:/windows").is_some_and(|p| p == "c:\\windows"));
         assert_eq!(expand_path("notepad"), None);
