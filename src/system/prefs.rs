@@ -423,10 +423,7 @@ pub fn hid_mice(write: bool, mut f: impl FnMut(HKEY) -> bool) -> usize {
 pub fn natural_scroll() -> Option<bool> {
     let (mut on, mut off) = (0, 0);
     hid_mice(false, |key| {
-        let mut v = 0u32;
-        let mut n = 4u32;
-        let r = unsafe { RegGetValueW(key, PCWSTR::null(), w!("FlipFlopWheel"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n)) };
-        if r == ERROR_SUCCESS && v == 1 {
+        if reg::dword(key, "", "FlipFlopWheel") == Some(1) {
             on += 1;
         } else {
             off += 1;

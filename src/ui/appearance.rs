@@ -10,7 +10,6 @@
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use windows::core::*;
-use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::*;
@@ -55,22 +54,7 @@ fn read_animations() -> bool {
 
 /// Explorer's 8-swatch accent palette (RGBA): Light3, Light2, Light1, Base, Dark1, Dark2, Dark3, -.
 fn read_accent_palette() -> Option<[[u8; 4]; 8]> {
-    let mut buf = [0u8; 32];
-    let mut size = buf.len() as u32;
-    let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
-            w!("AccentPalette"),
-            RRF_RT_REG_BINARY,
-            None,
-            Some(buf.as_mut_ptr() as *mut _),
-            Some(&mut size),
-        )
-    };
-    if r != ERROR_SUCCESS || size < 32 {
-        return None;
-    }
+    let buf = crate::system::reg::binary(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent", "AccentPalette").filter(|b| b.len() == 32)?;
     let mut out = [[0u8; 4]; 8];
     for (i, c) in out.iter_mut().enumerate() {
         c.copy_from_slice(&buf[i * 4..i * 4 + 4]);

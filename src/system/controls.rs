@@ -33,6 +33,7 @@ use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub use super::media::{media_cmd, media_watch, MediaCmd, MediaInfo, MediaUser};
+use crate::system::reg;
 use crate::util::{from_wide, log, wide};
 
 // ---------------------------------------------------------------- async results
@@ -1440,20 +1441,10 @@ impl Drop for PowerModeWatch {
 
 /// Switch apps + system to dark/light. false = the registry write failed (nothing changed).
 pub fn set_dark_mode(dark: bool) -> bool {
-    let v: u32 = if dark { 0 } else { 1 };
+    let v = reg::Data::Dword(if dark { 0 } else { 1 });
     let mut any = false;
-    unsafe {
-        for name in [w!("AppsUseLightTheme"), w!("SystemUsesLightTheme")] {
-            let r = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                name,
-                REG_DWORD.0,
-                Some(&v as *const _ as *const _),
-                4,
-            );
-            any |= r == ERROR_SUCCESS;
-        }
+    for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+        any |= reg::write_in(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", name, &v);
     }
     if any {
         // Broadcast on a separate thread: slow windows elsewhere never block our UI.

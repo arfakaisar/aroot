@@ -20,6 +20,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::system::reg::{self, Data};
 use crate::util::{expand_env, from_wide, log};
 
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -128,49 +129,13 @@ pub fn skip_reason(program: &str, protect: &dyn Fn(&str) -> bool) -> Option<&'st
 
 // ---------------------------------------------------------------- reading
 
-/// Every value of a key: (name, type, data).
-fn reg_values(root: HKEY, path: &str) -> Vec<(String, u32, Vec<u8>)> {
-    let mut out = Vec::new();
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return out;
-        }
-        let mut name = vec![0u16; 256];
-        let mut data = vec![0u8; 2048];
-        let mut i = 0;
-        loop {
-            let mut nlen = name.len() as u32;
-            let mut dlen = data.len() as u32;
-            let mut ty = 0u32;
-            let r = RegEnumValueW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut nlen, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut dlen));
-            if r == ERROR_MORE_DATA {
-                if data.len() >= 1 << 20 {
-                    i += 1;
-                    continue;
-                }
-                name.resize(16384, 0);
-                data.resize((dlen as usize).max(data.len() * 2).min(1 << 20), 0);
-                continue;
-            }
-            if r != ERROR_SUCCESS {
-                break;
-            }
-            i += 1;
-            out.push((String::from_utf16_lossy(&name[..nlen as usize]), ty, data[..dlen as usize].to_vec()));
-        }
-        let _ = RegCloseKey(key);
+/// A command in a Run key (None: not text).
+pub fn command_of(d: Data) -> Option<String> {
+    match d {
+        Data::Sz(s) => Some(s),
+        Data::ExpandSz(s) => Some(expand_env(&s)),
+        _ => None,
     }
-    out
-}
-
-fn reg_text(ty: u32, data: &[u8]) -> Option<String> {
-    if ty != REG_SZ.0 && ty != REG_EXPAND_SZ.0 {
-        return None;
-    }
-    let w: Vec<u16> = data.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
-    let s = from_wide(&w);
-    Some(if ty == REG_EXPAND_SZ.0 { expand_env(&s) } else { s })
 }
 
 /// What StartupApproved\<sub> switches off, in HKCU and HKLM together.
@@ -178,7 +143,7 @@ fn disabled_in(sub: &str) -> HashSet<String> {
     let path = format!("{APPROVED}{sub}");
     let mut set = HashSet::new();
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let v: Vec<(String, Vec<u8>)> = reg_values(root, &path).into_iter().filter(|(_, ty, _)| *ty == REG_BINARY.0).map(|(n, _, d)| (n, d)).collect();
+        let v: Vec<(String, Vec<u8>)> = reg::values(root, &path).into_iter().filter_map(|(n, d)| if let Data::Binary(b) = d { Some((n, b)) } else { None }).collect();
         set.extend(disabled_names(&v));
     }
     set
@@ -229,8 +194,8 @@ pub fn collect(protect: &dyn Fn(&str) -> bool) -> Vec<Item> {
         (HKEY_CURRENT_USER, RUN, Source::HkcuRun, &run_off),
         (HKEY_CURRENT_USER, RUN_ONCE, Source::HkcuRunOnce, &run_off),
     ] {
-        for (name, ty, data) in reg_values(root, path) {
-            let Some(cmd) = reg_text(ty, &data) else { continue };
+        for (name, data) in reg::values(root, path) {
+            let Some(cmd) = command_of(data) else { continue };
             if cmd.trim().is_empty() {
                 continue;
             }

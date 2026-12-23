@@ -10,7 +10,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_DESKTOP};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -31,7 +30,7 @@ pub enum Fit {
 
 impl Fit {
     /// `Control Panel\Desktop` `WallpaperStyle` + `TileWallpaper`.
-    pub fn from_registry(style: i32, tile: bool) -> Fit {
+    pub fn from_registry(style: u32, tile: bool) -> Fit {
         match (style, tile) {
             (0, true) => Fit::Tile,
             (0, false) => Fit::Center,
@@ -101,10 +100,6 @@ fn colorref_rgb(c: u32) -> u32 {
     (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF)
 }
 
-fn reg_string(name: &str) -> Option<String> {
-    crate::system::reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", name)
-}
-
 /// The box around both.
 pub(in crate::ui) fn union(a: RECT, b: RECT) -> RECT {
     RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
@@ -168,8 +163,7 @@ pub fn resolve(mons: &[RECT]) -> Vec<Source> {
     match api {
         Ok(v) => v,
         Err(_) => {
-            let style = reg_string("WallpaperStyle").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(10);
-            let tile = reg_string("TileWallpaper").is_some_and(|v| v.trim() == "1");
+            let (style, tile) = crate::system::shell::wallpaper_style();
             let fit = Fit::from_registry(style, tile);
             let paths = if spi.trim().is_empty() { Vec::new() } else { files(spi.clone(), spi.clone()) };
             mons.iter().map(|&m| Source { paths: paths.clone(), fit, bg: sys_bg, mon: m, area: if fit == Fit::Span { all } else { m } }).collect()

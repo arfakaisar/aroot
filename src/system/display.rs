@@ -30,6 +30,7 @@ use super::controls::{post, Res, Worker};
 #[cfg(aroot_dev)]
 use super::controls::wait;
 use super::devices::DevWatch;
+use crate::system::reg;
 use crate::util::from_wide;
 
 /// Topology changes and HDR (SetDisplayConfig can take a few seconds), and the wireless-display
@@ -57,8 +58,8 @@ pub enum Msg {
 
 // ---------------------------------------------------------------- Night Shift (Night light)
 
-const NL_STATE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate");
-const NL_SETTINGS: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.settings\\windows.data.bluelightreduction.settings");
+const NL_STATE: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.bluelightreductionstate\\windows.data.bluelightreduction.bluelightreductionstate";
+const NL_SETTINGS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\CloudStore\\Store\\DefaultAccount\\Current\\default$windows.data.bluelightreduction.settings\\windows.data.bluelightreduction.settings";
 
 /// Night light as read from the registry.
 #[derive(Clone, Debug, PartialEq)]
@@ -233,19 +234,8 @@ fn build_state(on: bool, prev_epoch: Option<u64>, now: SystemTime) -> Vec<u8> {
     out
 }
 
-fn reg_read(sub: PCWSTR) -> Option<Vec<u8>> {
-    unsafe {
-        let mut len = 0u32;
-        if RegGetValueW(HKEY_CURRENT_USER, sub, w!("Data"), RRF_RT_REG_BINARY, None, None, Some(&mut len)) != ERROR_SUCCESS {
-            return None;
-        }
-        let mut buf = vec![0u8; len as usize];
-        if RegGetValueW(HKEY_CURRENT_USER, sub, w!("Data"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) != ERROR_SUCCESS {
-            return None;
-        }
-        buf.truncate(len as usize);
-        Some(buf)
-    }
+fn reg_read(sub: &str) -> Option<Vec<u8>> {
+    reg::binary(HKEY_CURRENT_USER, sub, "Data")
 }
 
 /// The on/off state and when it last changed, from the raw state value (`None` = unknown format).
@@ -273,7 +263,7 @@ pub fn night_set(on: bool) -> bool {
         return false;
     };
     let data = build_state(on, prev, SystemTime::now());
-    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, NL_STATE, w!("Data"), REG_BINARY.0, Some(data.as_ptr() as *const _), data.len() as u32) };
+    let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(NL_STATE), w!("Data"), REG_BINARY.0, Some(data.as_ptr() as *const _), data.len() as u32) };
     if r != ERROR_SUCCESS {
         crate::util::log(&format!("night light: write failed: {r:?}"));
         return false;

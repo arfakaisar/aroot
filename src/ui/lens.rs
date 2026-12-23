@@ -35,7 +35,6 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -213,9 +212,7 @@ fn resolve(mon: RECT) -> std::result::Result<Source, String> {
         Ok(v) => v,
         Err(e) => {
             // No IDesktopWallpaper: the classic per-user settings.
-            let style = crate::system::reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "WallpaperStyle").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(10);
-            let tile = crate::system::reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "TileWallpaper").is_some_and(|v| v.trim() == "1");
-            let pos = match (style, tile) {
+            let pos = match crate::system::shell::wallpaper_style() {
                 (0, true) => 1,
                 (0, false) => 0,
                 (2, _) => 2,
