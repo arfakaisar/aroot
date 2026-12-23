@@ -420,12 +420,6 @@ fn build_groups(notes: &[Note], now: Instant, muted: impl Fn(&str) -> bool) -> V
     out
 }
 
-/// Notifications in the list.
-#[allow(dead_code)] // the bar's clock badge (later)
-pub fn count() -> usize {
-    with(|st| st.notes.len()).unwrap_or(0)
-}
-
 /// The Notification Center opens: it lists what the banners show, so they leave. true = frames
 /// needed.
 pub fn leave_all() -> bool {

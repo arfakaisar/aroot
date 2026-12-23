@@ -115,6 +115,13 @@ fn optics(look: Look, dark: bool, d: f32, t: f32) -> Optics {
     }
 }
 
+/// The lens of a glass whose shorter side is `d` DIP, for pictures made on the CPU: how far inside its
+/// edge looks and how deep it reaches (DIP), and its bright line (brightness, share, exponent of |n.y|).
+pub fn lens(look: Look, dark: bool, d: f32) -> (f32, f32, (f32, f32, f32)) {
+    let o = optics(look, dark, d, backdrop::tint());
+    (o.amount, o.zone, o.rim)
+}
+
 /// Coloured edge (ADR-050): how much more than green the lens bends blue, and less red (share of
 /// the bend). The bend is the largest at the rim and gone at the inner end of the band, so the
 /// colours are too.

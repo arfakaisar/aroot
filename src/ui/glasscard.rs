@@ -1,8 +1,9 @@
 //! The live preview card above the Liquid Glass slider (Settings > Appearance, macOS 27): a
 //! picture with glass buttons over it (clear glass like the Dock, and a regular glass Search
-//! field like menus and panels), drawn with the glass recipe DWM uses for the real
-//! surfaces (`backdrop::face`: the colour matrix over the blurred backdrop, the edge band, the
-//! fill), so moving the slider shows exactly what the Dock, menus and panels will do.
+//! field like menus and panels), drawn with the recipe of the real surfaces: Liquid Glass's lens,
+//! face and light while it runs (`liquid::lens`, `backdrop::liquid_px`), else what DWM draws
+//! (`backdrop::face`: the colour matrix over the blurred backdrop, the edge band, the fill). So
+//! moving the slider shows what the Dock, menus and panels will do.
 //!
 //! The Settings window is opaque software Direct2D, so the backdrop is composited here on the
 //! CPU from our own picture (Aroot's wallpaper art); Direct2D then adds the rim and the glyphs.
@@ -93,7 +94,7 @@ fn put(out: &mut [u8], i: usize, c: [f32; 3], a: f32) {
 
 /// What `compose` would draw now (the tint read from the glass recipe): equal keys, equal cards.
 pub fn key(w: usize, h: usize, s: f32, dark: bool, radius: f32) -> CardKey {
-    (w, h, s.to_bits(), dark, radius.to_bits(), backdrop::text_fill(false).to_bits())
+    (w, h, s.to_bits(), dark, radius.to_bits(), backdrop::tint().to_bits() ^ backdrop::shader_rim() as u32)
 }
 
 /// The picture with the glass buttons composited at the current `glass_tint`, `w` x `h`
@@ -114,11 +115,36 @@ pub fn release() {
     PHOTO.with(|p| p.borrow_mut().take());
 }
 
+/// One pixel of Liquid Glass over the picture, as the shader draws it (`liquid.rs`): `d` = depth, `n` =
+/// the outward normal there.
+fn liquid_at(ph: &Photo, (w, h): (usize, usize), s: f32, dark: bool, (look, side): (Look, f32), p: P, (d, n): (f32, P)) -> [f32; 3] {
+    let (amount, zone, rim) = crate::ui::liquid::lens(look, dark, side);
+    let t = (1.0 - d / (zone * s)).clamp(0.0, 1.0);
+    let off = -amount * s * (1.0 - (1.0 - t * t).max(0.0).sqrt());
+    // (A little soft: the average of five points around it.)
+    let mut c = [0.0f32; 3];
+    for (dx, dy) in [(0.0, 0.0), (s, 0.0), (-s, 0.0), (0.0, s), (0.0, -s)] {
+        let x = ((p.0 + n.0 * off + dx).max(0.0) as usize).min(w - 1);
+        let y = ((p.1 + n.1 * off + dy).max(0.0) as usize).min(h - 1);
+        let b = ph.base[y * w + x];
+        c = std::array::from_fn(|k| c[k] + b[k] / 5.0);
+    }
+    let o = backdrop::liquid_px(&backdrop::liquid_face(look, dark, side), col(c), col(ph.blurred[(p.1 as usize).min(h - 1) * w + (p.0 as usize).min(w - 1)]));
+    let e = d.max(0.0) / (0.95 * s);
+    let a = (rim.1 * (-e * e).exp() * n.1.abs().powf(rim.2)).min(1.0);
+    [o.r, o.g, o.b].map(|v| v + (rim.0 - v) * a).map(|v| v.min(1.0))
+}
+
+fn half_w(r: &D2D_RECT_F) -> f32 {
+    (r.right - r.left) / 2.0
+}
+
 fn draw(ph: &Photo, w: usize, h: usize, s: f32, dark: bool, radius: f32) -> Vec<u8> {
     // The round buttons are clear glass (as the Dock: the slider moves them all the way), the
     // Search field holds text, so it is regular glass (between the readable floor and Tinted).
     let looks = [backdrop::face(Look::Dock, dark), backdrop::face(Look::Regular, dark)];
     let shapes = buttons(w as f32, s);
+    let liquid = backdrop::shader_rim();
     // Outside the buttons the picture is the same at every tint: only their areas are composed.
     let mut out = ph.plain.clone();
     for (r, _) in &shapes {
@@ -137,6 +163,16 @@ fn draw(ph: &Photo, w: usize, h: usize, s: f32, dark: bool, radius: f32) -> Vec<
                     let d = round_box(p, P((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0), half, *rad);
                     let cov = (0.5 - d).clamp(0.0, 1.0);
                     if cov <= 0.0 {
+                        continue;
+                    }
+                    if liquid {
+                        let mid = P((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                        // The buttons are capsules: the normal points away from their middle line.
+                        let v = P(p.0 - mid.0 - (p.0 - mid.0).clamp(-(half_w(r) - rad), half_w(r) - rad), p.1 - mid.1);
+                        let l = v.0.hypot(v.1).max(1e-3);
+                        let look = if k == 3 { Look::Regular } else { Look::Dock };
+                        let g = liquid_at(ph, (w, h), s, dark, (look, (r.bottom - r.top) / s), p, (-d, P(v.0 / l, v.1 / l)));
+                        c = std::array::from_fn(|j| c[j] + (g[j] - c[j]) * cov);
                         continue;
                     }
                     // DWM's face: the matrix over the blurred backdrop, the edge band, the fill.

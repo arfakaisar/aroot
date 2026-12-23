@@ -982,54 +982,11 @@ impl Spot {
         c.done = a.done;
         self.retarget_card();
         // Grown into the card: typing goes into its reply field.
-        let card = self.view.card.as_ref().is_some_and(|c| c.id != STATUS_ID && c.to.1 > self.view.pill_h() + 0.5);
+        let card = self.view.card.as_ref().is_some_and(|c| c.to.1 > self.view.pill_h() + 0.5);
         if card && self.view.reply.is_none() {
             self.view.reply = Some(String::new());
             self.set_edit(String::new());
         }
-        self.refresh();
-    }
-
-    /// The latest `status()` / `status_done()` (posted by `post_status`). A status opens the
-    /// pill (or swaps the words of the one up); done grows a `status()` pill back into the
-    /// field. An asker's card keeps going: its answers finish it.
-    pub(super) fn take_status(&mut self) {
-        let Some(v) = STATUS.lock().ok().and_then(|mut g| g.take()) else { return };
-        if !self.open {
-            return;
-        }
-        match v {
-            Some(text) => {
-                let text = text.trim().to_string();
-                if self.view.card.is_none() {
-                    self.view.acts = None;
-                    self.view.slide = None;
-                    self.view.glide = None;
-                    let mut c = Card::new(STATUS_ID, &self.view.text);
-                    c.status = text;
-                    self.view.card = Some(c);
-                } else {
-                    let shown = self.shown && !crate::ui::appearance::reduce_motion();
-                    let Some(c) = self.view.card.as_mut() else { return };
-                    c.closing = false;
-                    if text != c.status {
-                        let old = std::mem::replace(&mut c.status, text);
-                        if shown && !old.is_empty() {
-                            c.swap = Some((old, Instant::now()));
-                        }
-                    }
-                }
-            }
-            None => match self.view.card.as_mut() {
-                Some(c) if c.id == STATUS_ID => {
-                    c.closing = true;
-                    c.done = true;
-                }
-                _ => return,
-            },
-        }
-        self.set_hosts_dark();
-        self.retarget_card();
         self.refresh();
     }
 
@@ -1217,12 +1174,6 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WM_SPOT_ICONS => {
             if with(|sp| sp.take_icons()).is_none() {
-                let _ = PostMessageW(Some(hwnd), msg, wp, lp);
-            }
-            return LRESULT(0);
-        }
-        WM_SPOT_STATUS => {
-            if with(|sp| sp.take_status()).is_none() {
                 let _ = PostMessageW(Some(hwnd), msg, wp, lp);
             }
             return LRESULT(0);

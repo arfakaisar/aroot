@@ -35,7 +35,6 @@ pub mod startup;
 pub mod takeover;
 pub mod tray;
 
-#[allow(unused_imports)] // for the desktop window component: `crate::shell::set_desktop_hwnd`
 pub use services::set_desktop_hwnd;
 
 /// How Aroot runs this session.
@@ -215,30 +214,22 @@ pub fn is_aroot_command(cmd: &str) -> bool {
 
 /// Where `scripts/install.ps1` puts Aroot (the shell value always points there, never at a
 /// build folder that a rebuild can break).
+#[cfg(aroot_dev)]
 pub fn installed_exe() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(std::path::Path::new(&base).join("Programs\\aroot\\aroot.exe"))
 }
 
-/// Settings > General > "Use Aroot as the Windows shell": on = HKCU `Winlogon\Shell` starts Aroot.
+/// HKCU `Winlogon\Shell` starts Aroot (`--shell-dry`).
+#[cfg(aroot_dev)]
 pub fn shell_setting_on() -> bool {
     user_shell_value().is_some_and(|v| is_aroot_command(&v))
 }
 
-/// The value the switch writes: the installed exe, quoted (pure: unit tested).
+/// The value that starts Aroot as the shell: the installed exe, quoted (pure: unit tested).
+#[cfg(any(aroot_dev, test))]
 pub fn shell_value_for(exe: &std::path::Path) -> String {
     format!("\"{}\"", exe.display())
-}
-
-/// Write HKCU `Winlogon\Shell` = the installed Aroot. false = not installed or not written.
-pub fn enable_shell_setting() -> bool {
-    let Some(exe) = installed_exe().filter(|p| p.exists()) else {
-        log("shell mode: Aroot is not installed in %LOCALAPPDATA%\\Programs\\aroot; nothing written");
-        return false;
-    };
-    let ok = reg::write_in(HKEY_CURRENT_USER, WINLOGON, "Shell", &reg::Data::Sz(shell_value_for(&exe)));
-    log(&format!("shell mode: Winlogon\\Shell {}", if ok { "set to Aroot (from the next sign-in)" } else { "could not be written" }));
-    ok
 }
 
 /// Delete HKCU `Winlogon\Shell` if it starts Aroot (another program's value is left alone).
@@ -256,28 +247,6 @@ pub fn disable_shell_setting() -> bool {
         }
         None => true,
     }
-}
-
-/// What the Settings row showed (the row left System Settings with ADR-023; kept for `--shell`).
-#[allow(dead_code)]
-pub struct SettingState {
-    pub on: bool,
-    pub enabled: bool,
-    pub note: &'static str,
-}
-
-#[allow(dead_code)]
-pub fn setting_state() -> SettingState {
-    let on = shell_setting_on();
-    let installed = installed_exe().is_some_and(|p| p.exists());
-    let note = if !installed && !on {
-        "Install Aroot first (scripts\\install.ps1)"
-    } else if on != is_shell() {
-        "Takes effect at the next sign-in"
-    } else {
-        "The Settings app, Store apps and Windows notifications stop working"
-    };
-    SettingState { on, enabled: installed || on, note }
 }
 
 // ---------------------------------------------------------------- Explorer

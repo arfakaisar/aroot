@@ -1917,13 +1917,18 @@ impl Settings {
         let glyphs = ['\u{E72D}', '\u{E712}', '\u{E8C8}', '\u{E721}'];
         for (k, (b, brad)) in crate::ui::glasscard::buttons(pw as f32, s).iter().enumerate() {
             let b = rf(photo.left + b.left, photo.top + b.top, photo.left + b.right, photo.top + b.bottom);
-            if pal.contour > 0.0 {
+            if pal.contour > 0.0 && !crate::ui::backdrop::shader_rim() {
                 if let Some(c) = g.glass_ring(b, *brad, 0.75 * s, 0.0) {
                     brush.SetColor(&col(0.0, 0.0, 0.0, pal.contour * 0.6));
                     rt.FillGeometry(&c, brush, None);
                 }
             }
-            glass_rim(g, rt, b, *brad, s, pal.rim, pal.rim * pal.rim_fill);
+            // (Liquid Glass's light is in the picture.)
+            if crate::ui::backdrop::shader_rim() {
+                side_line(g, rt, b, *brad, s, side_dark(if k == 3 { Glass::Regular } else { Glass::Clear }, pal.dark));
+            } else {
+                glass_rim(g, rt, b, *brad, s, pal.rim, pal.rim * pal.rim_fill);
+            }
             brush.SetColor(&pal.text);
             let mut buf = [0u16; 2];
             let v = glyphs[k].encode_utf16(&mut buf);

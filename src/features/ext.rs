@@ -90,10 +90,6 @@ pub use imp::*;
 ///    widens it (about 170 ms, ease-out) and swaps with a short blur. With a body it grows down
 ///    into the answer card at the field's width (about 330 ms, the width ahead of the height,
 ///    the top edge fixed).
-///
-/// Any other long-running action can show the same pill without an asker:
-/// `crate::ui::spotlight::status(text)` (any thread, again for a new text) and
-/// `crate::ui::spotlight::status_done()` (the pill grows back into the field).
 /// 4. The extension delivers what it has, as often as it likes, with [`answer`] (any thread:
 ///    a worker, or `Ext::apply` handling its own `aroot --event <kind> …`). Each call replaces
 ///    the card's status and body; an answer for another id (an older request, or after

@@ -20,8 +20,7 @@
 //!    the Ask hint. The field collapses into a compact status pill (spinner, status words that
 //!    blur in, widening for longer text), which grows down into the answer card once there is an
 //!    answer. Without an asker, Return with nothing to open shakes the field (no browser).
-//!  - Long-running actions use the same pill: `status(text)` / `status_done()` (any thread);
-//!    a file search that is still running shows a spinner at the field's right end.
+//!  - A file search that is still running shows a spinner at the field's right end.
 //!  - The selection glides between rows; new rows fade in; nothing moves while idle.
 //!
 //! Windows, like the menus: two glass hosts (`GlassHost`, DWM blur: the field and the panel)
@@ -185,7 +184,6 @@ const WM_SPOT_LAUNCH: u32 = WM_APP + 62;
 const WM_SPOT_HIDE: u32 = WM_APP + 64;
 const WM_SPOT_SYNC: u32 = WM_APP + 65;
 const WM_SPOT_ANSWER: u32 = WM_APP + 66;
-const WM_SPOT_STATUS: u32 = WM_APP + 67;
 /// Put `Spot::pending_edit` into the EDIT (outside the state borrow).
 const WM_SPOT_EDIT: u32 = WM_APP + 68;
 const TIMER_ANIM: usize = 1;
@@ -270,7 +268,7 @@ struct Row {
     more: OnceCell<bool>,
 }
 
-/// The status pill and answer card (`features::ext::Asker`, or `status()`): status line, body,
+/// The status pill and answer card (`features::ext::Asker`): status line, body,
 /// and its size (springs, or an ease-out widen).
 struct Card {
     id: u64,
@@ -283,7 +281,7 @@ struct Card {
     expanded: bool,
     /// When each line of the body started fading in (the lines come one after another).
     lines: RefCell<Vec<Instant>>,
-    /// Shrinking back into the field (`status_done`): gone once it gets there.
+    /// Shrinking back into the field (`close_card`): gone once it gets there.
     closing: bool,
     /// The running size change is a widen (ease-out over `WIDEN`), not the springs.
     widen: bool,
@@ -482,10 +480,6 @@ thread_local! {
 /// for the UI thread.
 static FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ANSWER: std::sync::Mutex<Option<SpotlightAnswer>> = std::sync::Mutex::new(None);
-/// The latest `status()` / `status_done()` call waiting for the UI thread (None inside = done).
-static STATUS: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
-/// The card id of a `status()` pill (asker requests count up from 1).
-const STATUS_ID: u64 = u64::MAX;
 
 /// Quitting (`ui::release`): everything Spotlight keeps ready goes; its search thread ends
 /// with the engine.
@@ -518,34 +512,6 @@ pub fn post_answer(a: SpotlightAnswer) {
     if fg != 0 {
         unsafe {
             let _ = PostMessageW(Some(HWND(fg as *mut _)), WM_SPOT_ANSWER, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-/// A long-running action's status (any thread; ignored while Spotlight is closed): the field
-/// collapses into a compact pill with a spinner and `text`; a newer text blurs in and the pill
-/// widens. Used by the local extension's assistant hook and anything else that keeps Spotlight
-/// waiting.
-#[allow(dead_code)] // driven by machine-local extensions (`features::ext`)
-pub fn status(text: &str) {
-    post_status(Some(text.to_string()));
-}
-
-/// The action behind `status()` finished: the pill grows back into the field.
-#[allow(dead_code)] // driven by machine-local extensions (`features::ext`)
-pub fn status_done() {
-    post_status(None);
-}
-
-#[allow(dead_code)]
-fn post_status(v: Option<String>) {
-    if let Ok(mut g) = STATUS.lock() {
-        *g = Some(v);
-    }
-    let fg = FG.load(std::sync::atomic::Ordering::Relaxed);
-    if fg != 0 {
-        unsafe {
-            let _ = PostMessageW(Some(HWND(fg as *mut _)), WM_SPOT_STATUS, WPARAM(0), LPARAM(0));
         }
     }
 }

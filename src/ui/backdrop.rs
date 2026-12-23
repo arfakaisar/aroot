@@ -182,13 +182,6 @@ pub fn surface_fill(t: f32, large: bool) -> f32 {
     base + if large { FILL_LARGE } else { 0.0 }
 }
 
-/// The fill of glass that holds text at the current `glass_tint` (shared helper for surfaces
-/// drawn elsewhere: Spotlight, widgets, dialogs). What `face` hands to DWM for `Look::Regular`
-/// (`large`: `Look::Large`).
-pub fn text_fill(large: bool) -> f32 {
-    surface_fill(tint(), large)
-}
-
 /// How much the current `glass_tint` moves text glass away from the default: added to the
 /// software tint of the no-effect fallback (`gfx::Palette::menu_glass`), so it follows too.
 pub fn text_fill_delta(t: f32) -> f32 {
