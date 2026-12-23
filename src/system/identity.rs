@@ -268,34 +268,11 @@ pub fn remove(keep_trust: bool) -> std::result::Result<String, String> {
 
 /// Run aroot.exe with `args` as administrator (UAC) and wait for it. Ok = exit code 0.
 pub(crate) fn elevated(args: &[&str]) -> std::result::Result<(), String> {
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let params = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.to_string() }).collect::<Vec<_>>().join(" ");
-    let (file, params) = (HSTRING::from(exe.as_os_str()), HSTRING::from(params));
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(file.as_ptr()),
-        lpParameters: PCWSTR(params.as_ptr()),
-        nShow: 0,
-        ..Default::default()
-    };
-    unsafe {
-        ShellExecuteExW(&mut sei).map_err(|e| format!("administrator step: {e}"))?;
-        if sei.hProcess.is_invalid() {
-            return Err("administrator step did not start".into());
-        }
-        WaitForSingleObject(sei.hProcess, INFINITE);
-        let mut code = 1u32;
-        let _ = GetExitCodeProcess(sei.hProcess, &mut code);
-        let _ = CloseHandle(sei.hProcess);
-        if code == 0 {
-            Ok(())
-        } else {
-            Err(format!("administrator step failed (exit {code})"))
-        }
+    match crate::system::admin::runas(&exe, args).map_err(|e| format!("administrator step: {e}"))? {
+        Some(0) => Ok(()),
+        Some(code) => Err(format!("administrator step failed (exit {code})")),
+        None => Err("administrator step did not start".into()),
     }
 }
 

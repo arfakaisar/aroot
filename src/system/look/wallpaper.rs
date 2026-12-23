@@ -3,6 +3,8 @@
 //! size. Pure arithmetic per pixel (each wave's curve is computed once per column), dithered so
 //! the long gradients show no bands.
 
+use crate::ui::gfx::{mix3, rgb3};
+
 /// One wave band: its top edge `y(u) = base + a1 sin(2pi(f1 u + p1)) + a2 sin(2pi(f2 u + p2))`
 /// (u, y in 0..1 of the picture), its colour from left to right, and how soft its edge is.
 struct Wave {
@@ -19,10 +21,6 @@ struct Wave {
     soft: f32,
 }
 
-fn hex(c: u32) -> [f32; 3] {
-    [(c >> 16 & 0xFF) as f32 / 255.0, (c >> 8 & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0]
-}
-
 struct Scheme {
     top: [f32; 3],
     bottom: [f32; 3],
@@ -36,15 +34,15 @@ struct Scheme {
 
 #[allow(clippy::too_many_arguments)]
 fn wave(base: f32, a1: f32, f1: f32, p1: f32, a2: f32, f2: f32, p2: f32, left: u32, right: u32, soft: f32) -> Wave {
-    Wave { base, a1, f1, p1, a2, f2, p2, left: hex(left), right: hex(right), soft }
+    Wave { base, a1, f1, p1, a2, f2, p2, left: rgb3(left), right: rgb3(right), soft }
 }
 
 fn scheme(dark: bool) -> Scheme {
     if dark {
         Scheme {
-            top: hex(0x060A1C),
-            bottom: hex(0x14082A),
-            glow: (0.68, 0.42, 0.75, hex(0x3A1F7A), 0.55),
+            top: rgb3(0x060A1C),
+            bottom: rgb3(0x14082A),
+            glow: (0.68, 0.42, 0.75, rgb3(0x3A1F7A), 0.55),
             waves: vec![
                 wave(0.20, 0.070, 0.50, 0.10, 0.022, 1.25, 0.40, 0x1A2766, 0x352276, 0.060),
                 wave(0.33, 0.075, 0.50, 0.17, 0.024, 1.10, 0.15, 0x261C72, 0x5E2A88, 0.040),
@@ -58,9 +56,9 @@ fn scheme(dark: bool) -> Scheme {
         }
     } else {
         Scheme {
-            top: hex(0xDCE9FF),
-            bottom: hex(0xF4E4FA),
-            glow: (0.70, 0.40, 0.70, hex(0xFFF2E0), 0.65),
+            top: rgb3(0xDCE9FF),
+            bottom: rgb3(0xF4E4FA),
+            glow: (0.70, 0.40, 0.70, rgb3(0xFFF2E0), 0.65),
             waves: vec![
                 wave(0.20, 0.070, 0.50, 0.10, 0.022, 1.25, 0.40, 0xA8CBFF, 0xC2B6FF, 0.060),
                 wave(0.33, 0.075, 0.50, 0.17, 0.024, 1.10, 0.15, 0x8EA6FF, 0xD3A0F4, 0.040),
@@ -78,10 +76,6 @@ fn scheme(dark: bool) -> Scheme {
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
 /// A small hash for dithering (white noise in -0.5..0.5).
@@ -116,11 +110,11 @@ pub fn render(w: usize, h: usize, dark: bool) -> Vec<u32> {
     let (gx, gy, gr, gc, gs) = sc.glow;
     for y in 0..h {
         let v = y as f32 / h as f32;
-        let sky = mix(sc.top, sc.bottom, smooth(0.0, 1.0, v));
+        let sky = mix3(sc.top, sc.bottom, smooth(0.0, 1.0, v));
         for x in 0..w {
             let u = x as f32 / w as f32;
             let d = (((u - gx) * aspect).powi(2) + (v - gy).powi(2)).sqrt() / gr;
-            let mut c = mix(sky, gc, gs * (1.0 - smooth(0.0, 1.0, d)));
+            let mut c = mix3(sky, gc, gs * (1.0 - smooth(0.0, 1.0, d)));
             for (wv, curve) in sc.waves.iter().zip(&curves) {
                 let top = curve[x];
                 if v < top - wv.soft {
@@ -129,12 +123,12 @@ pub fn render(w: usize, h: usize, dark: bool) -> Vec<u32> {
                 // How far into the band (0 at its top edge).
                 let depth = v - top;
                 let cover = smooth(-wv.soft, wv.soft * 0.35, depth);
-                let mut band = mix(wv.left, wv.right, smooth(0.0, 1.0, u * 0.85 + (v - wv.base) * 0.6));
+                let mut band = mix3(wv.left, wv.right, smooth(0.0, 1.0, u * 0.85 + (v - wv.base) * 0.6));
                 // Light catches the crest; the band darkens a little further down (depth).
                 let crest = (1.0 - smooth(0.0, 0.035, depth.abs())) * sc.crest;
-                band = mix(band, [1.0; 3], crest);
-                band = mix(band, [0.0; 3], smooth(0.0, 0.22, depth) * sc.shade);
-                c = mix(c, band, cover);
+                band = mix3(band, [1.0; 3], crest);
+                band = mix3(band, [0.0; 3], smooth(0.0, 0.22, depth) * sc.shade);
+                c = mix3(c, band, cover);
             }
             let n = noise(x as u32, y as u32) * 1.5 / 255.0;
             let b = |k: usize| ((c[k] + n).clamp(0.0, 1.0) * 255.0).round() as u32;

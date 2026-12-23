@@ -584,6 +584,13 @@ pub fn toggle_maximize(hwnd: HWND) {
     }
 }
 
+/// How the wallpaper is laid out, from `Control Panel\Desktop`: (`WallpaperStyle`, tiled).
+/// Without an answer: filled.
+pub fn wallpaper_style() -> (u32, bool) {
+    let text = |name| reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", name);
+    (text("WallpaperStyle").and_then(|v| v.trim().parse().ok()).unwrap_or(10), text("TileWallpaper").is_some_and(|v| v.trim() == "1"))
+}
+
 pub fn wallpaper_path() -> Option<String> {
     let mut buf = [0u16; 520];
     unsafe {
@@ -1090,73 +1097,10 @@ fn run_command_starts(cmd: &str, exe: &str) -> bool {
     }
 }
 
-/// `%VAR%`s expanded (REG_EXPAND_SZ values); unknown ones stay as they are.
-fn expand_env(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(a) = rest.find('%') {
-        let Some(len) = rest[a + 1..].find('%') else { break };
-        let var = &rest[a + 1..a + 1 + len];
-        out.push_str(&rest[..a]);
-        match std::env::var(var) {
-            Ok(v) if !var.is_empty() => out.push_str(&v),
-            _ => out.push_str(&rest[a..a + len + 2]),
-        }
-        rest = &rest[a + len + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Values of HKCU\...\Run whose command starts `exe` and that Task Manager hasn't disabled.
 fn run_values_for(exe: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return out;
-        }
-        // Grown when a value is bigger (long command lines): never stop at ERROR_MORE_DATA.
-        let mut name = vec![0u16; 256];
-        let mut data = vec![0u8; 2048];
-        let mut i = 0;
-        loop {
-            let mut nlen = name.len() as u32;
-            let mut dlen = data.len() as u32;
-            let mut ty = 0u32;
-            let r = RegEnumValueW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut nlen, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut dlen));
-            if r == ERROR_MORE_DATA {
-                if data.len() >= 1 << 20 {
-                    i += 1; // absurdly large: skip it
-                    continue;
-                }
-                // Value names are at most 16383 characters.
-                name.resize(16384, 0);
-                data.resize((dlen as usize).max(data.len() * 2).min(1 << 20), 0);
-                continue;
-            }
-            if r != ERROR_SUCCESS {
-                break;
-            }
-            i += 1;
-            if ty != REG_SZ.0 && ty != REG_EXPAND_SZ.0 {
-                continue;
-            }
-            let wide: Vec<u16> = data[..dlen as usize].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
-            let mut cmd = crate::util::from_wide(&wide);
-            if ty == REG_EXPAND_SZ.0 {
-                cmd = expand_env(&cmd);
-            }
-            if run_command_starts(&cmd, exe) {
-                let vname = String::from_utf16_lossy(&name[..nlen as usize]);
-                if !startup_disabled(&vname) {
-                    out.push(vname);
-                }
-            }
-        }
-        let _ = RegCloseKey(key);
-    }
-    out
+    let starts = |d| crate::shell::startup::command_of(d).is_some_and(|cmd| run_command_starts(&cmd, exe));
+    reg::values(HKEY_CURRENT_USER, RUN_KEY).into_iter().filter_map(|(name, d)| (starts(d) && !startup_disabled(&name)).then_some(name)).collect()
 }
 
 /// Task Manager's "Startup apps" switch (StartupApproved\Run: odd first byte = disabled).
@@ -1424,13 +1368,5 @@ mod tests {
         assert!(run_command_starts("\"C:\\x\\app.exe\" -s", "app.exe"));
         assert!(!run_command_starts("\"C:\\x\\myapp.exe\"", "app.exe"));
         assert!(!run_command_starts("", exe));
-    }
-
-    #[test]
-    fn env_vars_expand() {
-        let windir = std::env::var("SystemRoot").unwrap_or_default();
-        assert_eq!(expand_env("%SystemRoot%\\x.exe"), format!("{windir}\\x.exe"));
-        assert_eq!(expand_env("%NO_SUCH_VAR_AROOT%\\x"), "%NO_SUCH_VAR_AROOT%\\x");
-        assert_eq!(expand_env("50% off"), "50% off");
     }
 }

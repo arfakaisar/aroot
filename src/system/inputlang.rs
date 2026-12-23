@@ -15,6 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboard
 use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::system::reg;
 use crate::util::{from_wide, wide};
 
 /// The shell hook's code for a changed keyboard language.
@@ -114,11 +115,8 @@ fn label(raw: Vec<Raw>) -> Vec<Layout> {
 
 const LAYOUTS: &str = "SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts";
 
-fn reg_sz(sub: &str, name: PCWSTR) -> Option<String> {
-    let mut buf = [0u16; 260];
-    let mut n = std::mem::size_of_val(&buf) as u32;
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, &HSTRING::from(sub), name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut n)) };
-    (r == ERROR_SUCCESS).then(|| from_wide(&buf)).filter(|s| !s.is_empty())
+fn reg_sz(sub: &str, name: &str) -> Option<String> {
+    reg::text(HKEY_LOCAL_MACHINE, sub, name).filter(|s| !s.is_empty())
 }
 
 /// The registry name of the layout behind an `HKL`: its high word, all of it for an old-style
@@ -131,38 +129,19 @@ fn klid(hkl: isize) -> Option<String> {
         _ => return Some(format!("{hi:08X}")),
     }
     let id = hi & 0xFFF;
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(LAYOUTS), None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return None;
-        }
-        let mut found = None;
-        let mut name = [0u16; 32];
-        for i in 0..2000u32 {
-            let mut n = name.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None) != ERROR_SUCCESS {
-                break;
-            }
-            let sub = String::from_utf16_lossy(&name[..n as usize]);
-            if reg_sz(&format!("{LAYOUTS}\\{sub}"), w!("Layout Id")).and_then(|v| u32::from_str_radix(&v, 16).ok()) == Some(id) {
-                found = Some(sub);
-                break;
-            }
-        }
-        let _ = RegCloseKey(key);
-        found
-    }
+    let has = |sub: &String| reg_sz(&format!("{LAYOUTS}\\{sub}"), "Layout Id").and_then(|v| u32::from_str_radix(&v, 16).ok()) == Some(id);
+    reg::subkeys(HKEY_LOCAL_MACHINE, LAYOUTS).into_iter().find(has)
 }
 
 /// The keyboard's name in Windows' language ("US", "United Kingdom Extended").
 fn keyboard_name(hkl: isize) -> String {
     let Some(sub) = klid(hkl).map(|k| format!("{LAYOUTS}\\{k}")) else { return String::new() };
-    let shown = reg_sz(&sub, w!("Layout Display Name")).and_then(|res| {
+    let shown = reg_sz(&sub, "Layout Display Name").and_then(|res| {
         let mut buf = [0u16; 260];
         let w = wide(&res);
         unsafe { SHLoadIndirectString(PCWSTR(w.as_ptr()), &mut buf, None) }.ok().map(|_| from_wide(&buf)).filter(|s| !s.is_empty())
     });
-    shown.or_else(|| reg_sz(&sub, w!("Layout Text"))).unwrap_or_default()
+    shown.or_else(|| reg_sz(&sub, "Layout Text")).unwrap_or_default()
 }
 
 /// The window that gets the typing in front window `h`, and its thread (a Store app's content

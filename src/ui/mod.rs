@@ -43,6 +43,7 @@ pub mod traffic_plate; // traffic light plates: one owned window per window, own
 pub mod switcher; // the app switcher (macOS Command-Tab): running apps in a glass row
 pub mod welcome; // the welcome window: four steps for a new user, previewed live
 pub mod widgets; // shared controls: switch, slider, segments, buttons, focus ring, spinner, text field
+pub mod window; // making our own windows: the class, a hidden popup, the glass and content pair
 
 /// Drop what the windows keep on this thread while the process is still whole: called last,
 /// before `main` returns. Left to the thread-local destructors, Direct2D's factory goes only

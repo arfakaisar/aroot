@@ -15,6 +15,8 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::ui::gfx::{mix3, rgb3};
+
 // ---------------------------------------------------------------- HIG values (points)
 
 /// Button diameter (HIG: 12 pt circles).
@@ -224,14 +226,6 @@ pub struct Look {
     pub disabled: [bool; 3],
 }
 
-fn rgb(c: u32) -> [f32; 3] {
-    [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0]
-}
-
-fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
-}
-
 /// Distance from p to segment a-b.
 fn seg_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (vx, vy) = (b.0 - a.0, b.1 - a.1);
@@ -287,12 +281,12 @@ pub fn render(l: &Layout, look: Look) -> Vec<u32> {
         let coloured = (look.active || look.hover) && !look.disabled[i];
         let (fill, edge, ink) = if coloured {
             let (f, e, g) = b.colours();
-            (rgb(f), rgb(e), rgb(g))
+            (rgb3(f), rgb3(e), rgb3(g))
         } else {
             let (f, e) = if look.dark { GREY_DARK } else { GREY_LIGHT };
-            (rgb(f), rgb(e), [0.0; 3])
+            (rgb3(f), rgb3(e), [0.0; 3])
         };
-        let fill = if look.pressed == Some(b) { mix(fill, [0.0; 3], 0.18) } else { fill };
+        let fill = if look.pressed == Some(b) { mix3(fill, [0.0; 3], 0.18) } else { fill };
         let x0 = (l.cx[i] - r - 1.0).floor().max(0.0) as i32;
         let x1 = ((l.cx[i] + r + 1.0).ceil() as i32).min(l.w);
         let y0 = (l.cy - r - 1.0).floor().max(0.0) as i32;
@@ -305,9 +299,9 @@ pub fn render(l: &Layout, look: Look) -> Vec<u32> {
                 if a <= 0.0 {
                     continue;
                 }
-                let mut c = mix(fill, edge, (dist - (r - rim) + 0.5).clamp(0.0, 1.0));
+                let mut c = mix3(fill, edge, (dist - (r - rim) + 0.5).clamp(0.0, 1.0));
                 if look.hover && coloured {
-                    c = mix(c, ink, glyph(b, dx, dy, l.d));
+                    c = mix3(c, ink, glyph(b, dx, dy, l.d));
                 }
                 let a8 = (a * 255.0).round() as u32;
                 let ch = |v: f32| ((v * a).clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -579,7 +573,7 @@ pub fn row_colours(h: i32, below: i32, rows: [i32; 3], c: [Option<u32>; 3], marg
             let ((ya, ca), (yb, cb)) = (w[0], w[1]);
             if y <= yb {
                 let t = if yb > ya { (y - ya) as f32 / (yb - ya) as f32 } else { 1.0 };
-                return pack(mix(rgb(ca), rgb(cb), t));
+                return pack(mix3(rgb3(ca), rgb3(cb), t));
             }
         }
         pts.last().map_or(fallback, |p| p.1)
@@ -720,7 +714,7 @@ pub fn pick_colour_within(px: &[u32], tol: i32) -> Option<u32> {
 
 /// A dark background (relative luminance under one half): the grey lights' dark variant.
 pub fn is_dark(c: u32) -> bool {
-    let [r, g, b] = rgb(c);
+    let [r, g, b] = rgb3(c);
     0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5
 }
 

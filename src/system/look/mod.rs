@@ -240,24 +240,20 @@ fn pictures_to_save(on: Vec<(String, String)>) -> Vec<Entry> {
 
 /// Every display that is on (its device path) and its picture. Needs COM on this thread.
 fn pictures() -> windows::core::Result<Vec<(String, String)>> {
-    use windows::core::{HSTRING, PWSTR};
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    use crate::util::take_pwstr;
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
-    unsafe fn take(p: PWSTR) -> String {
-        let s = if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() };
-        CoTaskMemFree(Some(p.0 as *const _));
-        s
-    }
     unsafe {
         let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
         let mut out = Vec::new();
         for i in 0..dw.GetMonitorDevicePathCount()? {
             let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
-            let id = take(id);
+            let id = take_pwstr(id);
             let wide = HSTRING::from(id.as_str());
             // (Displays that are gone are listed too, without a place.)
             if dw.GetMonitorRECT(&wide).is_ok_and(|r| r.right > r.left) {
-                out.push((id, take(dw.GetWallpaper(&wide)?)));
+                out.push((id, take_pwstr(dw.GetWallpaper(&wide)?)));
             }
         }
         Ok(out)

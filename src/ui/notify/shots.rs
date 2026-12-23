@@ -6,19 +6,6 @@ use super::*;
 use crate::ui::panel::NcShot;
 use windows::core::Result;
 
-/// A stand-in wallpaper: a diagonal gradient (light and dark).
-fn paper(dark: bool) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
-    if dark {
-        (col(0.10, 0.16, 0.30, 1.0), col(0.30, 0.12, 0.26, 1.0))
-    } else {
-        (col(0.62, 0.78, 0.95, 1.0), col(0.96, 0.80, 0.70, 1.0))
-    }
-}
-
-fn mid(p: (D2D1_COLOR_F, D2D1_COLOR_F)) -> D2D1_COLOR_F {
-    col((p.0.r + p.1.r) / 2.0, (p.0.g + p.1.g) / 2.0, (p.0.b + p.1.b) / 2.0, 1.0)
-}
-
 fn note(id: u64, app: &str, title: &str, body: &str, icon: Icon, age_s: u64) -> Note {
     let at = Instant::now().checked_sub(std::time::Duration::from_secs(age_s)).unwrap_or_else(Instant::now);
     Note { id, group: app.to_lowercase(), app: app.into(), title: title.into(), body: body.into(), icon, origin: Origin::Aroot(Act::None), at, clock: (9, 41), day: 0 }
@@ -42,15 +29,11 @@ fn sheet(g: &Gfx, pal: &Palette, s: f32, notes: &[(Note, bool)], open: f32, path
     let (sw, sh) = (w + 2 * pad, total + 2 * pad);
     let surf = Surface::new(g, sw, sh)?;
     let rt: ID2D1RenderTarget = (*surf.rt).clone();
-    let p = paper(pal.dark);
     unsafe {
         rt.BeginDraw();
-        rt.Clear(Some(&p.0));
-        if let Some(br) = linear(&rt, pt(0.0, 0.0), pt(sw as f32, sh as f32), &[(0.0, p.0), (1.0, p.1)]) {
-            rt.FillRectangle(&rf(0.0, 0.0, sw as f32, sh as f32), &br);
-        }
+        rt.Clear(None);
         // The DWM face is simulated over the paper's middle colour.
-        set_sim_backdrop(Some(mid(p)));
+        set_sim_backdrop(Some(stand_in(&rt, pal.dark, sw, sh)));
         let mut y = pad;
         for ((n, hover), h) in notes.iter().zip(&hs) {
             let body = rf(pad as f32, y as f32, (pad + w) as f32, (y + h) as f32);

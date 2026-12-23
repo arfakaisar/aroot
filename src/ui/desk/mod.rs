@@ -29,7 +29,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -44,6 +43,7 @@ use crate::system::{shell, sysinfo, weather};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::bar::Power;
 use crate::ui::gfx::*;
+use crate::ui::window;
 use crate::util::log;
 
 mod draw; // what each widget shows
@@ -414,51 +414,25 @@ pub fn widget_at(code: isize) -> Option<(usize, DeskKind, DeskSize)> {
 // ---------------------------------------------------------------- windows
 
 unsafe fn create(gfx: &Gfx, pal: &Palette, bd: Option<&Backdrop>, want: DeskItem, n: usize) -> Result<Widget> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    // Fails once the class exists: fine.
-    RegisterClassExW(&wc);
+    window::class(CLASS, WNDCLASS_STYLES(0), Some(wndproc));
     // Tool windows (not in Alt+Tab or on a taskbar) that never take the focus; not topmost.
     let base = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let glass_ex = if bd.is_some() { backdrop::EX_STYLE } else { WINDOW_EX_STYLE(0) };
-    let bg = CreateWindowExW(glass_ex | base, CLASS, w!("aroot widget glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    let made = (|| -> Result<(HWND, Surface, Fonts)> {
-        let title = HSTRING::from(format!("aroot widget {}", want.kind.key()));
-        let fg = CreateWindowExW(WS_EX_LAYERED | base, CLASS, &title, WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None)?;
-        match Surface::new(gfx, 1, 1).and_then(|s| Ok((s, Fonts::new(gfx, 1.0)?))) {
-            Ok((s, f)) => Ok((fg, s, f)),
-            Err(e) => {
-                let _ = DestroyWindow(fg);
-                Err(e)
-            }
-        }
-    })();
-    let (fg, surf, fonts) = match made {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = DestroyWindow(bg);
-            return Err(e);
-        }
-    };
-    // Still there while Windows peeks at the desktop.
-    shell::exclude_from_peek(bg);
-    shell::exclude_from_peek(fg);
+    let title = HSTRING::from(format!("aroot widget {}", want.kind.key()));
+    let (bg, fg) = window::pair(CLASS, (glass_ex | base, h!("aroot widget glass")), (base, &title))?;
+    let made = Surface::new(gfx, 1, 1).and_then(|s| Ok((s, Fonts::new(gfx, 1.0)?)));
+    let (surf, fonts) = made.inspect_err(|_| {
+        // (The content window goes with the glass that owns it.)
+        let _ = DestroyWindow(bg);
+    })?;
     let host = GlassHost::new_under(bd, bg, pal.dark);
     Ok(Widget { n, kind: want.kind, size: want.size, want, at: (0, 0, 0), host, fg, surf, fonts, s: 1.0, x: 0, y: 0, sig: None, drag: None, button: None, task: None, slide: None, wall: WALL_UNKNOWN, glass: None })
 }
 
 /// The outline's window: layered, click-through, never activated, not topmost.
 unsafe fn create_outline(gfx: &Gfx) -> Result<Outline> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
     let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    let hwnd = CreateWindowExW(ex, CLASS, w!("aroot widget outline"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
+    let hwnd = window::popup(ex, CLASS, h!("aroot widget outline"), None)?;
     match Surface::new(gfx, 1, 1) {
         Ok(surf) => {
             shell::exclude_from_peek(hwnd);

@@ -44,18 +44,22 @@ pub fn read(key: &str, name: &str) -> Data {
 
 /// `read_exact` under any root.
 pub fn read_exact_in(root: HKEY, key: &str, name: &str) -> Result<Data, WIN32_ERROR> {
-    let (ty, buf) = match get(root, key, name, RRF_RT_ANY | RRF_NOEXPAND) {
-        Ok(v) => v,
-        Err(ERROR_FILE_NOT_FOUND) => return Ok(Data::None),
-        Err(e) => return Err(e),
-    };
-    Ok(match ty {
+    match get(root, key, name, RRF_RT_ANY | RRF_NOEXPAND) {
+        Ok((ty, buf)) => Ok(data_of(ty, buf)),
+        Err(ERROR_FILE_NOT_FOUND) => Ok(Data::None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A value's type and bytes as `Data`.
+fn data_of(ty: REG_VALUE_TYPE, buf: Vec<u8>) -> Data {
+    match ty {
         REG_DWORD if buf.len() >= 4 => Data::Dword(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
         REG_SZ => Data::Sz(text_of(&buf)),
         REG_EXPAND_SZ => Data::ExpandSz(text_of(&buf)),
         REG_BINARY => Data::Binary(buf),
         t => Data::Raw(t.0, buf),
-    })
+    }
 }
 
 /// A text value, `%variables%` filled in. None = missing, another type, or not readable.
@@ -67,6 +71,12 @@ pub fn text(root: HKEY, key: &str, name: &str) -> Option<String> {
 pub fn dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
     let (_, b) = get(root, key, name, RRF_RT_REG_DWORD).ok()?;
     Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+}
+
+/// A QWORD value. None = missing, another type, or not readable.
+pub fn qword(root: HKEY, key: &str, name: &str) -> Option<u64> {
+    let (_, b) = get(root, key, name, RRF_RT_REG_QWORD).ok()?;
+    Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?))
 }
 
 /// A binary value. None = missing, another type, or not readable.
@@ -171,6 +181,37 @@ pub fn subkeys(root: HKEY, key: &str) -> Vec<String> {
     out
 }
 
+/// Every value of `key` with its name (none when it is missing). One of a megabyte or more is
+/// left out.
+pub fn values(root: HKEY, key: &str) -> Vec<(String, Data)> {
+    let mut out = Vec::new();
+    let Some(h) = open(root, key) else { return out };
+    // Grown when a value is bigger (long command lines): never stop at ERROR_MORE_DATA.
+    let mut name = vec![0u16; 256];
+    let mut data = vec![0u8; 2048];
+    let mut i = 0;
+    loop {
+        let (mut nlen, mut dlen, mut ty) = (name.len() as u32, data.len() as u32, 0u32);
+        match unsafe { RegEnumValueW(h, i, Some(windows::core::PWSTR(name.as_mut_ptr())), &mut nlen, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut dlen)) } {
+            ERROR_SUCCESS => {
+                out.push((String::from_utf16_lossy(&name[..nlen as usize]), data_of(REG_VALUE_TYPE(ty), data[..dlen as usize].to_vec())));
+                i += 1;
+            }
+            ERROR_MORE_DATA if data.len() >= 1 << 20 => i += 1,
+            ERROR_MORE_DATA => {
+                // Value names are at most 16383 characters.
+                name.resize(16384, 0);
+                data.resize((dlen as usize).max(data.len() * 2).min(1 << 20), 0);
+            }
+            _ => break,
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(h);
+    }
+    out
+}
+
 /// Delete `key` when it has no values and no subkeys left (a key Aroot created).
 pub fn remove_if_empty(root: HKEY, key: &str) {
     let Some(h) = open(root, key) else { return };
@@ -210,6 +251,21 @@ mod tests {
         put(Data::Dword(5));
         assert_eq!(dword(HKEY_CURRENT_USER, &key, "V"), Some(5));
         assert_eq!(text(HKEY_CURRENT_USER, &key, "V"), None);
+        put(Data::Raw(REG_QWORD.0, 7u64.to_le_bytes().to_vec()));
+        assert_eq!(qword(HKEY_CURRENT_USER, &key, "V"), Some(7));
+        assert_eq!(dword(HKEY_CURRENT_USER, &key, "V"), None);
+        // An open key itself is read with an empty path.
+        let h = open(HKEY_CURRENT_USER, &key).unwrap();
+        assert_eq!(qword(h, "", "V"), Some(7));
+        assert!(subkeys(h, "").is_empty());
+        let _ = unsafe { RegCloseKey(h) };
+        // All of a key's values, a long one too.
+        let long = Data::Sz("y".repeat(5000));
+        assert!(write_in(HKEY_CURRENT_USER, &key, "Long", &long));
+        let mut all = values(HKEY_CURRENT_USER, &key);
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(all, [("Long".into(), long), ("V".into(), Data::Raw(REG_QWORD.0, 7u64.to_le_bytes().to_vec()))]);
+        assert!(write_in(HKEY_CURRENT_USER, &key, "Long", &Data::None));
         // A key goes only once it is empty.
         remove_if_empty(HKEY_CURRENT_USER, &key);
         assert!(key_exists(HKEY_CURRENT_USER, &key));

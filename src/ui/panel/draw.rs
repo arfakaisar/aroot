@@ -680,11 +680,6 @@ pub(super) unsafe fn with_layer(rt: &ID2D1RenderTarget, clip: Option<&ID2D1Geome
     let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
 }
 
-pub(super) fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
-    let t = t.clamp(0.0, 1.0);
-    col(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t)
-}
-
 /// Draw a short string without a heap buffer (labels fit in 64 UTF-16 units).
 pub(super) unsafe fn draw_str(rt: &ID2D1RenderTarget, t: &str, fmt: &IDWriteTextFormat, r: &D2D_RECT_F, brush: &ID2D1SolidColorBrush, opt: D2D1_DRAW_TEXT_OPTIONS) {
     let mut buf = [0u16; 64];

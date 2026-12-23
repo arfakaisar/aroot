@@ -22,7 +22,6 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PostMessageW, HICON, ICONINFO};
 
@@ -204,7 +203,7 @@ struct LinkFiles {
 }
 
 fn link_files(lnk: &str) -> Option<LinkFiles> {
-    use crate::shell::startup::expand_env;
+    use crate::util::expand_env;
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(lnk), STGM_READ).ok()?;
@@ -904,18 +903,6 @@ pub struct ToneRequest {
     bar_h: i32,
 }
 
-fn reg_string(sub: PCWSTR, name: PCWSTR) -> Option<String> {
-    unsafe {
-        let mut buf = [0u16; 256];
-        let mut size = (buf.len() * 2) as u32;
-        let r = RegGetValueW(HKEY_CURRENT_USER, sub, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size));
-        if r != ERROR_SUCCESS {
-            return None;
-        }
-        Some(crate::util::from_wide(&buf))
-    }
-}
-
 /// UNC path (`\\server\share`, `\\?\UNC\...`) or a mapped network drive.
 fn is_network_path(p: &str) -> bool {
     let mut p = p.trim();
@@ -941,8 +928,7 @@ impl ToneRequest {
     /// Cheap (registry + file metadata only): the decode happens in `luminance`.
     pub fn current(path: Option<String>, mon_w: i32, mon_h: i32, bar_h: i32) -> ToneRequest {
         let path = path.filter(|p| !p.trim().is_empty());
-        let style = reg_string(w!("Control Panel\\Desktop"), w!("WallpaperStyle")).and_then(|v| v.trim().parse().ok()).unwrap_or(10);
-        let tile = reg_string(w!("Control Panel\\Desktop"), w!("TileWallpaper")).map(|v| v.trim() == "1").unwrap_or(false);
+        let (style, tile) = crate::system::shell::wallpaper_style();
         let c = unsafe { GetSysColor(COLOR_DESKTOP) };
         let solid = ((c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0);
         // A network wallpaper isn't stat'ed here (a dead share blocks the UI thread for

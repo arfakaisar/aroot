@@ -22,13 +22,13 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::system::perf::{CpuTempSource, Fps, Sample};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::gfx::*;
+use crate::ui::window;
 
 /// Posted to the app's control window: wParam = `PERF_*`.
 pub const WM_APP_PERF: u32 = WM_APP + 190;
@@ -580,23 +580,9 @@ fn start_worker(pid: u32, fg: HWND, shared: Shared) -> Sender<u32> {
 }
 
 unsafe fn create() -> Result<(HWND, HWND)> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), hInstance: hinst.into(), hCursor: arrow_cursor(), lpszClassName: CLASS, ..Default::default() };
-    // Fails once the class exists: fine.
-    RegisterClassExW(&wc);
+    window::class(CLASS, WNDCLASS_STYLES(0), Some(wndproc));
     let base = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-    let bg = CreateWindowExW(backdrop::EX_STYLE | base, CLASS, w!("aroot game stats glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    match CreateWindowExW(WS_EX_LAYERED | base, CLASS, w!("aroot game stats"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None) {
-        Ok(fg) => {
-            crate::system::shell::exclude_from_peek(bg);
-            crate::system::shell::exclude_from_peek(fg);
-            Ok((bg, fg))
-        }
-        Err(e) => {
-            let _ = DestroyWindow(bg);
-            Err(e)
-        }
-    }
+    window::pair(CLASS, (backdrop::EX_STYLE | base, h!("aroot game stats glass")), (base, h!("aroot game stats")))
 }
 
 fn post(what: usize) {
@@ -744,15 +730,10 @@ pub fn render_png(dir: &std::path::Path) {
                 let pad = (40.0 * s) as i32;
                 let surf = Surface::new(&g, w + 2 * pad, h + 2 * pad)?;
                 let rt: ID2D1RenderTarget = (*surf.rt).clone();
-                let paper = if dark { (col(0.10, 0.16, 0.30, 1.0), col(0.30, 0.12, 0.26, 1.0)) } else { (col(0.62, 0.78, 0.95, 1.0), col(0.96, 0.80, 0.70, 1.0)) };
                 unsafe {
                     rt.BeginDraw();
-                    rt.Clear(Some(&paper.0));
-                    if let Some(br) = linear(&rt, pt(0.0, 0.0), pt(surf.w as f32, surf.h as f32), &[(0.0, paper.0), (1.0, paper.1)]) {
-                        rt.FillRectangle(&rf(0.0, 0.0, surf.w as f32, surf.h as f32), &br);
-                    }
-                    let mid = col((paper.0.r + paper.1.r) / 2.0, (paper.0.g + paper.1.g) / 2.0, (paper.0.b + paper.1.b) / 2.0, 1.0);
-                    set_sim_backdrop(Some(mid));
+                    rt.Clear(None);
+                    set_sim_backdrop(Some(stand_in(&rt, dark, surf.w, surf.h)));
                     draw(&g, &rt, &fonts, &pal, v, rf(pad as f32, pad as f32, (pad + w) as f32, (pad + h) as f32), s, *hot);
                     set_sim_backdrop(None);
                     rt.EndDraw(None, None)?;

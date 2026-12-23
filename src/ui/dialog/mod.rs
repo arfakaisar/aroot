@@ -27,7 +27,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Shutdown::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -43,6 +42,7 @@ use crate::ui::icons::{self, Pixels};
 use crate::ui::textsize;
 use crate::util::log;
 use crate::ui::widgets as wg;
+use crate::ui::window;
 
 mod about; // About This PC
 mod about_aroot; // About Aroot and its update check
@@ -514,40 +514,22 @@ pub fn recover(bd: Option<&Backdrop>) {
 }
 
 unsafe fn create(pal: &Palette, bd: Option<&Backdrop>, s: f32, mon: RECT, body: Body, alert: bool, title: &str) -> Result<Dlg> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
+    window::class(CLASS, CS_DBLCLKS, Some(wndproc));
     let title = HSTRING::from(title);
     let (fg, host) = if alert {
         // Alerts float above everything (topmost tool windows), on a blurred glass host.
         let glass_ex = if bd.is_some() { backdrop::EX_STYLE } else { WINDOW_EX_STYLE(0) };
         let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let bg = CreateWindowExW(glass_ex | base | WS_EX_NOACTIVATE, CLASS, w!("aroot alert glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-        let fg = match CreateWindowExW(WS_EX_LAYERED | base, CLASS, &title, WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = DestroyWindow(bg);
-                return Err(e);
-            }
-        };
-        shell::exclude_from_peek(bg);
+        let (bg, fg) = window::pair(CLASS, (glass_ex | base | WS_EX_NOACTIVATE, h!("aroot alert glass")), (base, &title))?;
         let mut host = GlassHost::new(bd, bg, pal.dark);
         host.set_look(backdrop::Look::Large);
         (fg, Some((host, bg)))
     } else {
         // Ordinary windows (Alt+Tab lists them), opaque, movable by their background.
-        let fg = CreateWindowExW(WS_EX_LAYERED, CLASS, &title, WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
+        let fg = window::popup(WS_EX_LAYERED, CLASS, &title, None)?;
+        shell::exclude_from_peek(fg);
         (fg, None)
     };
-    shell::exclude_from_peek(fg);
     let mut d = match Dlg::new(*pal, text_zoomed(s, &mon), body) {
         Ok(d) => d,
         Err(e) => {

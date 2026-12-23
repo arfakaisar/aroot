@@ -1015,12 +1015,8 @@ impl View {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
             if backdrop {
-                let (a, b) = if pal.dark { (col(0.10, 0.16, 0.30, 1.0), col(0.30, 0.12, 0.26, 1.0)) } else { (col(0.62, 0.78, 0.95, 1.0), col(0.96, 0.80, 0.70, 1.0)) };
-                if let Some(br) = linear(&rt, pt(0.0, 0.0), pt(self.surf.w as f32, self.surf.h as f32), &[(0.0, a), (1.0, b)]) {
-                    rt.FillRectangle(&rf(0.0, 0.0, self.surf.w as f32, self.surf.h as f32), &br);
-                }
                 // PNG checks: the DWM face is simulated over the backdrop's middle colour.
-                set_sim_backdrop(Some(col((a.r + b.r) / 2.0, (a.g + b.g) / 2.0, (a.b + b.b) / 2.0, 1.0)));
+                set_sim_backdrop(Some(stand_in(&rt, pal.dark, self.surf.w, self.surf.h)));
             }
             if (k - 1.0).abs() > 0.0005 {
                 let th = self.total_h(self.under_h());

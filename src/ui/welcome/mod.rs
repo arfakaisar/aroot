@@ -26,6 +26,7 @@ use crate::ui::motion::{self, Spring};
 use crate::ui::settings::Act;
 use crate::ui::textsize;
 use crate::ui::widgets::fx::{self, Fx};
+use crate::ui::window;
 use crate::util::log;
 
 mod draw; // the window: text, options, buttons
@@ -358,19 +359,10 @@ fn activate(fg: HWND) {
 }
 
 unsafe fn create(pal: &Palette, mon: RECT, s: f32, c: Choices, step: usize, to: HWND) -> Result<Win> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(input::wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
+    window::class(CLASS, WNDCLASS_STYLES(0), Some(input::wndproc));
     let mut w = Win::new(*pal, fitted(s, &mon), c, step)?;
     // An ordinary window (Alt+Tab lists it): Windows' own prompts come up in front of it.
-    w.fg = CreateWindowExW(WS_EX_LAYERED, CLASS, w!("Welcome to Aroot"), WS_POPUP, mon.left, mon.top, 1, 1, None, None, Some(hinst.into()), None)?;
+    w.fg = CreateWindowExW(WS_EX_LAYERED, CLASS, w!("Welcome to Aroot"), WS_POPUP, mon.left, mon.top, 1, 1, None, None, Some(GetModuleHandleW(None).unwrap_or_default().into()), None)?;
     w.to = to;
     crate::system::shell::exclude_from_peek(w.fg);
     Ok(w)

@@ -106,11 +106,6 @@ pub(super) struct View {
 /// Reminders.
 const TINTS: [(u8, u8, u8); 7] = [(255, 159, 10), (48, 209, 88), (191, 90, 242), (255, 55, 95), (64, 200, 224), (255, 214, 10), (110, 120, 255)];
 
-fn mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, k: f32) -> D2D1_COLOR_F {
-    let m = |a: f32, b: f32| a + (b - a) * k;
-    col(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
-}
-
 /// `C:\Users\me\Notes\Inbox.md` -> "Notes › Inbox".
 fn short_path(file: &str) -> String {
     let p = std::path::Path::new(file);
@@ -673,11 +668,7 @@ impl View {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
             if backdrop {
-                let (a, b) = if self.pal.dark { (col(0.10, 0.16, 0.30, 1.0), col(0.30, 0.12, 0.26, 1.0)) } else { (col(0.62, 0.78, 0.95, 1.0), col(0.96, 0.80, 0.70, 1.0)) };
-                if let Some(br) = linear(&rt, pt(0.0, 0.0), pt(self.surf.w as f32, self.surf.h as f32), &[(0.0, a), (1.0, b)]) {
-                    rt.FillRectangle(&rf(0.0, 0.0, self.surf.w as f32, self.surf.h as f32), &br);
-                }
-                set_sim_backdrop(Some(mix(a, b, 0.5)));
+                set_sim_backdrop(Some(stand_in(&rt, self.pal.dark, self.surf.w, self.surf.h)));
             }
             if (k - 1.0).abs() > 0.0005 {
                 rt.SetTransform(&Matrix3x2::scale_around(k, k, Vector2 { X: m + self.w / 2.0, Y: m + self.shown_h() / 2.0 }));

@@ -212,11 +212,7 @@ impl Win {
             rt.BeginDraw();
             rt.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
             if backdrop {
-                let (a, b) = if self.pal.dark { (col(0.10, 0.16, 0.30, 1.0), col(0.30, 0.12, 0.26, 1.0)) } else { (col(0.62, 0.78, 0.95, 1.0), col(0.96, 0.80, 0.70, 1.0)) };
-                let all = rf(0.0, 0.0, self.surf.w as f32, self.surf.h as f32);
-                if let Some(br) = linear(&rt, pt(0.0, 0.0), pt(all.right, all.bottom), &[(0.0, a), (1.0, b)]) {
-                    rt.FillRectangle(&all, &br);
-                }
+                stand_in(&rt, self.pal.dark, self.surf.w, self.surf.h);
             }
             if let Some((_, b)) = &self.under {
                 rt.DrawBitmap(b, None, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);

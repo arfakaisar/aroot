@@ -39,12 +39,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::system::{shell, sysinfo};
 use crate::ui::gfx::*;
 use crate::ui::icons::{IconLoader, Pixels};
+use crate::ui::window;
 use crate::util::log;
 
 mod draw; // the wallpaper, the icons, the selection
 pub mod grid; // the icon grid from the top right (pure, tested)
 mod items; // the desktop folders, their watcher, open / rename / new folder
-mod wall; // the wallpaper per monitor and its fit (pure maths tested)
+pub(super) mod wall; // the wallpaper per monitor and its fit (pure maths tested)
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--desktop-render)
 
@@ -236,10 +237,7 @@ fn with<R>(f: impl FnOnce(&mut Desktop) -> R) -> Option<R> {
 }
 
 fn union(a: Option<RECT>, b: RECT) -> RECT {
-    match a {
-        Some(a) => RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) },
-        None => b,
-    }
+    a.map_or(b, |a| wall::union(a, b))
 }
 
 fn norm(a: POINT, b: POINT) -> RECT {
@@ -280,21 +278,9 @@ pub struct Spec<'a> {
 // ---------------------------------------------------------------- windows
 
 unsafe fn register() {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let classes: [(PCWSTR, WNDPROC, bool); 3] = [(CLASS, Some(wndproc), true), (EDGE_CLASS, Some(edge_proc), false), (MSG_CLASS, Some(msg_proc), false)];
-    for (name, proc_, dbl) in classes {
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: if dbl { CS_DBLCLKS } else { WNDCLASS_STYLES(0) },
-            lpfnWndProc: proc_,
-            hInstance: hinst.into(),
-            hCursor: arrow_cursor(),
-            lpszClassName: name,
-            ..Default::default()
-        };
-        // Fails once the class exists: fine.
-        RegisterClassExW(&wc);
-    }
+    window::class(CLASS, CS_DBLCLKS, Some(wndproc));
+    window::class(EDGE_CLASS, WNDCLASS_STYLES(0), Some(edge_proc));
+    window::class(MSG_CLASS, WNDCLASS_STYLES(0), Some(msg_proc));
 }
 
 /// The two windows of a monitor, created hidden at the bottom of the window order. Layered

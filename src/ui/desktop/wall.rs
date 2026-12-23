@@ -10,9 +10,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_DESKTOP};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::util::take_pwstr;
 
 /// How Windows fits the picture on a monitor (Windows' own names: "Fit" is one of them).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,7 +30,7 @@ pub enum Fit {
 
 impl Fit {
     /// `Control Panel\Desktop` `WallpaperStyle` + `TileWallpaper`.
-    pub fn from_registry(style: i32, tile: bool) -> Fit {
+    pub fn from_registry(style: u32, tile: bool) -> Fit {
         match (style, tile) {
             (0, true) => Fit::Tile,
             (0, false) => Fit::Center,
@@ -99,46 +100,38 @@ fn colorref_rgb(c: u32) -> u32 {
     (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF)
 }
 
-fn reg_string(name: &str) -> Option<String> {
-    crate::system::reg::text(HKEY_CURRENT_USER, "Control Panel\\Desktop", name)
-}
-
-fn take_pwstr(p: PWSTR) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let s = unsafe { p.to_string().unwrap_or_default() };
-    unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
-    s
-}
-
-fn union(a: RECT, b: RECT) -> RECT {
+/// The box around both.
+pub(in crate::ui) fn union(a: RECT, b: RECT) -> RECT {
     RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
 }
 
-fn overlap(a: RECT, b: RECT) -> i64 {
+/// The area both cover.
+pub(in crate::ui) fn overlap(a: RECT, b: RECT) -> i64 {
     let w = (a.right.min(b.right) - a.left.max(b.left)).max(0) as i64;
     let h = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0) as i64;
     w * h
+}
+
+/// Files to try for a wallpaper, in order: the one set, the one Windows says it shows (`spi`),
+/// Windows' own copy.
+pub(in crate::ui) fn files(set: String, spi: String) -> Vec<String> {
+    let copy = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Microsoft\\Windows\\Themes\\TranscodedWallpaper").to_string_lossy().into_owned());
+    let mut v = Vec::new();
+    for p in [Some(set), Some(spi), copy].into_iter().flatten() {
+        if !p.trim().is_empty() && !v.contains(&p) {
+            v.push(p);
+        }
+    }
+    v
 }
 
 /// What each monitor shows (needs COM on the calling thread). `IDesktopWallpaper` gives each
 /// monitor its own picture; without it (it may not answer without Explorer) the per-user
 /// registry values (one picture for all) are used.
 pub fn resolve(mons: &[RECT]) -> Vec<Source> {
-    let transcoded = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("Microsoft\\Windows\\Themes\\TranscodedWallpaper").to_string_lossy().into_owned());
     let spi = crate::system::shell::wallpaper_path().unwrap_or_default();
     let sys_bg = colorref_rgb(unsafe { GetSysColor(COLOR_DESKTOP) });
     let all = mons.iter().copied().reduce(union).unwrap_or_default();
-    let with_fallbacks = |p: String| {
-        let mut v = Vec::new();
-        for x in [Some(p), Some(spi.clone()), transcoded.clone()].into_iter().flatten() {
-            if !x.trim().is_empty() && !v.contains(&x) {
-                v.push(x);
-            }
-        }
-        v
-    };
     let api = unsafe {
         (|| -> Result<Vec<Source>> {
             let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
@@ -161,7 +154,7 @@ pub fn resolve(mons: &[RECT]) -> Vec<Source> {
                     None => take_pwstr(dw.GetWallpaper(PCWSTR::null())?),
                 };
                 // A plain colour desktop has no picture at all (not even the fallbacks).
-                let paths = if path.trim().is_empty() && spi.trim().is_empty() { Vec::new() } else { with_fallbacks(path) };
+                let paths = if path.trim().is_empty() && spi.trim().is_empty() { Vec::new() } else { files(path, spi.clone()) };
                 out.push(Source { paths, fit, bg, mon: m, area: if fit == Fit::Span { all } else { m } });
             }
             Ok(out)
@@ -170,10 +163,9 @@ pub fn resolve(mons: &[RECT]) -> Vec<Source> {
     match api {
         Ok(v) => v,
         Err(_) => {
-            let style = reg_string("WallpaperStyle").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(10);
-            let tile = reg_string("TileWallpaper").is_some_and(|v| v.trim() == "1");
+            let (style, tile) = crate::system::shell::wallpaper_style();
             let fit = Fit::from_registry(style, tile);
-            let paths = if spi.trim().is_empty() { Vec::new() } else { with_fallbacks(spi.clone()) };
+            let paths = if spi.trim().is_empty() { Vec::new() } else { files(spi.clone(), spi.clone()) };
             mons.iter().map(|&m| Source { paths: paths.clone(), fit, bg: sys_bg, mon: m, area: if fit == Fit::Span { all } else { m } }).collect()
         }
     }

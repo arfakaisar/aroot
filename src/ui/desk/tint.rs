@@ -6,11 +6,9 @@
 
 use std::sync::Mutex;
 
-use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, GetSysColor, MonitorFromRect, COLOR_DESKTOP, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::system::shell;
@@ -106,15 +104,6 @@ pub(super) fn monitor_rect(area: RECT) -> RECT {
     }
 }
 
-fn reg_string(name: PCWSTR) -> Option<String> {
-    unsafe {
-        let mut buf = [0u16; 64];
-        let mut size = (buf.len() * 2) as u32;
-        let r = RegGetValueW(HKEY_CURRENT_USER, w!("Control Panel\\Desktop"), name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size));
-        (r == ERROR_SUCCESS).then(|| crate::util::from_wide(&buf))
-    }
-}
-
 /// What a decode needs; `key` changes whenever the result could.
 pub(super) struct Request {
     pub key: String,
@@ -129,8 +118,7 @@ impl Request {
     /// stat'ed: a dead share would block the UI thread).
     pub(super) fn current() -> Request {
         let path = shell::wallpaper_path().filter(|p| !p.trim().is_empty());
-        let style = reg_string(w!("WallpaperStyle")).and_then(|v| v.trim().parse().ok()).unwrap_or(10);
-        let tile = reg_string(w!("TileWallpaper")).is_some_and(|v| v.trim() == "1");
+        let (style, tile) = shell::wallpaper_style();
         let c = unsafe { GetSysColor(COLOR_DESKTOP) };
         let solid = [(c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0];
         let local = path.as_deref().filter(|p| !p.starts_with("\\\\") && !p.starts_with("//"));

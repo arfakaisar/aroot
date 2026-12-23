@@ -27,7 +27,6 @@ use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,6 +34,7 @@ use crate::system::{shell, sysinfo};
 use crate::ui::backdrop::{self, Backdrop, GlassHost};
 use crate::ui::gfx::*;
 use crate::ui::icons;
+use crate::ui::window;
 use crate::util::log;
 
 mod draw; // the panel
@@ -266,29 +266,10 @@ pub fn take_commands() -> Vec<Cmd> {
 // ---------------------------------------------------------------- the window
 
 unsafe fn create(pal: &Palette, s: f32) -> Result<Sw> {
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(wndproc),
-        hInstance: hinst.into(),
-        hCursor: arrow_cursor(),
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    RegisterClassExW(&wc);
+    window::class(CLASS, WNDCLASS_STYLES(0), Some(wndproc));
     let base = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
     // The blur behind (never activated), and the panel above it, which takes the keyboard.
-    let bg = CreateWindowExW(backdrop::EX_STYLE | base | WS_EX_NOACTIVATE, CLASS, w!("aroot switcher glass"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None)?;
-    let fg = match CreateWindowExW(WS_EX_LAYERED | base, CLASS, w!("App Switcher"), WS_POPUP, 0, 0, 1, 1, Some(bg), None, Some(hinst.into()), None) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = DestroyWindow(bg);
-            return Err(e);
-        }
-    };
-    for h in [bg, fg] {
-        shell::exclude_from_peek(h);
-    }
+    let (bg, fg) = window::pair(CLASS, (backdrop::EX_STYLE | base | WS_EX_NOACTIVATE, h!("aroot switcher glass")), (base, h!("App Switcher")))?;
     let gfx = crate::ui::dialog::shared_gfx()?;
     let fonts = draw::Fonts::new(&gfx, s)?;
     let surf = Surface::new(&gfx, 1, 1)?;

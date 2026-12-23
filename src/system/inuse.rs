@@ -28,6 +28,7 @@ use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTick
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::system::reg;
 use crate::util::{from_wide, log};
 
 /// Posted to the window given to `watch` when `usage` changed.
@@ -491,9 +492,9 @@ impl LocationKey {
 
     fn users(&self) -> Vec<String> {
         let mut found = Vec::new();
-        for name in subkeys(self.0, PCWSTR::null()) {
+        for name in reg::subkeys(self.0, "") {
             if name.eq_ignore_ascii_case("NonPackaged") {
-                for app in subkeys(self.0, w!("NonPackaged")) {
+                for app in reg::subkeys(self.0, "NonPackaged") {
                     if in_use(self.0, &format!("NonPackaged\\{app}")) {
                         found.push(app.replace('#', "\\"));
                     }
@@ -529,34 +530,9 @@ fn keep_user(user: &str, me: &str, running: &[String]) -> bool {
     user.to_lowercase() != me && running.contains(&exe)
 }
 
-fn subkeys(root: HKEY, sub: PCWSTR) -> Vec<String> {
-    let mut out = Vec::new();
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(root, sub, None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return out;
-        }
-        let mut name = [0u16; 512];
-        for i in 0..2000u32 {
-            let mut n = name.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None) != ERROR_SUCCESS {
-                break;
-            }
-            out.push(String::from_utf16_lossy(&name[..n as usize]));
-        }
-        let _ = RegCloseKey(key);
-    }
-    out
-}
-
 fn in_use(root: HKEY, sub: &str) -> bool {
-    let sub = HSTRING::from(sub);
-    let time = |name: PCWSTR| -> Option<u64> {
-        let (mut v, mut n) = (0u64, 8u32);
-        let r = unsafe { RegGetValueW(root, &sub, name, RRF_RT_REG_QWORD, None, Some(&mut v as *mut u64 as *mut _), Some(&mut n)) };
-        (r == ERROR_SUCCESS).then_some(v)
-    };
-    open_since(time(w!("LastUsedTimeStart")), time(w!("LastUsedTimeStop")), booted())
+    let time = |name| reg::qword(root, sub, name);
+    open_since(time("LastUsedTimeStart"), time("LastUsedTimeStop"), booted())
 }
 
 /// A use that began and has no end. One from before Windows started was cut off by a power loss.

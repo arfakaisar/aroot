@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::features::ipc::COPYDATASTRUCT;
+use crate::system::reg;
 use crate::ui::icons::Pixels;
 use crate::util::{from_wide, log};
 
@@ -1048,33 +1049,13 @@ fn is_promoted(exe: &str) -> bool {
 }
 
 fn read_promoted() -> HashMap<String, bool> {
+    const KEY: &str = "Control Panel\\NotifyIconSettings";
     let mut out = HashMap::new();
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Control Panel\\NotifyIconSettings"), None, KEY_READ, &mut key) != ERROR_SUCCESS {
-            return out;
-        }
-        for i in 0.. {
-            let mut name = [0u16; 64];
-            let mut nlen = name.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut nlen, None, None, None, None) != ERROR_SUCCESS {
-                break;
-            }
-            let sub = HSTRING::from_wide(&name[..nlen as usize]);
-            let mut path = [0u16; 520];
-            let mut plen = (path.len() * 2) as u32;
-            if RegGetValueW(key, &sub, w!("ExecutablePath"), RRF_RT_REG_SZ, None, Some(path.as_mut_ptr() as *mut _), Some(&mut plen)) != ERROR_SUCCESS {
-                continue;
-            }
-            let p = from_wide(&path);
-            let exe = p.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
-            let mut v = 0u32;
-            let mut vlen = 4u32;
-            let promoted = RegGetValueW(key, &sub, w!("IsPromoted"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut _), Some(&mut vlen)) == ERROR_SUCCESS && v != 0;
-            let e = out.entry(exe).or_insert(false);
-            *e |= promoted;
-        }
-        let _ = RegCloseKey(key);
+    for sub in reg::subkeys(HKEY_CURRENT_USER, KEY) {
+        let sub = format!("{KEY}\\{sub}");
+        let Some(path) = reg::text(HKEY_CURRENT_USER, &sub, "ExecutablePath") else { continue };
+        let exe = path.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+        *out.entry(exe).or_insert(false) |= reg::dword(HKEY_CURRENT_USER, &sub, "IsPromoted").is_some_and(|v| v != 0);
     }
     out
 }

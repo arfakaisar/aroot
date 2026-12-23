@@ -327,7 +327,7 @@ pub fn cli(args: &[String]) -> i32 {
         }
     };
     let line = op.args().join(" ");
-    if !elevated() {
+    if !crate::system::tune::elevated() {
         log(&format!("admin: {line}: not running as administrator"));
         return EXIT_NOT_ADMIN as i32;
     }
@@ -343,23 +343,6 @@ pub fn cli(args: &[String]) -> i32 {
         Err(e) => log(&format!("admin: {line}: failed: {e}")),
     }
     r.unwrap_or(EXIT_FAILED) as i32
-}
-
-fn elevated() -> bool {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut tok = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
-            return false;
-        }
-        let mut e = TOKEN_ELEVATION::default();
-        let mut n = 0u32;
-        let ok = GetTokenInformation(tok, TokenElevation, Some(&mut e as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut n).is_ok();
-        let _ = CloseHandle(tok);
-        ok && e.TokenIsElevated != 0
-    }
 }
 
 fn run(op: &Op) -> Result<u32, String> {
@@ -626,10 +609,6 @@ pub fn start(op: Op, to: windows::Win32::Foundation::HWND, msg: u32) -> bool {
 }
 
 fn run_elevated(op: &Op) -> Done {
-    use windows::core::{w, HSTRING, PCWSTR};
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     let Ok(exe) = std::env::current_exe() else { return Done::Failed(EXIT_FAILED) };
     // Every argument is a fixed word, a number or a validated address list: no quoting needed.
     // Only the `--for` folder may hold spaces (it never holds a quote or ends in a backslash).
@@ -638,7 +617,22 @@ fn run_elevated(op: &Op) -> Done {
     if op.per_user() {
         args.extend(for_args());
     }
-    let params = args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+    match runas(&exe, &args) {
+        Ok(Some(code)) => Done::from_exit(code),
+        Ok(None) => Done::Failed(EXIT_FAILED),
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() => Done::Cancelled,
+        Err(e) => Done::Failed(e.code().0 as u32),
+    }
+}
+
+/// Run `exe` with `args` as administrator (UAC), wait for it and give its exit code. Ok(None) =
+/// Windows started it but gave no process to wait for.
+pub(crate) fn runas(exe: &std::path::Path, args: &[impl AsRef<str>]) -> windows::core::Result<Option<u32>> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let params = args.iter().map(|a| a.as_ref()).map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.to_string() }).collect::<Vec<_>>().join(" ");
     let (file, params) = (HSTRING::from(exe.as_os_str()), HSTRING::from(params));
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -650,17 +644,15 @@ fn run_elevated(op: &Op) -> Done {
         ..Default::default()
     };
     unsafe {
-        if let Err(e) = ShellExecuteExW(&mut sei) {
-            return if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() { Done::Cancelled } else { Done::Failed(e.code().0 as u32) };
-        }
+        ShellExecuteExW(&mut sei)?;
         if sei.hProcess.is_invalid() {
-            return Done::Failed(EXIT_FAILED);
+            return Ok(None);
         }
         WaitForSingleObject(sei.hProcess, INFINITE);
         let mut code = EXIT_FAILED;
         let _ = GetExitCodeProcess(sei.hProcess, &mut code);
         let _ = CloseHandle(sei.hProcess);
-        Done::from_exit(code)
+        Ok(Some(code))
     }
 }
 

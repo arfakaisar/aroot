@@ -56,7 +56,7 @@ fn photo(w: usize, h: usize, dark: bool, s: f32, radius: f32) -> Photo {
     let full_h = h * 3 / 2;
     let art = crate::system::look::wallpaper::render(w, full_h, dark);
     let off = full_h - h;
-    let base: Vec<[f32; 3]> = art[off * w..].iter().map(|p| [(p >> 16 & 0xFF) as f32 / 255.0, (p >> 8 & 0xFF) as f32 / 255.0, (p & 0xFF) as f32 / 255.0]).collect();
+    let base: Vec<[f32; 3]> = art[off * w..].iter().map(|&p| crate::ui::gfx::rgb3(p)).collect();
     let sigma = 6.0 * s;
     let ch = |k: usize| crate::system::look::raster::blur(&base.iter().map(|c| c[k]).collect::<Vec<_>>(), w, h, sigma);
     // Edges of the picture blur towards black in `blur`: renormalise by the blurred coverage.
