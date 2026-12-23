@@ -1414,11 +1414,23 @@ enum Msg {
 /// The search worker. Results are announced by posting `msg` to the window given to `new`.
 pub struct Engine {
     tx: Sender<Msg>,
+    /// The worker while it has no thread (`Worker::rest`).
+    rests: Rests,
     rx: Receiver<Results>,
     latest: Arc<AtomicU64>,
 }
 
 type Shared = Arc<Mutex<Arc<Catalog>>>;
+type Rests = Arc<Mutex<Option<Worker>>>;
+
+/// With Spotlight closed the worker's thread ends after this long without a message.
+const IDLE_EXIT: Duration = Duration::from_secs(30);
+
+fn spawn(worker: Worker) {
+    if std::thread::Builder::new().name("aroot-spotlight".into()).spawn(move || worker.run()).is_err() {
+        log("spotlight: no thread for the search");
+    }
+}
 
 impl Engine {
     pub fn new(notify: HWND, msg: u32) -> Engine {
@@ -1426,8 +1438,10 @@ impl Engine {
         let (otx, orx) = channel::<Results>();
         let latest = Arc::new(AtomicU64::new(0));
         let catalog: Shared = Arc::new(Mutex::new(Arc::new(Catalog::default())));
+        let rests: Rests = Arc::default();
         let worker = Worker {
             rx,
+            rests: Arc::clone(&rests),
             me: tx.clone(),
             out: otx,
             notify: notify.0 as isize,
@@ -1437,35 +1451,44 @@ impl Engine {
             refreshing: Arc::new(AtomicBool::new(false)),
             refreshed: None,
         };
-        let _ = std::thread::Builder::new().name("aroot-spotlight".into()).spawn(move || worker.run());
-        Engine { tx, rx: orx, latest }
+        spawn(worker);
+        Engine { tx, rests, rx: orx, latest }
+    }
+
+    /// To the worker, which gets a thread again if it had none. (Both under one lock: `Worker::rest`.)
+    fn tell(&self, m: Msg) {
+        let mut rests = self.rests.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.tx.send(m);
+        if let Some(w) = rests.take() {
+            spawn(w);
+        }
     }
 
     /// Search for `q`; results come back with the same `gen` (older ones are dropped).
     pub fn query(&self, gen: u64, q: &str, filter: Filter) {
         self.latest.store(gen, Ordering::SeqCst);
-        let _ = self.tx.send(Msg::Query(gen, q.to_string(), filter));
+        self.tell(Msg::Query(gen, q.to_string(), filter));
     }
 
     pub fn windows(&self, w: Vec<WinEntry>) {
-        let _ = self.tx.send(Msg::Windows(w));
+        self.tell(Msg::Windows(w));
     }
 
     pub fn clip_pick(&self, id: &str) {
-        let _ = self.tx.send(Msg::ClipPick(id.to_string()));
+        self.tell(Msg::ClipPick(id.to_string()));
     }
 
     /// Spotlight opened: refresh the app list in the background.
     pub fn refresh(&self) {
-        let _ = self.tx.send(Msg::Refresh);
+        self.tell(Msg::Refresh);
     }
 
     pub fn used(&self, key: &str) {
-        let _ = self.tx.send(Msg::Used(key.to_string()));
+        self.tell(Msg::Used(key.to_string()));
     }
 
     pub fn idle(&self) {
-        let _ = self.tx.send(Msg::Idle);
+        self.tell(Msg::Idle);
     }
 
     /// The newest finished results, if any arrived.
@@ -1480,6 +1503,7 @@ impl Engine {
 
 struct Worker {
     rx: Receiver<Msg>,
+    rests: Rests,
     me: Sender<Msg>,
     out: Sender<Results>,
     notify: isize,
@@ -1506,6 +1530,18 @@ impl Worker {
         loop {
             let m = match pending.take() {
                 Some(m) => m,
+                // Spotlight is closed and holds nothing: no thread for it either, after a while.
+                None if last.is_none() && wins.is_empty() && !self.refreshing.load(Ordering::SeqCst) => match self.rx.recv_timeout(IDLE_EXIT) {
+                    Ok(m) => m,
+                    Err(RecvTimeoutError::Timeout) => match self.rest() {
+                        None => return,
+                        Some((w, m)) => {
+                            self = w;
+                            m
+                        }
+                    },
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
                 None => match self.rx.recv() {
                     Ok(m) => m,
                     Err(_) => break,
@@ -1634,6 +1670,23 @@ impl Worker {
         }
     }
 
+    /// Leave the thread: the worker waits in `rests` for the next message. Some = one came in this very
+    /// moment. (Under the lock `Engine::tell` sends with: a message is either seen here or finds the
+    /// worker there.)
+    fn rest(self) -> Option<(Worker, Msg)> {
+        let rests = Arc::clone(&self.rests);
+        let mut slot = rests.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(m) = self.rx.try_recv() {
+            return Some((self, m));
+        }
+        *slot = Some(self);
+        drop(slot);
+        // What lives in the process's apartment stays usable (this thread held it).
+        super::controls::keep_mta();
+        unsafe { CoUninitialize() };
+        None
+    }
+
     fn send(&self, r: Results) {
         if self.out.send(r).is_ok() {
             unsafe {
@@ -1714,6 +1767,45 @@ pub fn copy_text(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worker leaves its thread, a message brings it back, and one that comes in that very moment is
+    /// not lost.
+    #[test]
+    fn a_resting_worker_comes_back() {
+        let (tx, rx) = channel::<Msg>();
+        let (out, results) = channel::<Results>();
+        let rests: Rests = Arc::default();
+        let latest = Arc::new(AtomicU64::new(0));
+        let w = Worker {
+            rx,
+            rests: Arc::clone(&rests),
+            me: tx.clone(),
+            out,
+            notify: 0,
+            msg: 0,
+            latest: Arc::clone(&latest),
+            catalog: Arc::default(),
+            refreshing: Arc::default(),
+            refreshed: None,
+        };
+        let e = Engine { tx, rests: Arc::clone(&rests), rx: results, latest };
+        e.idle();
+        let (w, m) = w.rest().expect("a message was there");
+        assert!(matches!(m, Msg::Idle));
+        // (On a thread with COM set up, as the worker's own.)
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            assert!(w.rest().is_none());
+        })
+        .join()
+        .unwrap();
+        assert!(rests.lock().unwrap().is_some());
+        e.query(1, "lock", Filter::Actions);
+        assert!(rests.lock().unwrap().is_none(), "it has a thread again");
+        assert_eq!(e.rx.recv_timeout(Duration::from_secs(20)).map(|r| r.gen), Ok(1));
+    }
 
     #[test]
     fn ranking() {
