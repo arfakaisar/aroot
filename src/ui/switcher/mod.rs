@@ -249,6 +249,15 @@ pub fn forget() {
     with(|w| w.bitmaps.clear());
 }
 
+/// The apps' icons may be other ones now: load them again the next time it opens.
+pub fn icons_changed() {
+    with(|w| {
+        if w.m.phase == Phase::Closed {
+            w.bitmaps.clear();
+        }
+    });
+}
+
 /// What the app must do now.
 pub fn take_commands() -> Vec<Cmd> {
     CMDS.with(|c| std::mem::take(&mut *c.borrow_mut()))
@@ -468,11 +477,11 @@ impl Sw {
         self.m.phase = Phase::Closed;
         self.fade = None;
         // The icons it just showed stay for the next time; every other one (apps closed long ago,
-        // another display's size) and the loader's threads go.
+        // another display's size, one that couldn't be loaded) and the loader's threads go.
         if !self.apps.is_empty() {
             let px = self.geo.icon as i32;
             let apps = &self.apps;
-            self.bitmaps.retain(|k, _| k.1 == px && apps.iter().any(|a| a.icon == k.0));
+            self.bitmaps.retain(|k, b| b.is_some() && k.1 == px && apps.iter().any(|a| a.icon == k.0));
         }
         self.loader = None;
         self.pending.clear();

@@ -125,6 +125,9 @@ impl App {
         } else if t.files || t.retry {
             self.dock.check_icons(true);
         }
+        if t.apps || t.files {
+            crate::ui::switcher::icons_changed();
+        }
         // (The render asks for the icons; it sends nothing when nothing changed.)
         if t.apps || t.retry {
             self.render_dock();
