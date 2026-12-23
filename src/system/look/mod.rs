@@ -31,6 +31,8 @@ const DWM: &str = "Software\\Microsoft\\Windows\\DWM";
 const ACCENT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
 const DESKTOP: &str = "Control Panel\\Desktop";
 const CURSORS: &str = "Control Panel\\Cursors";
+/// Stands for a key in the backup: which picture a display had (name = its device path).
+const DISPLAY: &str = "IDesktopWallpaper";
 const SCHEMES: &str = "Control Panel\\Cursors\\Schemes";
 /// The cursor scheme's name in Mouse Properties.
 const SCHEME: &str = "Aroot";
@@ -203,6 +205,11 @@ pub fn plan(c: &Choices) -> Vec<Entry> {
     v
 }
 
+/// The picture Windows shows (on every display, or on the main one).
+fn is_wallpaper(e: &Entry) -> bool {
+    e.key.eq_ignore_ascii_case(DESKTOP) && e.name.eq_ignore_ascii_case("Wallpaper")
+}
+
 /// Add to `saved` the current data of every value `plan` (and the wallpaper call) will touch
 /// that is not saved yet. Ok(true) = something was added; Err = a value could not be read
 /// (nothing may change then: Restore would delete it).
@@ -222,6 +229,71 @@ fn extend_backup(saved: &mut Vec<Entry>, plan: &[Entry], wallpaper: bool) -> std
     Ok(added)
 }
 
+/// The displays' pictures for the backup, when they are not all the same (`Wallpaper` alone brings
+/// one back everywhere).
+fn pictures_to_save(on: Vec<(String, String)>) -> Vec<Entry> {
+    if on.iter().all(|(_, p)| *p == on[0].1) {
+        return Vec::new();
+    }
+    on.into_iter().filter(|(_, p)| !p.is_empty()).map(|(id, p)| entry(DISPLAY, &id, Data::Sz(p))).collect()
+}
+
+/// Every display that is on (its device path) and its picture. Needs COM on this thread.
+fn pictures() -> windows::core::Result<Vec<(String, String)>> {
+    use windows::core::{HSTRING, PWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    unsafe fn take(p: PWSTR) -> String {
+        let s = if p.is_null() { String::new() } else { p.to_string().unwrap_or_default() };
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+    unsafe {
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)?;
+        let mut out = Vec::new();
+        for i in 0..dw.GetMonitorDevicePathCount()? {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let id = take(id);
+            let wide = HSTRING::from(id.as_str());
+            // (Displays that are gone are listed too, without a place.)
+            if dw.GetMonitorRECT(&wide).is_ok_and(|r| r.right > r.left) {
+                out.push((id, take(dw.GetWallpaper(&wide)?)));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Each display its own picture again. A display that isn't there is left out. false = one of the
+/// others could not be set.
+fn restore_pictures(saved: &[(String, String)]) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let set = || -> windows::core::Result<bool> {
+        let on = pictures()?;
+        let dw: IDesktopWallpaper = unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL)? };
+        let mut ok = true;
+        for (id, path) in saved.iter().filter(|(id, path)| on.iter().any(|(o, now)| o.eq_ignore_ascii_case(id) && now != path)) {
+            if let Err(e) = unsafe { dw.SetWallpaper(&HSTRING::from(id.as_str()), &HSTRING::from(path.as_str())) } {
+                log(&format!("look: a display's picture could not be set: {e}"));
+                ok &= is_gone(path);
+            }
+        }
+        Ok(ok)
+    };
+    set().unwrap_or_else(|e| {
+        log(&format!("look: the displays' pictures could not be set: {e}"));
+        false
+    })
+}
+
+/// The picture was deleted (its drive is there, the file isn't): trying again would never help.
+fn is_gone(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    p.ancestors().last().is_some_and(|root| root.is_absolute() && root.exists()) && !p.exists()
+}
+
 // ---------------------------------------------------------------- applying
 
 fn spi_flags() -> SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS {
@@ -236,13 +308,14 @@ fn reload_cursors() {
     }
 }
 
-fn set_wallpaper(path: &str) {
+/// The same picture on every display. false = Windows refused.
+fn set_wallpaper(path: &str) -> bool {
     let mut w = wide(path);
-    unsafe {
-        if let Err(e) = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as *mut _), spi_flags()) {
-            log(&format!("look: SPI_SETDESKWALLPAPER failed: {e}"));
-        }
+    let r = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, Some(w.as_mut_ptr() as *mut _), spi_flags()) };
+    if let Err(e) = &r {
+        log(&format!("look: SPI_SETDESKWALLPAPER failed: {e}"));
     }
+    r.is_ok()
 }
 
 fn current_wallpaper() -> String {
@@ -295,6 +368,15 @@ pub fn apply(c: Choices) -> bool {
     let plan = plan(&c);
     let backup = load_backup().and_then(|b| {
         let mut saved = b.unwrap_or_default();
+        // (Only before the first change: later they are ours.)
+        if c.wallpaper && !saved.iter().any(is_wallpaper) {
+            // (Without Explorer nobody may answer: one picture for all is saved below anyway.)
+            let on = pictures().unwrap_or_else(|e| {
+                log(&format!("look: the displays' own pictures could not be read: {e}"));
+                Vec::new()
+            });
+            saved.extend(pictures_to_save(on));
+        }
         extend_backup(&mut saved, &plan, c.wallpaper).map(|added| (saved, added))
     });
     let (saved, added) = match backup {
@@ -366,8 +448,15 @@ fn run_restore() -> bool {
     };
     let mut failed = 0;
     let mut wallpaper = None;
+    let mut displays = Vec::new();
     for e in &saved {
-        if e.key.eq_ignore_ascii_case(DESKTOP) && e.name.eq_ignore_ascii_case("Wallpaper") {
+        if e.key == DISPLAY {
+            if let Data::Sz(p) = &e.data {
+                displays.push((e.name.clone(), p.clone()));
+            }
+            continue;
+        }
+        if is_wallpaper(e) {
             wallpaper = Some(match &e.data {
                 Data::Sz(s) | Data::ExpandSz(s) => s.clone(),
                 _ => String::new(),
@@ -382,7 +471,8 @@ fn run_restore() -> bool {
         reload_cursors();
     }
     if let Some(w) = wallpaper {
-        set_wallpaper(&w);
+        failed += (!set_wallpaper(&w) && !is_gone(&w)) as usize;
+        failed += (!displays.is_empty() && !restore_pictures(&displays)) as usize;
     }
     if saved.iter().any(|e| e.key.eq_ignore_ascii_case(PERSONALIZE) || e.key.eq_ignore_ascii_case(DWM) || e.key.eq_ignore_ascii_case(ACCENT)) {
         broadcast_colors();
@@ -419,7 +509,8 @@ pub fn restore() -> bool {
 
 /// `aroot --restore-look` (uninstall): restore now, on this thread.
 pub fn restore_now() -> bool {
-    !backup_path().exists() || run_restore()
+    // (On a thread with COM: the pictures need it.)
+    !backup_path().exists() || crate::system::spawn_com("look-restore", false, run_restore).is_ok_and(|t| t.join().unwrap_or(false))
 }
 
 /// Windows switched between light and dark ("ImmersiveColorSet"): while the wallpaper is still
@@ -434,7 +525,9 @@ pub fn follow_theme() {
     let want = if light_now() { &light } else { &dark };
     if (is(&light) || is(&dark)) && !is(want) && want.exists() {
         let p = want.to_string_lossy().into_owned();
-        let _ = std::thread::Builder::new().name("look-wallpaper".into()).spawn(move || set_wallpaper(&p));
+        let _ = std::thread::Builder::new().name("look-wallpaper".into()).spawn(move || {
+            set_wallpaper(&p);
+        });
     }
 }
 
@@ -485,6 +578,29 @@ mod tests {
         assert!(p[1] > p[5] && p[5] > p[9] && p[9] > p[13] && p[13] > p[17] && p[17] > p[21]);
         // DWM's AccentColor is ABGR: macOS blue = 0xFFFF7A00.
         assert_eq!(abgr([0x00, 0x7A, 0xFF]), 0xFFFF_7A00);
+    }
+
+    #[test]
+    fn displays_with_pictures_of_their_own_are_saved() {
+        let on = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert!(pictures_to_save(Vec::new()).is_empty());
+        assert!(pictures_to_save(on(&[("a", "x.jpg")])).is_empty());
+        assert!(pictures_to_save(on(&[("a", "x.jpg"), ("b", "x.jpg")])).is_empty(), "one picture: Wallpaper says it");
+        let saved = pictures_to_save(on(&[("\\\\?\\DISPLAY#A", "C:\\x.jpg"), ("b", "C:\\y.jpg"), ("c", "")]));
+        assert_eq!(saved.len(), 2);
+        // It survives the file, beside the values.
+        assert_eq!(backup::parse_values(&backup::render_values(&saved)), Some(saved.clone()));
+        assert!(!saved.iter().any(is_wallpaper));
+        assert!(is_wallpaper(&entry(DESKTOP, "WallPaper", Data::Sz(String::new()))));
+    }
+
+    #[test]
+    fn a_deleted_picture_is_no_reason_to_try_again() {
+        let dir = std::env::temp_dir();
+        assert!(is_gone(&dir.join("aroot-no-such-picture.jpg").to_string_lossy()));
+        assert!(!is_gone(&dir.to_string_lossy()));
+        // No drive, no server, no picture at all: not known to be deleted.
+        assert!(!is_gone("") && !is_gone("x.jpg"));
     }
 
     #[test]
