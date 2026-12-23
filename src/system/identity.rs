@@ -14,8 +14,8 @@
 //!    same package again; no new signature, no new prompt);
 //! 3. Windows only accepts a self-signed package whose certificate is in the machine's Trusted
 //!    People store (the user's own store is not enough: 0x800B0109, tested on build 26300). That
-//!    one step needs an administrator: `aroot --identity trust <cer>` runs elevated (one UAC
-//!    prompt, the first time only);
+//!    one step needs an administrator: `aroot --identity trust <cer> <sha256>` runs elevated (one
+//!    UAC prompt, the first time only);
 //! 4. `PackageManager.AddPackageByUriAsync` registers it for this user (no admin) with the
 //!    exe's folder as the external location.
 //!
@@ -207,7 +207,8 @@ pub fn install() -> std::result::Result<String, String> {
     // A signed package from before is used again; otherwise one is made and signed now.
     let pkg = saved_package();
     let der = match (pkg.exists(), saved_cert()) {
-        (true, Some(der)) => der,
+        // (One that would be refused, and isn't trusted from before, is made again.)
+        (true, Some(der)) if unsafe { machine_trusts(&der) || own_cert(&der).is_ok() } => der,
         _ => {
             std::fs::create_dir_all(store_dir()).map_err(|e| format!("{}: {e}", store_dir().display()))?;
             let _ = std::fs::remove_file(&pkg);
@@ -221,7 +222,8 @@ pub fn install() -> std::result::Result<String, String> {
         }
     };
     if !unsafe { machine_trusts(&der) } {
-        elevated(&["--identity", "trust", &saved_cert_path().to_string_lossy()])?;
+        // (The file is the user's to write: the elevated step takes only this certificate from it.)
+        elevated(&["--identity", "trust", &saved_cert_path().to_string_lossy(), &fingerprint(&der)])?;
         if !unsafe { machine_trusts(&der) } {
             return Err("the certificate was not trusted (UAC prompt declined?)".into());
         }
@@ -244,13 +246,21 @@ pub fn remove(keep_trust: bool) -> std::result::Result<String, String> {
         msg.push_str("not registered");
     }
     if !keep_trust {
-        if unsafe { machine_has_ours() } {
-            match elevated(&["--identity", "untrust"]) {
-                Ok(()) => msg.push_str("; certificate taken out of Trusted People"),
-                Err(e) => msg.push_str(&format!("; the certificate stays in Trusted People ({e})")),
-            }
+        let gone = !unsafe { machine_has_ours() }
+            || match elevated(&["--identity", "untrust"]) {
+                Ok(()) => {
+                    msg.push_str("; certificate taken out of Trusted People");
+                    true
+                }
+                Err(e) => {
+                    msg.push_str(&format!("; the certificate stays in Trusted People ({e})"));
+                    false
+                }
+            };
+        // (Kept while it is trusted: `status` tells by the file.)
+        if gone {
+            let _ = std::fs::remove_dir_all(store_dir());
         }
-        let _ = std::fs::remove_dir_all(store_dir());
     }
     log(&format!("identity: {msg}"));
     Ok(msg)
@@ -618,13 +628,16 @@ unsafe fn machine_has_ours() -> bool {
     found
 }
 
-/// `--identity trust <cer>` (elevated): put the certificate into the machine's Trusted People,
-/// after taking out earlier Aroot ones. Only a certificate that is ours (subject `CN=Aroot`,
-/// self-signed, code signing only, not a CA) is accepted.
-unsafe fn trust_file(path: &str) -> std::result::Result<String, String> {
-    let der = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let ctx = Cert(CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &der));
-    if ctx.0.is_null() {
+/// The certificate's SHA-256 in hex: what the elevated step is told to trust.
+fn fingerprint(der: &[u8]) -> String {
+    crate::system::quick::sha256(der).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `der` is a certificate as `sign_package` makes them: subject and issuer `CN=Aroot`, signed with
+/// its own key, for code signing only, not a CA.
+unsafe fn own_cert(der: &[u8]) -> std::result::Result<(), String> {
+    let ctx = Cert(CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, der));
+    if ctx.0.is_null() || der_of(&*ctx.0) != der {
         return Err("not a certificate".into());
     }
     let info = &*(*ctx.0).pCertInfo;
@@ -636,6 +649,54 @@ unsafe fn trust_file(path: &str) -> std::result::Result<String, String> {
     if name(&info.Subject) != PUBLISHER || name(&info.Issuer) != PUBLISHER {
         return Err(format!("not Aroot's certificate (subject {:?})", name(&info.Subject)));
     }
+    let own = ctx.0 as *const core::ffi::c_void;
+    CryptVerifyCertificateSignatureEx(None, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, own, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, Some(own), CRYPT_VERIFY_CERT_FLAGS(0), None)
+        .map_err(|e| format!("not signed with its own key: {e}"))?;
+    if !code_signing_only(ctx.0) {
+        return Err("not for code signing only".into());
+    }
+    let mut usage = [0u8; 2];
+    if CertGetIntendedKeyUsage(X509_ASN_ENCODING, info, &mut usage).is_err() || usage != [0x80, 0] {
+        return Err("its key may do more than sign".into());
+    }
+    let exts = if info.rgExtension.is_null() { &[][..] } else { std::slice::from_raw_parts(info.rgExtension, info.cExtension as usize) };
+    let ext = CertFindExtension(szOID_BASIC_CONSTRAINTS2, exts).as_ref().ok_or("it doesn't say that it is no CA")?;
+    let value = std::slice::from_raw_parts(ext.Value.pbData, ext.Value.cbData as usize);
+    let mut basic = CERT_BASIC_CONSTRAINTS2_INFO::default();
+    let mut n = std::mem::size_of_val(&basic) as u32;
+    CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, value, 0, None, Some(&mut basic as *mut _ as *mut _), &mut n).map_err(|e| format!("basic constraints: {e}"))?;
+    if basic.fCA.as_bool() {
+        return Err("it is a CA".into());
+    }
+    Ok(())
+}
+
+/// Its extended key usage is code signing and nothing else.
+unsafe fn code_signing_only(cert: *const CERT_CONTEXT) -> bool {
+    let flag = CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG.0;
+    let mut n = 0u32;
+    if CertGetEnhancedKeyUsage(cert, flag, None, &mut n).is_err() || (n as usize) < std::mem::size_of::<CTL_USAGE>() {
+        return false;
+    }
+    // (u64: the list starts with a pointer.)
+    let mut buf = vec![0u64; (n as usize).div_ceil(8)];
+    let usage = buf.as_mut_ptr() as *mut CTL_USAGE;
+    if CertGetEnhancedKeyUsage(cert, flag, Some(usage), &mut n).is_err() {
+        return false;
+    }
+    let u = &*usage;
+    u.cUsageIdentifier == 1 && !u.rgpszUsageIdentifier.is_null() && (*u.rgpszUsageIdentifier).as_bytes() == szOID_PKIX_KP_CODE_SIGNING.as_bytes()
+}
+
+/// `--identity trust <cer> <sha256>` (elevated): put the certificate into the machine's Trusted
+/// People, after taking out earlier Aroot ones. Only the certificate whose hash was given with the
+/// command, and only one that is ours (`own_cert`), is accepted.
+unsafe fn trust_file(path: &str, sha256: &str) -> std::result::Result<String, String> {
+    let der = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if !fingerprint(&der).eq_ignore_ascii_case(sha256) {
+        return Err("another certificate than the one to trust".into());
+    }
+    own_cert(&der)?;
     let store = trusted_people(true, true)?;
     for c in certs(store) {
         if friendly_name(c).as_deref() == Some(CERT_NAME) {
@@ -686,7 +747,7 @@ unsafe fn friendly_name(c: *const CERT_CONTEXT) -> Option<String> {
 
 // ---------------------------------------------------------------- CLI
 
-/// `aroot --identity install|remove [--keep-trust]|status|trust <cer>|untrust`. Prints the
+/// `aroot --identity install|remove [--keep-trust]|status|trust <cer> <sha256>|untrust`. Prints the
 /// result; the exit code is 0 on success.
 pub fn cli(args: &[String]) -> i32 {
     unsafe {
@@ -697,9 +758,9 @@ pub fn cli(args: &[String]) -> i32 {
         Some("install") => install(),
         Some("remove") => remove(args.iter().any(|a| a == "--keep-trust")),
         Some("status") | None => Ok(status_text()),
-        Some("trust") => match args.get(1) {
-            Some(p) => unsafe { trust_file(p) },
-            None => Err("trust needs the certificate file".into()),
+        Some("trust") => match (args.get(1), args.get(2)) {
+            (Some(p), Some(h)) => unsafe { trust_file(p, h) },
+            _ => Err("trust needs the certificate file and its SHA-256".into()),
         },
         Some("untrust") => unsafe { untrust_all() },
         Some(v) => Err(format!("unknown verb {v:?} (install | remove | status)")),
@@ -733,6 +794,20 @@ mod tests {
     }
 
     #[test]
+    fn other_certificates_are_not_ours() {
+        // Every certificate this PC trusts is signed, valid, and refused.
+        unsafe {
+            let store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, CERT_QUERY_ENCODING_TYPE(0), None, CERT_OPEN_STORE_FLAGS(0x0002_0000 | CERT_STORE_READONLY_FLAG.0), Some(w!("Root").as_ptr() as *const _)).unwrap();
+            for c in certs(store) {
+                assert!(own_cert(der_of(&*c)).is_err());
+                let _ = CertFreeCertificateContext(Some(c));
+            }
+            let _ = CertCloseStore(Some(store), 0);
+        }
+        assert_eq!(fingerprint(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
     fn version_has_four_parts() {
         assert_eq!(VERSION.split('.').count(), 4);
     }
@@ -760,6 +835,21 @@ mod tests {
         write_package(&pkg, &manifest_xml(VERSION)).unwrap();
         let der = unsafe { sign_package(&pkg) }.unwrap();
         assert!(!der.is_empty());
+        // The elevated step takes this certificate, and none that was changed or isn't one.
+        unsafe {
+            assert_eq!(own_cert(&der), Ok(()));
+            let mut bad = der.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(own_cert(&bad).is_err(), "signature");
+            let mut longer = der.clone();
+            longer.push(0);
+            assert!(own_cert(&longer).is_err() && own_cert(b"x").is_err() && own_cert(&[]).is_err());
+            // Refused before the store is opened: the file isn't the one named.
+            let cer = dir.join("t.cer");
+            std::fs::write(&cer, &bad).unwrap();
+            let e = trust_file(&cer.to_string_lossy(), &fingerprint(&der)).unwrap_err();
+            assert!(e.contains("another certificate"), "{e}");
+        }
         let bytes = std::fs::read(&pkg).unwrap();
         let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
         assert!(has(b"AppxManifest.xml") && has(b"AppxBlockMap.xml") && has(b"AppxSignature.p7x"));
