@@ -4,6 +4,7 @@
 
 use super::*;
 
+#[cfg(aroot_dev)]
 /// Off-screen: `over` shows nothing (it may be null), the pictures live on `device`.
 pub fn enable_lab(comp: &Compositor, device: &ID3D11Device, owner: HWND, over: HWND) {
     let stage = Stage { lab: Some(device.clone()), ..Stage::new(comp, owner, over) };
