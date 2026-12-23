@@ -44,7 +44,7 @@ use crate::util::log;
 mod draw; // the wallpaper, the icons, the selection
 pub mod grid; // the icon grid from the top right (pure, tested)
 mod items; // the desktop folders, their watcher, open / rename / new folder
-mod wall; // the wallpaper per monitor and its fit (pure maths tested)
+pub(super) mod wall; // the wallpaper per monitor and its fit (pure maths tested)
 #[cfg(aroot_dev)]
 mod shots; // off-screen renders (--desktop-render)
 
@@ -236,10 +236,7 @@ fn with<R>(f: impl FnOnce(&mut Desktop) -> R) -> Option<R> {
 }
 
 fn union(a: Option<RECT>, b: RECT) -> RECT {
-    match a {
-        Some(a) => RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) },
-        None => b,
-    }
+    a.map_or(b, |a| wall::union(a, b))
 }
 
 fn norm(a: POINT, b: POINT) -> RECT {

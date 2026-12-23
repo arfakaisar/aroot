@@ -20,7 +20,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::util::{from_wide, log};
+use crate::util::{expand_env, from_wide, log};
 
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN32: &str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -106,24 +106,6 @@ pub fn split_command(cmd: &str) -> (String, String) {
         Some((a, b)) => (a.to_string(), b.trim().to_string()),
         None => (cmd.to_string(), String::new()),
     }
-}
-
-/// `%VAR%`s expanded (REG_EXPAND_SZ values); unknown ones stay as written.
-pub fn expand_env(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(a) = rest.find('%') {
-        let Some(len) = rest[a + 1..].find('%') else { break };
-        let var = &rest[a + 1..a + 1 + len];
-        out.push_str(&rest[..a]);
-        match std::env::var(var) {
-            Ok(v) if !var.is_empty() => out.push_str(&v),
-            _ => out.push_str(&rest[a..a + len + 2]),
-        }
-        rest = &rest[a + len + 2..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Lowercase file name of a path.
@@ -487,11 +469,5 @@ mod tests {
         assert_eq!(skip_reason("C:\\Users\\a\\AppData\\Local\\Programs\\aroot\\aroot.exe", &protect), Some("Aroot itself"));
         assert_eq!(skip_reason("C:\\Program Files\\App\\app.exe", &protect), None);
         assert_eq!(skip_reason("", &protect), None);
-    }
-
-    #[test]
-    fn env_vars_expand() {
-        std::env::set_var("AROOT_TEST_VAR", "X");
-        assert_eq!(expand_env("%AROOT_TEST_VAR%\\a %NOPE_NOT_SET% %"), "X\\a %NOPE_NOT_SET% %");
     }
 }

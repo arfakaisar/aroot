@@ -278,17 +278,7 @@ impl App {
             items.extend([MenuItem::sep(), MenuItem::new("Weather Data by Open-Meteo.com", CMD_DESK_SOURCE)]);
         }
         items.extend([MenuItem::sep(), MenuItem::new("Edit Widgets…", CMD_DESK_EDIT)]);
-        let mut p = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut p);
-        }
-        self.close_panel(false);
-        self.menu_ctx = Some(MenuCtx::DockBg);
-        // On the widget's monitor at its scale.
-        self.test_dry = false;
-        let (mon, s) = self.space_at((p.x, p.y));
-        self.menu.show(&self.gfx, &self.pal, items, (p.x, p.y), false, false, mon, s);
-        self.start_anim();
+        self.pointer_menu(items);
     }
 
     /// A pick in a widget's menu. true = it was one of ours.

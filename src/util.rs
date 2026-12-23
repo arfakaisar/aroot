@@ -1,4 +1,4 @@
-//! Small helpers: UTF-16 conversion and the log file.
+//! Small helpers: UTF-16 conversion, `%VAR%`s and the log file.
 
 use std::io::Write;
 use std::sync::OnceLock;
@@ -10,6 +10,34 @@ pub fn wide(s: &str) -> Vec<u16> {
 pub fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n])
+}
+
+/// `%VAR%`s expanded (REG_EXPAND_SZ values); unknown ones stay as written.
+pub fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        let Some(len) = rest[a + 1..].find('%') else { break };
+        let var = &rest[a + 1..a + 1 + len];
+        out.push_str(&rest[..a]);
+        match std::env::var(var) {
+            Ok(v) if !var.is_empty() => out.push_str(&v),
+            _ => out.push_str(&rest[a..a + len + 2]),
+        }
+        rest = &rest[a + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A string Windows allocated (`CoTaskMemAlloc`), freed. Null or not UTF-16: empty.
+pub fn take_pwstr(p: windows::core::PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let s = unsafe { p.to_string() }.unwrap_or_default();
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _)) };
+    s
 }
 
 /// Verbose logging is enabled when the AROOT_DEBUG env var is set (read once).
@@ -130,5 +158,15 @@ mod tests {
         assert_eq!(t.bytes(), b"0x00ab12");
         write!(t, "more").unwrap();
         assert_eq!(t.bytes(), b"0x00ab12");
+    }
+
+    #[test]
+    fn env_vars_expand() {
+        let windir = std::env::var("SystemRoot").unwrap_or_default();
+        assert_eq!(expand_env("%SystemRoot%\\x.exe"), format!("{windir}\\x.exe"));
+        assert_eq!(expand_env("%NO_SUCH_VAR_AROOT%\\x"), "%NO_SUCH_VAR_AROOT%\\x");
+        assert_eq!(expand_env("50% off"), "50% off");
+        std::env::set_var("AROOT_TEST_VAR", "X");
+        assert_eq!(expand_env("%AROOT_TEST_VAR%\\a %NOPE_NOT_SET% %"), "X\\a %NOPE_NOT_SET% %");
     }
 }

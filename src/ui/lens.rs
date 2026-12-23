@@ -41,8 +41,10 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::ui::backdrop;
+use crate::ui::desktop::wall::{files, overlap, union};
 use crate::ui::gfx::rf;
 use crate::ui::motion::smoothstep;
+use crate::util::take_pwstr;
 
 /// Posted to the dock window when a bake finished (call `Lens::collect`).
 pub const WM_APP_LENS: u32 = WM_APP + 34;
@@ -176,29 +178,8 @@ fn colorref_rgb(c: COLORREF) -> [f32; 3] {
     [(c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0]
 }
 
-fn take_pwstr(p: PWSTR) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let s = unsafe { p.to_string().unwrap_or_default() };
-    unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
-    s
-}
-
-fn union(a: RECT, b: RECT) -> RECT {
-    RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
-}
-
-fn overlap(a: RECT, b: RECT) -> i64 {
-    let w = (a.right.min(b.right) - a.left.max(b.left)).max(0) as i64;
-    let h = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0) as i64;
-    w * h
-}
-
 /// The current wallpaper of the monitor `mon` (needs COM on the calling thread).
 fn resolve(mon: RECT) -> std::result::Result<Source, String> {
-    let transcoded = std::env::var_os("APPDATA")
-        .map(|a| std::path::PathBuf::from(a).join("Microsoft\\Windows\\Themes\\TranscodedWallpaper").to_string_lossy().into_owned());
     let spi = crate::system::shell::wallpaper_path().unwrap_or_default();
     let sys_bg = colorref_rgb(COLORREF(unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_DESKTOP) }));
     let via_api = unsafe {
@@ -248,14 +229,8 @@ fn resolve(mon: RECT) -> std::result::Result<Source, String> {
     if path.trim().is_empty() && spi.trim().is_empty() {
         return Err("solid colour background (nothing to refract)".into());
     }
-    let mut paths = Vec::new();
-    for p in [Some(path), Some(spi), transcoded].into_iter().flatten() {
-        if !p.trim().is_empty() && !paths.contains(&p) {
-            paths.push(p);
-        }
-    }
     let area = if pos == 5 { desktop } else { mon };
-    Ok(Source { paths, pos, bg, area, info })
+    Ok(Source { paths: files(path, spi), pos, bg, area, info })
 }
 
 /// The wallpaper decoded at reduced size, with the screen -> image mapping Windows uses.

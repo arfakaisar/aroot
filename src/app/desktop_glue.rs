@@ -111,6 +111,11 @@ impl App {
                 MenuItem::new("Clean Up", CMD_DT_CLEAN_UP).enabled(self.cfg.desktop_icons),
             ]
         };
+        self.pointer_menu(items);
+    }
+
+    /// Open a menu at the pointer (the desktop's or a widget's), on that monitor at its scale.
+    pub(super) fn pointer_menu(&mut self, items: Vec<MenuItem>) {
         let mut p = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut p);

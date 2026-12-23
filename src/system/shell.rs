@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::system::reg;
-use crate::util::{log, wide};
+use crate::util::{expand_env, log, wide};
 
 // ---------------------------------------------------------------- blur (accent)
 
@@ -1090,24 +1090,6 @@ fn run_command_starts(cmd: &str, exe: &str) -> bool {
     }
 }
 
-/// `%VAR%`s expanded (REG_EXPAND_SZ values); unknown ones stay as they are.
-fn expand_env(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(a) = rest.find('%') {
-        let Some(len) = rest[a + 1..].find('%') else { break };
-        let var = &rest[a + 1..a + 1 + len];
-        out.push_str(&rest[..a]);
-        match std::env::var(var) {
-            Ok(v) if !var.is_empty() => out.push_str(&v),
-            _ => out.push_str(&rest[a..a + len + 2]),
-        }
-        rest = &rest[a + len + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Values of HKCU\...\Run whose command starts `exe` and that Task Manager hasn't disabled.
 fn run_values_for(exe: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1424,13 +1406,5 @@ mod tests {
         assert!(run_command_starts("\"C:\\x\\app.exe\" -s", "app.exe"));
         assert!(!run_command_starts("\"C:\\x\\myapp.exe\"", "app.exe"));
         assert!(!run_command_starts("", exe));
-    }
-
-    #[test]
-    fn env_vars_expand() {
-        let windir = std::env::var("SystemRoot").unwrap_or_default();
-        assert_eq!(expand_env("%SystemRoot%\\x.exe"), format!("{windir}\\x.exe"));
-        assert_eq!(expand_env("%NO_SUCH_VAR_AROOT%\\x"), "%NO_SUCH_VAR_AROOT%\\x");
-        assert_eq!(expand_env("50% off"), "50% off");
     }
 }

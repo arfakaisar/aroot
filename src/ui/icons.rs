@@ -204,7 +204,7 @@ struct LinkFiles {
 }
 
 fn link_files(lnk: &str) -> Option<LinkFiles> {
-    use crate::shell::startup::expand_env;
+    use crate::util::expand_env;
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(lnk), STGM_READ).ok()?;
